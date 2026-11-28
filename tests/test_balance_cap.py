@@ -135,6 +135,22 @@ class BalanceCapTests(unittest.IsolatedAsyncioTestCase):
         ctl.ledger.close()
 
 
+    async def test_five_tries_a_level(self):
+        """1.154.84 (the owner: "加多次数 改成5次，部署后前面的会重新挂"): a level's quotes that ended by its own failure, five at the
+        most (three before) — a level that had used its three is quoted again."""
+        self.assertEqual(p.MAX_ATTEMPTS, 5)
+        mk = tp.market()
+        ctl, api, clock = tp.controller([mk])
+        c0 = levels_of(ctl, mk)[0]
+        self.assertEqual(await ctl.place_pair(c0), "")
+        pair = ctl.ledger.rows[c0["slug"]]
+        withdrawn = {**pair, "phase": "closed", "accounted": True, "reason": "一边被撤，撤掉另一边",
+                     "orders": {side: {**o, "state": "final", "filled": 0.0} for side, o in pair["orders"].items()}}
+        self.assertTrue(ctl.supersedable(withdrawn, 3), "three used: two left")
+        self.assertTrue(ctl.supersedable(withdrawn, 4))
+        self.assertFalse(ctl.supersedable(withdrawn, 5), "five: no more")
+        ctl.ledger.close()
+
 if __name__ == "__main__":
     result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(BalanceCapTests))
     if not result.wasSuccessful():

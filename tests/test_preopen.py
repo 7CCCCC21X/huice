@@ -3035,9 +3035,17 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         ctl.ledger.save({**gone, "slug": c["slug"] + "@3", "attempt": 3})
         ctl.full_scan_ms = 0
         await ctl.discover()
-        self.assertEqual(ctl.queue.qsize(), 0, "three failures: not quoted again")
-        self.assertIn("不再报价：1 档失败满 3 次", ctl.status())
-        for key in (c["slug"] + "@0", c["slug"] + "@2", c["slug"] + "@3"):
+        # 1.154.84: five failures at the most (three before) — three: quoted again
+        queued = ctl.queue.get_nowait()[2]
+        self.assertEqual(queued["attempt"], 4, "three failures of five: quoted again")
+        ctl.queued.discard(c["slug"])
+        for n in (4, 5):
+            ctl.ledger.save({**gone, "slug": c["slug"] + f"@{n}", "attempt": n})
+        ctl.full_scan_ms = 0
+        await ctl.discover()
+        self.assertEqual(ctl.queue.qsize(), 0, "five failures: not quoted again")
+        self.assertIn(f"不再报价：1 档失败满 {p.MAX_ATTEMPTS} 次", ctl.status())
+        for key in (c["slug"] + "@0", c["slug"] + "@2", c["slug"] + "@3", c["slug"] + "@4", c["slug"] + "@5"):
             ctl.ledger.delete(key)
         # 1.131.6: withdrawals that were not the window's doing — a settings change, the mode stopped, LIVE paused, the stock
         # guard — do not use its quotes up: five of them, and it is quoted again
@@ -3070,7 +3078,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # ahead (a refused post-only bid fills nothing: the book may have moved). It was never quoted again
         self.assertEqual((up.get("refused_why"), pair["refused_ms"]), ("REJECTED", NOW + 10_000))
         self.assertEqual(p.refusal_words(pair), "挂上后被 Predict 作废（REJECTED，多半是 post-only 会吃单）")
-        self.assertIn("\n被拒后等重挂：1 档——按原因：挂上后被 Predict 作废（REJECTED，多半是 post-only 会吃单） 1 档；被拒 10 分钟后再挂一次（每档最多 3 次）", ctl.status())
+        self.assertIn("\n被拒后等重挂：1 档——按原因：挂上后被 Predict 作废（REJECTED，多半是 post-only 会吃单） 1 档；被拒 10 分钟后再挂一次（每档最多 5 次）", ctl.status())
         self.assertNotIn("不再报价", ctl.status())
         unplaced_with = lambda refused: (up.__setitem__("refused", refused), ctl.unplaced()[1])[1]
         self.assertEqual(unplaced_with(True), unplaced_with(False), "to be quoted again: among the levels still to place, as any other")
@@ -3080,7 +3088,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         clock.ms = pair["start_ms"] - p.REFUSED_RETRY_AHEAD_MS + 1
         self.assertFalse(ctl.supersedable(pair))
         self.assertIn("\n不再报价：1 档被 Predict 拒绝——按原因：挂上后被 Predict 作废（REJECTED，多半是 post-only 会吃单） 1 档；如 ", ctl.status())
-        self.assertIn("（开场前 30 分钟内的、或这一档已经试满 3 次的不再重挂）", ctl.status())
+        self.assertIn("（开场前 30 分钟内的、或这一档已经试满 5 次的不再重挂）", ctl.status())
         self.assertEqual(unplaced_with(True), unplaced_with(False) - 1, "refused for good: not among the levels still to place")
         up["refused"] = True
         # the window far enough ahead and the wait over: quoted again
