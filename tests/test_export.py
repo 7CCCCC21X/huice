@@ -94,7 +94,8 @@ def sums_added_up() -> None:
     with both cards' windows — as if the second card's day followed the first's, a gap between."""
     res = "uuuddxuuuuux"
     rows = [{"s": i * 5, "e": i * 5 + 5, "r": r} for i, r in enumerate(res)]
-    fl = lambda i, up, down, price=0.47, result="", at=0: {"s": at + i * 5, "up": up, "down": down, "price": price, "result": result}
+    # (1.154.85: each decided — "at" — as its window starts, the run right before it known then: test_tally's figures)
+    fl = lambda i, up, down, price=0.47, result="", at=0: {"s": at + i * 5, "up": up, "down": down, "price": price, "result": result, "at": at + i * 5}
     fills = [fl(1, 10, 0), fl(3, 10, 0), fl(5, 0, 10, result="u"), fl(6, 0, 10, 0.43), fl(9, 0, 10), fl(10, 10, 0), fl(10, 0, 10), fl(11, 10, 0), fl(99, 10, 0)]
     one = m.tally_streak_sums(rows, fills)
     assert m.tally_streak_view(one) == m.tally_streaks(rows, fills) and one["pending"] == 1

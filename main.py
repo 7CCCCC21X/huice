@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.84"
+VERSION = "1.154.85"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -6742,7 +6742,8 @@ class PredictPacer:
         a ``low`` read (1.154.9: the orderbook feed's — its rounds ask for dozens at once) leaves LOW_RESERVE behind, so the
         trader's reads on the same key go first: 11-17 14:41, 主 Key 220 次 a minute, the trader's sync (its order reads, the
         minute's positions pages) queued 22 s behind the book rounds. ``leave`` (1.154.21): that many more left behind — the
-        account snapshot's pages on a borrowed key, behind the placements borrowed there (PredictApi.leave)."""
+        account snapshot's pages on a borrowed key, behind the placements borrowed there (PredictApi.leave). The pace set to 0
+        (no pacing) while one waits: it goes at once, as with the pacing off (1.154.85)."""
         if self.per_min > 0 and PREDICT_PACING:
             need = 1.0 - self.BURST if write else 1.0 + (self.LOW_RESERVE if low else 0.0) + max(0.0, leave)  # what must be in the bucket for this one to go
             began = 0.0
@@ -6750,6 +6751,11 @@ class PredictPacer:
                 self.refill()
                 if self.tokens >= need - 1e-9:
                     self.tokens -= 1.0
+                    break
+                if self.per_min <= 0:
+                    # 1.154.85 (an outside audit, 11-28): PREDICT_RATE_PER_MIN saved as 0 while this request slept (predict_pacer sets the
+                    # pace in place at every request): the wait below divided by zero — every request waiting then, an order or a cancel
+                    # among them, failed unsent. Now it goes, as a request with the pacing off (the bucket left alone)
                     break
                 wait = (need - self.tokens) * 60.0 / self.per_min
                 self.waited += wait
@@ -9604,7 +9610,8 @@ class TouchMarket:
 
     The path check reads hourly bars and drills into 1-minute bars only for an hour that reached a barrier,
     so a hit is dated to the minute; a minute that spans both barriers, or the market's opening minute,
-    cannot be ordered from OHLC and is reported for a manual check."""
+    cannot be ordered from OHLC and is reported for a manual check — and (1.154.85) a minute missing from the
+    1-minute bars where the hour's own bar cannot say which line came first (scan_hour, scan)."""
     PRICE_SECONDS = 30
     VOL_SECONDS = 3600
     SCAN_SECONDS = 300
@@ -9645,7 +9652,8 @@ class TouchMarket:
 
     @property
     def history(self) -> dict:
-        """{'kind': 'clear'|'low'|'high'|'ambiguous', 'through'/'time': ms, 'start': ms} or {}."""
+        """{'kind': 'clear'|'low'|'high'|'ambiguous', 'through'/'time': ms, 'start': ms} or {}; 'gap' (1.154.85): how many
+        1-minute bars were missing where it was decided (by the hour's own bar) or put to a manual check."""
         return kept_record(self, "touch", f"touch:{self.spec.slug}", self.start_ms)  # (1.154.40: read once a write, not once a look)
 
     async def refresh(self, now_ms: int) -> None:
@@ -9686,7 +9694,8 @@ class TouchMarket:
     async def scan(self, now_ms: int) -> None:
         """Extend the barrier check from where it stopped (persisted) up to now. Whole hours are read as hourly bars;
         once the deadline has passed, the hour it falls in is read minute by minute through the deadline's own minute,
-        so a "clear" record reaching window_end covers the whole window (never the last hours left unread)."""
+        so a "clear" record reaching window_end covers the whole window (never the last hours left unread) — 1.154.85: a
+        minute missing among them is a manual check, not "neither line" (a line reached in it would not show)."""
         hist = self.history
         if hist.get("kind") in {"low", "high", "ambiguous"}:
             return
@@ -9702,7 +9711,7 @@ class TouchMarket:
             for row in done:
                 if int(row[6]) < cursor or not (float(row[3]) <= low or float(row[2]) >= high):
                     continue
-                result = await self.scan_hour(int(row[0]), cursor, end)
+                result = await self.scan_hour(int(row[0]), cursor, end, (float(row[2]), float(row[3])))
                 if result:
                     self.store.put(f"touch:{self.spec.slug}", {**result, "start": self.start_ms})
                     return
@@ -9735,6 +9744,14 @@ class TouchMarket:
                     self.store.put(f"touch:{self.spec.slug}", {"kind": kind, "time": opened, "hi": hi, "lo": lo,
                                                                "start": self.start_ms})
                     return
+            seen = {int(r[0]) for r in minutes}
+            gap = [t for t in range(cursor - cursor % 60_000, min(self.spec.deadline_ms, max(seen, default=0)) + 1, 60_000) if t not in seen]
+            if gap:
+                # 1.154.85 (an outside audit, 11-28): a minute missing from the answer between minutes it has — a line reached in it would
+                # not show, and the window read "neither line" settled 50/50 here (a YES bought at 47¢ booked +$3 where it made +$53, or
+                # −$47 when the other line came later). Not ordered from the data: a manual check, Predict's result settles it
+                self.store.put(f"touch:{self.spec.slug}", {"kind": "ambiguous", "time": gap[0], "gap": len(gap), "start": self.start_ms})
+                return
             if minutes and max(int(r[0]) for r in minutes) >= self.spec.deadline_ms:
                 cursor = self.window_end  # every minute up to the deadline's own one has been read
             elif minutes:
@@ -9763,7 +9780,13 @@ class TouchMarket:
         hist = self.history
         return hist.get("kind") == "clear" and int(hist.get("through") or 0) >= self.window_end
 
-    async def scan_hour(self, hour_ms: int, start: int, end: int) -> dict | None:
+    async def scan_hour(self, hour_ms: int, start: int, end: int, bar: tuple[float, float] | None = None) -> dict | None:
+        """The hour's minutes from ``start`` on: the first to reach a line decides. ``bar``: the hour's own (high, low), which reached
+        one — 1.154.85 (an outside audit, 11-28): a minute missing from the answer may be the one that did, and the hour read as
+        clear (a line reached first in it, the other one later: the market settled here on the other one — a YES bought at 47¢
+        booked −$47 where it made +$53, in the day's loss stop until Predict's result). The bar decides then: one line reached,
+        that one (no earlier hour reached either); both, or the window's opening hour (the bar holds the minutes before it), a
+        manual check."""
         rows = await self.get("klines", symbol=self.spec.symbol, interval="1m", startTime=hour_ms, endTime=hour_ms + 3_599_999, limit=60)
         for row in rows:
             opened, closed, hi, lo = int(row[0]), int(row[6]), float(row[2]), float(row[3])
@@ -9775,6 +9798,14 @@ class TouchMarket:
             if opened < self.start_ms or closed > end or (hit_low and hit_high):
                 return {"kind": "ambiguous", "time": opened, "hi": hi, "lo": lo}
             return {"kind": "low" if hit_low else "high", "time": opened, "hi": hi, "lo": lo}
+        seen = {int(row[0]) for row in rows if isinstance(row, list) and row}
+        gap = [t for t in range(max(hour_ms, start - start % 60_000), hour_ms + 3_600_000, 60_000) if t not in seen]
+        if bar is not None and gap:
+            hi, lo = bar
+            hit_low, hit_high = lo <= float(self.spec.low), hi >= float(self.spec.high)
+            if hit_low or hit_high:
+                kind = "ambiguous" if (hit_low and hit_high) or hour_ms < self.start_ms else "low" if hit_low else "high"
+                return {"kind": kind, "time": hour_ms, "hi": hi, "lo": lo, "gap": len(gap)}
         return None
 
     def odds(self, now_ms: int) -> TouchOdds | str:
@@ -9815,6 +9846,8 @@ class TouchMarket:
         to be verified (one minute spanning both barriers cannot be ordered), and the inputs must be current."""
         hist, kind = self.history, self.history.get("kind")
         if kind == "ambiguous":
+            if hist.get("gap"):  # 1.154.85 (scan_hour, scan)
+                return f"{stamp(hist['time'], seconds=False)} 起的 1 分钟 K 缺 {hist['gap']} 根，先后（或有没有碰到线）分不清，需人工核对；暂不给建议"
             return "开盘以来有一分钟同时碰到两条线，先后不明，需人工核对；暂不给建议"
         if kind in {"low", "high"}:
             return ""
@@ -9832,7 +9865,11 @@ class TouchMarket:
         hist = self.history
         kind = hist.get("kind")
         if kind in {"low", "high"}:
-            return f"已于 {stamp(hist['time'], seconds=False)} 先触及 ${int(self.spec.low if kind == 'low' else self.spec.high)}"
+            return (f"已于 {stamp(hist['time'], seconds=False)} 先触及 ${int(self.spec.low if kind == 'low' else self.spec.high)}"
+                    + (f"（那一小时的 1 分钟 K 缺 {hist['gap']} 根，按 1 小时 K 判断）" if hist.get("gap") else ""))
+        if kind == "ambiguous" and hist.get("gap"):
+            return (f"需人工核对：{stamp(hist['time'], seconds=False)} 起的 1 分钟 K 缺 {hist['gap']} 根，"
+                    + (f"那一小时碰到了线（高 {hist['hi']:g}·低 {hist['lo']:g}），分不出先后" if hist.get("hi") is not None else "无法确认截止前有没有碰到线"))
         if kind == "ambiguous":
             return f"需人工核对：{stamp(hist['time'], seconds=False)} 这一分钟无法判断先后（高 {hist['hi']:g}·低 {hist['lo']:g}）"
         if kind == "clear" and int(hist["through"]) >= self.window_end:
@@ -10607,7 +10644,8 @@ def tally_fills(rows: list[dict], fills: list[dict]) -> dict:
     """预挂成交的那一边 (1.144.0): the pre-open mode's fills in the range's windows of the card (``fills``: a ledger record each,
     {s: the window's start, up, down: the shares filled, price, result: Predict's u / d / s or ""}). A window's records
     (its levels, its attempts) together: filled on the up side only, the down side only, or both. The one-sided ones: how
-    often the filled side won — Predict's result where the ledger holds it, else the candles' (tally_rows) — against fills
+    often the filled side won — Predict's result where the ledger holds it, else where the bot holds one at all (tally_official,
+    the row's "o" that tally_summary set: 1.154.85), else the candles' (tally_rows) — against fills
     taken at random, which win with this range's share of ups p on the up side and 1 − p on the down side: fewer wins
     than that is adverse selection (the takers knew). By price level, each record on its own; the one-sided fills' mean
     price — the share a side must win to pay. Both sides filled: hedged, not a bet (the larger side's wins noted)."""
@@ -10626,7 +10664,7 @@ def tally_fills(rows: list[dict], fills: list[dict]) -> dict:
         records.append(f)
 
     def outcome(s: int) -> str:  # u / d / s, or "" while neither Predict nor the candles say
-        r = windows[s]["result"] or by_start[s]["r"]
+        r = windows[s]["result"] or by_start[s].get("o") or by_start[s]["r"]
         return r if r in ("u", "d", "s") else ""
 
     sides = {k: {"n": 0, "decided": 0, "won": 0} for k in "ud"}
@@ -10650,7 +10688,7 @@ def tally_fills(rows: list[dict], fills: list[dict]) -> dict:
         else:
             sides[side]["decided"] += 1
             sides[side]["won"] += int(o == side)
-            kline += int(not w["result"])
+            kline += int(not (w["result"] or by_start[s].get("o")))
             shares += w["up"] + w["down"]
             cost += w["cost"]
     levels: dict[float, dict] = {}
@@ -10699,7 +10737,12 @@ def tally_runs(rows: list[dict]) -> dict[int, tuple[str, int]]:
 def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
     """The pre-open mode's fills (``fills`` as tally_fills takes them) a window of ``rows``: start -> {up, down: the shares, parts:
     its records, result: Predict's where a record keeps it, o: the outcome u / d / s — Predict's, else the candles' — or "" while
-    neither says; what the fills cost and were worth against a coin toss (ev), and once the outcome is known what they made (pnl)}."""
+    neither says; what the fills cost and were worth against a coin toss (ev), and once the outcome is known what they made (pnl);
+    at: when its first order was decided (the records' "at", 0 when one has none: 1.154.85)}.
+    1.154.85 (an outside audit, 11-28): Predict's result is the one the bot holds anywhere (the row's "o": tally_official, which
+    tally_summary set — a model-trader record Predict confirmed, another record of the window), not the fills' own records'
+    alone: a window Predict settled 跌 with an up fill at 49¢ whose own record kept no result was booked by the candles' 涨,
+    +$51 where it lost $49."""
     by_start = {r["s"]: r for r in rows}
     windows: dict[int, dict] = {}
     for f in fills:
@@ -10711,7 +10754,9 @@ def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
         w["parts"].append(f)
         w["result"] = w["result"] or (f["result"] if f["result"] in ("u", "d", "s") else "")
     for s, w in windows.items():
-        o = w["result"] or by_start[s]["r"]
+        times = [int(f.get("at") or 0) for f in w["parts"]]
+        w["at"] = min(times) if all(times) else 0
+        o = w["result"] or by_start[s].get("o") or by_start[s]["r"]
         w["o"] = o if o in ("u", "d", "s") else ""
         w["cost"] = sum(f["price"] * (f["up"] + f["down"]) for f in w["parts"])
         w["ev"] = sum((0.5 - f["price"]) * (f["up"] + f["down"]) for f in w["parts"])
@@ -10720,24 +10765,55 @@ def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
     return windows
 
 
+def tally_known_runs(rows: list[dict], lag_ms: int = 0) -> Any:
+    """1.154.85: the run of ups or downs known at a moment, as a function of it — the run the latest window of ``rows`` over by then
+    ends (its end, plus ``lag_ms``: tally_lag, before the moment), as tally_follow chains them (adjacent windows both up or down):
+    (its side u / d, its length, 4 = 4 or more); ("", 0) when that window tied or had no candle; None when none of ``rows`` was
+    over yet (the run then lies before the range: not known here)."""
+    ends: list[int] = []
+    through: list[tuple[str, int]] = []
+    prev, run = None, 0
+    for r in rows:
+        linked = prev is not None and prev["r"] in ("u", "d") and r["s"] == prev["e"]
+        run = (run + 1 if linked and r["r"] == prev["r"] else 1) if r["r"] in ("u", "d") else 0
+        ends.append(int(r["e"]) + lag_ms)
+        through.append((r["r"], min(run, 4)) if run else ("", 0))
+        prev = r
+
+    def at(ms: int) -> tuple[str, int] | None:
+        i = bisect.bisect_right(ends, ms) - 1
+        return through[i] if i >= 0 else None
+    return at
+
+
+def tally_lag(card: Any) -> int:
+    """How long after a window's end its result is known (1.154.85): when the candle it is read from has closed — a window card's
+    ends on the boundary (the candle ending there), a daily market's is the noon-ET candle itself, a minute later."""
+    return 60_000 if isinstance(card, DayWindowSpec) else 0
+
+
 def tally_streak_group(name: str) -> dict:
     return {"name": name, "windows": 0, "shares": 0.0, "ev": 0.0, "pnl": 0.0, "var": 0.0, "both": {"n": 0, "pnl": 0.0},
             "one": {"n": 0, "won": 0, "cost": 0.0, "shares": 0.0}, "with": {"n": 0, "won": 0}, "against": {"n": 0, "won": 0}}
 
 
-def tally_streak_sums(rows: list[dict], fills: list[dict]) -> dict:
-    """tally_streaks' sums before they are shown — {groups: one a run length (TALLY_RUN_NAMES), double, rest, pending} — so that
-    several cards' can be added up (tally_streak_add: /tally over every card, 1.154.51)."""
-    before = tally_runs(rows)
+def tally_streak_sums(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> dict:
+    """tally_streaks' sums before they are shown — {groups: one a run length (TALLY_RUN_NAMES), double, rest, pending, unknown} — so
+    that several cards' can be added up (tally_streak_add: /tally over every card, 1.154.51)."""
+    known = tally_known_runs(rows, lag_ms)
     groups = [tally_streak_group(name) for name in TALLY_RUN_NAMES]
     double, rest = tally_streak_group(f"连 {TALLY_RUN_DOUBLE} 场以上合计"), tally_streak_group("其余合计")
-    pending = 0
+    pending = unknown = 0
     for s, w in tally_window_fills(rows, fills).items():
         o = w["o"]
         if not o:
             pending += 1  # neither Predict nor the candles say yet
             continue
-        side_run, length = before[s]
+        run = known(w["at"]) if w["at"] else None
+        if run is None:
+            unknown += 1  # no moment on a record, or one before any window of the range was over: the run then is not known here
+            continue
+        side_run, length = run
         for g in (groups[length], double if length >= TALLY_RUN_DOUBLE else rest):
             g["windows"] += 1
             g["shares"] += w["up"] + w["down"]
@@ -10757,14 +10833,14 @@ def tally_streak_sums(rows: list[dict], fills: list[dict]) -> dict:
                     part = g["with" if side == side_run else "against"]
                     part["n"] += 1
                     part["won"] += int(o == side)
-    return {"groups": groups, "double": double, "rest": rest, "pending": pending}
+    return {"groups": groups, "double": double, "rest": rest, "pending": pending, "unknown": unknown}
 
 
 def tally_streak_add(total: dict | None, more: dict) -> dict:
     """``more`` (tally_streak_sums) added into ``total`` (None: a fresh one): the same groups, their sums together."""
     if total is None:
         total = {"groups": [tally_streak_group(name) for name in TALLY_RUN_NAMES], "double": tally_streak_group(f"连 {TALLY_RUN_DOUBLE} 场以上合计"),
-                 "rest": tally_streak_group("其余合计"), "pending": 0}
+                 "rest": tally_streak_group("其余合计"), "pending": 0, "unknown": 0}
     for into, g in (*zip(total["groups"], more["groups"]), (total["double"], more["double"]), (total["rest"], more["rest"])):
         for key in ("windows", "shares", "ev", "pnl", "var"):
             into[key] += g[key]
@@ -10772,6 +10848,7 @@ def tally_streak_add(total: dict | None, more: dict) -> dict:
             for key in keys:
                 into[part][key] += g[part][key]
     total["pending"] += more["pending"]
+    total["unknown"] = total.get("unknown", 0) + more.get("unknown", 0)
     return total
 
 
@@ -10801,22 +10878,27 @@ def tally_streak_view(sums: dict) -> dict:
                             f"连 {TALLY_RUN_DOUBLE} 场以上和其余每份赚得差不多：翻倍只是把仓位放大，没有额外的优势")
     return {"groups": [shown(g) for g in groups], "double": shown(double), "rest": shown(rest), "z": z, "verdict": verdict,
             "rate_double": round(rate(double), 4) if rate(double) is not None else None, "rate_rest": round(rate(rest), 4) if rate(rest) is not None else None,
-            "pending": sums["pending"], "at": TALLY_RUN_DOUBLE}
+            "pending": sums["pending"], "unknown": sums.get("unknown", 0), "at": TALLY_RUN_DOUBLE}
 
 
-def tally_streaks(rows: list[dict], fills: list[dict]) -> dict:
+def tally_streaks(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> dict:
     """预挂按前面连涨 / 连跌的场数 (1.154.38; the user: "连续涨 3 把，下一把预挂的就翻倍……连续涨跌的次数越多就赚的越多"): the
     pre-open mode's filled windows of the card in the range (``fills`` as tally_fills takes them), by the run of ups or downs
-    right before each — as tally_follow counts it: adjacent windows both up or down, a tie, a missing candle or a closed
-    market between breaks it (0), 1, 2, 3, 4+ — each group's shares, what they were worth at the order against a coin toss
+    known when the window's first order was decided (tally_known_runs: the run the latest window over by then ends) — as
+    tally_follow counts it: adjacent windows both up or down, a tie, a missing candle or a closed market between breaks it (0),
+    1, 2, 3, 4+ — each group's shares, what they were worth at the order against a coin toss
     ((0.5 − price) a share, preopen.ev_line's way), what they made (Predict's result where the ledger holds it, else the
     candles'), the gap in the σ of the unhedged shares, the one-sided windows' wins against their mean price (the share a
     side must win to pay) — those filled on the run's side (with it) and on the other (against it) apart — and the hedged.
     Then the doubling rule's windows (a run of TALLY_RUN_DOUBLE or more before) against the rest, a share each: doubling pays
     only if a share there makes more than elsewhere; within 2σ of the rest it is the same bet at twice the size.
     1.154.51: in two steps — the sums (tally_streak_sums), then what is shown of them (tally_streak_view) — so that /tally can
-    add several cards' sums up before the reading; one card's figures are what they were."""
-    return tally_streak_view(tally_streak_sums(rows, fills))
+    add several cards' sums up before the reading; one card's figures are what they were.
+    1.154.85 (an outside audit, 11-28): the run was the one right before the window — whose last window ends as the window starts,
+    after every pre-open order of it is placed and withdrawn: not one of them could have known it. 40 such bets, picked 20 and 20
+    by results that came after them, read 翻倍有数据支持. Now each window by the run known at its first order (``fills``' "at";
+    a window without one, or decided before any window of ``rows`` was over, counted apart as unknown); ``lag_ms``: tally_lag."""
+    return tally_streak_view(tally_streak_sums(rows, fills, lag_ms))
 
 
 def updown_odds(price: float, line: float, sigma: float, years: float, drift: float = -0.5,
@@ -11865,7 +11947,7 @@ class FlipMarket:
             if other is None:
                 break  # an hour one coin lacks cannot be vouched for: try again next time
             if float(row["h"]) >= float(other["l"]):  # only then can a minute close with A above B
-                hit = await self.scan_minutes(max(t, cursor, spec.start_ms), min(t + HOUR_MS, end))
+                hit = await self.scan_minutes(max(t, cursor, spec.start_ms), min(t + HOUR_MS, end), whole=t + HOUR_MS <= end)
                 if hit:
                     self.store.put(f"flip:{spec.slug}", {**hit, "start": spec.start_ms, "top": max(top, hit["a"] / hit["b"]), "top_at": hit["time"]})
                     return
@@ -11877,8 +11959,13 @@ class FlipMarket:
             cursor = t + HOUR_MS
         self.store.put(f"flip:{spec.slug}", {"kind": "clear", "through": cursor, "start": spec.start_ms, "top": top, "top_at": top_at})
 
-    async def scan_minutes(self, start_ms: int, end_ms: int) -> dict | None:
-        """The first closed minute in [start_ms, end_ms) whose A close is above B's (same timestamp), or None."""
+    async def scan_minutes(self, start_ms: int, end_ms: int, whole: bool = False) -> dict | None:
+        """The first closed minute in [start_ms, end_ms) whose A close is above B's (same timestamp), or None. ``whole``: the
+        scan counts the span checked when this finds none (an hour closed) — 1.154.85 (an outside audit, 11-28): then every
+        minute of it must be there for both coins. A minute either lacks was passed over as "no flip": the only minute A
+        closed above B missing, the window read clear and the market settled here No (a YES bought at 47¢ booked −$47 where it
+        made +$53, in the day's loss stop until Predict's result). Not vouched for (kept ~3.5 days: a scan that far behind finds
+        an hour cut at its start), as an hour with none is not; a flip found anywhere stands."""
         if end_ms <= start_ms:
             return None
         a = {int(r["t"]): float(r["c"]) for r in await self.candles(self.spec.coin, "1m", start_ms, end_ms - 1)}
@@ -11888,6 +11975,9 @@ class FlipMarket:
         for t in sorted(set(a) & set(b)):
             if start_ms <= t < end_ms and t <= self.spec.end_ms and a[t] > b[t]:
                 return {"kind": "flip", "time": t, "a": a[t], "b": b[t]}
+        missing = [t for t in range(-(-start_ms // 60_000) * 60_000, end_ms, 60_000) if t <= self.spec.end_ms and (t not in a or t not in b)] if whole else []
+        if missing:
+            raise ValueError(f"Hyperliquid {stamp(missing[0], seconds=False)} 起这一小时的 1 分钟 K 线缺 {len(missing)} 根（两个币同一分钟都要有），无法核验")
         return None
 
     def odds(self, now_ms: int) -> float | str:
@@ -18353,9 +18443,9 @@ function tallyFills(j){  // 预挂成交的那一边 (1.144.0): how often the si
   if((f.levels||[]).length>1)out.push($("div","sub","按价格档（每档的挂单各算各的，只算只成交一边的）"),
     table(["档位","次数","那边赢","赢占比","随机该赢"],f.levels.map(l=>[(l.price*100).toFixed(1).replace(/\.0$/,"")+"¢",l.n,l.won,tallyPc(l.won,l.n),tallyPc(l.expected,l.n)])));
   return out}
-function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38): the pre-open mode's filled windows by the run right before each — does a share make more after a run (the doubling rule's question)?
-  const t=j.streak_fills,out=[$("div","sub","预挂按前面连涨 / 连跌的场数（本卡这段时间；连续 = 相邻两场都分出涨跌，平、没数据、休市会断开）")];
-  if(!t||!(t.double.windows+t.rest.windows)){out.push($("p","small mut","这段时间本卡的预挂没有已出结果的成交"));return out}
+function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38): the pre-open mode's filled windows by the run known when their orders were decided (1.154.85) — does a share make more after a run (the doubling rule's question)?
+  const t=j.streak_fills,out=[$("div","sub","预挂按前面连涨 / 连跌的场数（本卡这段时间；前面 = 下单那一刻已经结束的最近几场；连续 = 相邻两场都分出涨跌，平、没数据、休市会断开）")];
+  if(!t||!(t.double.windows+t.rest.windows)){out.push($("p","small mut",t&&t.unknown?"这段时间本卡有成交、出了结果的 "+t.unknown+" 场都不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间）：把开始日期往前放一天再看":"这段时间本卡的预挂没有已出结果的成交"));return out}
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",cell=(...xs)=>{const sp=$("span","");sp.append(...xs);return sp};
   const win=x=>x.n?x.won+"/"+x.n+"（"+tallyPc(x.won,x.n)+"）":"—";
   const row=g=>{const sh=g.shares,o=g.one;return [g.name,g.windows||"—",sh?num(sh):"—",sh?per(g.ev/sh)+" → "+per(g.pnl/sh):"—",
@@ -18364,9 +18454,11 @@ function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38)
   out.push(table(["前面","有成交","成交份数","每份：预期→实际","实际−预期（偏离）","只成交一边赢","顺着方向赢","逆着方向赢","两边都成交"],
     [...t.groups.filter(g=>g.windows).map(row),row(t.double),row(t.rest)]));
   out.push($("p","small",(t.rate_double!=null&&t.rate_rest!=null?"连 "+t.at+" 场以上每份 "+per(t.rate_double)+"，其余每份 "+per(t.rate_rest)+(t.z!=null?"，相差 "+tallyZ(t.z):"")+" → ":"")+t.verdict));
-  out.push($("p","small mut","“前面没有连续”= 上一场平、没数据或不相连；“连 "+t.at+" 场以上合计”就是翻倍规则会翻倍的那些场。“顺着方向”= 前面连涨时成交在涨那边、连跌时成交在跌那边，“逆着”反过来；保本 = 这组成交的均价。"
+  out.push($("p","small mut","“前面没有连续”= 下单时最近结束的那一场平、没数据或不相连；“连 "+t.at+" 场以上合计”就是翻倍规则会翻倍的那些场。“顺着方向”= 前面连涨时成交在涨那边、连跌时成交在跌那边，“逆着”反过来；保本 = 这组成交的均价。"
+    +"预挂在开场前就下好了单，紧挨着的上一场那时还没结束，所以只按下单那一刻已经出了结果的场次算——这样分出来的才是真能照着翻倍的。"
     +"连 "+t.at+" 场以上后翻倍，只有“连 "+t.at+" 场以上”每份明显比“其余”多（超过 2σ）才值得做；只是持平的话，翻倍只放大风险。"
-    +(t.pending?"另有 "+t.pending+" 场结果还没定，没算进去。":"")));
+    +(t.pending?"另有 "+t.pending+" 场结果还没定，没算进去。":"")
+    +(t.unknown?"另有 "+t.unknown+" 场不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间），没算进去。":"")));
   return out}
 function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{};el.replaceChildren();tallyLast=j;
   const multi=j.from!==j.to,days=j.days||[];if(multi&&!days.some(d=>d.d===tallyDay))tallyDay=days.length?days[days.length-1].d:"";
@@ -18962,6 +19054,10 @@ class WebServer:
     CONTROL_TRIES = 5          # wrong keys within CONTROL_LOCK_SECONDS that lock the control route for as long
     CONTROL_GLOBAL_TRIES = 50  # wrong keys from every address together that lock the route for everyone (addresses can be forged)
     CONTROL_LOCK_SECONDS = 600
+    # 1.154.85 (an outside audit, 11-28): ...for everyone but an address that gave the right key within this long (its own lock still
+    # holds): fifty wrong keys from anyone with the page link shut the owner out of the control page, its emergency stop included,
+    # for ten minutes, and again — the guesses' count for all is unchanged, an address the key was never given from is refused
+    CONTROL_TRUST_SECONDS = 86_400
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
     STREAM_LIFE_SECONDS = 3600  # then the stream ends; the browser's EventSource reconnects by itself
@@ -18976,6 +19072,7 @@ class WebServer:
         self.control_lock_until: dict[str, float] = {}      # client -> locked until (monotonic); one viewer's guesses lock no one else
         self.control_global_fails: list[float] = []         # every wrong key, whatever the address: CONTROL_GLOBAL_TRIES lock the route for all
         self.control_global_lock_until = 0.0
+        self.control_known: dict[str, float] = {}           # client -> when (monotonic) it last gave the right key: the lock for all lets it by (1.154.85)
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
         self.gzipped: dict[bytes, bytes] = {body: gzip.compress(body, compresslevel=9) for body in self.pages.values()}
@@ -19195,20 +19292,28 @@ class WebServer:
         return (len(parts) == 3 and parts[0] == "p" and parts[2] == name and parts[1].isascii()
                 and hmac.compare_digest(parts[1], self.token))
 
+    PROXY_SHARED = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598's shared address space: Railway's edge reaches us from there
+
     @staticmethod
     def client_of(head: str, writer: asyncio.StreamWriter | None) -> str:
         """Who is asking, for the per-client lock: the last address in X-Forwarded-For (the one the proxy in front of
         us appended; earlier entries are whatever the client sent), honoured only when the peer is that proxy (a
-        private or loopback address); else the peer's own address."""
+        private, loopback or shared — 100.64.0.0/10 — address); else the peer's own address.
+        1.154.85 (an outside audit, 11-28): the shared space is not "private" to ipaddress (3.12, 3.13), and Railway's edge connects
+        from it — every viewer was the proxy's address: one viewer's five wrong keys locked the owner out with them, the
+        emergency stop included. And the header's every line counts, in order (RFC 9110 joins them): with a line of the
+        client's own ahead of the proxy's, the first line alone was read — an address the client chose, a new one at each guess."""
         peer = writer.get_extra_info("peername") if writer is not None else None
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
         try:
-            proxied = not peer_ip or ipaddress.ip_address(peer_ip).is_private or ipaddress.ip_address(peer_ip).is_loopback
+            ip = ipaddress.ip_address(peer_ip) if peer_ip else None
+            ip = getattr(ip, "ipv4_mapped", None) or ip  # (::ffff:a.b.c.d: the IPv4 address it carries)
+            proxied = ip is None or ip.is_private or ip.is_loopback or ip in WebServer.PROXY_SHARED
         except ValueError:
             proxied = False
-        match = re.search(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]+)", head)
-        if proxied and match:
-            last = match.group(1).split(",")[-1].strip()
+        lines = re.findall(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]*)", head)
+        if proxied and lines:
+            last = ",".join(lines).split(",")[-1].strip()
             if last:
                 return last[:64]
         return peer_ip or "-"
@@ -19229,7 +19334,8 @@ class WebServer:
         return self.account_private()
 
     def key_check(self, head: str, client: str) -> tuple[int, str] | None:
-        """None when X-Control-Key carries the configured key; else (status, message), the failure counted."""
+        """None when X-Control-Key carries the configured key; else (status, message), the failure counted. The lock for all
+        (CONTROL_GLOBAL_TRIES) lets by an address the key came from within CONTROL_TRUST_SECONDS (control_trusted, 1.154.85)."""
         configured = self.bot.config.web_control_key
         if not configured:
             # 1.150.0: no key to check. A paper bot's view-only console stays open; a real account's data fails closed
@@ -19238,7 +19344,7 @@ class WebServer:
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
-        if now < self.control_global_lock_until:
+        if now < self.control_global_lock_until and not self.control_trusted(client, now):
             return 429, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试"
         if now < self.control_lock_until.get(client, 0.0):
             return 429, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试"
@@ -19249,7 +19355,7 @@ class WebServer:
         if not key.isascii() or not hmac.compare_digest(key, configured):
             self.control_key_failed(client, now)
             return 403, "口令错误"
-        self.control_failures.pop(client, None)
+        self.control_key_ok(client, now)
         return None
 
     def journal_keyed(self, path: str, query: str, head: str, client: str) -> tuple[int, str, bytes]:
@@ -19284,6 +19390,19 @@ class WebServer:
             return not self.account_private()
         return self.key_check(head, client) is None
 
+    def control_trusted(self, client: str, now: float) -> bool:
+        """Whether ``client`` gave the right key within CONTROL_TRUST_SECONDS (1.154.85): the lock for all (CONTROL_GLOBAL_TRIES) does
+        not shut it out — its own lock (CONTROL_TRIES) does, and its key is still checked."""
+        return now - self.control_known.get(client, -1e18) < self.CONTROL_TRUST_SECONDS
+
+    def control_key_ok(self, client: str, now: float) -> None:
+        """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on."""
+        self.control_failures.pop(client, None)
+        self.control_known[client] = now
+        if len(self.control_known) > 64:  # (only the right key adds one: the owner's few addresses; the oldest go)
+            for old in sorted(self.control_known, key=self.control_known.get)[:-64]:
+                self.control_known.pop(old, None)
+
     def control_key_failed(self, client: str, now: float) -> None:
         fails = [t for t in self.control_failures.get(client, []) if now - t < self.CONTROL_LOCK_SECONDS] + [now]
         if len(fails) >= self.CONTROL_TRIES:
@@ -19313,7 +19432,8 @@ class WebServer:
 
     async def control(self, reader: asyncio.StreamReader, head: str, client: str = "-") -> tuple[int, str, bytes]:
         """POST /p/<token>/control: a JSON body with the control key and an action. The key is compared in constant
-        time; CONTROL_TRIES wrong keys lock the route for CONTROL_LOCK_SECONDS. Answers are JSON {"ok", "message"}."""
+        time; CONTROL_TRIES wrong keys lock the route for CONTROL_LOCK_SECONDS (CONTROL_GLOBAL_TRIES from every address
+        together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"}."""
         answer = lambda status, ok, message: (status, "application/json; charset=utf-8",
                                               json.dumps({"ok": ok, "message": message}, ensure_ascii=False).encode("utf-8"))
         match = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
@@ -19331,7 +19451,7 @@ class WebServer:
         if not configured:
             return answer(403, False, "网页控制未开启：请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
-        if now < self.control_global_lock_until:
+        if now < self.control_global_lock_until and not self.control_trusted(client, now):
             return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
         if now < self.control_lock_until.get(client, 0.0):
             return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
@@ -19339,7 +19459,7 @@ class WebServer:
         if not key.isascii() or not hmac.compare_digest(key, configured):
             self.control_key_failed(client, now)
             return answer(403, False, "口令错误")
-        self.control_failures.pop(client, None)
+        self.control_key_ok(client, now)
         result = await self.bot.control_action(data)
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
         self.cache.pop("live.json", None)
@@ -22104,7 +22224,7 @@ class Bot:
             if not payload.get("ready"):
                 unread.append(tally_name(card))
                 continue
-            done.append((card, payload, tally_streak_sums(raw["rows"], raw["fills"]), raw))
+            done.append((card, payload, tally_streak_sums(raw["rows"], raw["fills"], tally_lag(card)), raw))
             await asyncio.sleep(reads * self.TALLY_PACE_S if len(cards) > 1 else 0)  # (the trader's turn between two cards, and Binance's limit)
         if len(cards) > 1:
             while len(self.tally_cache) > self.TALLY_KEEP_AFTER:
@@ -22115,7 +22235,9 @@ class Bot:
             card, payload, sums, raw = done[0]
             return [self.tally_card_text(payload, tally_streak_view(sums), label),
                     Document(f"tally-{card.key}-{d0:%Y%m%d}-{d1:%Y%m%d}.csv", self.tally_windows_csv(card, payload, raw),
-                             f"{payload['name']} {label}：一场一行——K 线的涨跌、Predict 的结果（机器人有记录的）、前面连涨 / 连跌几场、预挂在这一场的成交和盈亏")]
+                             f"{payload['name']} {label}：一场一行——K 线的涨跌、Predict 的结果（机器人有记录的）、前面连涨 / 连跌几场、预挂在这一场的成交和盈亏"
+                             # 1.154.85 (an outside audit, 11-28): the run in the file is the one right before each window — over as it starts
+                             "（前面连涨 / 连跌是这一场开始时的，预挂下单时还不知道；能照着翻倍的看聊天里的结论）")]
         total = None
         for _, _, sums, _ in done:
             total = tally_streak_add(total, sums)
@@ -22161,10 +22283,14 @@ class Bot:
         rates = (f"（连 {view['at']} 场以上每份 {per(view['rate_double'])}，其余每份 {per(view['rate_rest'])}"
                  + ("" if view["z"] is None else f"，相差 {'+' if view['z'] >= 0 else '−'}{abs(view['z']):.1f}σ") + "）"
                  if view["rate_double"] is not None and view["rate_rest"] is not None else "")
-        return f"结论：{view['verdict']}{rates}" + (f"\n还有 {view['pending']} 场有成交但结果未定，没算进去" if view["pending"] else "")
+        return (f"结论：{view['verdict']}{rates}" + (f"\n还有 {view['pending']} 场有成交但结果未定，没算进去" if view["pending"] else "")
+                + (f"\n另有 {view['unknown']} 场不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间），没算进去"
+                   if view.get("unknown") else ""))
 
-    TALLY_STREAK_HEAD = ("预挂按前面连涨 / 连跌的场数（每份 = 按五五开的预期 → 实际；连续 = 相邻两场都分出涨跌，平、没数据、休市会断开；"
-                         "顺着 = 成交在连续的那个方向上，逆着 = 另一边）：")
+    # 1.154.85 (an outside audit, 11-28): 前面 = the windows over when the orders were decided — the one right before a window ends as
+    # it starts, after its pre-open orders: the run that counted there could not be known by any of them (tally_streaks)
+    TALLY_STREAK_HEAD = ("预挂按前面连涨 / 连跌的场数（前面 = 下单那一刻已经结束的最近几场，紧挨着的上一场那时还没结束；每份 = 按五五开的预期 → 实际；"
+                         "连续 = 相邻两场都分出涨跌，平、没数据、休市会断开；顺着 = 成交在连续的那个方向上，逆着 = 另一边）：")
 
     def tally_card_text(self, p: dict, view: dict, label: str) -> str:
         """One card's 市场涨跌统计 as /tally's text: the counts and the longest runs, 跟随还是反转, 预挂成交的那一边, the fills by the
@@ -22194,7 +22320,8 @@ class Bot:
         per = lambda v: "—" if v is None else f"{'+' if v >= 0 else '−'}{abs(v) * 100:.1f}¢"
         lines = [f"📊 预挂按前面连涨 / 连跌｜{len(views)} 张卡合计｜{label}", self.TALLY_STREAK_HEAD]
         if not total["double"]["windows"] and not total["rest"]["windows"]:
-            return "\n".join([lines[0], "这段时间这些卡上预挂没有已出结果的成交，没有可统计的" + (f"（还有 {total['pending']} 场结果未定）" if total["pending"] else "")])
+            return "\n".join([lines[0], "这段时间这些卡上预挂没有已出结果的成交，没有可统计的" + (f"（还有 {total['pending']} 场结果未定）" if total["pending"] else "")
+                              + (f"（另有 {total['unknown']} 场不知道下单时前面连了几场：下单早于这段时间里第一场结束，或记录里没有下单时间）" if total.get("unknown") else "")])
         lines.extend(self.tally_group_line(g) for g in self.tally_view_groups(total))
         lines.append(self.tally_verdict_line(total))
         filled = sorted(((card, v) for card, v in views if v["double"]["windows"] + v["rest"]["windows"]),
@@ -24857,6 +24984,10 @@ class Bot:
                     held = trades.get(f"{mk.market}|{side}|吃")
                     if base <= 0:
                         parts.append(f"{name}：无封顶价（公平价 {cents(fair)} 留不出 {cents(max(mk.need, self.sim_taker_bar(mk)))}）{capped}")
+                    elif room < SIM_MIN_SHARES - 1e-9 and (unread := self.sim_taker_unread(trades, mk, side)) is not None:
+                        parts.append(f"{name}：{self.sim_taker_unread_text(unread)}")  # 1.154.85: not 封顶…之下没有卖单 / 达到上限
+                    elif room < SIM_MIN_SHARES - 1e-9 and held is None and c.sim_taker_max_shares <= 0 and taken > 1e-9:
+                        parts.append(f"{name}：这一边已吃过 {taken:g} 份（每边只吃一次）")  # 1.154.85 (sim_taker_room)
                     elif room < SIM_MIN_SHARES - 1e-9 and held is not None:
                         parts.append(f"{name}：" + (f"已有{sim_status(held)}，等它结束" if sim_in_flight(held) else
                                                     self.sim_taker_full_text(trades, mk, side, taken) if c.sim_taker_max_shares > 0 else
@@ -24923,6 +25054,10 @@ class Bot:
             block = ""
             if base <= 0:
                 block = f"公平价 {cents(model)}{'（按上限 ' + cents(fair) + ' 计）' if cut > 0 else ''} 留不出 {cents(need)}"
+            elif room < SIM_MIN_SHARES - 1e-9 and (unread := self.sim_taker_unread(trades, mk, side)) is not None:
+                block = self.sim_taker_unread_text(unread)  # 1.154.85 (sim_taker_room)
+            elif room < SIM_MIN_SHARES - 1e-9 and held is None and c.sim_taker_max_shares <= 0 and taken > 1e-9:
+                block = f"这一边已吃过 {taken:g} 份（每边只吃一次）"
             elif room < SIM_MIN_SHARES - 1e-9 and held is not None:
                 block = (f"已有{sim_status(held)}，等它结束" if sim_in_flight(held)
                          else self.sim_taker_full_text(trades, mk, side, taken) if c.sim_taker_max_shares > 0
@@ -25298,7 +25433,9 @@ class Bot:
         order at a time: 0 while one is in flight. With SIM_TAKER_MAX_SHARES = 0 nothing after the first; else the
         count asked for (``want``: sim_taker_want; the per-buy count when not given), capped by what is left under
         SIM_TAKER_MAX_SHARES (the last buy takes the remainder) — counted against the takers' fills, or with
-        SIM_SHARES_NET (1.91.0) against the side's net position: every fill here, makers' too, less the other side's."""
+        SIM_SHARES_NET (1.91.0) against the side's net position: every fill here, makers' too, less the other side's.
+        1.154.85: 0 too while a real taker there has its fills still to be read (sim_taker_unread), and with
+        SIM_TAKER_MAX_SHARES = 0 once a taker there has filled, wherever its record is."""
         c = self.config
         held = trades.get(f"{mk.market}|{side}|吃")
         taken = sum(float(t.get("shares") or 0) for t in trades_of_market(trades, mk.market)
@@ -25306,10 +25443,30 @@ class Bot:
         want = self.sim_taker_shares(mk) if want is None else want
         if held is not None and (c.sim_taker_max_shares <= 0 or sim_in_flight(held)):
             return 0.0, taken
+        if self.sim_taker_unread(trades, mk, side) is not None:
+            return 0.0, taken
         if c.sim_taker_max_shares <= 0:
-            return want, taken
+            # (1.154.85: the side's first taker filled — a real one read as filling nothing is moved to tid#n, live_fail, and what it
+            # filled may be read after: the slot was free with the side taken, and it was taken again)
+            return (0.0 if taken > 1e-9 else want), taken
         used = side_held(trades, mk.market, side)["positions"] - self.sim_other_held(trades, mk, side) if c.sim_shares_net else taken
         return min(want, max(c.sim_taker_max_shares - used, 0.0)), taken
+
+    @staticmethod
+    def sim_taker_unread(trades: dict[str, dict], mk: SimMarket, side: str) -> dict | None:
+        """1.154.85 (an outside audit, 11-28): a real taker on this market's side whose cancel Predict confirmed and whose fills are
+        not read back yet (fills_pending) — at the slot, or moved to tid#n (one read as filling nothing moves there: live_fail) — else
+        None. It may have filled up to its whole count: one taker order at a time, the next waits for that read (LIVE_TAKER_RETRY_SECONDS
+        can be 1 s; the read takes 1–5 s, longer while the order's own record lags). Its shares were out of the count till then: with
+        SIM_TAKER_MAX_SHARES = 0 ("每边只吃一次") the slot was free and a second taker went out, with a cap the side went past it."""
+        return next((t for t in trades_of_market(trades, mk.market) if t.get("side") == side and not t.get("maker")
+                     and fills_pending(t.get("live") or {})), None)
+
+    @staticmethod
+    def sim_taker_unread_text(trade: dict) -> str:
+        """Why the side is not taken now, the taker of sim_taker_unread in words (the card, 距吃单)."""
+        oid = str((trade.get("live") or {}).get("order_id") or "")
+        return f"上一张吃单{f' #{oid} ' if oid else ''}已撤，撤单前的成交还在读，读到再吃"
 
     def sim_taker_after_hours(self, mk: SimMarket) -> bool:
         """Whether this market is taken under the after-hours taker mode now: a daily card outside its underlying's session
@@ -25855,8 +26012,9 @@ class Bot:
 
     SIM_ATTEMPTS_KEEP = 20     # per market, side and way: the attempts that filled nothing kept in the records (the newest)
     SIM_PRUNE_SECONDS = 3600   # how often the step looks for attempts beyond that
+    SIM_ATTEMPTS_OVER_DAYS = 7  # 1.154.85: ...and none, the slot's own last record included, once the market has been over this long
 
-    def sim_prune(self) -> int:
+    def sim_prune(self, now_ms: int | None = None) -> int:
         """Of the attempts that filled nothing — a resting order withdrawn, a taker that lapsed, an order refused:
         cancelled or expired records with no shares, moved to tid#n — only the newest SIM_ATTEMPTS_KEEP per slot are
         kept. A maker re-quoted every few seconds for days left tens of thousands of them, and every look at the
@@ -25864,21 +26022,36 @@ class Bot:
 
         1.150.0: the resting orders among them are counted before they go (sim_pruned_count, under SIM_PRUNED_KEY), in
         the transaction that deletes them: the review page's 挂单效率 and the daily report's 挂单成交率 are taken over
-        every attempt, not over every fill and the last 20 misses of each slot."""
+        every attempt, not over every fill and the last 20 misses of each slot.
+        1.154.85 (an outside audit, 11-28): and a market over for SIM_ATTEMPTS_OVER_DAYS (its end — close_ms, deadline or end — that
+        long before ``now_ms``, the bot's clock when not given) keeps none of them, the slot's own last record that filled
+        nothing included. A slot is a market: a 15- or 5-minute card opens new ones every window, each with its 20 at most —
+        none was ever pruned, the records grew by every window's quotes for ever (50,000 of them held journal_payload 4.3 s on
+        the loop). What filled stays, as ever; the review's figures over the attempts are the totals counted here."""
+        now_ms = self.market.now_ms() if now_ms is None else now_ms
+        over_before = now_ms - self.SIM_ATTEMPTS_OVER_DAYS * DAY_MS
         by_slot: dict[str, list[tuple[int, str]]] = {}
+        over: list[str] = []
         trades = self.sim_trades()
         for tid, t in trades.items():
             head, _, way = tid.rpartition("|")
             label, _, n = way.partition("#")
-            if not n.isdigit() or t.get("status") not in {"cancelled", "expired"} or float(t.get("shares") or 0) > 1e-9:
+            if t.get("status") not in {"cancelled", "expired"} or float(t.get("shares") or 0) > 1e-9:
                 continue
+            settle = t.get("settle") or {}
+            end = int(settle.get("close_ms") or settle.get("deadline") or settle.get("end") or 0) if isinstance(settle, dict) else 0
+            if not n.isdigit() and not (end and end < over_before):
+                continue  # the slot's own record: it may be quoted again
             st = t.get("live")
             if isinstance(st, dict) and st.get("state") not in (None, "done"):
                 continue  # a real order not at its final word yet
             if not self.prunable(t):
                 continue  # 1.130.3: its order may still be on the book (LiveBot.prunable): kept, so live_readopt can take it back
+            if end and end < over_before:
+                over.append(tid)
+                continue
             by_slot.setdefault(f"{head}|{label}", []).append((int(t.get("opened") or 0), tid))
-        doomed = [tid for rows in by_slot.values() for _, tid in sorted(rows, reverse=True)[self.SIM_ATTEMPTS_KEEP:]]
+        doomed = over + [tid for rows in by_slot.values() for _, tid in sorted(rows, reverse=True)[self.SIM_ATTEMPTS_KEEP:]]
         if doomed:
             counted = sim_pruned_count(self.store.get(SIM_PRUNED_KEY), [trades[tid] for tid in doomed])
             # one transaction (Store.replace): an attempt is never deleted uncounted, nor counted and still there to be counted again
@@ -26113,7 +26286,9 @@ class Bot:
         return bool(end) and now_ms > end + self.SIM_SETTLE_MS
 
     def resolution_up(self, trade: dict, resolved: dict) -> float | None:
-        """Predict's result as the 涨 / Yes side's payout (1, 0, ½), read by outcome name for this kind of market."""
+        """Predict's result as the 涨 / Yes side's payout (1, 0, ½), read by outcome name for this kind of market. A daily
+        index / stock card's winner named neither way: by its place — the first outcome 涨 unless the market's names
+        (``resolved["outcomes"]``, in index order) put 涨 second (second_outcome_up, 1.154.85)."""
         if resolved.get("split"):
             return 0.5
         name = str(resolved.get("name") or "").strip()
@@ -26130,7 +26305,12 @@ class Bot:
         if word in OUTCOME_DOWN_WORDS:
             return 0.0
         if trade["kind"] == "close" and resolved.get("index") in (0, 1):
-            return 1.0 if resolved["index"] == 0 else 0.0  # a daily book prices its first outcome as 涨
+            # a daily book prices its first outcome as 涨 — 1.154.85 (an outside audit, 11-28): unless the names say the first is not
+            # (second_outcome_up: the one named 跌 / No first, or the one named 涨 / Yes second), as the card (close_book) and the
+            # real trader's token (live.outcome_for_side) read them. On a market listed so, a win of the outcome named neither way
+            # was read by its place alone: the 涨 side's payout the other way round from the names
+            first_up = not second_outcome_up(resolved.get("outcomes"))
+            return 1.0 if (resolved["index"] == 0) == first_up else 0.0
         return None
 
     def sim_still(self, trades: Mapping[str, dict], tid: str) -> bool:
@@ -26203,6 +26383,8 @@ class Bot:
             # still be a proposal; confirmed on it, a result that flips later was the record's for good. Both words, as the redeem
             # (RDM-OPEN-SHAPES). Meanwhile it waits, its local result standing, asked again at the next round
             final = resolved if resolved and PredictFeed.market_settled(details) else None
+            if final:  # 1.154.85: the market's names beside its winner (resolution_up: a daily market listed 跌 / No first)
+                final = {**final, "outcomes": details.get("outcomes") or []}
             for tid in tids:
                 trade = seen[tid]
                 trade.pop("final_error", None)
@@ -26237,8 +26419,9 @@ class Bot:
         self.sim_ran, self.sim_wake = time.monotonic(), False
         if time.monotonic() - self.sim_pruned_at >= self.SIM_PRUNE_SECONDS:
             self.sim_pruned_at = time.monotonic()
-            if pruned := self.sim_prune():
-                LOG.info("模拟交易记录整理：清掉 %d 条没成交的旧尝试（每个位置只留最近 %d 条）", pruned, self.SIM_ATTEMPTS_KEEP)
+            if pruned := self.sim_prune(now_ms):
+                LOG.info("模拟交易记录整理：清掉 %d 条没成交的旧尝试（每个位置只留最近 %d 条，结束满 %d 天的市场一条不留）", pruned,
+                         self.SIM_ATTEMPTS_KEEP, self.SIM_ATTEMPTS_OVER_DAYS)
         try:  # 1.140.0: the model's claim against the market's answer, once an hour
             self.sim_ev_check(now_ms)
         except Exception as error:  # a review figure never stops the trading step
@@ -27549,7 +27732,7 @@ class Bot:
                 "source": "币安现货 1 分钟 K 线" if source == "spot" else "币安合约指数 1 分钟 K 线",
                 "follow": tally_follow(rows),                                                    # 1.144.0: 跟随还是反转
                 "fills": tally_fills(rows, fill_rows),                                           # 1.144.0: 预挂成交的那一边
-                "streak_fills": tally_streaks(rows, fill_rows)}                                  # 1.154.38: 预挂按前面连涨 / 连跌的场数
+                "streak_fills": tally_streaks(rows, fill_rows, tally_lag(card))}                 # 1.154.38: 预挂按前面连涨 / 连跌的场数 (1.154.85: as known at the order)
 
     def tally_fetch(self, source: str, symbol: str, chunks: list[int]) -> None:
         """The candle chunks read in the background, three at a time (tally_gate): one not read yet, one still filling; one
@@ -27597,8 +27780,9 @@ class Bot:
 
     def tally_fill_rows(self, card: Any, starts: set, ledger: list | None = None) -> list[dict]:
         """The pre-open mode's ledger records with a fill in the card's windows starting at ``starts`` (tally_fills): the window's
-        start, the shares filled a side, the price, Predict's result where the record keeps it (u / d / s, else ""). ``ledger``:
-        the records to look through in place of every one (1.154.51)."""
+        start, the shares filled a side, the price, Predict's result where the record keeps it (u / d / s, else ""), and when the
+        record was made — its orders decided (created_ms; 0 when it kept none: 1.154.85, tally_streaks). ``ledger``: the records
+        to look through in place of every one (1.154.51)."""
         from preopen import quote_of, window_of
         out = []
         for pair in self.preopen_rows() if ledger is None else ledger:
@@ -27608,7 +27792,7 @@ class Bot:
             q = quote_of(pair)
             if q["filled"] > 0:
                 out.append({"s": start, "up": q["filled_up"], "down": q["filled_down"], "price": q["price"],
-                            "result": {"up": "u", "down": "d", "split": "s"}.get(q["result"], "")})
+                            "result": {"up": "u", "down": "d", "split": "s"}.get(q["result"], ""), "at": int(pair.get("created_ms") or 0)})
         return out
 
     def tally_official(self, card: Any, starts: set, ledger: list | None = None) -> dict[int, str]:
@@ -30859,6 +31043,18 @@ class Bot:
             self.last_log["heartbeat"] = time.monotonic()
 
     COMMAND_TIMEOUT_S = 90  # a command's handling is cut off after this long (the updates are handled one after another)
+    OFFSET_KEPT_S = 2.0     # 1.154.85: an update's acknowledgement waits this long at most for the database, then the update is acted on all the same
+
+    async def offset_kept(self) -> None:
+        """Wait (off the loop, OFFSET_KEPT_S at most) until telegram_offset, just queued, is on disk (1.154.85, an outside audit, 11-28):
+        the update it acknowledges is acted on only after that, so that a process stopped or killed while acting never has it
+        replayed by the next one. A store without a writer (in memory) has it already; a failing disk delays a command
+        OFFSET_KEPT_S, never stops it."""
+        store = self.store
+        if getattr(store, "writer", None) is None or not callable(getattr(store, "reached", None)):
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(store_wait(store.reached, store.mark(), self.OFFSET_KEPT_S), self.OFFSET_KEPT_S + 1.0)
 
     async def command_cut(self, update: dict) -> None:
         """The administrator's command that COMMAND_TIMEOUT_S cut off, answered. 1.150.0 (audit RDM-ANSWER-LOST): the cut was in the
@@ -30967,6 +31163,15 @@ class Bot:
                 for update in updates:
                     if self.stopping.is_set():
                         break
+                    # 1.154.85 (an outside audit, 11-28): the update acknowledged — its offset on disk — before it is acted on. It was
+                    # saved after, and queued for the store's writer: a command cut by a stop (the commands loop cancelled once the
+                    # shutdown's grace ran out, the process killed past Railway's 45 s) was never acknowledged, and the next process ran
+                    # it again — a /live resume, a setting, a button tap (taps have no age limit) — over whatever the owner had decided
+                    # meanwhile on the control page. Now each update is acted on once at most: one cut by a stop is not run again (its
+                    # sender saw no answer; the updates not reached before the stop are still the next process's)
+                    self.store.put("telegram_offset", int(update["update_id"]) + 1)
+                    offset = int(update["update_id"]) + 1
+                    await self.offset_kept()
                     try:
                         await asyncio.wait_for(self.process_update(update), timeout=self.COMMAND_TIMEOUT_S)  # 1.131.1: one stuck command never holds the rest
                     except asyncio.TimeoutError:
@@ -30974,8 +31179,6 @@ class Bot:
                         await self.command_cut(update)
                     except Exception as error:
                         self.log_limited("command", "命令处理异常：" + clean_error(error))
-                    offset = int(update["update_id"]) + 1
-                    self.store.put("telegram_offset", offset)
             except Exception as error:
                 failures += 1
                 self.log_limited("poll", "TG 轮询异常：" + clean_error(error))

@@ -262,6 +262,7 @@ async def the_real_trader_against_another_quoter() -> None:
     async def run(sweep_settle: str, seconds: int = 600) -> tuple[int, int, int]:
         bot = T["make_bot"](SIM_WAYS="maker", SIM_MAKER_DEEP_CENTS="25", SIM_MAKER_DEEP_ONLY="on", SIM_MAKER_AFTER_HOURS_CENTS="10", SIM_MAKER_FOLLOW_SETTLE_SECONDS="2",
                             SIM_MAKER_SWEEP_SETTLE_SECONDS=sweep_settle, SIM_MAKER_FLOOR_SHARES="0", SIM_MAKER_DEEPER="off")
+        await bot.live_prepare()  # (as a start: the account's open orders read before the first decision — 1.154.85, C-02: none goes out before)
         api, theirs = bot.live.api, {"price": None, "target": None, "since": 0, "moves": 0}
 
         def ours() -> float | None:

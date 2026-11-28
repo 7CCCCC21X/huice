@@ -192,7 +192,8 @@ STOP_WORD = f"开场前 {STOP_MS // 1000} 秒内不再发单"  # (1.154.33, R18:
 RECHECKED = ("规则吃单的设置刚改过", "盘中：", STOP_WORD, LIFE_WORD)  # before_send's words for an order held back on what its look had judged (send: no pause for these)
 HELD_BACK_MAX = 3             # ...up to this many in a row a window: then it pauses like a refusal (a record of them, one a look, helps nobody)
 CONFLICT_GRACE_MS = 90_000    # an order Predict answered 409 for and then cannot show by its hash is given up as never placed after this long...
-CONFLICT_MISSES = 6           # ...and this many reads that found nothing (an answer gone missing waits for its expiry, as before: GIVE_UP_MS)
+CONFLICT_MISSES = 6           # ...and this many reads that found nothing (an answer gone missing waits for its expiry, as before: GIVE_UP_MS;
+#                               its USDT is let go after both, 1.154.85: pending_usd)
 LAST_WITHDRAW_S = 4.0         # the taker's last act as it stops: its orders still on the book asked to be withdrawn, within this (1.154.26)
 DUST = 1e-6
 FINAL_STATES = {"final", "rejected", "not_sent", "not_found"}
@@ -209,9 +210,16 @@ def et_parts(ms: int) -> tuple[int, int, int]:
 
 def daily_break(start_ms: int) -> bool:
     """A quarter hour of CME's daily one-hour break: 17:00–17:45 New York, Monday to Thursday (北京冬令时周二至周五 06:00–06:45，
-    夏令时 05:00–05:45). The weekend's same hour is not one: the index moves there more (2026: Up 66–70% against 90%)."""
+    夏令时 05:00–05:45). The weekend's same hour is not one: the index moves there more (2026: Up 66–70% against 90%).
+    1.154.85 (an outside audit, 11-28, D-03): nor one whose shut does not end at that day's 18:00 — a holiday's that runs on
+    through the weekend (main.cme_shuts: a CME_CLOSED_DAYS Friday, 73 to 78 hours — Christmas Eve and New Year's Eve 2026, the
+    eves of Good Friday and Christmas 2027: the weekend's shut in all but name), bought as the daily break. A holiday's halt
+    that reopens at 18:00 (Thanksgiving's from noon, a holiday Monday's) still is, as daily_reopen takes that reopen."""
     weekday, hour, minute = et_parts(start_ms)
-    return weekday <= 3 and hour == 17 and minute % 15 == 0
+    if weekday > 3 or hour != 17 or minute % 15:
+        return False
+    reopen = start_ms + (60 - minute) * 60_000  # 18:00 New York, the same day
+    return any(s[0] <= start_ms and s[1] == reopen for s in core.market_shuts("cme", start_ms, start_ms + 1))
 
 
 def daily_reopen(start_ms: int) -> bool:
@@ -264,12 +272,12 @@ class Rule:
 
 
 RULES: tuple[Rule, ...] = (
-    Rule("gold_shut", "gold", "XAU-15M", "up", "黄金休市 4 档", "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45）", daily_break, D("0.00005")),
+    Rule("gold_shut", "gold", "XAU-15M", "up", "黄金休市 4 档", "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45；节假日停盘连到周末、当晚 18:00 不开盘的那几场不做）", daily_break, D("0.00005")),
     Rule("gold_open", "gold", "XAU-15M", "down", "黄金开盘第一档", "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做，节假日停盘后的那一场也做）", daily_reopen, D("0.0002")),
     Rule("gold_0515", "gold", "XAU-15M", "down", "黄金纽约 05:15", "纽约 05:15，周一至周五（北京冬令时 18:15、夏令时 17:15）", ny_0515),
     Rule("gold_0500", "gold", "XAU-15M", "up", "黄金纽约 05:00", "纽约 05:00，周一至周五（北京冬令时 18:00、夏令时 17:00）", ny_slot(5, 0)),
     Rule("gold_1645", "gold", "XAU-15M", "up", "黄金休市前一档", "纽约 16:45，周一至周五（北京冬令时 05:45、夏令时 04:45）", ny_slot(16, 45)),
-    Rule("oil_shut", "oil", "CL-15M", "down", "原油休市 4 档", "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45）", daily_break),
+    Rule("oil_shut", "oil", "CL-15M", "down", "原油休市 4 档", "纽约 17:00–17:45，周一至周四（北京冬令时 06:00–06:45、夏令时 05:00–05:45；节假日停盘连到周末、当晚 18:00 不开盘的那几场不做）", daily_break),
     Rule("oil_0045", "oil", "CL-15M", "down", "原油纽约 00:45", "纽约 00:45，周一至周五（北京冬令时 13:45、夏令时 12:45）", ny_slot(0, 45)),
     Rule("oil_open", "oil", "CL-15M", "down", "原油开盘第一档", "纽约 18:00，周一至周四（北京冬令时 07:00、夏令时 06:00；周一早上那场不做，节假日停盘后的那一场也做）", daily_reopen),
 )
@@ -307,11 +315,28 @@ def bj(ms: int, day: bool = True) -> str:
 
 # --- the book -----------------------------------------------------------------------------------------------------------------
 def offered(bids: tuple, asks: tuple, side: str, limit: D) -> list[tuple[D, D]]:
-    """What a buy of ``side`` at ``limit`` or under takes, the cheapest first: (price, shares). Predict's book is quoted for 涨
-    (Up): its asks are the Up shares for sale; a bid for Up at p is Down for sale at 1 − p (the two buys mint a pair)."""
+    """What a buy of ``side`` at ``limit`` or under takes, the cheapest first: (price, shares). The book quoted for 涨 (Up: up_book):
+    its asks are the Up shares for sale; a bid for Up at p is Down for sale at 1 − p (the two buys mint a pair)."""
     if side == "up":
         return [(p, q) for p, q in sorted(asks) if p <= limit]
     return [(1 - p, q) for p, q in sorted(bids, reverse=True) if 1 - p <= limit]
+
+
+def up_book(market: dict | None, bids: tuple, asks: tuple) -> tuple[tuple, tuple]:
+    """A window's book as Up's (what offered and bidding read). 1.154.85 (an outside audit, 11-28, D-02): Predict's book prices
+    the market's first outcome by index set (main.PredictFeed.market_details) — Up on every gold and oil window so far; on one
+    listed Down first the Down offers were read as Up's and the order, for the Up token by the names (place), sized on them.
+    Turned over then, as the model trader's card does (main.Bot.updown_book, flip_book: the bids 1 − the asks, the asks 1 − the
+    bids); as it comes when the names put Up first or say neither way (place refuses that token: outcome_for_side)."""
+    import live
+    try:
+        outcomes = live.parse_market(market or {}, 0).outcomes
+        up, assumed = live.outcome_for_side("updown", "up", outcomes)
+    except (TypeError, ValueError, AttributeError):
+        return bids, asks
+    if up is None or assumed or up is outcomes[0]:
+        return bids, asks
+    return tuple((1 - p, q) for p, q in asks), tuple((1 - p, q) for p, q in bids)
 
 
 # 1.154.28 — the user: "对手是预挂的" (11-19 01:00: 598 shares at ≤60¢ gone in one piece 0.35 s after they showed, nothing of them to
@@ -1268,11 +1293,16 @@ class RuleTaker:
         # 1.154.76 (an outside audit, P1-7): ...and one Predict removed whose last read is not in yet (cancelling, final by a read
         # LATE_FILL_MS on): a fill matched just before the removal shows in a later read only, its USDT gone meanwhile — it was let
         # go at the removal, and an order of the same turn sized on that money
+        # 1.154.85 (an outside audit, 11-28, X03): "finds nothing" is CONFLICT_MISSES reads that answered so (follow_order counts
+        # them), as a 409's — the grace alone let an order go whatever its reads said: accepted by Predict, its answer lost, five
+        # reads a 500, its 29 held at 90,000 ms and 0 at 90,001, a second order of 29 sent while the first's signature had 1,685 s
+        # to run (and one the journal brought back at a start, its "at" before the restart: let go before its first read)
         out = sum(max(float(o.get("shares") or 0) - float(o.get("filled") or 0), 0.0) * float(o.get("limit") or 0)
                   for rec in self.recs.values() if rec.get("mode") == "on"
                   for o in rec.get("orders") or () if o.get("state") in PENDING_STATES and not o.get("paper")
                   and int(o.get("expires") or 0) * 1000 > now
-                  and not (o.get("state") == "unknown" and not o.get("id") and now - int(o.get("at") or now) > CONFLICT_GRACE_MS))
+                  and not (o.get("state") == "unknown" and not o.get("id") and now - int(o.get("at") or now) > CONFLICT_GRACE_MS
+                           and int(o.get("misses") or 0) >= CONFLICT_MISSES))
         # 1.154.72 (an outside audit, P1-3): ...and what they spent since the balance was read — the chain's balance, read every
         # minute, still holds a fill's USDT until its next read, and the filled part no longer counted above: $30 read, $29
         # bought in one window, and the next window's order sized on the $30 again
@@ -2121,6 +2151,7 @@ class RuleTaker:
         # 1.154.13, the race's clock: Predict's own stamp on this book (a pushed one's) and when it reached the bot — kept on the watch
         # (when an offer first showed, when it was gone) and on an order sized on it (how long the bot took)
         w["book_at"] = self.stream.stamps.get(mid, (0, 0)) if pushed is not None else (0, int(time.time() * 1000))
+        bids, asks = up_book(w["market"], bids, asks)  # 1.154.85 (D-02): as Up's, whatever the outcomes' order (the stream keeps Predict's own)
         limit = D(cents) / 100  # the rule's price before the window; in the window's course its own (RULE_*_LIVE_CENTS), the lower of the two in the first minute
         levels = offered(bids, asks, rule.side, limit) if limit > 0 else []
         if levels:  # (1.154.12: the pre-open mode's ledger — tens of thousands of records — is walked only when something is offered at all)
@@ -2243,8 +2274,9 @@ class RuleTaker:
         limit = D(self.settings.price(rule.key)) / 100
         if got is None or stamp is None or limit <= 0:
             return False
-        noted = self.clock_offers(w, float(sum(q for _, q in offered(got[0], got[1], rule.side, limit))), now, int(stamp[0]))
-        return self.clock_bids(w, slug, rule.side, bidding(got[0], got[1], rule.side), limit - RIVAL_BELOW, self.record(slug), now,
+        bids, asks = up_book(w["market"], got[0], got[1])  # (1.154.85, D-02: as Up's — look)
+        noted = self.clock_offers(w, float(sum(q for _, q in offered(bids, asks, rule.side, limit))), now, int(stamp[0]))
+        return self.clock_bids(w, slug, rule.side, bidding(bids, asks, rule.side), limit - RIVAL_BELOW, self.record(slug), now,
                                int(stamp[0]), got[2]) or noted
 
     def own_asks(self, slug: str, side: str) -> dict[D, D]:
@@ -2748,6 +2780,10 @@ class RuleTaker:
                 else:
                     order["next_ms"] = now + self.again(order, now, UNKNOWN_EVERY_MS)
             else:
+                if state == "unknown" and not order.get("id"):
+                    # 1.154.85 (an outside audit, 11-28, X03): an answer gone missing whose hash found nothing — counted as a 409's are
+                    # (its USDT let go only after CONFLICT_MISSES of them: pending_usd; a read that failed is none); still held until its expiry
+                    order["misses"] = int(order.get("misses") or 0) + 1
                 await self.withdraw_unread(order, now)  # (R07: an order with an id Predict's read cannot show — its rest withdrawn by the id)
                 order["next_ms"] = now + (self.again(order, now, UNKNOWN_EVERY_MS) if order["state"] == "unknown" else FOLLOW_EVERY_MS)
             return

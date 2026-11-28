@@ -3814,11 +3814,15 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
                 # (the review of the fix) not an order whose answer went missing and whose hash has found nothing for CONFLICT_GRACE_MS,
                 # nor one past its signed expiry: neither can take money any more
                 order = next(o for rec in t.recs.values() for o in rec["orders"])
-                order.update(state="unknown", id="")
+                order.update(state="unknown", id="", misses=R.CONFLICT_MISSES)
                 clock.ms = int(order["at"]) + R.CONFLICT_GRACE_MS - 1
                 self.assertAlmostEqual(t.pending_usd(), 29.0, 6)
                 clock.ms += 2
                 self.assertEqual(t.pending_usd(), 0.0)
+                # (1.154.85, X03: "found nothing" by reads that answered so — reads that failed are none: held to its expiry)
+                order["misses"] = R.CONFLICT_MISSES - 1
+                self.assertAlmostEqual(t.pending_usd(), 29.0, 6)
+                order["misses"] = R.CONFLICT_MISSES
                 order.update(state="open", id="1")
                 self.assertAlmostEqual(t.pending_usd(), 29.0, 6)
                 clock.ms = int(order["expires"]) * 1000

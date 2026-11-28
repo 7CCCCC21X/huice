@@ -635,7 +635,9 @@ async def _ledger_growth(folder):
     assert abs(again.risk() - 9.8) < 1e-9 and (_p.ev_bets(rows), _p.cards_today(rows, later)) == (ref["ev"], ref["cards"])
     card = next(r for r in _m.preopen_cards() if r.key == "BTC-15M")
     starts = {int(x["start_ms"]) for x in full}
-    assert bot.tally_fill_rows(card, starts) == [{"s": at(45), "up": 10.0, "down": 0.0, "price": 0.49, "result": "d"}]
+    tallied = bot.tally_fill_rows(card, starts)  # (1.154.85: with the moment the record was made — its orders decided — "at")
+    assert [{k: v for k, v in x.items() if k != "at"} for x in tallied] == [{"s": at(45), "up": 10.0, "down": 0.0, "price": 0.49, "result": "d"}]
+    assert 0 < tallied[0]["at"] < at(45), tallied
     assert bot.tally_official(card, starts) == {at(45): "d", at(30): "u"}
     clock2.ms = at(180)  # (Friday noon again: the day B was settled on)
     assert abs(again.daily_pnl() + 4.9) < 1e-9

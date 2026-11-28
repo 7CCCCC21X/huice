@@ -817,7 +817,7 @@ async def browser_check(bot, data):
         assert await page.is_hidden("#s-detail") and (await hs_line.inner_text()).startswith("▸ 恒生指数")
         # 1.151.0: 按市场 over other days — a preset or from..to read from the server (journal.json?cards=1&…), the 偏离 column, a
         # line's records over those days; the pre-open mode's lines of those days come with their breakdown
-        assert await page.inner_text("#scrng") == "今天" and await page.get_attribute("#cbar .tq.on", "data-r") == "today"
+        assert await page.inner_text("#scrng") == "今天" and await page.get_attribute("#cbar .tq[data-r].on", "data-r") == "today"
         assert (await page.locator("#s-cards table th").all_inner_texts())[-1] == "偏离"
         await page.click("#cbar [data-r=yesterday]")
         await page.wait_for_selector("#scrng:text-is('昨天')")
@@ -825,7 +825,7 @@ async def browser_check(bot, data):
         assert await page.input_value("#cfrom") == "2026-10-04" and await page.input_value("#cto") == "2026-10-04"
         await page.click("#cbar [data-r='7d']")
         await page.wait_for_selector("#scrng:has-text('7 天')")
-        assert await page.inner_text("#scrng") == "09-29 至 10-05（7 天）" and await page.get_attribute("#cbar .tq.on", "data-r") == "7d"
+        assert await page.inner_text("#scrng") == "09-29 至 10-05（7 天）" and await page.get_attribute("#cbar .tq[data-r].on", "data-r") == "7d"
         names = {x[2:] for x in await page.locator("#s-cards tr.dayrow td:first-child").all_inner_texts()}
         assert {"恒生指数", "KOSPI", "上证指数"} <= names, names
         sh = page.locator("#s-cards tr.dayrow", has_text="上证指数")
@@ -839,12 +839,15 @@ async def browser_check(bot, data):
         await page.fill("#cto", "2026-10-05")
         await page.click("#cgo")
         await page.wait_for_selector("#scrng:text-is('今天')")
-        assert await page.locator("#cbar .tq.on").count() == 0 and "上证指数" not in await page.inner_text("#s-cards")
+        # 1.154.85 (an outside audit, 11-28): the range presets alone ([data-r]) — #cbar holds the week buttons too (#cweek, 1.154.80),
+        # 全部日子 lit whatever the range: "#cbar .tq.on" counted it, and this check failed wherever Playwright ran
+        assert await page.locator("#cbar .tq[data-r].on").count() == 0 and "上证指数" not in await page.inner_text("#s-cards")
         po_range = {**po_row, "name": "黄金 15分涨跌 · 开盘前预挂", "luck": {**po_row["luck"], "z": -3.29, "bets": 30}}
-        bot.preopen_cards = lambda first, last, since_ms=0: [po_range] if first <= "2026-10-04" <= last else []  # (1.154.70: since_ms too)
+        bot.preopen_cards = lambda first, last, since_ms=0, week="": [po_range] if first <= "2026-10-04" <= last else []  # (1.154.70: since_ms too;
+        # 1.154.85: and week, which the bot passes since 1.154.80 — without it the stand-in raised and 按市场 never came)
         # 1.154.35: 预挂按价格档位 under 按市场, on its days (preopen.levels_between) — hidden without the mode (the paper bot's today)
         assert await page.is_hidden("#plbox")
-        bot.preopen_levels = lambda first, last, since_ms=0: P.levels_between(po_rows, first, last)
+        bot.preopen_levels = lambda first, last, since_ms=0, week="": P.levels_between(po_rows, first, last)
         await page.click("#cbar [data-r='30d']")
         await page.wait_for_selector("#s-cards tr.dayrow:has-text('黄金 15分涨跌')")
         await page.wait_for_selector("#plbox:not([hidden])")

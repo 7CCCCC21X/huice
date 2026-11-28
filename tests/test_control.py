@@ -317,11 +317,15 @@ async def run():
     st, j = await post(port, {"key": KEY, "action": "reset"}, headers="X-Forwarded-For: 10.9.8.7\r\n"); assert st == 200
     web.control_lock_until = {}  # the lock lapses
     st, j = await post(port, {"key": KEY, "action": "reset"}); assert st == 200
-    # fifty wrong keys from "different" addresses lock the route for everyone for a while (addresses can be forged)
+    # fifty wrong keys from "different" addresses lock the route for everyone for a while (addresses can be forged) — 1.154.85: for
+    # everyone but an address the right key came from within a day (control_trusted; its own lock still holds): the owner keeps the
+    # page and its emergency stop, anybody else with the page link — the right key from an address never seen with it included — waits
     for i in range(50):
         st, _ = await post(port, {"key": "wrong-key-123456", "action": "reset"}, headers=f"X-Forwarded-For: 10.0.{i // 250}.{i % 250 + 1}\r\n"); assert st in {403, 429}
-    st, j = await post(port, {"key": KEY, "action": "reset"}); assert st == 429 and "全站" in j["message"], (st, j)
-    st, _, _ = await request(port, f"GET /p/{TOKEN}/control.json HTTP/1.1\r\nHost: x\r\nX-Control-Key: {KEY}\r\n\r\n".encode()); assert st == 429
+    st, j = await post(port, {"key": KEY, "action": "reset"}, headers="X-Forwarded-For: 10.7.7.7\r\n"); assert st == 429 and "全站" in j["message"], (st, j)
+    st, _, _ = await request(port, f"GET /p/{TOKEN}/control.json HTTP/1.1\r\nHost: x\r\nX-Control-Key: {KEY}\r\nX-Forwarded-For: 10.7.7.7\r\n\r\n".encode()); assert st == 429
+    st, j = await post(port, {"key": KEY, "action": "reset"}); assert st == 200, (st, j)  # 127.0.0.1 gave the key above: let by
+    st, _, _ = await request(port, f"GET /p/{TOKEN}/control.json HTTP/1.1\r\nHost: x\r\nX-Control-Key: {KEY}\r\n\r\n".encode()); assert st == 200
     web.control_global_lock_until, web.control_global_fails, web.control_lock_until, web.control_failures = 0.0, [], {}, {}
     st, j = await post(port, {"key": KEY, "action": "reset"}); assert st == 200
     # the review data needs the key once a real-trading key is configured (it is an account's activity); the odds page withholds the trade list

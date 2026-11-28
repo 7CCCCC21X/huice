@@ -3582,7 +3582,12 @@ class Controller:
                 self.card_holds.pop(rolling.key, None)
 
     def before_send(self, body: dict) -> str:
-        if why := self.blocked() or self.cooldown():
+        # 1.154.85 (an outside audit, 11-28): the first key's cooldown refuses an order only while none of the mode's further keys is
+        # ready, as hold() judges it (1.154.59) — with one ready, the lane sends the order there. It refused every order here, the
+        # pairs hold() let through included: both sides not_sent, the candidate dropped (a fresh listing re-found later, behind the
+        # backlog). A request that would go out on the cooling key is refused by that key's own client (PredictApi.call and send: its
+        # blocked_until); with no further key ready the borrowed key's too, here, as before. Cancels never pass here (POST /orders only)
+        if why := self.blocked() or ("" if self.more_ready() else self.cooldown()):
             return why
         digest = str(body.get("data", {}).get("order", {}).get("hash") or "").lower()
         pair = self.ledger.holder(digest)  # (by the hash index: this walked every record, four times a pair — Audit PRE-LEDGER-GROWTH)
@@ -3602,6 +3607,15 @@ class Controller:
             return "账户快照过期，不再发送"
         if self.settings.max_open_usd and self.risk() > self.settings.max_open_usd + 1e-9:  # (this mode's own cap, 1.132.1; the pair is reserved by now)
             return "最新资金限额不允许发送"
+        # 1.154.85 (an outside audit, 11-28): ...and the USDT balance, as budget_problem judged it under the account lock (a pair's
+        # worth: the pair's own price and size). A snapshot applied while the requests waited their turn — a fill elsewhere took the
+        # USDT, a withdrawal — was not asked again: a $49 pair went out on a balance of 0, for Predict to refuse (余额不足: an outright
+        # refusal, one of the level's MAX_ATTEMPTS, the level not quoted again for REFUSED_RETRY_MS). Not sent now: with neither side
+        # out, nothing of the pair is kept and the window is placed again once the balance is back (budget_problem holds it till
+        # then); a side already out is withdrawn, as at any of these gates
+        price, shares = pair_quote(pair)
+        if price and shares and float(self.balance) < 2 * price * shares - 1e-9:
+            return f"可用USDT {float(self.balance):.2f}U 不够一场双边（{2 * price * shares:g}U），不再发送"
         return ""
 
     def known(self) -> tuple[set[str], set[str]]:
@@ -3749,13 +3763,21 @@ class Controller:
             self.listed_ids = {str(r.get("id")) for r in rows}
             self.account_rows = rows
             by_hash = {digest: r for r in rows if (digest := live.order_hash_of(r))}
-            filled: list[dict] = []  # 1.154.42: the pairs a fill was read for, saved in one transaction below — a commit each before (a disk wait each, under the lock, on the event loop)
+            filled: list[dict] = []  # 1.154.42: the pairs a fill (1.154.85: or an order's id) was read for, saved in one transaction below — a commit each before (a disk wait each, under the lock, on the event loop)
             try:
                 for pair in self.ledger.rows.values():
                     changed = False
                     for order in pair["orders"].values():
                         row = by_hash.get(order.get("api_hash") or order["hash"])
                         if row is not None:
+                            if not order.get("id") and row.get("id") not in (None, ""):
+                                # 1.154.85 (an outside audit, 11-28: N01): an order on the account's list its record knows by hash alone — a
+                                # placement whose answer went missing ("unknown"), or still on its way — takes its id from the list, as
+                                # read_final and cancel_pair take it from the order's own record, and the pair is saved with it. The
+                                # withdrawals go by id (removable_ids): without one it was in no batch — an emergency stop's, a pause's —
+                                # and waited for a per-pair look-up by its hash
+                                order["id"] = str(row["id"])
+                                changed = True
                             before = order["filled"]
                             self.apply_fill(order, row, pair)
                             changed |= order["filled"] != before
@@ -4364,9 +4386,16 @@ class Controller:
             self.ledger.save(pair)
         if sides:
             await asyncio.gather(*(send(side) for side in sides))  # 1.131.0: side by side — the second side no longer waits a round trip
-        if all(o["state"] in {"prepared", "not_sent"} or o.get("limited") for o in pair["orders"].values()):
+        if all(o["state"] in {"prepared", "not_sent"} or o.get("limited") for o in pair["orders"].values()) and not pair.get("reason"):
             # nothing of the pair was ever placed (a gate or the rate limiter refused the first request): no record, so a
-            # later poll places the window afresh — hold() keeps it back while the reason lasts
+            # later poll places the window afresh — hold() keeps it back while the reason lasts. 1.154.85 (an outside audit,
+            # 11-28): not one another pass began to withdraw while its requests waited their turn (its reason: cancel_many,
+            # cancel_pair — a card's hold, an operator's stop, its market's status; their gate then refused them). That pass
+            # may hold the record still (a reconcile waiting behind a big withdrawal's) and saves it when it gets there:
+            # deleted, and the window placed again under its key meanwhile, that save wrote the old record over the new
+            # pair's, in memory and in the file — the new orders rested on Predict with nothing to withdraw them at their
+            # cancel time, their money not reserved. Kept, it is closed and released below (nothing of it went out) and the
+            # window quoted again under a new attempt (supersedable; a free withdrawal is no strike)
             self.error = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")
             self.ledger.delete(pair["slug"])
             LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], self.error)
@@ -4798,10 +4827,28 @@ class Controller:
     async def cancel_all(self, reason: str, free: bool = False, deadline_s: float | None = None) -> dict:
         return await self.cancel_many([p for p in list(self.ledger.rows.values()) if p["phase"] != "closed"], reason, free, deadline_s)
 
+    def unknown_orders(self, now_ms: int) -> int:
+        """1.154.85 (an outside audit, 11-28: N01): the orders of the records not closed that may rest with no id to withdraw them by —
+        a placement whose answer went missing ("unknown") or is still on its way ("placing") — their signed expiry still ahead
+        (resting_orders' own end). No batch takes them (removable_ids): each is looked up by its hash (cancel_pair), withdrawn once
+        found; withdraw_all's reply names them."""
+        return sum(1 for p in self.ledger.rows.values() if p["phase"] != "closed" and now_ms < (int(p.get("expires") or 0) * 1000 or int(p.get("start_ms") or 0))
+                   for o in (p.get("orders") or {}).values() if not o.get("id") and o.get("state") in {"unknown", "placing"})
+
     async def withdraw_all(self, reason: str) -> str:
         """An operator's withdrawal of this mode's orders (the pause, /live cancel, the emergency stop), the pause already set
         by the caller (1.141.0): a few withdrawn here and now; a book of more than BULK_MIN_IDS left to the cancellation
-        loop, which withdraws it in batches — the command answers at once instead of minutes later. The reply's line."""
+        loop, which withdraws it in batches — the command answers at once instead of minutes later. The reply's line.
+        1.154.85 (an outside audit, 11-28: N01): it also names, as 结果未知, the orders that may rest with no id to withdraw them
+        by (unknown_orders) — counted only by their ids, they left the reply empty (an emergency stop's ✅) while one could rest."""
+
+        def named(text: str) -> str:
+            k = self.unknown_orders(self.now())
+            if not k:
+                return text
+            what = (f"{k} 张下单结果未知（没有订单号，这次撤不到：可能没下成，也可能还挂着；"
+                    + ("本模式按哈希接着核对，查到就撤）" if self.alive else "按哈希核对一次，查到就撤，查不到的各自到期前仍可能挂着）"))
+            return f"{text}；另有 {what}" if text else (f"预挂单有 {what}" if self.alive else f"预挂模式已停止：{what}")
         n = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
         if n <= BULK_MIN_IDS or not self.alive:
             # Audit PRE-PAUSE-STRIKES: an operator's stop is not the window's doing, so the resting pairs withdrawn here and
@@ -4831,17 +4878,17 @@ class Controller:
             result = await self.cancel_all(reason)
             missed = len(result["failed"]) + len(result["left"])
             if not missed:
-                return ""
+                return named("")
             why = result["errors"][-1] if result["errors"] else "没发出"
             if not self.alive:
-                return f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）"
-            return f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤"
+                return named(f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）")
+            return named(f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤")
         if not self.alive:  # 1.141.1: no loop to leave them to — here, for DEAD_WITHDRAW_S at most (the command waits)
             await self.cancel_all(reason, deadline_s=DEAD_WITHDRAW_S)
             left = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
-            return (f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {n - left} 张，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）"
-                    if left else f"预挂模式已停止：{n} 张预挂单已撤")
-        return f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度"
+            return named(f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {n - left} 张，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）"
+                         if left else f"预挂模式已停止：{n} 张预挂单已撤")
+        return named(f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度")
 
     async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None) -> dict:
         """Bulk removals first; slow hash/fill reads never queue known IDs behind them. ``free``: a withdrawal that was not
@@ -5115,12 +5162,19 @@ class Controller:
 
     def go_fast(self) -> None:
         """The mode at the limits now in force (core.preopen_paces), as its constructor would have made it had they been known
-        then: the paces, the clients' gates, the withdrawn pairs verified side by side, and the placement workers — those
-        beyond the ones started (run) started now. The gates are new objects: a request holding the old one's slot
-        releases it there."""
+        then: the paces, the refusals already on the key (refusals_seen: not this pace's to answer), the clients' gates, the
+        withdrawn pairs verified side by side, and the placement workers — those beyond the ones started (run) started now.
+        The gates are new objects: a request holding the old one's slot releases it there."""
         self.trade_pace, self.read_pace = core.preopen_paces(self.owner.config)
         if not self.fast():
             return
+        # 1.154.85 (an outside audit, 11-28): a controller that started at the usual pace (the limits not said yet: auto_limits) had no
+        # refusals_seen, and its first fast_watch at these paces took the latest 429 already on the key's pacers — one met at the usual
+        # pace, or a controller's before this one — for a refusal of them: the pace cut to its floor (a tenth of it at the $50K tier)
+        # for the rest of the process, and the operator told the limits given were wrong. Only those after this moment count, as for a
+        # controller started at them (the constructor); one going faster again (fast_watch) keeps what it has seen
+        for bucket in ("trade", "read"):
+            self.refusals_seen.setdefault(bucket, self.refusal_last(bucket)[0])
         for client in (getattr(self, "api_made", None), self.first_api):
             if client is not None and hasattr(client, "read_gate") and hasattr(client, "gate"):
                 reads = self.fast_reads()
