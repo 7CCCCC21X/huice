@@ -126,6 +126,11 @@ REFUSED_STATUSES = {"REJECTED", "INVALIDATED", "FAILED"}  # an order's record en
 # backlog was placed soonest first, the examples all starting within minutes). A refused order fills nothing: the cost is requests
 REFUSED_RETRY_MS = 10 * 60_000
 REFUSED_RETRY_AHEAD_MS = 30 * 60_000
+# 1.154.83 (the owner, of BTC 5-minute and 15-minute windows with levels missing: "好多没挂上") — PREOPEN_BALANCE_CAP: a level whose
+# market's bids (this mode's, both sides, every level, its own included) would pass the USDT balance of the latest account snapshot is
+# held back and looked at again this long on. Predict invalidates a market's bids past the balance (2,775 levels by 11-28 22:37, BTC
+# 5-minute's ladder $1,296 a market against $830–1,260; 15 orders refused outright "余额不足"), and three refusals ended a level for its window
+BALANCE_RETRY_MS = 60_000
 REFUSAL_FIELDS = ("statusReason", "reason", "rejectReason", "rejectionReason", "cancelReason", "message")  # where an ended order's record may say why
 FILLED_STATUSES = {"FILLED", "COMPLETED", "DONE", "MATCHED"}  # a record that says so without an amount filled: the whole order, by its own word
 ERRORS_KEPT = 20          # the last problems kept with their time (/preopen check)
@@ -1562,6 +1567,8 @@ def refusal_words(pair: dict) -> str:
     for o in pair["orders"].values():
         if o.get("refused"):
             why = str(o.get("refused_why") or "")
+            if balance_refused(pair):  # 1.154.83: its market's bids past the balance then — not counted against the window
+                return f"挂上后被 Predict 作废（{why or '没说原因'}；当时这一场两边挂单合计超过余额，不算次数）"
             return f"挂上后被 Predict 作废（{why or '没说原因'}，多半是 post-only 会吃单）"
     for o in pair["orders"].values():
         if o["state"] == "rejected" and not o.get("limited"):
@@ -1591,6 +1598,18 @@ def refusal_kind(text: str) -> str:
     return (text.strip() or "没说原因")[:60]
 
 
+def balance_refused(pair: dict) -> bool:
+    """Whether Predict invalidated an order of the pair while its market's bids were past the balance (refusal_context, 1.154.81) —
+    a refusal not named a post-only crossing (1.154.82). What PREOPEN_BALANCE_CAP holds a level back for (1.154.83): the balance's
+    doing, not the window's (counts_against). Read off the refused orders' own figures: the refusals since 1.154.81 too."""
+    for o in (pair.get("orders") or {}).values():
+        ctx = o.get("refused_ctx")
+        if (o.get("refused") and isinstance(ctx, dict) and not ctx.get("crossing") and float(ctx.get("balance") or 0) > 0
+                and float(ctx.get("usd") or 0) > float(ctx["balance"]) + 1e-9):
+            return True
+    return False
+
+
 def counts_against(pair: dict) -> bool:
     """Whether a withdrawn record counts against its window's MAX_ATTEMPTS: one that ended by its own failure (a side not
     confirmed, a side ended unfilled — an external cancel, a deferred refusal — the market's status) does; one withdrawn
@@ -1599,6 +1618,11 @@ def counts_against(pair: dict) -> bool:
     (1.131.6: a day of settings changes used up the three quotes of every window listed the day before). Marked on the
     record (free); an older record by its reason."""
     if pair.get("free"):
+        return False
+    # 1.154.83: nor one Predict invalidated past the balance (balance_refused) — held back while the market has no room
+    # (PREOPEN_BALANCE_CAP), quoted again once it has: three of them ended the level for its window, the balance back or not.
+    # Placed with the cap off (cap_off) it counts, as before: placed again and again past the balance, refused again and again
+    if balance_refused(pair) and not pair.get("cap_off"):
         return False
     reason = str(pair.get("reason") or "")
     return not any(word in reason for word in FREE_REASONS)
@@ -2692,6 +2716,7 @@ class Controller:
         # past the balance as they went out (note_placed), and the refusals of those levels the same way; a refusal Predict says was a
         # post-only crossing, and one of a level placed before the start, apart (note_refused). Counters only, never saved
         self.refusal_table = {"placed_over": 0, "placed_under": 0, "refused_over": 0, "refused_under": 0, "crossing": 0, "before": 0}
+        self.room_held: dict[str, tuple[int, str, str]] = {}  # 1.154.83: the levels held back for the balance — slug -> (when, why, its name)
         self.open_reserved = 0.0
         self.listed_ids: set[str] = set()
         self.unmanaged = 0  # open orders on the account that neither strategy placed: shown; their money is in the balance check (no hold since 1.126.0)
@@ -2929,7 +2954,7 @@ class Controller:
                 "age_s": (self.now() - self.account_at) // 1000 if self.account_at else None,
                 "name": str(pair.get("name") or pair.get("slug") or ""), "level": int(pair.get("level") or 0)}
 
-    def market_bids(self, pair: dict, refused: dict | None = None) -> float:
+    def market_bids(self, pair: dict, refused: dict | None = None, pending: bool = False) -> float:
         """The money this mode's orders on ``pair``'s market are bidding: both sides and every level, the unfilled part of each
         order still out (``refused``: one Predict just invalidated, counted as it stood) — refusal_context's figure. 1.154.82:
         found by the window's own level keys (Ledger.tries: each level's records, superseded attempts included), not a walk of
@@ -2947,9 +2972,31 @@ class Controller:
                     continue  # (an accounted record has no order out)
                 price, shares = pair_quote(p)
                 for o in (p.get("orders") or {}).values():
-                    if o is refused or o.get("state") in ("open", "placing", "unknown"):
+                    if o is refused or o.get("state") in (MAY_REST if pending else ("open", "placing", "unknown")):  # (1.154.83: ``pending``, one on its way too)
                         usd += price * max(0.0, shares - float(o.get("filled") or 0))
         return round(usd, 2)
+
+    def room_problem(self, c: dict, pair_usd: float) -> str:
+        """1.154.83 (PREOPEN_BALANCE_CAP): why a level is held back for the balance — its market's bids (this mode's, both sides, every
+        level, an order on its way included: market_bids) with its own pair would pass the USDT balance of the latest account snapshot —
+        "" when it fits, the cap is off or no snapshot is in. Predict invalidates a market's bids past the balance; held, the level is
+        looked at again BALANCE_RETRY_MS on and placed once the market has room, the levels nearest the market first (queue_rank)."""
+        if not getattr(self.settings, "balance_cap", True) or not self.account_at or float(self.balance) <= 0:
+            return ""
+        bids = self.market_bids(c, pending=True)
+        if bids + pair_usd > float(self.balance) + 1e-9:
+            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${float(self.balance):,.0f}"
+        return ""
+
+    def room_line(self) -> str:
+        """1.154.83: the levels held back for the balance (PREOPEN_BALANCE_CAP), a line of the status; "" with none."""
+        for slug in [s for s in self.room_held if s not in self.parked and s not in self.queued]:
+            del self.room_held[slug]  # (placed, or dropped: no longer waiting)
+        if not self.room_held:
+            return ""
+        _, why, name = max(self.room_held.values())
+        return (f"\n等余额：{len(self.room_held)} 档先不挂——挂上后这一场两边挂单合计会超过余额，Predict 会作废；余额够了再挂（每分钟看一次，"
+                f"靠近市场价的档先挂）。如 {name}：{why}。补 USDT 或调小份数就能多挂上（控制台“一场挂单不超过余额”可关）")
 
     def note_placed(self, pair: dict) -> None:
         """1.154.82 (an outside audit, 11-28): a level on the book, both sides confirmed, into refusal_line's table — by whether its
@@ -2995,7 +3042,8 @@ class Controller:
                 f"被作废时那一场两边挂单合计中位 ${mid([x['usd'] for x in xs]):,.0f}，当时余额中位 ${mid([x['balance'] for x in xs]):,.0f}；"
                 f"挂出时这一场挂单合计超过余额的 {po} 档、被作废 {ro} 次（{rate(ro, po)}），没超过的 {pu} 档、被作废 {ru} 次（{rate(ru, pu)}）")
         if po + pu >= REFUSAL_PLACED_MIN and min(po, pu) < REFUSAL_ONE_SIDE * (po + pu):
-            return text + f"——看不出来：挂出时几乎都{'超过' if po > pu else '没超过'}余额，两种情况没法比"
+            return text + (f"——看不出来：挂出时几乎都{'超过' if po > pu else '没超过'}余额，两种情况没法比"
+                           + ("（按余额挂时超过余额的档先不挂，挂出去的本来就都没超过；看作废次数降没降）" if pu > po and getattr(self.settings, "balance_cap", True) else ""))
         if ro + ru < REFUSAL_MIN:
             return text + "——次数还少，再看一阵"
         over_rate, under_rate = ro / po if po else 0.0, ru / pu if pu else 0.0
@@ -4182,6 +4230,9 @@ class Controller:
         if why := self.budget_problem(pair_usd, side_usd):
             self.error = why
             return "held"
+        if why := self.room_problem(c, pair_usd):  # 1.154.83: PREOPEN_BALANCE_CAP — parked BALANCE_RETRY_MS (placement_worker)
+            self.room_held[c["slug"]] = (self.now(), why, str(c.get("name") or c["slug"]))
+            return "balance"
         # Fresh details are authoritative, not a stale listing page or model card — the discovery's own read, when seconds old (MARKET_FRESH_MS)
         fresh = c.get("market") if c.get("market") and self.now() - int(c.get("read_ms") or 0) <= MARKET_FRESH_MS else None
         if fresh is None:  # 1.154.2: the window's details as last read for any of its levels, when recent enough for its distance to the start
@@ -4219,6 +4270,10 @@ class Controller:
             if why := self.budget_problem(pair_usd, side_usd):
                 self.error = why
                 return "held"
+            if why := self.room_problem(c, pair_usd):  # 1.154.83: again under the lock — another level of the market may have gone out meanwhile
+                self.room_held[c["slug"]] = (self.now(), why, str(c.get("name") or c["slug"]))
+                return "balance"
+            self.room_held.pop(c["slug"], None)
             amounts = live.limit_amounts(True, live.to_wei(price), live.to_wei(shares))
             orders = {}
             for side, (outcome, _) in zip(("up", "down"), outcomes):
@@ -4238,6 +4293,8 @@ class Controller:
                     "phase": "active", "orders": orders, "created_ms": self.now(), "tries": 0, "retry_ms": 0,
                     "open_seen_ms": self.now() if str(market.get("tradingStatus") or "").upper() == "OPEN" else 0,
                     "seen_ms": int(c.get("read_ms") or 0)}  # when the discovery read it listed (the 发现→挂上 of the status)
+            if not getattr(self.settings, "balance_cap", True):
+                pair["cap_off"] = True  # 1.154.83: placed with PREOPEN_BALANCE_CAP off — a refusal past the balance counts (counts_against)
             # 1.154.42: among the records from here (Ledger.hold: the gates below find it by its hashes, its money is reserved),
             # written once those gates have judged it — one commit before the orders go out where there were two (the pair
             # as prepared, then again as placing a few lines on: each a wait for the disk, on the event loop, in front of both
@@ -5167,7 +5224,10 @@ class Controller:
             self.placing.add(c["slug"])
             wait = 0
             try:
-                if await self.place_pair(c) == "held":
+                got = await self.place_pair(c)
+                if got == "balance":
+                    wait = BALANCE_RETRY_MS  # 1.154.83: held for the balance — the account snapshot comes every half minute or so
+                elif got == "held":
                     # (held for the rule taker's seconds: parked for all of them and placed as they end — not tried again every
                     # HOLD_RETRY_MS meanwhile, the whole backlog through the workers each time)
                     left = self.yielding()
@@ -6109,6 +6169,7 @@ class Controller:
                 + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "") + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
+                + self.room_line()
                 + self.finals_line()
                 + self.speed_line(pairs_left)
                 + self.speed_test_line()

@@ -230,7 +230,7 @@ async def invalidate(ctl, api, clock, pair: dict, reason: str = "") -> dict:
 
 async def refusal_control() -> None:
     markets = [tp.market(at=tp.NOW + 3_600_000 + i * 900_000, mid=300 + i) for i in range(10)]
-    env = {"PREOPEN_AHEAD_MINUTES": "1440", "PREOPEN_MAX_OPEN_USD": "0"}
+    env = {"PREOPEN_AHEAD_MINUTES": "1440", "PREOPEN_MAX_OPEN_USD": "0", "PREOPEN_BALANCE_CAP": "off"}  # (1.154.83: ladders placed past the balance on purpose)
     # (a) ten post-only crossings Predict names as such, every ladder past the balance at the refusal: apart, out of the verdict
     ctl, api, clock = tp.controller(markets, **env)
     windows = await ladder(ctl, markets, 100.0)
