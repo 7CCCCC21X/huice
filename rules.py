@@ -463,7 +463,10 @@ WATCH = {"best": None, "offer_max": 0.0, "offer_ms": 0, "listed_ms": 0, "open_ms
          "rival_ms": 0, "rival_ts": 0, "rival_px": None, "rival_sz": None, "rival_first": False}
 OPEN_STATES = {"placing", "open", "unknown"}  # an order on its way or on the book: it may still take what the book offers
 REST_STATES = {"open", "cancelling", "unknown"}  # ...one whose rest may stand on the book, to be withdrawn by its id (withdraw_rest)
-PENDING_STATES = OPEN_STATES | {"cancelling"}   # ...one that may still fill or whose fills are not final yet (pending_usd)
+# ...one that may still fill or whose fills are not final yet (pending_usd). 1.154.82 (an outside audit, 11-28): "closing" too — a
+# removed order is "cancelling" for one read only (a second on), then "closing" until its last read LATE_FILL_MS on: 1.154.76's
+# hold of its rest lasted that second, and an order of another window in that minute was sized on USDT a late fill had taken
+PENDING_STATES = OPEN_STATES | {"cancelling", "closing"}
 
 
 def open_orders(rec: dict) -> list[dict]:
@@ -3041,6 +3044,11 @@ class RuleTaker:
             # 1.154.72 (an outside audit, P2): the average price goes with the shares it was stated for — a record lagging behind
             # one read before (10 shares at 45¢ after 40 at 54¢) kept the 40 shares and took the 45¢: $21.60 spent booked as $18.00
             order.update(avg=price, avg_stated=True)
+        elif price is None and shares > before + DUST and order.get("avg") is not None:
+            # 1.154.82 (an outside audit, 11-28): more shares and no price stated — the new ones at the limit (what they cost at
+            # most), the earlier at the price stated for them. The stated price stood for all: 10 at 40¢ stated, then 100 with no
+            # price, booked $40.00 where up to $56.20 was spent — the day's loss stop that much late
+            order.update(avg=(before * float(order["avg"]) + (shares - before) * float(order["limit"])) / shares, avg_stated=False)
         if shares > before + DUST:
             order["filled"] = shares
             order["fill_wall"] = int(time.time() * 1000)  # 1.154.72: when the taker learned of it (pending_usd: spent after the balance was read)

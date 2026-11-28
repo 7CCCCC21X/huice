@@ -690,7 +690,9 @@ async def browser_check(bot, data):
         po = P.review(po_rows, NOW)
         await page.evaluate("po=>preopenSection(po)", po)
         ptxt = await page.text_content("#a-preopen")
-        for want in ("预期对实际", "按五五开预期 +$9.20，实际 −$30.80，差 −$40.00（偏离 −1.4σ）", "两边都成交 2 场 −$16.70 · 只成交一边 1 场 −$14.10，成交那边赢 0 场（0%）",
+        for want in ("预期对实际", "按五五开预期 +$9.20，实际 −$30.80，差 −$40.00（偏离 −1.4σ）",
+                     # 1.154.82: the 10:00 window's 50 extra Down shares a one-sided bet, its 30 pairs hedged (preopen.window_split)
+                     "两边都成交 2 场（配成对的部分）+$4.80 · 只成交一边（含两边不等时多出的）2 场 −$35.60，成交那边赢 0 场（0%）",
                      "按价格档位的预期对实际在上面“按市场”下方"):  # 1.154.35: the level table moved up, on 按市场's days (below)
             assert want in ptxt, (want, ptxt)
         assert "每份：预期 → 实际" not in ptxt

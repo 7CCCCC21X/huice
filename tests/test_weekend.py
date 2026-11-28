@@ -154,7 +154,7 @@ assert sum(x["records"] for x in lw["levels"]) == 2 and "archived" not in lw, "n
 # --- main: the spans of 周末数据 -------------------------------------------------------------------------------------------------------
 span = lambda s, now, **kw: m.weekend_span(s, kw.get("frm", ""), kw.get("to", ""), kw.get("since", ""), now)
 d0, d1, since, label = span("last", NOW)
-assert (d0, d1, since) == (dt.date(2026, 11, 16), dt.date(2026, 11, 23), 0) and label.startswith("上个周末（11-21"), (d0, d1, label)
+assert (d0, d1, since) == (dt.date(2026, 11, 16), dt.date(2026, 11, 22), 0) and label.startswith("上个周末（11-21"), (d0, d1, label)  # (1.154.82: to its Sunday)
 d0, d1, _, label = span("4w", NOW)
 assert (d0, d1) == (dt.date(2026, 10, 26), dt.date(2026, 11, 25)) and label == "近 4 个周末（10-31 起）", (d0, d1, label)
 d0, d1, _, label = span("last", BJ(11, 22, 15))  # a Sunday: this weekend

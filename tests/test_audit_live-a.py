@@ -860,7 +860,8 @@ async def resume_rearms_loss_stop():
     rest = lambda at: m.SimMarket("rest", "rest", "close", "R", 0.70, book([("0.60", "100")], [("0.69", "100")], at, "rest", "R", mid="110"), 0.03, "", ("涨", "跌"), {})
 
     async def buy(bot, n, at, close_ms, *beside):
-        """A look at card n: True when the taker's order went out — filled in full then: 100 shares at 58¢ and the fee, $58.84."""
+        """A look at card n: True when the taker's order went out — filled in full then: 100 shares at 58¢, $58.00 (1.154.82: the fee
+        taken in shares — settled before any positions check, the record holds the 98.55 left, at the money spent)."""
         bot.live.api.markets[str(200 + n)] = market_json(str(200 + n))
         await step(bot, at, card(n, at, close_ms), *(mk(at) for mk in beside))
         t = bot.sim_trades().get(f"mkt{n}|up|吃")
@@ -881,7 +882,7 @@ async def resume_rearms_loss_stop():
     fake.markets["110"] = market_json("110")
     assert await buy(bot, 1, BJ(10, 5, 10, 0), BJ(10, 5, 11, 0))
     await lose(bot, 1, BJ(10, 5, 11, 0))
-    assert abs(total(bot) + 58.84) < 1e-6 and bot.live_killed() == "今日已结算亏损 −$58.84 达到 LIVE_MAX_DAILY_LOSS_USD $50"  # the day's first stop, as ever
+    assert abs(total(bot) + 58.0) < 1e-6 and bot.live_killed() == "今日已结算亏损 −$58.00 达到 LIVE_MAX_DAILY_LOSS_USD $50"  # the day's first stop, as ever
     assert not await buy(bot, 2, BJ(10, 5, 12, 30), BJ(10, 5, 13, 30)) and creates(bot) == 1
     assert RESUMED in await resume(bot) and bot.live_killed() == ""
     bot.config = bot.live.config = dataclasses.replace(bot.config, sim_ways="both")  # ...and a bid resting on another market from here on (60¢ × 100)
@@ -889,15 +890,15 @@ async def resume_rearms_loss_stop():
     maker = bot.sim_trades()["rest|up|挂"]
     oid = maker["live"]["order_id"]
     assert (maker["status"], maker["live"]["state"]) == ("resting", "open") and oid in fake.open, (maker["status"], maker["live"]["state"])
-    await lose(bot, 2, BJ(10, 5, 13, 30), rest)  # −$117.68 on the day: a cap's worth and more since the resume found −$58.84
-    assert abs(total(bot) + 117.68) < 1e-6, total(bot)
+    await lose(bot, 2, BJ(10, 5, 13, 30), rest)  # −$116.00 on the day: a cap's worth and more since the resume found −$58.00
+    assert abs(total(bot) + 116.0) < 1e-6, total(bot)
     # the stop trips again — it never did, whatever was lost: four more losses went out in the audit's run, −$294 on the day
-    assert bot.live_killed() == "今日已结算亏损 −$117.68 达到 LIVE_MAX_DAILY_LOSS_USD $50，手动恢复时 −$58.84、之后又亏 $58.84", bot.live_killed()
+    assert bot.live_killed() == "今日已结算亏损 −$116.00 达到 LIVE_MAX_DAILY_LOSS_USD $50，手动恢复时 −$58.00、之后又亏 $58.00", bot.live_killed()
     maker = next(t for t in bot.sim_trades().values() if t["live"].get("order_id") == oid)
     assert maker["status"] == "cancelled" and maker["withdrawn"]["why"] == "触发日亏损上限" and oid not in fake.open and ("remove", [oid]) in fake.calls, \
         (maker["status"], maker.get("withdrawn"), sorted(fake.open))  # the resting bid withdrawn on Predict, like the first stop's
     assert not await buy(bot, 3, BJ(10, 5, 14, 35), BJ(10, 5, 15, 30), rest) and creates(bot) == 3, creates(bot)  # nothing new goes out
-    assert any(b["market"] == "mkt3" and "今日停止开新仓：今日已结算亏损 −$117.68" in b["why"] for b in bot.sim_blocks()), bot.sim_blocks()[:3]
+    assert any(b["market"] == "mkt3" and "今日停止开新仓：今日已结算亏损 −$116.00" in b["why"] for b in bot.sim_blocks()), bot.sim_blocks()[:3]
     bot.market.now = BJ(10, 6, 0, 1)  # the next day (Beijing): no stop, the plain line again
     assert bot.live_kill_record() == {} and bot.live_killed() == "" and bot.live_loss_floor(50.0) == -50.0 and bot.live_resumed_floor() is None
 

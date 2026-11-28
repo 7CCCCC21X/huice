@@ -2968,7 +2968,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # the whole: A is one toss (Up 30 at one level, Down 80 at the other: 50 unhedged) — and a window filled on both sides
         e = r["ev"]
         self.assertEqual((e["settled_shares"], e["ev"], e["sigma"], e["z"]), (200.0, 9.2, round(850 ** 0.5, 4), round((-30.8 - 9.2) / 850 ** 0.5, 2)))
-        self.assertEqual((e["both"], e["one"]), ({"windows": 2, "pnl": -16.7}, {"windows": 1, "won": 0, "pnl": -14.1}))
+        # 1.154.82 (an outside audit, 11-28): A split — its 30 pairs hedged (30 × (1 − 0.47 − 0.43) = +3.00, with C's +1.80), its 50
+        # Down shares over a one-sided bet that lost (−21.50, with B's −14.10); its whole −18.50 was a hedge's
+        self.assertEqual((e["both"], e["one"]), ({"windows": 2, "pnl": 4.8}, {"windows": 2, "won": 0, "pnl": -35.6}))
         self.assertAlmostEqual(r["total"]["pnl"], -30.8, places=6)
         # a card's levels over a range: by price, the same figures
         d = p.cards_between(rows, "2026-11-05", "2026-11-05")[0]["diag"]

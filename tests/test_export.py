@@ -342,7 +342,9 @@ async def the_preopen_files() -> None:
     total = cell(tabs[1])
     assert (total["行"], int(total["挂出记录"]), int(total["场次"]), int(total["还挂着"]), int(total["有成交记录"]), float(total["成交份数"]), float(total["盈亏"])) == (
         "全部", review["total"]["records"], review["total"]["windows"], 1, 6, 540.0, review["total"]["pnl"]), total  # (280 up and 260 down)
-    assert (int(total["挂出记录"]), int(total["场次"]), float(total["已结算份数"]), float(total["两边都成交盈亏"]), float(total["只成交一边盈亏"])) == (8, 7, 490.0, -19.8, 38.9), total
+    # 1.154.82 (an outside audit, 11-28): window 2 (Up 100 at 47¢; Down 100 at 47¢ and 60 at 43¢) split — its 100 pairs hedged (+7.50),
+    # its 60 extra Down shares a one-sided bet that lost (−27.30, beside windows 10 and 11's +38.90): its whole −19.80 was a hedge's
+    assert (int(total["挂出记录"]), int(total["场次"]), float(total["已结算份数"]), float(total["两边都成交盈亏"]), float(total["只成交一边盈亏"])) == (8, 7, 490.0, 7.5, 11.6), total
     assert float(total["盈亏"]) == round(53.0 - 14.1 + 6.0 - 25.8 + 3.0, 4) and int(total["待结算记录"]) == 1 and int(total["已撤没成交"]) == 1
     assert (float(total["按五五开预期"]), total["偏离σ"], int(total["两边都成交场次"]), int(total["只成交一边场次"]), int(total["只成交一边赢"])) == (
         review["ev"]["ev"], str(review["ev"]["z"]), review["ev"]["both"]["windows"], review["ev"]["one"]["windows"], review["ev"]["one"]["won"])

@@ -66,6 +66,7 @@ NEVER_PLACED = {"not_sent", "rejected", "not_found"}                  # ...of wh
 RETRY_MS, RETRY_MAX_MS = 15_000, 120_000  # a closing pair's cancels and reads are tried again this long after a try, doubling to the cap
 GIVE_UP_MS = 15 * 60_000  # after a window's start + this, an order Predict cannot show by its hash is taken as never placed (it expired before the start)
 LATE_FILL_MS = 60_000     # an order off the book is ended only by a read of its record made this long after it left: an earlier one may not show its last matches yet (Controller.ended)
+FILLS_SEEN_MAX = 16       # an order's fill increments kept with the moment each was seen (fills_seen, 1.154.82): past this many, the last one takes the rest
 SPRINT_MS = 2_000         # the last stretch (past the cancel time, before the expiry): an order still open is asked to be cancelled this often, no backoff
 REFRESH_MS = 30_000       # an active window's market is read again this often (matching on; a status change withdraws the pair)
 REFRESH_FAR_MS = 900_000  # ...a window starting more than an hour away: this often (a day's windows must not cost a read a second; 1.134.1: 15 min, was 5)
@@ -105,6 +106,15 @@ FILL_SETTLE_MS = 45 * 60_000  # a pair with a fill is cleared by the result: "st
 # called stuck half an hour on, while Predict was still to write 已结算
 SETTLE_WAIT_MAX_MS = 6 * 3600_000
 REFUSALS_KEPT = 1000  # 1.154.81: the refusals checked against the balance (refusal_context) kept for the status, since the start
+# 1.154.82 (an outside audit, 11-28) — refusal_line's verdict on its table (refusal_table): 基本可以确定 only with REFUSAL_MIN refusals, the
+# refusal rate of the levels placed past the balance REFUSAL_RATIO times the others' or more, and so many levels under the balance that
+# at the past-the-balance rate REFUSAL_EXPECT of them would have been refused; 看不出来 once REFUSAL_PLACED_MIN levels are out with
+# fewer than REFUSAL_ONE_SIDE of them on one side of the balance
+REFUSAL_MIN = 10
+REFUSAL_RATIO = 3.0
+REFUSAL_EXPECT = 5.0
+REFUSAL_PLACED_MIN = 20
+REFUSAL_ONE_SIDE = 0.05
 SKIP_RETRY_MS = 60_000    # a listed window that is no candidate (a missing field, a fee, a status) is asked again this often, not every poll
 MONITOR_MS = 5_000        # an active pair's orders are looked at this often (monitor_pair), the first look 10 s after the placement
 SEND_MIN_LEFT_MS = 60_000  # an order is not sent with less than this left to its expiry
@@ -968,6 +978,15 @@ def settle_from(pair: dict) -> int:
     return int(pair.get("end_ms") or 0) or int(pair["start_ms"]) + 15 * 60_000
 
 
+def waiting_settle(pair: dict) -> bool:
+    """Whether a pair waits on Predict alone to settle its market: settle_pair found the market not settled (settle_wait) and
+    every order of it is verified — its final record read, or never placed. 1.154.82 (an outside audit, 11-28): the wait is
+    noted at the market's read, before any order is read, and a side in doubt (an order of unknown state, a final read that
+    keeps failing) was taken for one waiting on Predict: no 仍未结清 notice for six hours past the end where it had half an
+    hour, listed under 等 Predict 结算 as 两边已读完."""
+    return bool(pair.get("settle_wait")) and all(order_verified(o) for o in (pair.get("orders") or {}).values())
+
+
 def settle_wait_text(pair: dict, now_ms: int) -> str:
     """A pair waiting on Predict's settlement (settle_pair's settle_wait) in a few words: the market's status, the result Predict
     named if any, how long past the window's end (1.154.81)."""
@@ -1092,6 +1111,21 @@ def date_week(date: str, week: str) -> bool:
     return not week or (dt.date.fromisoformat(date).weekday() >= 5) == (week == "weekend")
 
 
+def in_span(start_ms: int, date: str, first: str, last: str, week: str = "") -> bool:
+    """Whether a window (its start, its Beijing ``date``) is of the days ``first``..``last`` (ISO) and of ``week`` (week_keep). By
+    its date — but with a week given (1.154.82), a weekend's Monday hours go with that weekend's Sunday: days that begin on
+    that Monday leave them out (they are the weekend before's), days that end on the Sunday take them in. 1.154.80 went by
+    the date alone: 周末数据's spans begin on a Monday, so its 4 weekends carried a fifth one's Monday hours — a line of
+    their own in 逐个周末 and their P&L in the weekend's (an outside audit, 11-28)."""
+    if not week_keep(start_ms, week):
+        return False
+    if week and (sat := weekend_of(start_ms)):
+        sunday = (dt.date.fromisoformat(sat) + dt.timedelta(days=1)).isoformat()
+        if date > sunday:  # its Monday's first hours
+            return first <= sunday <= last
+    return first <= date <= last
+
+
 def round_clock_coins() -> frozenset:
     """The coins of the cards whose windows run round the clock (1.154.80, the weekend review's 仅加密): no exchange's session and
     no CME or US hours to keep to (core.preopen_cards: WindowUpDownSpec.exchange / hours) — BTC, ETH, BNB, whose hourly and
@@ -1131,7 +1165,7 @@ def cards_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShare
     for pair in rows:
         if any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()) and int(pair.get("start_ms") or 0) >= since_ms:
             q = quote_of(pair)
-            if first <= q["date"] <= last and week_keep(q["start_ms"], week) and keep(q["card"]):
+            if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"]):
                 by.setdefault(q["card"], []).append(q)
                 pairs.setdefault(q["card"], []).append(pair)
     after = since_day(since_ms)
@@ -1169,7 +1203,7 @@ def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
     keep = scope_keep(scope)
     qs = [q for q in (quote_of(p) for p in rows if any(o.get("state") not in NEVER_PLACED for o in (p.get("orders") or {}).values())
                       and int(p.get("start_ms") or 0) >= since_ms)  # 1.154.70: from a version's first run (since_day for the archive)
-          if first <= q["date"] <= last and week_keep(q["start_ms"], week) and keep(q["card"])]
+          if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"])]
     levels: dict[tuple[float, float], list[dict]] = {}
     for q in qs:
         levels.setdefault((q["price"], q["shares"]), []).append(q)
@@ -1197,6 +1231,7 @@ LEAD_BUCKETS = ((0.0, "撤单后才读到（成交时刻不详）"), (1.0, "开�
 CANCEL_LEADS = ((0.0, "撤单后才读到"), (30.0, "开场前 30 秒内"), (60.0, "开场前 30–60 秒"), (120.0, "开场前 1–2 分钟"), (180.0, "开场前 2–3 分钟"),
                 (300.0, "开场前 3–5 分钟"), (600.0, "开场前 5–10 分钟"), (math.inf, "开场前 10 分钟以上"))
 CANCEL_CUTS_S = (20, 30, 60, 90, 120, 180, 300, 600)
+SHARE_EPS = 1e-6        # shares this close to none (the fills are floats) count as none: a window's two sides alike, a cut that keeps nothing
 LOSS_FOCUS_SHARE = 0.6  # card_diag: two start hours carrying this much of a card's losses are named as where it lost
 DIAG_MIN = 5            # ...and a pattern is named only over this many settled windows
 HOUR_FLAG_Z = -3.0      # ...and one start hour's filled side as far below half as this: picked off (24 hours looked at — a −2σ hour comes by chance)
@@ -1207,13 +1242,36 @@ def side_won(won: int, n: int) -> float | None:
     return (won - n / 2) / math.sqrt(n / 4) if n else None
 
 
+def window_split(w: dict) -> dict:
+    """1.154.82 (an outside audit, 11-28): a window's fills (``w``: up, down — the shares; cost_up, cost_down — what they cost;
+    pnl) as a hedge and a bet: min(up, down) pairs, each paying $1 whatever the result — ``hedged``, the pairs times 1 − the two
+    sides' prices paid (each side's average) — and the larger side's ``excess`` (``heavy``: which side; ``excess_cost``), a bet
+    on that side alone, its P&L the window's less the hedge's (``excess_pnl``). Until 1.154.82 a window both sides of which
+    filled at all was hedged: Up 30 and Down 5 at 47¢, Down won, −$11.45 all of it under 两边都成交 — 5 pairs made $0.30, the
+    25 Up shares lost $11.75 — and the window out of the one-sided ones' win rate."""
+    up, down = w["up"], w["down"]
+    p_up = w["cost_up"] / up if up > 0 else 0.0
+    p_down = w["cost_down"] / down if down > 0 else 0.0
+    w["hedged"] = min(up, down) * (1 - p_up - p_down)
+    w["excess"] = abs(up - down) if abs(up - down) > SHARE_EPS else 0.0
+    w["heavy"] = "up" if up > down else "down"
+    w["excess_cost"] = w["excess"] * (p_up if up > down else p_down)
+    w["excess_pnl"] = w["pnl"] - w["hedged"]
+    return w
+
+
 def card_diag(qs: list[dict], luck: dict | None = None) -> dict:
     """Where one card's money was made or lost over its quotes ``qs`` (quote_of; a range of days) — the review page's breakdown
     under a line of 按市场 (1.151.0). A window (its levels and re-quotes together: one coin toss) counts once:
       one — the windows only one side of which filled, the result up or down: how often the filled side won, against the
             half a coin toss gives (z). A 49¢ bid is taken by whoever wants the other side: far fewer than half won is someone
-            who knew the direction when they took it (the gold windows of CME's shut, 11-16: every filled side lost);
-      both — the windows both sides of which filled: hedged, the pair costs under $1, what they made;
+            who knew the direction when they took it (the gold windows of CME's shut, 11-16: every filled side lost).
+            1.154.82 (an outside audit, 11-28): and a window both sides of which filled unequally, for its larger side's
+            excess (window_split) — and beside the windows, the shares: how many, how many won, what they cost, their P&L
+            against a coin toss's (``ev``) in σ (``pnl_z``, a window one toss): four small wins and one big loss won 80% of
+            the windows and 17% of the shares;
+      both — the windows both sides of which filled: the pairs hedged, each costing under $1, what they made (``hedged``;
+             1.154.82: not the whole window's P&L — an excess on one side is a bet, under ``one``);
       hours — by the start hour (Beijing): windows filled, settled, P&L, the one-sided ones won — a loss gathered on a few
               hours is a time something is known ahead;
       lead — by how long before the start the first fill was seen (fill_ms, 1.151.0 on; older fills say nothing);
@@ -1223,9 +1281,12 @@ def card_diag(qs: list[dict], luck: dict | None = None) -> dict:
     for q in qs:
         if q["filled"] <= 0:
             continue
-        w = windows.setdefault(q["window"], {"hour": q["hour"], "up": 0.0, "down": 0.0, "pnl": 0.0, "settled": 0, "records": 0, "result": "", "lead": None})
+        w = windows.setdefault(q["window"], {"hour": q["hour"], "up": 0.0, "down": 0.0, "cost_up": 0.0, "cost_down": 0.0, "pnl": 0.0, "settled": 0, "records": 0,
+                                             "result": "", "lead": None})
         w["up"] += q["filled_up"]
         w["down"] += q["filled_down"]
+        w["cost_up"] += q["filled_up"] * q["price"]
+        w["cost_down"] += q["filled_down"] * q["price"]
         w["records"] += 1
         if q["settled"]:
             w["pnl"] += q["pnl"]
@@ -1235,17 +1296,24 @@ def card_diag(qs: list[dict], luck: dict | None = None) -> dict:
             w["lead"] = q["fill_lead_min"] if w["lead"] is None else max(w["lead"], q["fill_lead_min"])
     for w in windows.values():
         w["done"] = w["settled"] == w["records"]  # every filled level of the window priced by the result
-        w["one"] = (w["up"] > 0) != (w["down"] > 0) and w["done"] and w["result"] in {"up", "down"}
-        w["won"] = w["one"] and (w["result"] == "up") == (w["up"] > 0)
+        window_split(w)  # (1.154.82: an unequal window's excess a one-sided bet)
+        w["one"] = w["excess"] > 0 and w["done"] and w["result"] in {"up", "down"}
+        w["won"] = w["one"] and w["result"] == w["heavy"]
 
     def line(name: str, ws: list[dict]) -> dict:
         one = [w for w in ws if w["one"]]
         return {"name": name, "windows": len(ws), "settled": sum(1 for w in ws if w["done"]), "pnl": round(sum(w["pnl"] for w in ws), 4),
                 "one": len(one), "won": sum(1 for w in one if w["won"])}
     ws = list(windows.values())
-    one = line("只成交一边", [w for w in ws if w["one"]])
-    one["z"] = side_won(one["won"], one["one"])
+    ones = [w for w in ws if w["one"]]
+    one = line("只成交一边", ones)
+    one_pnl, one_ev = sum(w["excess_pnl"] for w in ones), sum(w["excess"] * 0.5 - w["excess_cost"] for w in ones)  # (a coin toss: 50¢ a share)
+    var = sum(w["excess"] ** 2 * 0.25 for w in ones)
+    one.update(pnl=round(one_pnl, 4), z=side_won(one["won"], one["one"]), shares=round(sum((w["excess"] for w in ones), 0.0), 4),
+               won_shares=round(sum((w["excess"] for w in ones if w["won"]), 0.0), 4), cost=round(sum((w["excess_cost"] for w in ones), 0.0), 4),
+               ev=round(one_ev, 4), pnl_z=round((one_pnl - one_ev) / math.sqrt(var), 2) if var > 1e-12 else None)
     both = line("两边都成交", [w for w in ws if w["up"] > 0 and w["down"] > 0])
+    both["pnl"] = round(sum(w["hedged"] for w in ws if w["up"] > 0 and w["down"] > 0 and w["done"]), 4)  # 1.154.82: the pairs' alone
     hours = [line(f"{h:02d}:00", [w for w in ws if w["hour"] == h]) for h in sorted({w["hour"] for w in ws})]
     leads = []
     for i, (bound, name) in enumerate(LEAD_BUCKETS):
@@ -1271,11 +1339,21 @@ def cancel_study(qs: list[dict]) -> dict:
     """1.154.75 (the user: "搜索前面复盘的记录 建议多久前撤单"): a card's settled records (quote_of) by how long before the start their
     first fill was seen — fill_lead_min: when the bot first saw it, its account snapshot's pace behind the fill itself (seconds,
     a minute with tens of thousands of orders) — each span's records, the one-sided ones, the P&L; and each cancel time of
-    CANCEL_CUTS_S weighed on them: the records whose first fill was seen at least that long before the start would still have
-    filled, the rest (the fills seen after the cancel among them) would not — what they would have kept, what they would have
-    been spared. Records without the time (fills before 1.151.0) are counted apart. A record its own sample (its level, its
-    attempt): the cut falls between the fills of one window's levels."""
-    rows = [q for q in qs if q["settled"] and q.get("fill_lead_min") is not None]
+    CANCEL_CUTS_S weighed on them — what would still have filled, and kept; what would not, and been spared (avoided). Records
+    without the time (fills before 1.151.0) are counted apart. A record its own sample (its level, its attempt): the cut falls
+    between the fills of one window's levels.
+    1.154.82 (an outside audit, 11-28): weighed side by side and share by share (fill_seen: each increment as it was seen; for
+    a fill before 1.154.82 every share at its order's first one) — at a cut, the shares seen at least that long before the
+    start still fill, at their side's P&L; those seen later, up to the record's own cancel, are avoided. The record as a whole
+    on its earliest fill kept a pair whose second side came after the cut hedged (Up seen five minutes ahead, Down 30 s, Down
+    won: +$1.20 kept at a 5-minute cut, where Up alone lost $9.40 — and the text named that cut the best). A cut at or under
+    the record's own cancel lead (cancel_lead_s) keeps every share: they did fill with that cancel (the default 20 s row
+    "avoided" the fills read after that very cancel). And a share first seen after the record's own cancel went out (the read
+    after it, a minute or minutes on) has no time to weigh: ``late`` at every longer cut, neither kept nor avoided; ``known``,
+    a cut's P&L without those shares at all, is what cancel_study_text compares the cuts on."""
+    def weighable(q: dict) -> bool:
+        return all(q["side_pnl"][side] is not None for side in ("up", "down") if q[f"filled_{side}"] > 0)
+    rows = [q for q in qs if q["settled"] and q.get("fill_lead_min") is not None and weighable(q)]
     total = sum(q["pnl"] for q in rows)
     one = lambda q: (q["filled_up"] > 0) != (q["filled_down"] > 0)
     buckets = []
@@ -1285,28 +1363,61 @@ def cancel_study(qs: list[dict]) -> dict:
         if group:
             pnl = sum(q["pnl"] for q in group)
             buckets.append({"name": name, "n": len(group), "one": sum(1 for q in group if one(q)), "pnl": round(pnl, 4), "avg": round(pnl / len(group), 4)})
+
+    def weigh(q: dict, cut: float) -> tuple[float, float, float, float, float, float]:
+        """A record at a cut (seconds before the start): the shares kept and their P&L, the P&L avoided, the shares of no time
+        (``late``) and their P&L, and the P&L of those among the kept (a cut at or under its own cancel lead keeps them)."""
+        own = q.get("cancel_lead_s") or 0.0  # (no cancel kept: the start, past which nothing fills)
+        out = [0.0] * 6
+        for side in ("up", "down"):
+            filled = q[f"filled_{side}"]
+            if filled <= 0:
+                continue
+            per = q["side_pnl"][side] / filled
+            trail = (q.get("fill_seen") or {}).get(side) or ()
+            by = lambda moment: min(filled, max((f for ms, f in trail if ms <= moment), default=0.0))  # the shares seen by then
+            timed = by(q["start_ms"] - own * 1000)  # seen by its own cancel: the rest came in a read after it
+            kept = filled if cut <= own else by(q["start_ms"] - cut * 1000)
+            out[0] += kept
+            out[1] += kept * per
+            if cut <= own:
+                out[5] += (filled - timed) * per
+            else:
+                out[2] += (timed - kept) * per
+                out[3] += filled - timed
+                out[4] += (filled - timed) * per
+        return out[0], out[1], out[2], out[3], out[4], out[5]
     cuts = []
     for cut in CANCEL_CUTS_S:
-        kept = [q for q in rows if q["fill_lead_min"] * 60 >= cut]
-        pnl = sum(q["pnl"] for q in kept)
-        cuts.append({"s": cut, "label": f"开场前 {cut} 秒" if cut < 120 else f"开场前 {cut // 60} 分钟", "n": len(kept), "pnl": round(pnl, 4),
-                     "avoided": round(total - pnl, 4)})
-    return {"n": len(rows), "pnl": round(total, 4), "unknown": sum(1 for q in qs if q["settled"] and q.get("fill_lead_min") is None),
-            "buckets": buckets, "cuts": cuts}
+        weighed = [weigh(q, cut) for q in rows]
+        kept = sum(w[1] for w in weighed)
+        cuts.append({"s": cut, "label": f"开场前 {cut} 秒" if cut < 120 else f"开场前 {cut // 60} 分钟", "n": sum(1 for w in weighed if w[0] > SHARE_EPS),
+                     "pnl": round(kept, 4), "avoided": round(sum(w[2] for w in weighed), 4),
+                     "late_n": sum(1 for w in weighed if w[3] > SHARE_EPS), "late_pnl": round(sum(w[4] for w in weighed), 4),
+                     "known": round(kept - sum(w[5] for w in weighed), 4)})
+    late = [weigh(q, math.inf) for q in rows]  # (every share seen after its record's own cancel, whatever the cut)
+    return {"n": len(rows), "pnl": round(total, 4), "unknown": sum(1 for q in qs if q["settled"] and not (q.get("fill_lead_min") is not None and weighable(q))),
+            "late_n": sum(1 for w in late if w[3] > SHARE_EPS), "late_pnl": round(sum(w[4] for w in late), 4), "buckets": buckets, "cuts": cuts}
 
 
 def cancel_study_text(name: str, study: dict, cancel_s: int | None = None) -> str:
-    """cancel_study in a few lines (/export 预挂明细): the spans, the cancel times, and the one that would have kept the most."""
+    """cancel_study in a few lines (/export 预挂明细): the spans, the cancel times, and the one that would have kept the most —
+    1.154.82 (an outside audit, 11-28): compared on what is known (``known``: the shares read after their record's own cancel
+    left out of every cut, and said apart), not on a figure nobody has."""
     usd = lambda x: f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
     if not study["n"]:
         return f"{name}：这段时间没有记下成交时刻的已结算成交" + (f"（{study['unknown']} 条是 1.151.0 之前的，没记时刻）" if study["unknown"] else "")
     lines = [f"📊 {name}：{study['n']} 条已结算的成交，合计 {usd(study['pnl'])}" + (f"（另 {study['unknown']} 条没记成交时刻）" if study["unknown"] else "")
              + (f"；现在开场前 {cancel_s} 秒撤单" if cancel_s else "")]
     lines.append("按第一次看到成交的时刻：" + "；".join(f"{b['name']} {b['n']} 条 {usd(b['pnl'])}" for b in study["buckets"]))
-    lines.append("如果开场前多久撤单（第一次看到成交早于它的照样成交，其余的避开）：" + "；".join(f"{c['label']} 还成交 {c['n']} 条 {usd(c['pnl'])}" for c in study["cuts"]))
-    best = max(study["cuts"], key=lambda c: c["pnl"])
-    lines.append(f"这些成交里，{best['label']}撤单留下的最多（{usd(best['pnl'])}，避开 {usd(best['avoided'])}）。成交时刻按机器人第一次看到算，"
-                 "比真实成交晚几秒到一分钟，所以靠近开场的几档会偏乐观；样本少的时候差几十美元是运气")
+    lines.append("如果开场前多久撤单（每一边的成交看到得早于它的照样成交，其余的避开；不早于当时撤单时间的照实际算）：" + "；".join(
+        f"{c['label']} 还成交 {c['n']} 条 {usd(c['pnl'])}" + (f"（另 {c['late_n']} 条撤单后才读到，时刻不详 {usd(c['late_pnl'])}）" if c.get("late_n") else "")
+        for c in study["cuts"]))
+    best = max(study["cuts"], key=lambda c: c.get("known", c["pnl"]))
+    late = study.get("late_n") or 0
+    lines.append(f"这些成交里，{best['label']}撤单留下的最多（{usd(best.get('known', best['pnl']))}，避开 {usd(best['avoided'])}）"
+                 + (f"——不算当时撤单后才读到的 {late} 条（{usd(study['late_pnl'])}）：它们的成交时刻不详，现在的撤单时间下照样成交，提前撤能不能避开看不出来" if late else "")
+                 + "。成交时刻按机器人第一次看到算，比真实成交晚几秒到一分钟，所以靠近开场的几档会偏乐观；样本少的时候差几十美元是运气")
     return "\n".join(lines)
 
 
@@ -1329,13 +1440,28 @@ def diag_notes(ws: list[dict], one: dict, hours: list[dict], leads: list[dict], 
             notes.append(f"实际和五五开的预期差 {usd(gap)}，偏离 {core.sigma_text(z)}，还在运气范围内（±2σ）" + ("；有结果的不到 30 场，样本少" if luck["bets"] < 30 else ""))
     if one["one"] >= DIAG_MIN:
         rate = one["won"] / one["one"]
+        # 1.154.82 (an outside audit, 11-28): the shares beside the windows — four small wins and one big loss won 80% of the
+        # windows, 17% of the shares and $36.40 less than it paid, and the note said no side was picked off. Said only when the
+        # windows won half or more AND the one-sided P&L is not clearly under a coin toss's (pnl_z above −2σ) AND half the shares won
+        shares, pz = one.get("shares") or 0.0, one.get("pnl_z")
+        by_share = one.get("won_shares", 0.0) / shares if shares > 0 else None
+        count = lambda x: f"{x:,.0f}" if abs(x - round(x)) < 1e-6 else f"{x:,.2f}"
+        size = (f"按份数 {count(shares)} 份赢 {count(one.get('won_shares', 0.0))} 份（{by_share:.0%}），花 {usd(one.get('cost', 0.0)).lstrip('+')}，盈亏 {usd(one['pnl'])}"
+                if by_share is not None else "")
         if one["z"] is not None and one["z"] <= -2:
             notes.append(f"只成交一边的 {one['one']} 场里，成交那边只赢了 {one['won']} 场（{rate:.0%}，五五开该一半，偏离 {core.sigma_text(one['z'])}）："
                          "吃你单的人多半在知道方向时才来吃，是逆向选择，不是运气")
         elif rate < 0.5:
-            notes.append(f"只成交一边的 {one['one']} 场里成交那边赢 {one['won']} 场（{rate:.0%}），比一半少，但整张卡偏离 {core.sigma_text(one['z'])} 还在运气范围内")
+            notes.append(f"只成交一边的 {one['one']} 场里成交那边赢 {one['won']} 场（{rate:.0%}），比一半少，但整张卡偏离 {core.sigma_text(one['z'])} 还在运气范围内"
+                         + (f"；不过{size}，比五五开的预期偏离 {core.sigma_text(pz)}：输的是大单，这就不像运气了" if pz is not None and pz <= -2 and size else ""))
+        elif pz is not None and pz <= -2:
+            notes.append(f"只成交一边的 {one['one']} 场按场次赢 {one['won']} 场（{rate:.0%}），{size}，比五五开的预期偏离 {core.sigma_text(pz)}："
+                         "输的是大单——成交得多的那几场多半是知道方向的人来吃的，是逆向选择，不是运气")
+        elif by_share is not None and by_share < 0.5:
+            luck_word = f"；按份数算比五五开的预期偏离 {core.sigma_text(pz)}，还在运气范围内，再多些场次再下结论" if pz is not None else ""
+            notes.append(f"只成交一边的 {one['one']} 场按场次赢 {one['won']} 场（{rate:.0%}），{size}：赢的多是小单、输的多是大单{luck_word}")
         else:
-            notes.append(f"只成交一边的 {one['one']} 场里成交那边赢 {one['won']} 场（{rate:.0%}），整张卡没有被单边挑着吃的迹象")
+            notes.append(f"只成交一边的 {one['one']} 场里成交那边赢 {one['won']} 场（{rate:.0%}）" + (f"，{size}" if size else "") + "，整张卡没有被单边挑着吃的迹象")
     for h in hours:  # one start hour picked off — the rest of the card can hide it; −3σ, a day's 24 hours being looked at
         z = side_won(h["won"], h["one"])
         if h["one"] >= DIAG_MIN and z is not None and z <= HOUR_FLAG_Z:
@@ -1700,6 +1826,19 @@ def quote_of(pair: dict) -> dict:
     return held[1]
 
 
+def fill_trail(order: dict) -> list[tuple[int, float]]:
+    """An order's fill as the bot saw it come in (1.154.82), the earliest first: (ms, the shares filled by then) — its kept
+    increments (fills_seen: apply_fill), else its first fill's moment (fill_ms) with every share: all an order filled before
+    1.154.82 kept, its later increments untimed; [] without a fill or a moment."""
+    filled = float(order.get("filled") or 0)
+    if filled <= 0:
+        return []
+    trail = [(int(x[0]), float(x[1])) for x in order.get("fills_seen") or [] if isinstance(x, (list, tuple)) and len(x) == 2 and x[0]]
+    if not trail and order.get("fill_ms"):
+        trail = [(int(order["fill_ms"]), filled)]
+    return trail
+
+
 def quote_made(pair: dict) -> dict:
     price, shares = pair_quote(pair)
     orders = pair.get("orders") or {}
@@ -1719,6 +1858,7 @@ def quote_made(pair: dict) -> dict:
     start = int(pair.get("start_ms") or 0)
     at = dt.datetime.fromtimestamp(start / 1000, core.BEIJING)
     seen = [int(o["fill_ms"]) for o in orders.values() if o.get("fill_ms") and float(o.get("filled") or 0) > 0]  # 1.151.0: when each fill was first seen
+    cancel_at = min([int(pair[k]) for k in ("cancel_ms", "cancel_sent_ms") if pair.get(k)], default=0)  # the cancel due, or sent before it (a withdrawal)
     return {"window": window_of(pair), "key": str(pair.get("key") or ""), "card": str(pair.get("name") or pair.get("key") or "").rsplit(" ", 1)[0],
             "name": str(pair.get("name") or window_of(pair)), "day": at.strftime("%m-%d"), "date": at.date().isoformat(), "hour": at.hour, "start_ms": start,
             "level_name": level_name(price, shares),
@@ -1730,15 +1870,24 @@ def quote_made(pair: dict) -> dict:
             "attempt": int(pair.get("attempt") or 0),
             "lead_min": (start - int(pair["created_ms"])) / 60_000 if pair.get("created_ms") else None,
             "fill_lead_min": (start - min(seen)) / 60_000 if seen else None,  # the first fill seen, this long before the start (negative: read after it)
+            # 1.154.82 (an outside audit, 11-28), cancel_study's: each filled side's fill as it was seen (fill_trail), and how long
+            # before the start the record's own cancel went out (or was due)
+            "fill_seen": {side: fill_trail(orders[side]) for side in ("up", "down") if filled[side] > 0},
+            "cancel_lead_s": (start - cancel_at) / 1000 if cancel_at else None,
             "cancel_s": (int(pair["cancel_done_ms"]) - int(pair["cancel_sent_ms"])) / 1000 if pair.get("cancel_sent_ms") and pair.get("cancel_done_ms") else None,
             "status": ("挂着" if pair.get("phase") == "active" else "已结算" if accounted and total > 0 else "已撤" if accounted
                        else "待结算" if total > 0 else "撤单中")}
 
 
 def review_summary(name: str, qs: list[dict]) -> dict:
+    """A line of the review's tables over the records ``qs`` (quote_of). ``filled_windows`` counts the records with a fill (a
+    level of a window a record: the name is older than the levels); ``windows_filled`` (1.154.82) the windows with one — what
+    a fill rate over ``windows`` wants: 周末数据's went past 100% (an outside audit, 11-28: three levels of one window filled,
+    three)."""
     settled = [q for q in qs if q["settled"]]
     return {"name": name, "records": len(qs), "windows": len({q["window"] for q in qs}), "resting": sum(1 for q in qs if q["active"]),
-            "filled_windows": sum(1 for q in qs if q["filled"] > 0), "filled": round(sum(q["filled"] for q in qs), 4),
+            "filled_windows": sum(1 for q in qs if q["filled"] > 0), "windows_filled": len({q["window"] for q in qs if q["filled"] > 0}),
+            "filled": round(sum(q["filled"] for q in qs), 4),
             "volume": round(sum(q["volume"] for q in qs), 4), "pending": sum(1 for q in qs if q["pending"]),
             "settled": len(settled), "wins": sum(1 for q in settled if q["pnl"] > 1e-9), "losses": sum(1 for q in settled if q["pnl"] < -1e-9),
             "ties": sum(1 for q in settled if abs(q["pnl"]) <= 1e-9), "pnl": round(sum(q["pnl"] for q in settled), 4),
@@ -1771,31 +1920,35 @@ def ev_line(qs: list[dict]) -> dict:
     toss, so a share bought at ``price`` is worth 0.5 − price at the order (47¢: 3¢), as ev_bets and cards_between count it;
     the P&L beside it is review_summary's (the records' own). A window (its re-quotes, and levels when ``qs`` holds several)
     is one toss: its fills netted per side, (Σup − Σdown)² / 4 its variance, as ev_bets — the gap in that σ (``z``). And
-    where the gap comes from: ``both`` — the windows both sides of which filled (hedged: a pair makes 1 − the two prices
-    whatever the result); ``one`` — those only one side of which filled, the result up or down: how many the filled side
-    won. At a price p it must win more than p of them to make money (47¢: 47%); far fewer is a bid taken by whoever knew
-    the direction (card_diag)."""
+    where the gap comes from: ``both`` — the windows both sides of which filled, their pairs hedged (a pair makes 1 − the two
+    prices whatever the result); ``one`` — those only one side of which filled, the result up or down: how many the filled
+    side won. At a price p it must win more than p of them to make money (47¢: 47%); far fewer is a bid taken by whoever knew
+    the direction (card_diag). 1.154.82 (an outside audit, 11-28): a window both sides of which filled unequally is split
+    (window_split) — its pairs' P&L under ``both``, its larger side's excess a one-sided bet under ``one`` (won when that side
+    won); ``both`` held the whole window's, the excess's loss shown as a hedge's."""
     windows: dict[str, dict] = {}
     for q in qs:
         if not q["settled"]:
             continue
-        w = windows.setdefault(q["window"], {"up": 0.0, "down": 0.0, "ev": 0.0, "pnl": 0.0, "result": ""})
+        w = windows.setdefault(q["window"], {"up": 0.0, "down": 0.0, "cost_up": 0.0, "cost_down": 0.0, "ev": 0.0, "pnl": 0.0, "result": ""})
         w["up"] += q["filled_up"]
         w["down"] += q["filled_down"]
+        w["cost_up"] += q["filled_up"] * q["price"]
+        w["cost_down"] += q["filled_down"] * q["price"]
         w["ev"] += (0.5 - q["price"]) * q["filled"]
         w["pnl"] += q["pnl"] or 0.0
         w["result"] = w["result"] or q["result"]
-    ws = list(windows.values())
+    ws = [window_split(w) for w in windows.values()]
     ev, pnl = sum(w["ev"] for w in ws), sum(w["pnl"] for w in ws)
     var = sum((w["up"] - w["down"]) ** 2 * 0.25 for w in ws)
     sigma = math.sqrt(var) if var > 1e-12 else 0.0
     both = [w for w in ws if w["up"] > 0 and w["down"] > 0]
-    one = [w for w in ws if (w["up"] > 0) != (w["down"] > 0) and w["result"] in {"up", "down"}]
+    one = [w for w in ws if w["excess"] > 0 and w["result"] in {"up", "down"}]
     return {"settled_shares": round(sum(w["up"] + w["down"] for w in ws), 4), "ev": round(ev, 4),
             "sigma": round(sigma, 4), "z": round((pnl - ev) / sigma, 2) if sigma > 0 else None,
-            "both": {"windows": len(both), "pnl": round(sum(w["pnl"] for w in both), 4)},
-            "one": {"windows": len(one), "won": sum(1 for w in one if (w["result"] == "up") == (w["up"] > 0)),
-                    "pnl": round(sum(w["pnl"] for w in one), 4)}}
+            "both": {"windows": len(both), "pnl": round(sum(w["hedged"] for w in both), 4)},
+            "one": {"windows": len(one), "won": sum(1 for w in one if w["result"] == w["heavy"]),
+                    "pnl": round(sum(w["excess_pnl"] for w in one), 4)}}
 
 
 def ev_bets(rows: list[dict]) -> list[dict]:
@@ -1974,7 +2127,8 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()) or int(pair.get("start_ms") or 0) < since_ms:
             continue
         q = quote_of(pair)
-        if first <= q["date"] <= last and keep(q["card"]):
+        # 1.154.82: a weekend's Monday hours with its Sunday (in_span) — not the weekend before's at the span's first Monday
+        if in_span(q["start_ms"], q["date"], first, last, "weekend" if on_weekend(q["start_ms"]) else "weekday") and keep(q["card"]):
             qs.append(q)
             if on_weekend(q["start_ms"]):
                 weekend_pairs.append(pair)
@@ -1992,11 +2146,13 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
 
     def brief(name: str, group: list[dict]) -> dict:  # a weekend's card or stretch: what filled and what it made
         r = week_line(name, group)
-        return {k: r[k] for k in ("name", "records", "windows", "filled_windows", "filled", "volume", "settled", "settled_shares", "pnl", "ev", "sigma", "z",
-                                  "both", "one", "avg_price")}
+        return {k: r[k] for k in ("name", "records", "windows", "filled_windows", "windows_filled", "filled", "volume", "settled", "settled_shares",
+                                  "pnl", "ev", "sigma", "z", "both", "one", "avg_price")}
     on_date = lambda date: date_week(date, "weekend")
-    compare = [counted(week_line(f"周末（周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00）", weekend), weekend, on_date),
-               counted(week_line("工作日", weekdays), weekdays, lambda date: not on_date(date))]
+    # 1.154.82: the archive's windows of a date less those a working record of either line holds — a Monday's first hours' window
+    # (a level filled: the weekend's) archived its other levels on that Monday, the weekdays' date: one window, counted in both
+    compare = [counted(week_line(f"周末（周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00）", weekend), qs, on_date),
+               counted(week_line("工作日", weekdays), qs, lambda date: not on_date(date))]
     by_weekend: dict[str, list[dict]] = {}
     for q in weekend:
         by_weekend.setdefault(weekend_of(q["start_ms"]), []).append(q)
@@ -2532,6 +2688,10 @@ class Controller:
         self.account_at = 0
         self.balance = 0.0
         self.refusals: collections.deque = collections.deque(maxlen=REFUSALS_KEPT)  # 1.154.81: refusal_context of each refusal seen since the start
+        # 1.154.82 (an outside audit, 11-28): refusal_line's table since the start — the levels placed, by whether their market's bids were
+        # past the balance as they went out (note_placed), and the refusals of those levels the same way; a refusal Predict says was a
+        # post-only crossing, and one of a level placed before the start, apart (note_refused). Counters only, never saved
+        self.refusal_table = {"placed_over": 0, "placed_under": 0, "refused_over": 0, "refused_under": 0, "crossing": 0, "before": 0}
         self.open_reserved = 0.0
         self.listed_ids: set[str] = set()
         self.unmanaged = 0  # open orders on the account that neither strategy placed: shown; their money is in the balance check (no hold since 1.126.0)
@@ -2742,19 +2902,22 @@ class Controller:
         self.in_cooldown = bool(why)
 
     def stuck_pairs(self, now_ms: int) -> list[dict]:
-        """The withdrawn pairs not cleared STUCK_MS past their cancel time: a cancel or a read that keeps failing, an order in doubt."""
+        """The withdrawn pairs not cleared STUCK_MS past their cancel time: a cancel or a read that keeps failing, an order in doubt.
+        A filled pair waiting on Predict's settlement (settle_wait) with both sides read to the end is not stuck before
+        SETTLE_WAIT_MAX_MS past its end (1.154.81; 1.154.82: only then — waiting_settle)."""
         def late(p: dict) -> bool:  # a pair with a fill waits for the result (FILL_SETTLE_MS past the start); one without should clear in minutes
             filled = any(float(o.get("filled") or 0) > 0 for o in p["orders"].values())
-            if filled and p.get("settle_wait"):  # 1.154.81: its market read, Predict not done with it — waiting on Predict, not stuck
+            if filled and waiting_settle(p):  # 1.154.81: its market read, Predict not done with it — waiting on Predict, not stuck
                 return now_ms > settle_from(p) + SETTLE_WAIT_MAX_MS
             return now_ms > (settle_from(p) + FILL_SETTLE_MS - 15 * 60_000 if filled else int(p.get("cancel_ms") or 0) + STUCK_MS)
         return [p for p in self.ledger.pending() if not p.get("accounted") and p["phase"] != "active" and late(p)]
 
     def settle_waiting(self, now_ms: int) -> list[dict]:
         """1.154.81: the filled pairs waiting on Predict to settle their market (settle_pair's settle_wait), not stuck yet: the
-        check lists them apart — the market's status then, and how long they have waited."""
+        check lists them apart — the market's status then, and how long they have waited. 1.154.82: both sides read to the end
+        (waiting_settle), as the check's words say."""
         stuck = {id(p) for p in self.stuck_pairs(now_ms)}
-        return [p for p in self.ledger.pending() if not p.get("accounted") and p.get("settle_wait") and id(p) not in stuck
+        return [p for p in self.ledger.pending() if not p.get("accounted") and waiting_settle(p) and id(p) not in stuck
                 and any(float(o.get("filled") or 0) > 0 for o in p["orders"].values())]
 
     def refusal_context(self, pair: dict, refused: dict) -> dict:
@@ -2762,35 +2925,85 @@ class Controller:
         orders on the same market were bidding, both sides and every level (the unfilled part of each order still out, the refused
         one counted as it stood), and the USDT balance of the last account snapshot. The question it is to answer: does Predict
         refuse a market's bids past the balance (BTC 5-minute's seven levels on both sides: $1,388, against $1,029)?"""
-        mid = str(pair.get("market_id") or "")
-        usd = 0.0
-        for p in (self.ledger.working.values() if mid else ()):  # (every record with an order still out is not accounted: among these)
-            if str(p.get("market_id") or "") != mid:
-                continue
-            price, shares = pair_quote(p)
-            for o in (p.get("orders") or {}).values():
-                if o is refused or o.get("state") in ("open", "placing", "unknown"):
-                    usd += price * max(0.0, shares - float(o.get("filled") or 0))
-        return {"at": self.now(), "usd": round(usd, 2), "balance": round(float(self.balance), 2),
+        return {"at": self.now(), "usd": self.market_bids(pair, refused), "balance": round(float(self.balance), 2),
                 "age_s": (self.now() - self.account_at) // 1000 if self.account_at else None,
                 "name": str(pair.get("name") or pair.get("slug") or ""), "level": int(pair.get("level") or 0)}
 
+    def market_bids(self, pair: dict, refused: dict | None = None) -> float:
+        """The money this mode's orders on ``pair``'s market are bidding: both sides and every level, the unfilled part of each
+        order still out (``refused``: one Predict just invalidated, counted as it stood) — refusal_context's figure. 1.154.82:
+        found by the window's own level keys (Ledger.tries: each level's records, superseded attempts included), not a walk of
+        every working record: asked at every placement too now (note_placed)."""
+        mid = str(pair.get("market_id") or "")
+        if not mid:
+            return 0.0
+        if not self.ledger.in_step():
+            self.ledger.reindex()
+        window, usd = window_of(pair), 0.0
+        for level in range(core.PREOPEN_MAX_LEVELS):
+            for slug in self.ledger.tries.get(window if not level else f"{window}#{level}", {}):
+                p = self.ledger.rows.get(slug)
+                if p is None or p.get("accounted") or str(p.get("market_id") or "") != mid:
+                    continue  # (an accounted record has no order out)
+                price, shares = pair_quote(p)
+                for o in (p.get("orders") or {}).values():
+                    if o is refused or o.get("state") in ("open", "placing", "unknown"):
+                        usd += price * max(0.0, shares - float(o.get("filled") or 0))
+        return round(usd, 2)
+
+    def note_placed(self, pair: dict) -> None:
+        """1.154.82 (an outside audit, 11-28): a level on the book, both sides confirmed, into refusal_line's table — by whether its
+        market's bids (market_bids, its own included) were past the USDT balance of the last account snapshot as it went out. The
+        answer goes on the record (bids_over), for a refusal of it to be counted the same way (note_refused)."""
+        over = self.market_bids(pair) > float(self.balance) + 1e-9
+        pair["bids_over"] = over
+        self.refusal_table["placed_over" if over else "placed_under"] += 1
+
+    def note_refused(self, pair: dict, ctx: dict, why: str) -> None:
+        """1.154.82 (an outside audit, 11-28): a deferred refusal into refusal_line's table, by its level's bids_over as it was placed
+        (note_placed) — the rates compared are of the levels placed. Apart: one whose record says it was a post-only crossing
+        (``why``: the reason fields, as refusal_kind reads an outright refusal's answer), and one of a level placed before this
+        start (its placement is in no count here)."""
+        if why and refusal_kind(why).startswith("post-only"):
+            ctx["crossing"] = True
+            self.refusal_table["crossing"] += 1
+        elif isinstance(pair.get("bids_over"), bool) and int(pair.get("placed_ms") or 0) >= self.started_ms:
+            ctx["placed_over"] = pair["bids_over"]
+            self.refusal_table["refused_over" if pair["bids_over"] else "refused_under"] += 1
+        else:
+            self.refusal_table["before"] += 1
+
     def refusal_line(self) -> str:
-        """1.154.81: the refusals since the start checked against the balance (refusal_context), in a line: how many, how many with
-        their market's bids past the balance, the medians, and what that says ("" with none)."""
+        """1.154.81: the refusals since the start checked against the balance (refusal_context), in a line: how many, the medians,
+        and what that says ("" with none). 1.154.82 (an outside audit, 11-28): against a control. It weighed the refused levels
+        alone — how many had their market's bids past the balance — and on a card whose ladder is past the balance all the time
+        (BTC 5-minute's seven levels, $1,388 against $1,029) every refusal is, whatever its cause: ten post-only crossings read
+        基本可以确定. The levels placed since the start are now counted by whether their market's bids were past the balance as
+        they went out, and their refusals the same way (refusal_table, a 2×2 in the line): the verdict compares the two refusal
+        rates (REFUSAL_*). A refusal its record says was a post-only crossing is counted apart and kept out of it."""
         xs = list(self.refusals)
         if not xs:
             return ""
-        over = sum(1 for x in xs if x["usd"] > x["balance"] + 1e-9)
+        tab = self.refusal_table
+        po, pu, ro, ru = tab["placed_over"], tab["placed_under"], tab["refused_over"], tab["refused_under"]
         mid = lambda v: sorted(v)[len(v) // 2]
-        text = (f"作废核对（本次启动后 {len(xs)} 次）：被作废时那一场两边挂单合计中位 ${mid([x['usd'] for x in xs]):,.0f}，当时余额中位 "
-                f"${mid([x['balance'] for x in xs]):,.0f}；合计超过余额的 {over} 次（{round(over * 100 / len(xs))}%）")
-        if len(xs) < 10:
+        rate = lambda r, n: f"{round(r * 100 / n)}%" if n else "—"
+        apart = "、".join(a for a in (f"Predict 写明 post-only 会吃单的 {tab['crossing']} 次" if tab["crossing"] else "",
+                                       f"启动前挂出的 {tab['before']} 次" if tab["before"] else "") if a)
+        text = (f"作废核对（本次启动后 {max(len(xs), ro + ru + tab['crossing'] + tab['before'])} 次"
+                + (f"，{apart}另计、不算进结论" if apart else "") + "）："
+                f"被作废时那一场两边挂单合计中位 ${mid([x['usd'] for x in xs]):,.0f}，当时余额中位 ${mid([x['balance'] for x in xs]):,.0f}；"
+                f"挂出时这一场挂单合计超过余额的 {po} 档、被作废 {ro} 次（{rate(ro, po)}），没超过的 {pu} 档、被作废 {ru} 次（{rate(ru, pu)}）")
+        if po + pu >= REFUSAL_PLACED_MIN and min(po, pu) < REFUSAL_ONE_SIDE * (po + pu):
+            return text + f"——看不出来：挂出时几乎都{'超过' if po > pu else '没超过'}余额，两种情况没法比"
+        if ro + ru < REFUSAL_MIN:
             return text + "——次数还少，再看一阵"
-        if over >= 0.9 * len(xs):
+        over_rate, under_rate = ro / po if po else 0.0, ru / pu if pu else 0.0
+        if pu * over_rate >= REFUSAL_EXPECT and over_rate >= REFUSAL_RATIO * under_rate:
             return text + "——基本可以确定：Predict 不许同一场的挂单合计超过余额，超出的被作废（补 USDT 或调小这张卡的份数就不会再有）"
-        if over <= 0.5 * len(xs):
-            return text + "——和余额关系不大，原因另找"
+        if min(po, pu) * max(over_rate, under_rate) >= REFUSAL_EXPECT and 2 * under_rate >= over_rate:
+            # (the levels under the balance refused about as often, or more, with enough of each to tell: the balance is not it)
+            return text + "——和余额关系不大：没超过余额的档位被作废得差不多一样多，原因另找"
         return text + "——还说不准，再看一阵"
 
     def check_stuck(self, now_ms: int) -> None:
@@ -4087,6 +4300,8 @@ class Controller:
             # after (the fifth of a pair's; three now)
             if all(pair["orders"][s]["state"] != "placing" for s in sides) and any(o["state"] == "open" for o in pair["orders"].values()):
                 pair["placed_ms"] = self.now()
+                if pair["phase"] == "active":  # (both sides confirmed: the level rests, and Predict may invalidate it there)
+                    self.note_placed(pair)  # 1.154.82: refusal_line's control
             self.ledger.save(pair)
         if sides:
             await asyncio.gather(*(send(side) for side in sides))  # 1.131.0: side by side — the second side no longer waits a round trip
@@ -4121,6 +4336,15 @@ class Controller:
         order["filled"] = max(before, float(shares * filled / amount))
         if order["filled"] > before:  # 1.151.0: when a fill was first seen (the snapshot's pace: seconds, a minute with thousands of orders) — the review's 成交时距开场
             order.setdefault("fill_ms", self.now())
+            # 1.154.82 (an outside audit, 11-28): and each increase with its moment — fills_seen, [ms, shares filled by then]: fill_ms
+            # alone timed an order's later shares at its first fill (cancel_study kept them at a cut they came after). An order
+            # filled before this version starts from its first moment with what it had; past FILLS_SEEN_MAX the last one takes the
+            # rest (timed earlier, not later: a cut is not shown sparing what it would not have)
+            trail = order.setdefault("fills_seen", [[int(order["fill_ms"]), before]] if before > 0 else [])
+            if len(trail) < FILLS_SEEN_MAX:
+                trail.append([self.now(), order["filled"]])
+            else:
+                trail[-1][1] = order["filled"]
             if pair.get("accounted") and not pair.get("result"):
                 # 1.154.33 (an outside review, CR-02): a fill read after its pair was accounted with nothing filled — the account
                 # snapshot's rows, read before the cancel (a read of thousands of orders takes minutes), applied after final
@@ -4251,6 +4475,7 @@ class Controller:
         if (not pair.get("accounted") and all(order_verified(o) for o in pair["orders"].values())
                 and all(float(o.get("filled") or 0) <= 0 for o in pair["orders"].values())):
             pair.update(accounted=True, accounted_day=dt.datetime.fromtimestamp(self.now() / 1000, core.BEIJING).date().isoformat(), pnl=0.0)
+            pair.pop("settle_wait", None)  # (1.154.82: booked — no wait on Predict is left to show: waiting_settle)
             self.released_at.append(self.now())
         if save:
             self.ledger.save(pair)
@@ -4406,11 +4631,18 @@ class Controller:
         settled = core.PredictFeed.market_settled(market if isinstance(market, dict) else {})
         if not resolution or not settled:
             # 1.154.81: what Predict says of the market while it is not done with it — shown by the check (settle_waiting), and
-            # the pair not called stuck for SETTLE_WAIT_MAX_MS past its end (stuck_pairs). Memory only: a start reads it again
+            # the pair not called stuck for SETTLE_WAIT_MAX_MS past its end (stuck_pairs) once both sides are read to the end
+            # (waiting_settle, 1.154.82). Saved with the record at its next save (Ledger.save writes the whole pair), the wait
+            # counted from its first look across a restart
             wait = pair.get("settle_wait") or {}
             pair["settle_wait"] = {"since": int(wait.get("since") or self.now()), "at": self.now(),
                                    "status": str((market or {}).get("status") or "") if isinstance(market, dict) else "",
                                    "result": str((resolution or {}).get("name") or "")}
+        else:
+            # 1.154.82 (an outside audit, 11-28): Predict is done with the market — whatever keeps the pair from its booking now is its
+            # own orders' reads (a stuck pair, as any other), never a wait on Predict. Kept, the wait went on saying 市场状态
+            # REGISTERED and held the 仍未结清 notice back till SETTLE_WAIT_MAX_MS past the end
+            pair.pop("settle_wait", None)
         if not resolution:
             return
         if not settled:
@@ -4492,6 +4724,7 @@ class Controller:
                         order["refused_why"] = (str(row.get("status") or "").upper() + (f"：{why}" if why else ""))[:120]
                         pair["refused_ms"] = self.now()
                         order["refused_ctx"] = ctx = self.refusal_context(pair, order)  # 1.154.81: the market's bids and the balance then
+                        self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
                         self.refusals.append(ctx)
         if read:
             # Audit PRE-MONITOR-SAVES: saved only when a record was read (a fill or a final state may have changed). checked_ms

@@ -57,12 +57,15 @@ spans = {b["name"]: (b["n"], b["one"], b["pnl"]) for b in study["buckets"]}
 assert spans == {"撤单后才读到": (1, 1, 10.6), "开场前 30 秒内": (1, 1, -9.4), "开场前 30–60 秒": (1, 1, -9.4), "开场前 2–3 分钟": (1, 1, 10.6),
                  "开场前 5–10 分钟": (1, 0, 1.2)}, spans
 cut = {c["s"]: (c["n"], c["pnl"], c["avoided"]) for c in study["cuts"]}
-assert cut[20] == (3, 2.4, 1.2) and cut[60] == (2, 11.8, -8.2) and cut[180] == (1, 1.2, 2.4) and cut[600] == (0, 0.0, 3.6), cut
+# 1.154.82 (an outside audit, 11-28): the record seen after the cancel (−3 s; no cancel kept here: the start) is avoided at no cut —
+# its time is not known (late_n / late_pnl), apart; the rest as before
+assert cut[20] == (3, 2.4, -9.4) and cut[60] == (2, 11.8, -18.8) and cut[180] == (1, 1.2, -8.2) and cut[600] == (0, 0.0, -7.0), cut
+assert all((c["late_n"], c["late_pnl"]) == (1, 10.6) for c in study["cuts"]) and (study["late_n"], study["late_pnl"]) == (1, 10.6), study
 assert [c["label"] for c in study["cuts"]][:5] == ["开场前 20 秒", "开场前 30 秒", "开场前 60 秒", "开场前 90 秒", "开场前 2 分钟"]
 text = P.cancel_study_text("ETH 5分", study, 20)
 assert text.startswith("📊 ETH 5分：5 条已结算的成交，合计 +$3.60（另 1 条没记成交时刻）；现在开场前 20 秒撤单"), text
 assert "开场前 30 秒内 1 条 −$9.40" in text and "开场前 60 秒 还成交 2 条 +$11.80" in text, text
-assert "开场前 60 秒撤单留下的最多（+$11.80，避开 −$8.20）" in text, text
+assert "开场前 60 秒撤单留下的最多（+$11.80，避开 −$18.80）——不算当时撤单后才读到的 1 条（+$10.60）" in text, text
 assert P.cancel_study_text("x", P.cancel_study([])) == "x：这段时间没有记下成交时刻的已结算成交"
 # card_diag carries it (the review page's 按市场 breakdown)
 assert P.card_diag(qs)["cancel"] == study

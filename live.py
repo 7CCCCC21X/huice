@@ -2603,7 +2603,8 @@ class LiveBot(core.Bot):
         other way after it keeps its first settlement's time (sim_settle: the journal's), so the correction's loss fell on a
         day already over and no day's stop counted it. Only what today's corrections took away (their net, a record's
         revisions of today together), never what they gave back: a correction in the bot's favour of yesterday's record
-        gives today's stop no room."""
+        gives today's stop no room. 1.154.82: a record whose shares were put on it by a guess (live_late_fills (a): neither
+        its own record nor the position named the order) counts its loss only — a guess can tighten the stop, never loosen it."""
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         since = int(today.timestamp() * 1000)
         total = 0.0
@@ -2611,7 +2612,11 @@ class LiveBot(core.Bot):
             if not isinstance(t.get("live"), dict) or t.get("status") != "settled":
                 continue
             if int(t.get("settled") or 0) >= since:
-                total += (float(t["payout"]) - float(t["price"])) * float(t["shares"])
+                pnl = (float(t["payout"]) - float(t["price"])) * float(t["shares"])
+                # 1.154.82 (an outside audit, 11-28): shares a guess put on the record may be none of its order's (a manual buy, a
+                # transfer): 30 such shares on a 47¢ order cancelled with nothing filled counted +$15.90 of room when the side won
+                ad = t["live"].get("adopted") or {}
+                total += min(0.0, pnl) if ad.get("guess") and not ad.get("undone") else pnl
             elif t.get("revisions") or t.get("late"):  # settled before today: the payout's change today (its revisions carry
                 # their own time), when it is a loss. 1.150.0: only a record that has revisions is looked at — the stop's figure
                 # is asked several times a second (the pre-open's withdrawing(), every step, every send) over every settled
@@ -2764,6 +2769,7 @@ class LiveBot(core.Bot):
 
     def sim_settle(self, trade: dict, up: float, note: str, now_ms: int, by: str) -> None:
         self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # live_pnl_rows: the day's settled records are looked for afresh
+        self.live_fee_trim(trade, now_ms)  # 1.154.82: a taker settled before the minute's positions check trimmed it
         super().sim_settle(trade, up, note, now_ms, by)
         st = trade.get("live")
         if (isinstance(st, dict) and by == "Predict 最终结果" and trade.get("status") == "settled" and float(trade.get("shares") or 0) > 1e-9
@@ -2774,6 +2780,29 @@ class LiveBot(core.Bot):
         if isinstance(st, dict) and st.get("state") in {"pending", "placing", "open", "unknown"} and trade["status"] in {"expired", "settled"}:
             st["state"], st["cancel_why"] = "cancelling", "市场已出结果"
             st["events"].append({"at": now_ms, "what": "撤单：市场已出结果"})
+
+    def live_fee_trim(self, trade: dict, now_ms: int) -> None:
+        """1.154.82 (an outside audit, 11-28): a real taker's record at its first settlement still untrimmed — the shares its
+        order bought, at the average plus the fee a share (live_apply) — booked as the account holds it: Predict takes the fee
+        in shares (fee / average of every share bought: 97.74 bought, 96.30 held), the money spent is the average × the shares
+        bought. The minute's positions check trims it so (live_late_fills (b)), but only a position, once the same shortfall
+        has stood a minute: a record settled before that (a window's last minutes, a line reached right after the fill) kept
+        the shares bought, and redeemed or not it was paid out on them — 100 bought at 50¢ for $50, 98 held: +$49 booked for
+        +$48, −$51 for −$50, in the journal, the P&L and the day's loss figure. The rule taker books the same (rules.net /
+        cost). Not a record a trim cut already (fee_shares), a maker (no fee), one whose shares were booked from the holding
+        (net of the fee: live_from_holding), nor a re-settlement (an earlier settlement's figures stand)."""
+        st = trade.get("live")
+        if (not isinstance(st, dict) or trade.get("maker") or trade.get("status") == "settled" or trade.get("avg") is None
+                or float(trade.get("fee_shares") or 0) > 1e-9 or self.live_from_holding(trade)):
+            return
+        bought, avg = float(trade.get("shares") or 0), float(trade["avg"])
+        cut = bought * core.taker_fee(avg, int((st.get("want") or {}).get("fee_bps") or 0)) / avg if avg > 0 else 0.0
+        if bought <= 1e-9 or not 1e-9 < cut < bought:
+            return
+        held = round(bought - cut, 6)
+        trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)  # (unrounded: price × shares is the money spent)
+        st.setdefault("events", []).append({"at": now_ms, "what": f"结算时按手续费以份额扣除校正份数：{bought:g} → {held:g}（持仓校正之前已结算），"
+                                                                  f"成本按均价 {core.cents(avg)} × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
 
     def live_settle_late(self, trade: dict, now_ms: int) -> None:
         """A real order's fill read only after its market's result (1.150.0). The step decides before it reads the orders
@@ -4681,7 +4710,9 @@ class LiveBot(core.Bot):
         is taken as filled on the newest such order, at most its unfilled count, costed as a fill of that order (a
         maker's price; a taker's limit, 待对账), noted on the record and announced; not within LIVE_LATE_FILLS_GRACE_MS
         of the end (the positions list follows the matching a little late), nor while an order still working on the
-        outcome may hold that fill unread (live_late_unread, 1.150.0);
+        outcome may hold that fill unread (live_late_unread, 1.150.0); nor (1.154.82) when the position's own time is later
+        than every such order's end plus that grace and nothing else recorded there could have changed it (live_late_stray:
+        not those orders' fill — a manual buy, a transfer — said once, booked nowhere);
         (b) 1.119.1: an outcome the account holds a little less of than its open records say (Predict takes the taker
         fee in shares: 97.74 bought, 96.30 held) — the records are trimmed to the holding, in proportion, when no order
         with fills is still working there, the shortfall is within LIVE_TRIM_MAX and the same shortfall stands a minute
@@ -4759,6 +4790,9 @@ class LiveBot(core.Bot):
             if k[0] and k[1]:
                 by_out.setdefault(k, []).append((tid, t))
         seen: set[tuple[str, int]] = set(busy)  # (the busy outcomes: no adoption, no cost fix, no trim until the pre-open mode has read them)
+        strays = self.__dict__.setdefault("live_late_strays", {})  # 1.154.82: outcome -> (excess, position time, latest end) judged no fill of its orders
+        for gone in [x for x in strays if x not in by_out]:
+            del strays[gone]
         for k, cands in by_out.items():
             if k in busy:
                 continue
@@ -4767,8 +4801,12 @@ class LiveBot(core.Bot):
                 continue
             excess = held.get(k, 0.0) - recorded.get(k, 0.0)
             if excess <= self.LIVE_DUST_SHARES:
+                strays.pop(k, None)
                 continue
             seen.add(k)  # the outcome is not trimmed in the same pass
+            stray = (round(excess, 4), pos_time.get(k, 0), max(core.trade_updated(c[1]) for c in cands))
+            if strays.get(k) == stray:
+                continue  # (1.154.82: judged no fill of these orders at an earlier pass, nothing changed since: their records not read again)
             left = excess
             for tid, t in cands[:self.LIVE_ADOPT_READS]:
                 if left <= self.LIVE_DUST_SHARES:
@@ -4798,6 +4836,21 @@ class LiveBot(core.Bot):
             if left <= self.LIVE_DUST_SHARES:
                 continue
             price, when = pos_price.get(k), pos_time.get(k, 0)
+            # 1.154.82 (an outside audit, 11-28): the position's own time later than every ended order's end plus the grace, and nothing
+            # else recorded on the market that could have changed it then — no other record's shares, none of the other strategies', on
+            # either side (Predict merges the two sides into USDT): the shares came after all of these orders ended, so they are none of
+            # theirs (a manual buy on the website, a transfer in). Booked before as the newest one's late fill (30 bought at 60¢ five
+            # minutes after a 47¢ order was cancelled with nothing filled: $18.00 on that order, +$12.00 in the day's loss stop when the
+            # side won). Said once (live_late_stray), booked nowhere; other shares there (their change may be that time) leave the time
+            # saying nothing: the pass goes on as before
+            last_end = max(core.trade_updated(c[1]) for c in cands)
+            if when and when > last_end + self.LIVE_LATE_FILLS_GRACE_MS and not any(v > self.LIVE_DUST_SHARES for o, v in po.items() if o[0] == k[0]):
+                mine = {id(c[1]) for c in cands}
+                if not any(float(o.get("shares") or 0) > self.LIVE_DUST_SHARES for o in self.sim_trades().values()
+                           if isinstance(o.get("live"), dict) and id(o) not in mine and key_of(o)[0] == k[0]):
+                    strays[k] = stray
+                    self.live_late_stray(cands, left, when, last_end)
+                    continue
             room = [c for c in cands if float(c[1].get("order") or 0) - float(c[1].get("shares") or 0) - float(c[1].get("fee_shares") or 0) > 1e-9]
             tid, t, by = self.live_pick_adoptee(room or cands, price, when, self.LIVE_LATE_FILLS_GRACE_MS)
             guess = by.startswith("按最近结束")
@@ -4828,7 +4881,12 @@ class LiveBot(core.Bot):
                         own, label = round(rest_cost / rest_shares, 6), f"Predict 持仓均价 {core.cents(price)} 扣掉其他记录的成本后"
                 cost = own if t.get("maker") else own + core.taker_fee(own, int((st.get("want") or {}).get("fee_bps") or 0))
                 how += f"；成本按{label} {core.cents(own)} 记（订单 #{st['order_id']} 的价 {core.cents(float(t['price']))} 不是这笔成交的）"
+                # 1.154.82 (an outside audit, 11-28): a record settled on an earlier day re-priced here changes that day's P&L again, after
+                # live_apply noted only the shares at the order's price (live_note_late): 40 at 55¢ lost, 30 more at a 63.57¢ average —
+                # −$22.50 learned today, −$16.50 counted by the stop. The re-price is noted as well
+                booked = self.live_settled_pnl(t)
                 t["price"] = cost
+                self.live_note_late(t, booked, now_ms)
             if guess:
                 how += "；之后两小时内继续核对这一边其他订单的记录，哪张显示了成交就改到哪张"
             recorded[k] = recorded.get(k, 0.0) + after - before
@@ -5084,6 +5142,18 @@ class LiveBot(core.Bot):
             if state == "open" and name not in read:
                 return f"挂着的订单 #{name} 这次没读到"
         return ""
+
+    def live_late_stray(self, cands: list[tuple[str, dict]], shares: float, when: int, last_end: int) -> None:
+        """1.154.82 (an outside audit, 11-28): shares on an outcome that no record explains and that came after every ended order
+        there had ended (live_late_fills (a)): booked on none of them, said once — /live positions lists them 无记录."""
+        t = cands[0][1]  # (the newest of them)
+        st = t["live"]
+        want = st.get("want") or {}
+        side = str(want.get("outcome") or t.get("side") or "")
+        self.live_notify(f"📌 没有补记：{t['item']}（{side}）：账户在这一边的持仓比记录多 {shares:g} 份，但 Predict 持仓的变动时间 "
+                         f"{core.stamp(when, seconds=False)} 晚于这一边订单的结束（最近的订单 #{st.get('order_id') or '-'}，{core.stamp(last_end, seconds=False)}）："
+                         "不是这些订单的成交，没有记到任何一笔上（多半是在网站上手动买的或转进来的份额；到期照常自动领取）",
+                         key=f"latestray:{want.get('market_id') or t.get('market_id') or ''}:{want.get('index_set') or 0}")
 
     def live_adopted_status(self, tid: str, t: dict, now_ms: int, how: str) -> None:
         """A record that gained fills after its order ended: a position now (unless settled), the event, the notice, saved."""
@@ -8394,7 +8464,8 @@ class LiveBot(core.Bot):
         read once and kept for the day — the loss checks run every step, every sync and every send, the file is never pruned
         (about a second's read at 20,000 records), and nothing writes it while no controller runs; preopen_start and
         preopen_stop drop the figure. A file that cannot be read counts 0 (the stop as it was) and is tried again a minute
-        on, not at every check."""
+        on, not at every check — and so, since 1.154.82, is a file that is not there."""
+        from pathlib import Path
         from preopen import read_rows
         path, day, now = self.config.preopen.db, core.beijing_day(self.market.now_ms() / 1000), time.monotonic()
         kept = getattr(self, "preopen_day_read", None)
@@ -8402,7 +8473,12 @@ class LiveBot(core.Bot):
             return kept[2]
         try:
             from preopen import file_day_pnl  # (1.154.76, P1-2: the changes learned on a later day too, as the running ledger counts them)
-            value, until = file_day_pnl(read_rows(path), day), math.inf
+            value = file_day_pnl(read_rows(path), day)
+            # 1.154.82 (an outside audit, 11-28): a file not there reads as no records (read_rows), and that 0 was kept for the rest of
+            # the day: the ledger moved away for a moment at the first read, and the day's pre-open loss (−$35 against a $30 cap) was
+            # out of the stop until midnight, the file back or not. Tried again a minute on, as an unreadable one is (a mode that never
+            # ran has no file: one look a minute)
+            until = math.inf if path == ":memory:" or Path(path).exists() else now + 60
         except Exception as error:
             LOG.warning("预挂记录读取失败（日亏损停机线暂只算原策略，一分钟后再读）：%s", core.clean_error(error) or type(error).__name__)
             value, until = 0.0, now + 60

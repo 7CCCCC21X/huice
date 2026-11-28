@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.81"
+VERSION = "1.154.82"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -15501,19 +15501,39 @@ def market_blend_text(blend: tuple) -> str:
     return ",".join(f"{k}:{w:g}" for k, w in blend)
 
 
-def market_view(book: "PredictBook", side: str) -> float:
+def market_view(book: "PredictBook", side: str, own: Iterable[tuple[str, float, float]] = ()) -> float:
     """What the market says one side of it is worth, for SIM_MARKET_BLEND (1.154.79): the middle of the Yes bid and ask (their
     complement for 跌 / No); with one of the two missing, the side's own best bid — the most anybody there pays for it — and 0
     when nobody bids for it: a lone quote on the other side is no price for this one (a 98¢ 涨 bid with nothing offered said
-    nothing of what 跌 is worth beyond 2¢ at the most), and the weight is there to buy less, never more."""
-    bid = float(book.bid[0]) if book.bid else None
-    ask = float(book.ask[0]) if book.ask else None
+    nothing of what 跌 is worth beyond 2¢ at the most), and the weight is there to buy less, never more.
+    1.154.82 (an outside audit, 11-28): ``own`` — our own real orders the book shows, (side, price, shares): Bot.sim_own_book —
+    taken out first, as maker_level takes ours out of the level it joins (a 跌 bid at d stands as a 涨 ask at 1 − d). Read as
+    somebody's, a deep-bid order a cent over the best bid lifted the middle it was judged by, and a 1¢ floor order on a side
+    nobody else bids for turned that side's 0 into the middle of 1¢ and the ask: a 22¢ ask the blend refused was bought."""
+    own = list(own)
+    bids = levels_less(book.bids, [(p, q) for s, p, q in own if s == "up"])
+    asks = levels_less(book.asks, [(1 - p, q) for s, p, q in own if s != "up"])
+    bid = float(bids[0][0]) if bids else None
+    ask = float(asks[0][0]) if asks else None
     if bid is not None and ask is not None:
         mid = (bid + ask) / 2
         return mid if side == "up" else 1 - mid
     if side == "up":
         return bid if bid is not None else 0.0
     return 1 - ask if ask is not None else 0.0
+
+
+def levels_less(levels: Any, own: list[tuple[float, float]]) -> Any:
+    """Book levels (price, shares) with ``own`` (price, shares) taken out at their prices, a level left with nothing gone —
+    ``levels`` themselves when there is nothing to take out (market_view, 1.154.82)."""
+    if not own:
+        return levels
+    out = []
+    for p, q in levels:
+        left = float(q) - sum(s for at, s in own if abs(float(p) - at) < 1e-9)
+        if left > 1e-9:
+            out.append((p, left))
+    return out
 
 
 def judged_fair(trade: Mapping, fair: Any = None) -> float:
@@ -15979,11 +15999,22 @@ def at_week(ms: int, week: str) -> bool:
     return week_keep(int(ms or 0), week)
 
 
+def at_span(ms: int, first: dt.date, last: dt.date, week: str = "") -> bool:
+    """Whether a moment (a record's order) is of the Beijing days ``first``..``last`` and of ``week`` — preopen.in_span's way
+    (1.154.82): by its date, but with a week given a weekend's Monday hours go with its Sunday, as the pre-open mode's windows."""
+    from preopen import in_span
+    ms = int(ms or 0)
+    return in_span(ms, dt.datetime.fromtimestamp(ms / 1000, BEIJING).date().isoformat(), first.isoformat(), last.isoformat(), week)
+
+
 def weekend_span(span: str, frm: str, to: str, since: str, now_ms: int, versions: Iterable[Mapping] = ()) -> tuple[dt.date, dt.date, int, str]:
     """(first day, last day, from-this-moment ms, label) of 周末数据 (1.154.80): a preset of WEEKEND_SPANS — the latest weekend (the
     one under way, else the last one over) and the weekdays of its week, the latest four or eight with every weekday since, or
     every day kept (CARDS_MAX_DAYS) — else days or a version's first run, as journal_span reads them. A span of weekends
-    begins on the Monday before the first of them, so the weekdays it is weighed against are of the same weeks."""
+    begins on the Monday before the first of them, so the weekdays it is weighed against are of the same weeks — that Monday's
+    first hours are the weekend before's and left out, a weekend's own Monday hours go with its Sunday (preopen.in_span, 1.154.82).
+    The latest weekend alone ends on its Sunday: weighed against the weekdays before it, as its label says (1.154.80 ended on
+    the Monday after, its hours past 08:00 among those weekdays)."""
     from preopen import on_weekend, weekend_of
     today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()
     if span not in WEEKEND_SPANS:
@@ -15995,7 +16026,7 @@ def weekend_span(span: str, frm: str, to: str, since: str, now_ms: int, versions
         return first, today, 0, f"全部周末（{first:%m-%d} 起）"
     first = sat - dt.timedelta(days=7 * (n - 1) + 5)
     if n == 1:
-        last = min(today, sat + dt.timedelta(days=2))
+        last = min(today, sat + dt.timedelta(days=1))
         return first, last, 0, ("本周末" if on_weekend(now_ms) else "上个周末") + f"（{sat:%m-%d}，对照它前面的工作日）"
     return first, today, 0, f"近 {n} 个周末（{first + dt.timedelta(days=5):%m-%d} 起）"
 
@@ -17577,7 +17608,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <div class="body" id="wkbody" hidden><div class="tbar" id="wkbar"><button type="button" class="tq" data-s="last">本 / 上个周末</button><button type="button" class="tq on" data-s="4w">近 4 个周末</button><button type="button" class="tq" data-s="8w">近 8 个周末</button><button type="button" class="tq" data-s="all">全部周末</button><select class="tver" id="wkver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="wkcust"><summary>自定义</summary><span class="tcust"><input type="date" id="wkfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="wkto" aria-label="结束日期"><button type="button" id="wkgo">查看</button></span></details></div>
 <div class="tbar" id="wkbar2"><button type="button" class="tq on" data-c="crypto">仅加密</button><button type="button" class="tq" data-c="all">全部卡</button><span class="mut">｜</span><button type="button" class="tq on" data-m="preopen">开盘前预挂</button><button type="button" class="tq" data-m="sim">原策略</button><button type="button" class="tq" data-m="both">两个都看</button></div>
 <div id="wk"></div>
-<details class="hint"><summary>说明</summary><p>周末 = 北京时间周六 00:00 到周一 08:00，和控制台“周末也挂”是同一段；预挂按场次开始时间算，原策略按下单时间算。“仅加密”只看 BTC、ETH、BNB 这些 24 小时都有场次的卡；“全部卡”还包括落在这段时间里的美股周五美东下午（北京周六凌晨）、黄金原油周五尾盘和周一早上重开后的场次。“同区间工作日”是这几个周末所在那几周里的工作日（近 4 个周末 = 从第一个周末前的周一起到今天），这样比的是同一批设置。每份：预期 = 按五五开算一份值 50¢ 减去买价（47¢ 一份预期赚 3¢），实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。只成交一边时，成交那边要赢过保本线（买价）才赚钱；两边都成交的场次两边对冲，每场赚 1 − 两边价格。挂出场次（成交率的分母）里，两天前周一 00:00–08:00 没成交就撤掉的场次算在工作日——归档只按日期记了数；成交、盈亏、预期、偏离、胜率都不受影响。</p></details></div></section>
+<details class="hint"><summary>说明</summary><p>周末 = 北京时间周六 00:00 到周一 08:00，和控制台“周末也挂”是同一段；预挂按场次开始时间算，原策略按下单时间算。“仅加密”只看 BTC、ETH、BNB 这些 24 小时都有场次的卡；“全部卡”还包括落在这段时间里的美股周五美东下午（北京周六凌晨）、黄金原油周五尾盘和周一早上重开后的场次。“同区间工作日”是这几个周末所在那几周里的工作日（近 4 个周末 = 从第一个周末前的周一起到今天），这样比的是同一批设置。每份：预期 = 按五五开算一份值 50¢ 减去买价（47¢ 一份预期赚 3¢），实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。只成交一边时，成交那边要赢过保本线（买价）才赚钱；两边都成交的场次，配成对的份数两边对冲，每对赚 1 − 两边价格，两边份数不等时多出的那几份按单边算。挂出场次（成交率的分母）里，两天前周一 00:00–08:00 没成交就撤掉的场次算在工作日——归档只按日期记了数；成交、盈亏、预期、偏离、胜率都不受影响。</p></details></div></section>
 <section class="box" id="tallybox"><div class="hd" id="tallyhd"><h2>市场涨跌统计</h2><span class="sum" id="tallysum"></span><button type="button" class="lnk" id="foldtally">收起</button></div>
 <div class="body" id="tallybody"><div class="tbar"><select id="tcard" aria-label="市场"></select><button type="button" class="tq" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><details class="cust" id="tcustd"><summary>自定义</summary><span class="tcust"><input type="date" id="tfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="tto" aria-label="结束日期"><button type="button" id="tgo">查看</button></span></details></div>
 <div id="tally"></div>
@@ -17593,7 +17624,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <details class="fold" data-k="sessions"><summary><h3>按时段</h3></summary><div id="a-sessions"></div><details class="hint"><summary>说明</summary><p>按下单时标的所在的时段（交易所当地时间）；成交后市场走向 = 盘口中间价 − 成交价，每份，持续为负 = 这个时段的成交常是别人在出货；没有开盘时段的市场（加密）记在“无交易时段”。</p></details></details>
 <details class="fold" data-k="windows" id="h-windows" hidden><summary><h3>15 分钟涨跌</h3></summary><div id="a-windows" hidden></div><details class="hint" id="p-windows" hidden><summary>说明</summary><p>只算 15 分钟窗口的记录：按窗口开始的整点（北京时间，两张卡都有时分开写），和按下单时离窗口结束还有几分钟。胜率低于平均公平价、成交后 1 / 5 分钟市价持续为负的那一行，就是模型在那个时段或那个时点看错的地方。</p></details></details>
 <details class="fold" data-k="preopen" id="h-preopen" hidden><summary><h3>开盘前预挂</h3></summary><div id="a-preopen" hidden></div><details class="hint" id="p-preopen" hidden><summary>说明</summary><p>开盘前预挂模式（PREOPEN_15M）自己的记录，不受上面的筛选条影响：每场涨、跌两边各一张固定价买单，成交的那一边按官方结果结算（赢 = 1 − 价格、输 = −价格，每份，平局按 0.5）。记录 = 一次报价（同一场重新报价算两条），场次 = 不同的窗口；没成交就撤掉的场次不算输赢。按日期、开始时间都是场次开始的北京时间。</p></details></details>
-<details class="fold" data-k="ruletaker" id="h-rules" hidden><summary><h3>规则吃单</h3></summary><div id="a-rules"></div><details class="hint"><summary>说明</summary><p>黄金、原油 15 分钟的几个固定时段（控制台“规则吃单”一组，RULE_TAKER）：开场前盘口出现规则价格以下的指定方向就吃单，每场最多 RULE_SHARES 份。真实吃单和只记录（paper：按当时盘口记下会买到多少，不下单）分开算；成本含吃单手续费，按 Predict 的结果结算。不受上面的筛选条影响。</p></details></details>
+<details class="fold" data-k="ruletaker" id="h-rules" hidden><summary><h3>规则吃单 · 近 90 天</h3></summary><div id="a-rules"></div><details class="hint"><summary>说明</summary><p>黄金、原油 15 分钟的几个固定时段（控制台“规则吃单”一组，RULE_TAKER）：开场前盘口出现规则价格以下的指定方向就吃单，每场最多 RULE_SHARES 份。真实吃单和只记录（paper：按当时盘口记下会买到多少，不下单）分开算；成本含吃单手续费，按 Predict 的结果结算。不受上面的筛选条影响。规则吃单只保留开始时间在近 90 天内的场次，更早的、已经了结的记录会删掉，所以这里的合计是近 90 天的，不是开张以来的（1.154.82 起写明）。</p></details></details>
 <details class="fold" data-k="makers"><summary><h3>挂单效率</h3></summary><div id="a-makers"></div></details>
 <details class="fold" data-k="blocked"><summary><h3>被拦下的机会</h3></summary><div id="a-blocked"></div><details class="hint"><summary>说明</summary><p>组上限（SIM_GROUP_USD）最近一周拦下的买入：市场已出结果的，按每笔份数（SIM_SHARES）算若当时买入的盈亏——长期为正说明上限偏紧。</p></details></details></div></section>
 <section class="box" id="statsbox"><div class="hd" id="statshd"><h2>统计与风险</h2><span class="sum" id="statsum"></span><button type="button" class="lnk" id="foldstats">展开</button></div>
@@ -17802,7 +17833,9 @@ function summary(){  // per day the records were opened on: records, markets, wh
     const open=r.day===dayOpen,tr=line(r,(open?"▾ ":"▸ ")+r.label,"dayrow"+(open?" open":""));tr.title=open?"收起这一天的明细":"点开看这一天按类型和挂单 / 吃单的明细，和这一天的每一笔";
     tr.addEventListener("click",()=>{dayOpen=open?"":r.day;summary()});t.append(tr);
     if(open)(r.parts||[]).forEach(p=>t.append(line(p,p.name,"sub")))});
-  el.append(t);dayDetail(rows);
+  el.append(t);
+  if(data.live&&data.real&&data.paper&&data.paper.total.trades)el.append($("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片"));  // 1.154.82: the live mode's days, not split
+  dayDetail(rows);
   const d=rows[0];head.replaceChildren((S.label?S.label+"｜":"")+d.label+"：记录 "+d.records+" · 成交 "+usd(d.volume)+(d.settled?" · 盈亏 ":""));
   if(d.settled){const b=$("b","",money(d.pnl));b.className=d.pnl>=0?"ok":"bad";head.append(b)}
   cardsView(S);
@@ -17903,33 +17936,40 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
   if(!d){kids.push($("p","small mut","没有明细"));return kids}
   if((d.notes||[]).length){const ul=$("ul","notes");d.notes.forEach(n=>ul.append($("li","",n)));kids.push(ul)}
   const o=d.one||{},b=d.both||{};
-  kids.push($("p","small","有成交 "+d.windows+" 场：只成交一边且分出涨跌的 "+(o.one||0)+" 场，成交那边赢 "+(o.won||0)+" 场（"+tallyPc(o.won||0,o.one||0)+"，五五开该一半"
-    +(o.z!=null?"，偏离 "+tallyZ(o.z):"")+"）· 两边都成交 "+(b.windows||0)+" 场"+(b.settled?"（对冲，"+money(b.pnl)+"）":"")));
+  // 1.154.82 (an outside audit, 11-28): an unequal window's excess among the one-sided (card_diag), and the shares beside the windows
+  kids.push($("p","small","有成交 "+d.windows+" 场：只成交一边（两边份数不等时多出的那几份也算）且分出涨跌的 "+(o.one||0)+" 场，成交那边赢 "+(o.won||0)+" 场（"+tallyPc(o.won||0,o.one||0)+"，五五开该一半"
+    +(o.z!=null?"，偏离 "+tallyZ(o.z):"")+"）"
+    +(o.shares?"；按份数 "+num(o.shares)+" 份赢 "+num(o.won_shares||0)+" 份（"+tallyPc(o.won_shares||0,o.shares)+"），花 "+usd(o.cost||0)+"，盈亏 "+money(o.pnl||0)+(o.pnl_z!=null?"（对五五开偏离 "+tallyZ(o.pnl_z)+"）":""):"")
+    +" · 两边都成交 "+(b.windows||0)+" 场"+(b.settled?"（配成对的部分对冲，"+money(b.pnl)+"）":"")));
   const line=x=>[x.name,x.windows,x.settled||"—",x.settled?poPn(x.pnl):"—",x.one?x.won+"/"+x.one+"（"+tallyPc(x.won,x.one)+"）":"—"];
   const cols=["有成交","已结算","盈亏","只成交一边：那边赢"];
   if((d.hours||[]).length)kids.push($("div","sub","按开始时间（北京时间，几天里同一小时合在一起）"),table(["开始",...cols],d.hours.map(line)));
   if((d.lead||[]).length)kids.push($("div","sub","按成交时距开场（第一次看到成交的时刻，1.151.0 起才记）"),table(["成交",...cols],d.lead.map(line)));
-  const cs=d.cancel;  // 1.154.75: 撤单时间参考 — each record by when its first fill was seen, and each cancel time weighed on them
+  const cs=d.cancel;  // 1.154.75: 撤单时间参考 — each record by when its first fill was seen, and each cancel time weighed on them (1.154.82: side by side, share by share; the reads after a record's own cancel apart)
+  const lateCell=x=>{if(!x.late_n)return "—";const s=$("span","",x.late_n+" 条 ");s.append(poPn(x.late_pnl));return s};
   if(cs&&cs.n)kids.push($("div","sub","撤单时间参考（一条记录 = 一场的一个档位；按第一次看到成交的时刻，比真实成交晚几秒到一分钟）"),
     table(["第一次看到成交","记录","只成交一边","盈亏","每条平均"],cs.buckets.map(x=>[x.name,x.n,x.one,poPn(x.pnl),poPn(x.avg)])),
-    table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏"],cs.cuts.map(x=>[x.label,x.n,poPn(x.pnl),poPn(x.avoided)])),
-    hint("第一次看到成交早于撤单时间的照样成交，其余的避开；靠近开场的几档会偏乐观（成交时刻看到得晚）。这张卡的撤单时间在控制台单独设（BTC 5 分钟、ETH 5 分钟、ETH 15 分钟各有一组）。"));
+    table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏","时刻不详（当时撤单后才读到）"],cs.cuts.map(x=>[x.label,x.n,poPn(x.pnl),poPn(x.avoided),lateCell(x)])),
+    hint("每一边的成交按第一次看到的时刻算：早于撤单时间的照样成交，其余的避开（一场两边都成交、另一边来得晚的，提前撤就只剩先成交的那一边）；不早于当时撤单时间的几档照实际算——那些成交在当时的撤单下照样发生；"
+      +"当时撤单后才读到的成交时刻不详，单列在最后一栏，不算避开，也不参与比较。靠近开场的几档会偏乐观（成交时刻看到得晚）；1.154.82 之前的成交只记了每张单第一次成交的时刻，后来补的份数按那一刻算。"
+      +"这张卡的撤单时间在控制台单独设（BTC 5 分钟、ETH 5 分钟、ETH 15 分钟各有一组）。"));
   kids.push($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏"],(d.sides||[]).map(x=>[x.name,x.records,x.filled_windows||"—",num(x.filled),usd(x.volume),poWl(x),x.settled?poPn(x.pnl):"—"])));
   if((d.levels||[]).length)kids.push($("div","sub","按价格档：预期（按五五开）对实际"),poLevels(d.levels));  // 1.154.34: the EV columns
-  kids.push(hint("怎么看：只成交一边时成交那边赢不到一半、偏离低于 −2σ，就是被知道方向的人挑着吃（逆向选择），不是运气；亏损挤在某几个开始时间，或者越早成交越亏，多半是那几个钟点标的休市、刚开盘或有固定的消息。两边都成交的场次两边对冲，每场稳赚 1 − 两边价格。",
+  kids.push(hint("怎么看：只成交一边时成交那边赢不到一半、偏离低于 −2σ，就是被知道方向的人挑着吃（逆向选择），不是运气；亏损挤在某几个开始时间，或者越早成交越亏，多半是那几个钟点标的休市、刚开盘或有固定的消息。两边都成交的场次，配成对的份数两边对冲，每对稳赚 1 − 两边价格；两边份数不等时多出的那几份是单边押注，算进只成交一边，按份数看赢了多少。",
     PO_LEVEL_HINT));
   return kids}
 function poEvRows(e,pnl){  // 预期对实际 and 差在哪 (1.154.34): the settled fills against a coin toss (preopen.ev_line) beside their P&L, and where the gap came from — [label, content] pairs
   if(!e||!e.settled_shares)return[];const b=e.both||{},o=e.one||{};
   return [["预期对实际",["按五五开预期 ",poPn(e.ev),"，实际 ",poPn(pnl),"，差 ",poPn(pnl-e.ev),e.z!=null?"（偏离 "+(e.z>=0?"+":"−")+Math.abs(e.z).toFixed(1)+"σ）":""]],
-    ["差在哪",(b.windows?"两边都成交 "+b.windows+" 场 "+money(b.pnl)+" · ":"")+(o.windows?"只成交一边 "+o.windows+" 场 "+money(o.pnl)+"，成交那边赢 "+o.won+" 场（"+Math.round(o.won*100/o.windows)+"%）":"没有只成交一边的场次")]]}
-const PO_LEVEL_HINT="按价格档：预期 = (50¢ − 买价) × 已结算的成交份数，按五五开算，47¢ 一份预期赚 3¢；实际 − 预期就是结果给的或拿走的，偏离在 ±2σ 以内可以是运气。只成交一边时，成交那边赢的占比要高过买价（47¢ 要赢过 47%）才赚钱，明显低于保本线就是被挑着吃；两边都成交的那几场是对冲，赚的是 1 − 两边价格。";
+    // 1.154.82 (an outside audit, 11-28): ev_line splits an unequal window — its pairs under 两边都成交, its excess under 只成交一边
+    ["差在哪",(b.windows?"两边都成交 "+b.windows+" 场（配成对的部分）"+money(b.pnl)+" · ":"")+(o.windows?"只成交一边（含两边不等时多出的）"+o.windows+" 场 "+money(o.pnl)+"，成交那边赢 "+o.won+" 场（"+Math.round(o.won*100/o.windows)+"%）":"没有只成交一边的场次")]]}
+const PO_LEVEL_HINT="按价格档：预期 = (50¢ − 买价) × 已结算的成交份数，按五五开算，47¢ 一份预期赚 3¢；实际 − 预期就是结果给的或拿走的，偏离在 ±2σ 以内可以是运气。只成交一边时，成交那边赢的占比要高过买价（47¢ 要赢过 47%）才赚钱，明显低于保本线就是被挑着吃；两边都成交的那几场，配成对的部分是对冲，每对赚 1 − 两边价格，两边份数不等时多出的部分是单边押注，算在只成交一边里。";
 function poLevels(rows){  // 按价格档位 (1.154.34; the user: "47 抽 3 个点，期望值盈利跟实际盈利对比"): each level's settled fills against a coin toss (preopen.ev_line) — worth 50¢ − the price a share at the order, what they made, and where the gap came from
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s},zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—";
   return table(["档位","有成交 / 场次","已结算","已结算份数","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
     rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{};
-      return [r.name,num(r.filled_windows||0)+" / "+num(r.windows),r.settled||"—",sh?num(sh):"—",sh?per(0.5-r.price)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",
+      return [r.name,num(r.windows_filled??r.filled_windows??0)+" / "+num(r.windows),r.settled||"—",sh?num(sh):"—",sh?per(0.5-r.price)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",
         sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
         o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}))}
 function dayDetail(rows){  // under the daily summary (1.115.0): the opened day's records (the filter's; journal.json?rows=1&day=…), by card with each card's figures first
@@ -17988,7 +18028,7 @@ function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledge
   const el=document.getElementById("a-preopen");el.replaceChildren();
   const t=po.total,d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};
   p("场次",t.windows+"（记录 "+t.records+"，挂着 "+t.resting+" 场、预留 "+usd(po.resting_usd)+"，没成交撤掉 "+t.withdrawn+"）");
-  p("有成交",t.filled_windows+" 场 · "+num(t.filled)+" 份 · "+usd(t.volume)+(t.pending?" · 待结算 "+t.pending+" 场":""));
+  p("有成交",(t.windows_filled??t.filled_windows)+" 场 · "+num(t.filled)+" 份 · "+usd(t.volume)+(t.pending?" · 待结算 "+t.pending+" 场":""));
   p("已结算",t.settled?[t.settled+" 场（赢 "+t.wins+" 输 "+t.losses+(t.ties?" 平 "+t.ties:"")+"）盈亏 ",poPn(t.pnl)," · 平均每场 ",poPn(t.pnl/t.settled)]:"还没有结算的场次");
   poEvRows(po.ev,t.pnl).forEach(([k,v])=>p(k,v));  // 1.154.34: the settled fills against a coin toss, and where the gap came from
   if(po.archive_note)el.append($("p","small warn","⚠️ "+po.archive_note));  // 1.154.53: the archive's records not counted in yet (being counted in the background)
@@ -18100,15 +18140,18 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
   if(evs)hd.append(" · EV 对实际 "+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
   if(bl.settled)hd.append(" · 被拦下的若买入 ",pn(bl.pnl));
   document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开"}
-function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs
-  const s=data.total,el=document.getElementById("tiles"),rc={};(data.recent||[]).forEach(r=>{rc[r.name]=r});
-  const tile=(k,v,sub,cls)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);if(sub)x.append(typeof sub==="string"?$("div","s",sub):sub);return x};
+function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs — 1.154.82: in the live mode with real orders, theirs alone (data.real), the paper records' apart (data.paper: 模拟另计)
+  const R=data.live&&data.real?data.real:null,P=R?data.paper:null,u=R||data,tag=R?" · 真实":"";
+  const s=R?R.total:data.total,el=document.getElementById("tiles"),rc={},pc={};((R?R.recent:data.recent)||[]).forEach(r=>{rc[r.name]=r});((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
+  const tile=(k,v,sub,cls,more)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);if(sub)x.append(typeof sub==="string"?$("div","s",sub):sub);if(more)x.append($("div","s",more));return x};
   const wl=r=>"赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"");
-  const recent=name=>{const r=rc[name];return r&&r.settled?tile(name,money(r.pnl),"已结算 "+r.settled+" 笔 · "+wl(r),r.pnl>=0?"ok":"bad"):tile(name,"—","没有结算的交易")};
+  const paper=r=>r&&r.settled?"模拟另计 "+money(r.pnl)+"（已结算 "+r.settled+" 笔）":"";
+  const recent=name=>{const r=rc[name],more=paper(pc[name]);return r&&r.settled?tile(name+tag,money(r.pnl),"已结算 "+r.settled+" 笔 · "+wl(r),r.pnl>=0?"ok":"bad",more):tile(name+tag,"—","没有结算的交易","",more)};
   const sub=$("div","s");sub.append("已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.roi>=0?"+":"")+(s.roi*100).toFixed(1)+"%":""));
   if(s.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+s.mismatch));if(s.local)sub.append(" · ",$("span","warn","待确认 "+s.local));
-  el.replaceChildren(recent("今天"),recent("近 7 天"),tile("累计",money(s.pnl),sub,s.pnl>=0?"ok":"bad"),
-    tile("进行中","持仓 "+s.open,"成本 "+usd(s.open_cost)+(data.marked?" · 浮动 "+money(data.unrealized)+"（"+data.marked+" 笔有报价）":"")+" · 挂单中 "+s.resting+(s.partial?" · 部分成交 "+s.partial:"")+(s.expired?" · 未成交 "+s.expired:"")+(s.cancelled?" · 撤单 "+s.cancelled:"")))}
+  const po=P&&P.total,held=po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
+  el.replaceChildren(recent("今天"),recent("近 7 天"),tile("累计"+tag,money(s.pnl),sub,s.pnl>=0?"ok":"bad",P?paper(po):""),
+    tile("进行中"+tag,"持仓 "+s.open,"成本 "+usd(s.open_cost)+(u.marked?" · 浮动 "+money(u.unrealized)+"（"+u.marked+" 笔有报价）":"")+" · 挂单中 "+s.resting+(s.partial?" · 部分成交 "+s.partial:"")+(s.expired?" · 未成交 "+s.expired:"")+(s.cancelled?" · 撤单 "+s.cancelled:""),"",held))}
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -18370,8 +18413,8 @@ function wkTable(rows,head,denom){  // a line a group: what filled, the settled 
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
   return table([head,denom?"有成交 / 场次（成交率）":"有成交场次","已结算份数","成交额","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
-    rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{};
-      return [r.name,denom?num(r.filled_windows||0)+" / "+num(r.windows||0)+"（"+pc(r.filled_windows||0,r.windows||0)+"）":num(r.filled_windows||0),sh?num(sh):"—",r.volume?usd(r.volume):"—",
+    rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{},fw=r.windows_filled??r.filled_windows??0;  // 1.154.82: windows with a fill, not records (past 100%)
+      return [r.name,denom?num(fw)+" / "+num(r.windows||0)+"（"+pc(fw,r.windows||0)+"）":num(fw),sh?num(sh):"—",r.volume?usd(r.volume):"—",
         sh?per(r.ev/sh)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
         o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+(r.avg_price!=null?"，保本 "+Math.round(r.avg_price*100)+"%":"")+"）":"—"]}))}
 function wkWeeks(rows){  // ② a line a weekend, the newest first; a line opened shows that weekend's cards and stretches
@@ -19128,13 +19171,15 @@ class WebServer:
                                                                     ensure_ascii=False, default=str).encode("utf-8"))
         if flag("rows"):  # the records of a card (the filter) opened on a day, as list rows: under a line of 今日按市场 (1.114.0); or over a range (1.151.0)
             flt, day, lean = journal_filter_of(params), arg("day"), flag("lean")
-            ranged = bool(arg("from") or arg("range"))
+            # 1.154.82 (an outside audit, 11-28): ...or since a version, as 按市场's line above it (journal_span) — the page sends
+            # since= for a line's records under a version chosen, and it was read as no days at all: every record of the card ever
+            ranged, since_ms = bool(arg("from") or arg("range") or since), 0
             if ranged:
-                today = dt.datetime.fromtimestamp(self.bot.market.now_ms() / 1000, BEIJING).date()
-                first, last = journal_days(arg("from"), arg("to"), arg("range"), today, CARDS_MAX_DAYS)
-            name = ("journal.json?rows&day=" + day + (f"&from={first}&to={last}" if ranged else "") + ("&lean=1" if lean else "") + (f"&week={week}" if week else "")
-                    + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week),
+                first, last, since_ms, _ = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS,
+                                                        self.bot.version_starts())
+            name = ("journal.json?rows&day=" + day + (f"&from={first}&to={last}" if ranged else "") + (f"&since={since_ms}" if since_ms else "")
+                    + ("&lean=1" if lean else "") + (f"&week={week}" if week else "") + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
+            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms),
                                                                     ensure_ascii=False, default=str).encode("utf-8"))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
@@ -21577,7 +21622,7 @@ class Bot:
     # 1.154.75 (/export 预挂明细): a settled record with a fill a row — when each side's first fill was seen, the underlying's price then and at the
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
-                           "首次成交距开场（秒）", "涨边首次成交距开场（秒）", "跌边首次成交距开场（秒）", "首次成交时标的价", "起点价", "终点价",
+                           "首次成交距开场（秒）", "涨边首次成交距开场（秒）", "跌边首次成交距开场（秒）", "首次成交时刻", "首次成交时标的价", "起点价", "终点价",
                            "首次成交到开场标的涨跌（%）", "场内涨跌（%）", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "挂出时距开场（分钟）")
     PREOPEN_SUMMARY_COLUMNS = ("表", "行", "挂出记录", "场次", "还挂着", "有成交记录", "成交份数", "成交额", "待结算记录", "待结算成本", "已结算记录", "赢", "输", "平",
                                "盈亏", "已撤没成交", "档位价", "每边份数", "已结算份数", "按五五开预期", "偏离σ", "两边都成交场次", "两边都成交盈亏",
@@ -21798,7 +21843,12 @@ class Bot:
         as the bot saw it, the underlying's price at the minute before it and at the window's start and end (Binance's 1-minute
         candles, as the card reads them: the minute before a fill is the last price known then) — and, in words, preopen.cancel_study:
         the P&L by how long before the start the first fill was seen, and each cancel time weighed. The last 30 days by default,
-        TALLY_MAX_DAYS at the most."""
+        TALLY_MAX_DAYS at the most.
+        1.154.82 (an outside audit, 11-28): no price later than the order could have filled — the first fill seen, or the moment
+        the order left the book (its cancel confirmed, its signed expiry) or the start, whichever came first; and a first fill
+        only read after the record's own cancel went out (the read after it: a minute or minutes on, past the start) has no
+        moment — its price and move blank, 首次成交时刻 撤单后才读到（时刻不详）. Read at the candle of that read, its "price at the
+        fill" was the window's own first minutes, and its move to the start that move backwards."""
         from preopen import cancel_study, cancel_study_text, quote_of
         d0, d1, rest, _, _ = self.export_days(words, "30d", TALLY_MAX_DAYS)
         if rest:
@@ -21830,12 +21880,17 @@ class Bot:
                 seen = {side: int(o["fill_ms"]) for side, o in (pair.get("orders") or {}).items() if o.get("fill_ms") and float(o.get("filled") or 0) > 0}
                 first = min(seen.values()) if seen else None
                 which = ("两边同时" if len(seen) == 2 and len(set(seen.values())) == 1 else min(seen, key=seen.get)) if seen else ""
-                fill_px = closes.get(first // 60_000 * 60_000 - 60_000) if first else None
+                cancel_at = min([int(pair[k]) for k in ("cancel_ms", "cancel_sent_ms") if pair.get(k)], default=0)  # (the cancel due, or sent before it)
+                gone = min([x for x in (int(pair.get("cancel_done_ms") or 0), int(pair.get("expires") or 0) * 1000) if x] + [start])  # off the book by then
+                late = bool(first) and first > (cancel_at or gone)
+                at = min(first, gone) if first else None
+                fill_px = closes.get(at // 60_000 * 60_000 - 60_000) if at and not late else None
                 start_px, end_px = closes.get(spec.start_ms), closes.get(spec.end_ms)
                 lead = lambda ms: "" if ms is None else round((start - ms) / 1000, 1)
                 out.append((ci, start, [tally_name(card), q["window"], q["name"], when(start).strftime("%Y-%m-%d %H:%M:%S"), WEEKDAYS[when(start).weekday()],
                                               r4(q["price"]), r4(q["shares"]), q["attempt"], r4(q["filled_up"]), r4(q["filled_down"]),
                                               {"up": "涨", "down": "跌"}.get(which, which), lead(first), lead(seen.get("up")), lead(seen.get("down")),
+                                              ("撤单后才读到（时刻不详）" if late else "撤单前") if first else "",
                                               r4(fill_px), r4(start_px), r4(end_px), pct(fill_px, start_px), pct(start_px, end_px),
                                               result.get(q["result"], ""), r4(q["pnl"]),
                                               r4(q["side_pnl"]["up"]) if q["filled_up"] > 0 else "", r4(q["side_pnl"]["down"]) if q["filled_down"] > 0 else "",
@@ -21847,7 +21902,8 @@ class Bot:
         out.sort(key=lambda x: (x[0], x[1]))
         data = await _blocking(self.export_csv, self.FILL_DETAIL_COLUMNS, [row for _, _, row in out])
         doc = Document(f"preopen-fills-{self.export_stamp()}.csv", data,
-                       f"预挂成交明细（{names}，{span}）{len(out)} 条：一条 = 一场的一个档位；成交时刻是机器人第一次看到成交的时刻，标的价是那之前最后一根 1 分钟 K 线的收盘")
+                       f"预挂成交明细（{names}，{span}）{len(out)} 条：一条 = 一场的一个档位；成交时刻是机器人第一次看到成交的时刻，标的价是那之前最后一根 1 分钟 K 线的收盘"
+                       "；撤单后才读到的成交时刻不详，标的价和涨跌留空")
         return [doc, "\n\n".join(texts)]
 
     async def preopen_records_csv(self, rows: list[dict], lo: int | None, hi: int | None, everything: bool) -> tuple[bytes, int, int]:
@@ -24266,7 +24322,7 @@ class Bot:
                            else self.config.sim_shares if shares is None else float(shares)), "fills": [], "revisions": [],
                  "entry": {"at": now_ms, "fair": model, "fair_up": mk.fair_up, "need": mk.need, **({"fair_cap": fair} if cut > 0 else {}),
                            # 1.154.79 (SIM_MARKET_BLEND): the weight, the market's own price and the fair price taken toward it (before the cap)
-                           **({"blend": blend, "mkt": market_view(mk.book, side), "fair_blend": fair + cut} if (blend := self.sim_blend(mk)) > 0 else {}),
+                           **({"blend": blend, "mkt": self.sim_market_view(mk, side), "fair_blend": fair + cut} if (blend := self.sim_blend(mk)) > 0 else {}),
                            "book": book_snapshot(mk.book),
                            "card": [edge_json(e, shown, e.label.replace("涨", mk.sides[0]).replace("跌", mk.sides[1]))
                                     for e in edges], **self.evidence_of(mk)},
@@ -25166,19 +25222,41 @@ class Bot:
         key = str(mk.key).upper()
         return next((float(w) for k, w in self.config.sim_market_blend if k == key), 0.0)
 
-    def sim_fair(self, mk: SimMarket, side: str) -> tuple[float, float]:
+    def sim_fair(self, mk: SimMarket, side: str, now_ms: int | None = None) -> tuple[float, float]:
         """The fair price the trader judges ``side`` by, and what was cut off it: the card's — 1.154.79: taken toward the market's
         own by SIM_MARKET_BLEND (sim_blend: SSE halfway; 33 days of 上证 where the market had been the better judge, the model
-        bearish on 32 of them) — at most SIM_MAX_FAIR_CENTS.
+        bearish on 32 of them; sim_market_view: our own orders taken out of the book) — at most SIM_MAX_FAIR_CENTS.
         The model is trusted that far and no further — an outcome it calls near certain has a tail a normal model
         cannot see (a 99¢ side goes to zero when something happens) — so such a side is bought or quoted only when the
         price leaves the bar under the limit (跌 99.6¢ fair, 85¢ ask: judged as 95 − 85.3 = 9.7¢, not 14.3¢), rather
-        than refused whatever the price (1.72.0–1.84.0: the 14¢ at 85¢ went untouched along with the 2¢ at 97¢)."""
+        than refused whatever the price (1.72.0–1.84.0: the 14¢ at 85¢ went untouched along with the 2¢ at 97¢).
+        1.154.82 (an outside audit, 11-28): ``now_ms`` given (sim_requote_reason), the market's part only from a book fresh then
+        and not crossed — the model alone on any other, whose levels no rule there reads."""
         fair = mk.fair_up if side == "up" else 1 - mk.fair_up
-        if (weight := self.sim_blend(mk)) > 0 and mk.book is not None:
-            fair += weight * (market_view(mk.book, side) - fair)
+        if ((weight := self.sim_blend(mk)) > 0 and mk.book is not None
+                and (now_ms is None or not (mk.book.stale(now_ms) or book_crossed(mk.book)))):
+            fair += weight * (self.sim_market_view(mk, side) - fair)
         limit = self.config.sim_max_fair
         return (limit, fair - limit) if limit < 1 - 1e-9 and fair > limit + 1e-9 else (fair, 0.0)
+
+    def sim_market_view(self, mk: SimMarket, side: str) -> float:
+        """market_view of ``mk``'s book less our own real orders on it (sim_own_book, 1.154.82): what SIM_MARKET_BLEND takes the
+        fair price toward, and what the record and the words say it was."""
+        return market_view(mk.book, side, self.sim_own_book(mk))
+
+    def sim_own_book(self, mk: SimMarket) -> list[tuple[str, float, float]]:
+        """Our own real orders ``mk``'s book shows, (side, price, shares), for market_view to take out (1.154.82, an outside audit,
+        11-28): each side's resting order — or the one whose cancel Predict confirmed after the book was read (sim_own_order, the
+        order maker_level takes out of the level it joins) — at the unfilled shares the book can show (own_on_book: none while it
+        is on its way, nor on a book read before Predict's answer). [] on paper: a paper order is on no book."""
+        if self.sim_paper():
+            return []
+        trades, out = self.sim_trades(), []
+        for side in ("up", "down"):
+            t = self.sim_own_order(trades, mk.market, side, mk.book)
+            if t is not None and (shares := own_on_book(t, mk.book)) > 1e-9:
+                out.append((side, float(t.get("price") or 0), shares))
+        return out
 
     def sim_blend_note(self, mk: SimMarket, side: str) -> str:
         """Words for SIM_MARKET_BLEND where it takes this card's side off the model's (1.154.79): the model's, the market's and the
@@ -25189,7 +25267,7 @@ class Bot:
         model = mk.fair_up if side == "up" else 1 - mk.fair_up
         fair, cut = self.sim_fair(mk, side)
         name = mk.sides[0 if side == "up" else 1]
-        return (f"{name}按模型 {cents(model)}、市场 {cents(market_view(mk.book, side))} 往市场靠 {weight * 100:g}% 计 {cents(fair + cut)}"
+        return (f"{name}按模型 {cents(model)}、市场 {cents(self.sim_market_view(mk, side))} 往市场靠 {weight * 100:g}% 计 {cents(fair + cut)}"
                 + (f"、按上限 {cents(fair)}" if cut > 0 else "") + "（SIM_MARKET_BLEND）")
 
     def sim_judged(self, mk: SimMarket, side: str) -> dict:
@@ -25448,7 +25526,8 @@ class Bot:
         (SIM_MAKER_SESSION), its edge fell under the exit line (SIM_MAKER_EXIT_CENTS), the valid 买1 is gone or has moved
         (SIM_MAKER_MIN_BID; either for SIM_MAKER_FOLLOW_SETTLE_SECONDS: sim_follow_settled). "" while it may stand. On a
         stale or crossed book the rules that read the book wait for a fresh one; those that need the fair price alone —
-        the exit line, after hours the after-hours bar — are judged all the same (1.150.0), and a held card's order
+        the exit line, after hours the after-hours bar — are judged all the same (1.150.0; 1.154.82: on the model's fair price
+        there, SIM_MARKET_BLEND's market part being the book's), and a held card's order
         stands (sim_unpriced_reason) — but for a market held by its book alone (mk.decided: a first-touch market's book
         trading the question as settled; a flip / market-cap level whose book disputes what our data settled): an order
         resting there is judged as on a card that holds nothing, and a decision not yet sent is void."""
@@ -25503,7 +25582,12 @@ class Bot:
             # turned did, and is judged as that one is. Under the other holds a waiting decision is sent as before: unchanged.)
             return f"卡片暂不建议（{mk.hold}）"
         side, price = str(trade.get("side") or "up"), float(trade.get("price") or 0)
-        fair, _ = self.sim_fair(mk, side)  # the edge as the order was judged: at most SIM_MAX_FAIR_CENTS
+        # the edge as the order was judged: at most SIM_MAX_FAIR_CENTS. 1.154.82 (an outside audit, 11-28): with SIM_MARKET_BLEND the
+        # fair price reads the book's middle (market_view) — not this one's when it is stale or crossed (``now_ms``: the model alone
+        # then), or the two lines below read the very book their rules leave unread: a snapshot crossed by an ask left behind
+        # withdrew a bid both the book before and the one after kept (placed again at the next look, its queue lost), and a book
+        # frozen above the model held up a bid the model's fall had put under the exit line
+        fair, _ = self.sim_fair(mk, side, now_ms)
         edge = fair - price
         exit_edge = self.sim_maker_exit(mk)
         if exit_edge > 0 and edge < exit_edge - 1e-9:
@@ -26047,11 +26131,16 @@ class Bot:
 
     def sim_still(self, trades: Mapping[str, dict], tid: str) -> bool:
         """Whether the record ``trades`` held at ``tid`` before a wait is still the one kept there (1.154.76, an outside audit of
-        1.154.74, P0-2). ``trades`` is the view the step took: a record moved meanwhile (sim_rekey: a withdrawal by the express lane,
-        a failed order's attempt record) leaves it — the table's keys changing, the view is made a copy of what it held (TradeIndex)
-        — still naming the old key. sim_confirm took that for "not moved" and saved the record back under it: one fill kept under
-        two keys, counted twice in the P&L, the cost and the day's loss figure; or, the slot quoted again meanwhile, saved over
-        the new order's record."""
+        1.154.74, P0-2). A record moved meanwhile (sim_rekey: a withdrawal by the express lane, a failed order's attempt record)
+        leaves a view of the records — the table's keys changing, the view is made a copy of what it held (TradeIndex) — still
+        naming the old key. sim_confirm took that for "not moved" and saved the record back under it: one fill kept under two
+        keys, counted twice in the P&L, the cost and the day's loss figure; or, the slot quoted again meanwhile, saved over the
+        new order's record.
+        1.154.82 (an outside audit, 11-28): ``trades`` is what the look found before its wait (sim_confirm's own tid -> record, as
+        it scanned), never a view somebody goes on changing. Handed the step's view, which the step itself changes while the
+        answers are on their way (a slot quoted or taken again: its record moved to tid#n, the fresh order put at tid), the fresh
+        order was "still there" against itself: the old record's market answer went onto it — a resting order expired, a new
+        buy settled — and the record that was due waited a round."""
         held = trades.get(tid)
         return held is not None and self.sim_trades().get(tid) is held
 
@@ -26061,8 +26150,12 @@ class Bot:
         not. Asked at most every SIM_CONFIRM_SECONDS per market; a failed or unreadable answer leaves it pending."""
         wanted: dict[str, list[str]] = {}
         lookups: dict[str, list[str]] = {}  # slug -> old records without the market's id
+        # 1.154.82 (an outside audit, 11-28): each due record as found here, before the waits — ``trades`` is the step's view, which
+        # the step goes on changing meanwhile (sim_decide: a slot quoted or taken again holds its fresh order under the key)
+        seen: dict[str, dict] = {}
         for tid, trade in trades_open(trades):  # 1.154.22: (a record sim_due may name is open: not confirmed, not over unfilled)
             if self.sim_due(trade, now_ms):
+                seen[tid] = trade
                 mid = trade.get("market_id") or trade["market"].partition("#")[2]
                 if not mid:
                     slug = str(trade.get("slug") or trade["market"])
@@ -26083,11 +26176,11 @@ class Bot:
                 if not isinstance(market, dict) or not market.get("id"):
                     continue
                 mid = self.sim_mids[slug] = str(market["id"])
-                tids = [tid for tid in lookups[slug] if self.sim_still(trades, tid)]  # a record the step moved meanwhile: next round
+                tids = [tid for tid in lookups[slug] if self.sim_still(seen, tid)]  # a record the step moved meanwhile: next round
                 for tid in tids:
-                    trades[tid]["market_id"] = mid
+                    seen[tid]["market_id"] = mid
                     wanted.setdefault(mid, []).append(tid)
-                self.sim_save((tid, trades[tid]) for tid in tids)
+                self.sim_save((tid, seen[tid]) for tid in tids)
         due = [mid for mid in wanted if time.monotonic() - self.sim_checked.get(mid, -1e9) >= self.SIM_CONFIRM_SECONDS]
         for mid in due:
             self.sim_checked[mid] = time.monotonic()
@@ -26095,11 +26188,11 @@ class Bot:
         answers = await asyncio.gather(*(self.predict.market_details(mid) for mid in due), return_exceptions=True)
         for mid, details in zip(due, answers):
             tids = wanted[mid]
-            tids = [tid for tid in tids if self.sim_still(trades, tid)]  # a record the step moved meanwhile (sim_rekey): next round
+            tids = [tid for tid in tids if self.sim_still(seen, tid)]  # a record moved meanwhile (sim_rekey), by the step too: next round
             if isinstance(details, BaseException):
                 for tid in tids:
-                    trades[tid]["final_error"] = clean_error(details) or type(details).__name__
-                self.sim_save((tid, trades[tid]) for tid in tids)
+                    seen[tid]["final_error"] = clean_error(details) or type(details).__name__
+                self.sim_save((tid, seen[tid]) for tid in tids)
                 continue
             resolved = details.get("resolved")
             # 1.154.77 (an outside audit's "to verify" 1): only on a market Predict calls settled — a result named before that may
@@ -26107,7 +26200,7 @@ class Bot:
             # (RDM-OPEN-SHAPES). Meanwhile it waits, its local result standing, asked again at the next round
             final = resolved if resolved and PredictFeed.market_settled(details) else None
             for tid in tids:
-                trade = trades[tid]
+                trade = seen[tid]
                 trade.pop("final_error", None)
                 up = self.resolution_up(trade, final) if final else None
                 if up is None:
@@ -27075,14 +27168,22 @@ class Bot:
                 for _, label in MARKOUT_HORIZONS if label in marks) + "；持续为负 = 挂单常被更快的人吃掉旧报价")
         return lines
 
-    def sim_recent_stats(self) -> dict[str, dict]:
+    def sim_recent_stats(self, trades: Iterable[dict] | None = None) -> dict[str, dict]:
         """{'今天': stats, '近 7 天': stats} over the trades settled in those windows (Beijing days): the lifetime total
-        cannot say whether the model has stopped working lately."""
+        cannot say whether the model has stopped working lately. ``trades``: those records alone (1.154.82: the real orders',
+        and the paper ones apart — journal_part), every one without."""
         now_ms = self.market.now_ms()
         today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         windows = {"今天": int(today.timestamp() * 1000), "近 7 天": int((today - dt.timedelta(days=6)).timestamp() * 1000)}
-        trades = [t for t in self.sim_trades().values() if t["status"] == "settled" and t.get("settled")]
+        trades = [t for t in (self.sim_trades().values() if trades is None else trades) if t["status"] == "settled" and t.get("settled")]
         return {label: sim_stats([t for t in trades if int(t["settled"]) >= since]) for label, since in windows.items()}
+
+    def journal_part(self, trades: list[dict], marks: Mapping) -> dict:
+        """The review page's four tiles over some of the records (1.154.82): the totals (sim_stats), the last days'
+        (sim_recent_stats) and the open positions at the books' middles — journal_payload's ``real`` and ``paper``."""
+        held = summary_of([t for t in trades if t.get("status") in {"filled", "resting"}], marks)
+        return {"total": sim_stats(trades), "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
+                "unrealized": held["unrealized"], "marked": held["marked"]}
 
     JOURNAL_HISTORY = 300  # finished trades the review page lists at first; the older ones come on request (journal.json?all=1)
     JOURNAL_LIGHT = ("id", "market", "slug", "item", "kind", "key", "card", "side", "label", "maker", "deep", "sweep", "floor", "price", "shares", "order",
@@ -27112,10 +27213,14 @@ class Bot:
     def journal_payload(self, full: bool = False, history: int | None = None) -> dict:
         """The review page's data and the JSON export: the totals (lifetime, today, the last 7 days), the groups, the
         common risks, and the trades newest first — as list rows, the open ones and the last ``history`` finished ones
-        (JOURNAL_HISTORY when None, every one when 0), or as whole records when ``full``."""
+        (JOURNAL_HISTORY when None, every one when 0), or as whole records when ``full``.
+        1.154.82 (an outside audit, 11-28): with real orders among the records, ``real`` and ``paper`` — the tiles' figures over
+        each alone (journal_part): in the live mode the page's four tiles are the real orders', the paper records' 模拟另计
+        beside them. They summed both: a real loss of $47 and a paper win of $53 read +$6 (+6.4%)."""
         now_ms = self.market.now_ms()
         trades = sorted(self.sim_trades().items(), key=lambda kv: kv[1].get("opened", 0), reverse=True)
         values = [t for _, t in trades]
+        real = [t for t in values if isinstance(t.get("live"), dict)]
         markets: dict[str, SimMarket] = {}
         if any(t["status"] in {"resting", "filled"} for t in values):
             try:
@@ -27145,6 +27250,8 @@ class Bot:
                 "summary": self.summary_rows(values, marks),  # per day the records were opened on, per kind and way under each, and 累计 (the pre-open quotes counted in)
                 "analysis": self.sim_analysis(values, marks),  # per underlying, per edge / fair bucket, per session part, the makers, the refused buys
                 "unrealized": totals["unrealized"], "marked": totals["marked"],  # the open positions at the fresh books' middles
+                **({"real": self.journal_part(real, marks), "paper": self.journal_part([t for t in values if not isinstance(t.get("live"), dict)], marks)}
+                   if real else {}),  # 1.154.82: the tiles' real orders apart from the paper records
                 "group_cap": self.config.sim_group_usd, "history": limit, "more": len(rows) - len(shown), "trades": shown}
 
     @staticmethod
@@ -27268,8 +27375,7 @@ class Bot:
         d0, d1, since_ms, label = journal_span(frm, to, rng, since, now_ms, CARDS_MAX_DAYS, self.version_starts())
         week = journal_week(week)
         label += f" · {JOURNAL_WEEKS[week]}" if week else ""
-        opened = lambda t: (d0 <= dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() <= d1
-                            and int(t.get("opened") or 0) >= since_ms and at_week(int(t.get("opened") or 0), week))
+        opened = lambda t: int(t.get("opened") or 0) >= since_ms and at_span(int(t.get("opened") or 0), d0, d1, week)  # (1.154.82: at_span)
         trades = [t for t in self.sim_trades().values() if journal_match(t, flt) and opened(t)]
         markets: dict[str, SimMarket] = {}
         if any(t["status"] in {"resting", "filled"} for t in trades):
@@ -27291,15 +27397,17 @@ class Bot:
         周末数据 (1.154.80): the span as weekend_span draws it; the pre-open mode's weekend (preopen_weekend: the windows by their
         start, the round-the-clock cards alone unless ``scope`` is "all") and the model trader's (its records by their order:
         the weekend's against the weekdays', by card, weekend by weekend — every card: its own markets say which trade then)."""
-        from preopen import WEEKEND_END_HOUR, on_weekend, weekend_label, weekend_of
+        from preopen import WEEKEND_END_HOUR, in_span, on_weekend, weekend_label, weekend_of
         now_ms = self.market.now_ms()
         today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()
         scope = "all" if scope == "all" else "crypto"
         span = span if span in WEEKEND_SPANS else ""
         d0, d1, since_ms, label = weekend_span(span, frm, to, since, now_ms, self.version_starts())
         at = lambda t: int(t.get("opened") or 0)
+        day = lambda t: dt.datetime.fromtimestamp(at(t) / 1000, BEIJING).date().isoformat()
+        # 1.154.82: a weekend's Monday hours with its Sunday (in_span), as the pre-open mode's
         trades = [t for t in self.sim_trades().values()
-                  if d0 <= dt.datetime.fromtimestamp(at(t) / 1000, BEIJING).date() <= d1 and at(t) >= since_ms]
+                  if at(t) >= since_ms and in_span(at(t), day(t), d0.isoformat(), d1.isoformat(), "weekend" if on_weekend(at(t)) else "weekday")]
         markets: dict[str, SimMarket] = {}
         if any(t["status"] in {"resting", "filled"} for t in trades):
             try:
@@ -27543,14 +27651,14 @@ class Bot:
                 "summary": self.summary_rows(values, marks, flt), "analysis": self.sim_analysis(values, marks, flt)}
 
     def journal_rows(self, flt: Mapping | None = None, day: str = "", lean: bool = False, first: dt.date | None = None,
-                     last: dt.date | None = None, week: str = "") -> dict:
+                     last: dt.date | None = None, week: str = "", since_ms: int = 0) -> dict:
         """The records in ``flt`` (journal_filter_of) opened on ``day`` — a Beijing date, "today" for the bot's, "" (or
         one that does not read) for any day — as list rows (journal_row), newest first, with summary_of them: what
         the review page shows under a line of 今日按市场 (journal.json?rows=1&day=today&card=…, 1.114.0) and under a
         day of the summary (1.115.0). The list payload holds only the latest records; this reads every one of the
         day. ``lean`` lists only the settled, open and resting ones (the total is still over every one): a day's
         thousands of unfilled orders are counted, not sent. ``first``..``last`` (1.151.0): the days of a range instead (a
-        line of 按市场 over several days)."""
+        line of 按市场 over several days) — ``since_ms`` (1.154.82): from that moment on, a version's first run, as the line's."""
         flt = dict(flt or {})
         now_ms = self.market.now_ms()
         wanted: dt.date | None = None
@@ -27559,12 +27667,13 @@ class Bot:
         elif day.strip():
             with contextlib.suppress(ValueError):
                 wanted = dt.date.fromisoformat(day.strip())
-        if first is not None and last is not None:
-            opened_on = lambda t: first <= dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() <= last
-        else:
-            opened_on = lambda t: wanted is None or dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() == wanted
         week = journal_week(week)  # 1.154.80: 按市场 over the weekend's alone, or the weekdays'
-        trades = sorted(((tid, t) for tid, t in self.sim_trades().items() if journal_match(t, flt) and opened_on(t) and at_week(int(t.get("opened") or 0), week)),
+        if first is not None and last is not None:  # (1.154.82: as journal_cards takes them — at_span)
+            taken = lambda t: int(t.get("opened") or 0) >= since_ms and at_span(int(t.get("opened") or 0), first, last, week)
+        else:
+            taken = lambda t: ((wanted is None or dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() == wanted)
+                               and at_week(int(t.get("opened") or 0), week))
+        trades = sorted(((tid, t) for tid, t in self.sim_trades().items() if journal_match(t, flt) and taken(t)),
                         key=lambda kv: kv[1].get("opened", 0), reverse=True)
         values = [t for _, t in trades]
         markets: dict[str, SimMarket] = {}

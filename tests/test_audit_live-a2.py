@@ -797,7 +797,8 @@ async def live_fill_after_local_settle():
 
     async def express_taker():
         """(a) An express-lane taker fills at once on Predict; the touch is recorded; the NEXT step settles the market on the bot's
-        own data before its sync reads the fill (the record lapses at 0 shares), then the cancel's read finds the 100 shares."""
+        own data before its sync reads the fill (the record lapses at 0 shares), then the cancel's read finds the 100 shares —
+        settled on the 98.55 the account holds of them (1.154.82: the fee taken in shares), at the $58.00 they cost."""
         t0 = BJ(11, 10, 23, 59)
         bot, api = await setup(t0, "taker")
         await bot.sim_express(spec.key)
@@ -809,22 +810,22 @@ async def live_fill_after_local_settle():
         t2 = t0 + 3_000
         await look(bot, t2, touch(0.0, *lost, t2))
         t = rec(bot, oid)
-        assert t["status"] == "settled" and t["payout"] == 0.0 and t["shares"] == 100 and t["confirm"] == "local" and t["live"]["state"] == "done", see(t)
-        assert t["settled"] == t2 and m.sim_status(t) == "输 −$58.84" and "先触及" in t["note"] and late_note in t["note"], see(t)
+        assert t["status"] == "settled" and t["payout"] == 0.0 and t["shares"] == 98.551724 and t["confirm"] == "local" and t["live"]["state"] == "done", see(t)
+        assert t["settled"] == t2 and m.sim_status(t) == "输 −$58.00" and "先触及" in t["note"] and late_note in t["note"], see(t)
         assert f"{late_event} 100/100 份：按已有的结果（本地预结算）结算，计入今日已结算盈亏" in whats(t) and whats(t).count("撤单：市场已出结果") == 1, whats(t)
-        assert day(bot, t2) == -58.84 and m.sim_stats([t])["losses"] == 1 and m.sim_stats([t])["expired"] == 0, (day(bot, t2), see(t))
-        assert stored(bot, oid) == kept(t) == ("settled", 100.0, 0.0, t2), ("saved so, not only in the step's view", stored(bot, oid))
+        assert day(bot, t2) == -58.0 and m.sim_stats([t])["losses"] == 1 and m.sim_stats([t])["expired"] == 0, (day(bot, t2), see(t))
+        assert stored(bot, oid) == kept(t) == ("settled", 98.551724, 0.0, t2), ("saved so, not only in the step's view", stored(bot, oid))
         # the loss stop sees it from this moment: nothing more is sent (the gate recomputes the day's loss); the switch trips at the next step
         assert "已达 LIVE_MAX_DAILY_LOSS_USD $50" in bot.live_send_block(t, bot.sim_trades(), t2), bot.live_send_block(t, bot.sim_trades(), t2)
         await look(bot, t2 + 5_000, touch(0.0, *lost, t2 + 5_000))
-        assert "今日已结算亏损 −$58.84" in bot.live_killed(), bot.live_kill_record()
+        assert "今日已结算亏损 −$58.00" in bot.live_killed(), bot.live_kill_record()
         # Predict's result after midnight confirms it: the loss stays on the day it became known (counted and stopped then), once
         predict_says(bot, low)
         t3 = BJ(11, 11, 0, 30)
         await look(bot, t3, touch(0.0, *lost, t3))
         t = rec(bot, oid)
         assert t["status"] == "settled" and t["confirm"] == "confirmed" and t["payout"] == 0.0 and t["settled"] == t2 and not t["revisions"], see(t)
-        assert day(bot, t3) == 0 and day(bot, t2 + 30_000) == -58.84, (day(bot, t3), day(bot, t2 + 30_000))
+        assert day(bot, t3) == 0 and day(bot, t2 + 30_000) == -58.0, (day(bot, t3), day(bot, t2 + 30_000))
 
     async def blind_maker(view):
         """(b) A resting bid swept by the dump at the touch. With a fresh book the exit line withdraws it first (the normal path,
@@ -989,7 +990,8 @@ async def live_fill_after_local_settle():
         up1, up2 = first == "high", final == "high"
         await look(bot, t2, touch(float(up1), *(won if up1 else lost), t2))
         t = rec(bot, oid)
-        assert t["status"] == "settled" and t["payout"] == float(up1) and t["settled"] == t2 and day(bot, t2) == (41.16 if up1 else -58.84), see(t)
+        # (1.154.82: settled seconds after its fill, before any positions check — on the 98.55 held of the 100 bought, at the $58.00 spent)
+        assert t["status"] == "settled" and t["payout"] == float(up1) and t["settled"] == t2 and day(bot, t2) == (40.5517 if up1 else -58.0), see(t)
         predict_says(bot, high if up2 else low)
         await look(bot, when, touch(float(up2), *(won if up2 else lost), when))
         t = rec(bot, oid)
@@ -1012,13 +1014,13 @@ async def live_fill_after_local_settle():
         touched(bot, "high", t0 - 60_000)
         t2 = t0 + 3_000
         await look(bot, t2, touch(1.0, *won, t2))
-        assert rec(bot, oid)["payout"] == 1.0 and day(bot, t2) == 41.16, see(rec(bot, oid))
+        assert rec(bot, oid)["payout"] == 1.0 and day(bot, t2) == 40.5517, see(rec(bot, oid))
         touched(bot, "low", t0 - 120_000)  # the bot's own data corrected
         t3 = BJ(11, 11, 0, 10)
         await look(bot, t3, touch(0.0, *lost, t3))
         t = rec(bot, oid)
         assert t["payout"] == 0.0 and t["settled"] == t2 and [(r["by"], r["at"]) for r in t["revisions"]] == [("本地数据更正", t3)], see(t)
-        assert day(bot, t3) == -100 and "今日已结算亏损 −$100.00" in bot.live_killed(), (day(bot, t3), bot.live_kill_record())
+        assert day(bot, t3) == -98.5517 and "今日已结算亏损 −$98.55" in bot.live_killed(), (day(bot, t3), bot.live_kill_record())
         predict_says(bot, high)
         t4 = BJ(11, 11, 0, 30)
         await look(bot, t4, touch(1.0, *won, t4))
@@ -1030,14 +1032,14 @@ async def live_fill_after_local_settle():
     cases = [(express_taker,), (blind_maker, "fresh"), (blind_maker, "stale"), (blind_maker, "crossed"), (blind_maker, "gone"), (winner,),
              (late_backfill, BJ(11, 10, 14, 0), True), (late_backfill, BJ(11, 10, 14, 0), False), (late_backfill, BJ(11, 10, 23, 58), True),
              (partial_then_more,), (predict_first,), (stuck_before,),
-             # a local win at 23:59, Predict says the other line at 00:30: the +41.16 was 11-10's, the 100 the correction took is 11-11's
-             (correction, "high", "low", next_day, -100.0, True),
-             # ...a local loss Predict turns into a win the next day gives that day's stop no room (the −58.84 was 11-10's)
+             # a local win at 23:59, Predict says the other line at 00:30: the +40.55 was 11-10's, the 98.55 the correction took is 11-11's
+             (correction, "high", "low", next_day, -98.5517, True),
+             # ...a local loss Predict turns into a win the next day gives that day's stop no room (the −58.00 was 11-10's)
              (correction, "low", "high", next_day, 0.0, False),
              # ...Predict agreeing the next day changes nothing
              (correction, "low", "low", next_day, 0.0, False),
              # ...and a correction on the day of the settlement is the record's P&L as it stands, once (as before)
-             (correction, "high", "low", same_day, -58.84, True), (corrected_twice,)]
+             (correction, "high", "low", same_day, -58.0, True), (corrected_twice,)]
     for case, *args in cases:
         await case(*args)
     print("LIVE_FILL_AFTER_LOCAL_SETTLE_OK")
