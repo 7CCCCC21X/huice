@@ -18591,6 +18591,8 @@ qBox.addEventListener("compositionend",()=>{qComposing=false;qLater()});
 qBox.addEventListener("input",e=>{if(qComposing||e.isComposing)return;qLater()});
 qBox.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.isComposing&&!qComposing)qApply()});
 document.getElementById("findbtn").addEventListener("click",()=>{qBox.scrollIntoView({block:"center"});qBox.focus({preventScroll:true})});  // J09: 查交易
+// 1.154.89: a search handed over in the address (?q=…: the control page's 到复盘页查全部记录 carries its own) is the box's from the start
+try{const v=(new URLSearchParams(location.search).get("q")||"").trim();if(v){qBox.value=v;qF=v;qW=v.toLowerCase().split(/\s+/).filter(Boolean)}}catch(e){}
 document.getElementById("sumhd").addEventListener("click",()=>{sumOpen=!sumOpen;try{localStorage.setItem("jrnsum",sumOpen?"1":"0")}catch(e){}
   document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开"});
 async function reread(b){  // a 刷新 button (1.113.0 by 今日按市场, 1.113.1 on the 复盘分析 header): the list, the summary and the analysis re-read at once
@@ -19392,7 +19394,7 @@ function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=
   const shown=rows.filter(r=>(recTab==="all"||r.group===recTab)&&(!recQ||(r.item+" "+r.label).toLowerCase().includes(recQ)));
   const o=$("orders");o.replaceChildren();
   if(older&&(recTab==="history"||recTab==="all"||recQ)){const p=el("p","recnote","这里只列出挂单、持仓和最近 "+capN+" 笔已结束的记录，更早的 "+older+" 笔不在这里。"),a=el("a","","到复盘页查全部记录 →");
-    a.href=base+"/journal";p.append(a);o.append(p)}
+    a.href=base+"/journal"+(recQ?"?q="+encodeURIComponent(recQ):"");p.append(a);o.append(p)}  // (the search handed over: the review page starts with it)
   if(!shown.length){o.append(el("p","mut",!rows.length?"还没有记录：等有卡片的净优势达到门槛就开始。":recQ&&older?"最近的记录里没有含“"+recQ+"”的；更早的在复盘页（上面的链接），那里可以搜全部记录。":"这一栏没有记录。"));return}
   const t=el("table");const h=el("tr");["时间","市场","方向","价格×份数","状态","订单",""].forEach(x=>h.append(el("th","",x)));t.append(h);
   shown.forEach(r=>{const tr=el("tr");tr.append(el("td","",r.opened));

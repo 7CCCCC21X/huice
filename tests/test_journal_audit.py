@@ -497,4 +497,7 @@ async def browser_check() -> None:
 
 
 asyncio.run(browser_check())
+# 1.154.89: a search handed over in the address (?q=…) is the box's from the start — the control page's 到复盘页查全部记录 carries its own
+assert 'new URLSearchParams(location.search).get("q")' in PAGE and "qBox.value=v;qF=v;" in PAGE
+assert 'a.href=base+"/journal"+(recQ?"?q="+encodeURIComponent(recQ):"")' in m.CONTROL_PAGE
 print("JOURNAL_AUDIT_OK")
