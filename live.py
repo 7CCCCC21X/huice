@@ -2435,7 +2435,49 @@ class LiveBot(core.Bot):
         if not record.get("resumed"):
             return -cap
         found = record.get("resumed_pnl")
-        return -cap + min(0.0, float(found)) if found is not None else -math.inf
+        return self.live_line_after_resume(cap, float(found)) if found is not None else -math.inf
+
+    @staticmethod
+    def live_line_after_resume(cap: float, pnl: float) -> float:
+        """Where the loss stop stands once a resume taken at the day's settled ``pnl`` has lifted it (live_loss_floor): a cap's worth
+        under the loss found; a day in profit keeps the plain line. 1.154.89: one formula for the stop and for the control page's
+        question before a resume (live_status' resume_floor)."""
+        return -cap + min(0.0, pnl)
+
+    def live_holds(self) -> dict:
+        """What a resume (/live resume, the control page's 恢复) lifts now, each named so that the page can send back what it showed:
+        the model trader's pause (its record's time and reason), today's standing loss stop (its record's time) and the pre-open mode's manual
+        pause — "" / False for none. 1.154.89 (an outside audit, 11-29: C01)."""
+        paused = self.live_kept("live:paused")
+        record = self.live_kill_record()
+        standing = bool(record) and not record.get("resumed")
+        return {"pause_id": f"{paused.get('at') or ''}|{paused.get('why') or ''}" if isinstance(paused, dict) else "",  # (the reason too: two in a millisecond)
+                "kill_id": str(record.get("at") or record.get("why") or "?") if standing else "",
+                "preopen_paused": bool(getattr(getattr(self, "preopen", None), "manual_pause", False))}
+
+    def live_resume_stale(self, data: dict) -> str:
+        """Why the control page's 恢复 is not carried out: a hold it would lift that the owner did not confirm ("" when none).
+        1.154.89 (an outside audit, 11-29: C01): the page was opened on a pause, today's loss stop tripped behind it (−$205 at a
+        $200 cap), and 恢复 — asked about the pause the page still showed, or about nothing — lifted the stop too: its line went
+        from −$200 to −$405 with no word of it. The page now sends what its question named (pause_id, kill_id, preopen_paused,
+        from live_status): a stop standing is lifted only when it is the one confirmed — a request naming none (a tab opened
+        before this version, a hand-made request) is refused while one stands —, and with the names sent, a pause or the pre-open
+        mode's pause the question did not show is refused too. /live resume (Telegram) is the owner's own word and unchanged."""
+        holds = self.live_holds()
+        named = any(k in data for k in ("pause_id", "kill_id", "preopen_paused"))
+        news = []
+        if holds["kill_id"] and str(data.get("kill_id") or "") != holds["kill_id"]:
+            news.append(f"今日亏损停机（{self.live_killed()}）")
+        if named and holds["pause_id"] and str(data.get("pause_id") or "") != holds["pause_id"]:
+            news.append(f"暂停开新仓（{self.live_paused()}）")
+        if named and holds["preopen_paused"] and data.get("preopen_paused") is not True:
+            news.append("开盘前预挂的手动暂停")
+        if not news:
+            return ""
+        return ("❌ 没有恢复：" + ("现在生效的" if named else "") + "、".join(news)
+                + ("和你确认时页面上的不一样（页面的数据过期了，或刚有新的停机或暂停）。" if named
+                   else "正在生效，网页上的“恢复”要先确认这次会解除它（这个页面可能是旧版本，请刷新）。")
+                + "状态已重新读取：看清这次会解除什么，再点一次“恢复”。")
 
     def live_resumed_floor(self) -> float | None:
         """For the status texts: the line the stop stands at once /live resume has lifted it today (live_loss_floor) — the
@@ -7401,7 +7443,10 @@ class LiveBot(core.Bot):
                          "cancellable": t["status"] == "resting" and st.get("state") in {"open", "placing"} and bool(st.get("order_id")),
                          "url": self.sim_url(t)})
         positions, at = self.live_positions
-        return {"ready": self.live.ready, "ready_error": self.live.not_ready_why, "mode": c.live_mode, "paused": self.live_paused(), "killed": self.live_killed(),
+        # 1.154.89 (an outside audit, 11-29: C01): what 恢复 would lift now, named (live_holds) — the page's question lists them and
+        # its request sends the names back (live_resume_stale) — and the line today's stop would stand at once lifted (resume_floor)
+        holds, killed, cap = self.live_holds(), self.live_killed(), c.live_max_daily_loss_usd
+        return {"ready": self.live.ready, "ready_error": self.live.not_ready_why, "mode": c.live_mode, "paused": self.live_paused(), "killed": killed, **holds,
                 "lines": self.live.summary_lines(), "info": self.live.summary_info(), "account": short_addr(self.live.wallet.maker),
                 "exposure": self.live_exposure(trades), "daily_pnl": (own_pnl := self.live_daily_pnl(trades, now_ms)),
                 # the stop (live_check_kill / live_send_block) compares the model trader's day PLUS the pre-open mode's against
@@ -7409,6 +7454,8 @@ class LiveBot(core.Bot):
                 "preopen_pnl": (pre_pnl := self.preopen_pnl()), "rules_pnl": (rule_pnl := self.rules_pnl()), "day_pnl": own_pnl + pre_pnl + rule_pnl,
                 "caps": {"order": c.live_max_order_usd, "open": c.live_max_open_usd, "daily_loss": c.live_max_daily_loss_usd},
                 "loss_floor": self.live_resumed_floor(),  # 1.150.0: where the loss stop stands after today's /live resume (None: at the cap)
+                # (1.154.89, C01: ...and where it would stand if 恢复 lifted today's standing stop now — the figure the resume keeps)
+                "resume_floor": self.live_line_after_resume(cap, own_pnl + pre_pnl + rule_pnl) if killed and cap else None,
                 "resting": sum(t["status"] == "resting" for _, t in live),
                 "unconfirmed": sum(t["live"].get("state") in {"pending", "placing", "cancelling", "unknown"} for _, t in live),
                 "synced_at": core.stamp(self.live_synced_at) if self.live_synced_at else "",
@@ -7635,7 +7682,13 @@ class LiveBot(core.Bot):
             # as an unknown order of the model trader's makes the stop a ❌ below, FR-STOP-OK-UNKNOWN)
             stop_failed = self.live_cancel_failed(second) or bool(unkept)
             return {"ok": not stop_failed, "message": text}
-        elif action in {"resume", "redeem", "check", "orders", "positions"}:
+        elif action == "resume":
+            # 1.154.89 (an outside audit, 11-29: C01): only what the page's question named is lifted (live_resume_stale); the check and
+            # the resume run with no await between them (live_action's resume writes before its first)
+            if stale := self.live_resume_stale(data):
+                return {"ok": False, "message": stale}
+            text = await self.live_action(action, [], now_ms)
+        elif action in {"redeem", "check", "orders", "positions"}:
             text = await self.live_action(action, [], now_ms)
         else:
             return {"ok": False, "message": "未知操作"}

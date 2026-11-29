@@ -104,7 +104,7 @@ assert 'L.positions.join("\\n")' not in page, "C06: a position a line, not one t
 assert page.count("本机器人没有记录的挂单（#") == 1, "C06: the unrecorded open orders once (待处理), not in 真实交易 as well"
 assert '"注意"' not in page
 # the page's own layout: 待处理 / Predict 持仓 / 最近错误 before the settings, 订单与持仓 and 挂单检查 across both columns
-body = page[page.index('<div class="cols">'):page.index('<div id="toast">')]
+body = page[page.index('<div class="cols">'):page.index('<div id="toast"')]  # (the toast starts hidden: 1.154.89, A06)
 order = [x for x in re.findall(r'<section class="card acct" id="(\w+)"', body)]
 assert order == ["live", "exbox", "posbox", "errbox", "recbox", "checksbox", "quick", "settings"], order
 assert '<div class="col span">\n<section class="card acct" id="recbox">' in body and ".cols>.span{grid-column:1/-1}" in page
@@ -205,7 +205,8 @@ const { chromium } = require('playwright');
     const r = { errors };
     r.bar = await page.$eval('#bar', b => ({ h: b.offsetHeight, wrap: getComputedStyle(b).flexWrap, pos: getComputedStyle(b).position, nums: getComputedStyle(b).fontVariantNumeric,
       text: b.innerText.replace(/\s+/g, ' '), chips: [...b.querySelectorAll('.chip')].map(c => [c.querySelector('.k') ? c.querySelector('.k').textContent.trim() : '', c.className]),
-      ex: [...b.querySelectorAll('a.chip')].map(a => [a.getAttribute('href'), a.textContent, a.className]) }));
+      ex: [...b.querySelectorAll('a.chip')].map(a => [a.getAttribute('href'), a.textContent, a.className]),
+      stop: (q => q ? [Math.round(q.left), Math.round(q.right), innerWidth] : null)(b.querySelector('.fstop') && b.querySelector('.fstop').getBoundingClientRect()), sw: b.scrollWidth, cw: b.clientWidth }));
     r.top = await page.evaluate(() => Object.fromEntries(['live', 'exbox', 'posbox', 'errbox', 'recbox', 'checksbox', 'quick', 'settings'].map(id => [id, Math.round(document.getElementById(id).getBoundingClientRect().top + scrollY)])));
     r.orders = await page.$eval('#orders', o => { const R = o.getBoundingClientRect(), b = o.querySelector('button.bad'), q = b && b.getBoundingClientRect(), st = o.querySelector('td.stc');
       return { cw: o.clientWidth, sw: o.scrollWidth, btn: q ? [Math.round(q.left), Math.round(q.right), Math.round(R.right), innerWidth] : null, st: st ? Math.round(st.getBoundingClientRect().right - R.right) : null,
@@ -391,7 +392,12 @@ async def browser_check() -> None:
     for name in ("desk", "wide"):
         t = result[name]["top"]
         assert t["exbox"] == t["live"] and t["posbox"] < 900 and t["errbox"] < 900, (name, t)  # beside 真实交易, in the first screen
-    assert result["wide"]["bar"]["h"] <= 44, result["wide"]["bar"]  # one row on a wide screen
+    # two rows at the most on a wide screen — the live bot's figures and the emergency stop at its end (1.154.89, UI-P0-03: the stop in
+    # the bar), one row at 1,360 px could not hold them all
+    assert result["wide"]["bar"]["h"] <= 80, result["wide"]["bar"]
+    for name in ("desk", "wide", "tablet", "small", "phone", "tiny"):  # ...and the stop in sight at every width (a phone's bar scrolls: held at its end)
+        stop = result[name]["bar"]["stop"]
+        assert stop and 0 <= stop[0] and stop[1] <= stop[2], (name, stop)
     for name in ("phone", "tiny"):  # UI-P1-03: one row that scrolls sideways
         assert result[name]["bar"]["wrap"] == "nowrap" and result[name]["bar"]["h"] <= 40, (name, result[name]["bar"])
     assert result["touch"]["coarse"] and result["touch"]["fonts"] == ["16px"] * 4, result["touch"]
