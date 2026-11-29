@@ -153,6 +153,7 @@ def reference_payload(self, full: bool = False, history: int | None = None) -> d
     return {"version": S.VERSION, "server_ms": now_ms, "generated_at": S.stamp(now_ms) + "（北京时间）",
             "enabled": self.config.sim and self.config.predict, "mode": "paper",
             "live_mode": str(getattr(self.config, "live_mode", "off") or "off"), "edge": self.config.sim_edge,
+            "color_style": self.config.color_style,  # (1.154.89, D02 — the review page's colours: the one new key, where journal_payload has it)
             "shares": self.config.sim_shares, "ways": S.sim_scope(self.config)[0], "scope": S.sim_scope(self.config)[1],
             "total": S.sim_stats(values),
             "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats().items()],

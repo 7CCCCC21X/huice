@@ -16669,7 +16669,7 @@ def control_totals(trades: list[dict]) -> dict[str, dict]:
     1.154.89 (an outside audit, 11-29: C05): the page's sticky bar showed one total of both — a real loss of $47 and a paper
     win of $53 read 已结算 +$6.00 beside 今日 −$47.00 (the real day), 持仓 1 a paper position; the review page told them
     apart (journal_part), the control page could not."""
-    parts = {name: {"n": 0, "cost": [], "back": [], "held": [], "open": 0, "resting": 0} for name in ("sim", "real", "paper")}
+    parts = {name: {"n": 0, "cost": [], "back": [], "held": [], "resting": 0} for name in ("sim", "real", "paper")}
     finished = 0
     for t in trades:
         status = t["status"]
@@ -16678,14 +16678,14 @@ def control_totals(trades: list[dict]) -> dict[str, dict]:
             if status == "settled":
                 part["cost"].append(t["price"] * t["shares"])
                 part["back"].append(t["payout"] * t["shares"])
-            elif status == "filled":
-                part["open"] += 1
             elif status == "resting":
                 part["resting"] += 1
             if status in {"filled", "resting"} and float(t.get("shares") or 0) > 0:
                 part["held"].append(t["price"] * t["shares"])
         finished += status not in {"filled", "resting"}
-    out: dict[str, Any] = {name: {"trades": p["n"], "settled": len(p["cost"]), "pnl": sum(p["back"]) - sum(p["cost"]), "open": p["open"],
+    # (the positions held — a filled record, or a resting one with shares filled: sim_stats' own count since BE-03, the records
+    # open_cost sums)
+    out: dict[str, Any] = {name: {"trades": p["n"], "settled": len(p["cost"]), "pnl": sum(p["back"]) - sum(p["cost"]), "open": len(p["held"]),
                                   "resting": p["resting"], "open_cost": sum(p["held"])} for name, p in parts.items()}
     out["finished"] = finished
     return out
