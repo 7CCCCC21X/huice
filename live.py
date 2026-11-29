@@ -7426,6 +7426,7 @@ class LiveBot(core.Bot):
                 "placed_today": sum(int(t["opened"]) >= since for _, t in live),
                 "failed_today": sum(int(t["opened"]) >= since and t["live"].get("final") == "failed" for _, t in live),
                 "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms),
+                "positions_total": len(positions),  # 1.154.89: the page lists 30 of them at the most — and says so past that
                 "positions_at": core.stamp(at * 1000) if at else "", "errors": self.live_errors[-5:],
                 "last_test": str((self.store.get("live:test") or {}).get("text") or "")}
 

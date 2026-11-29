@@ -16636,6 +16636,37 @@ def sim_stats(trades: list[dict]) -> dict:
             "markout": markout_stats(trades)}
 
 
+def control_totals(trades: list[dict]) -> dict[str, dict]:
+    """The few figures of sim_stats the control page shows — the records, the settled ones and their P&L, the positions and
+    their cost, the resting orders — over every record ("sim"), the real orders' alone ("real": a record with a "live" block,
+    as journal_payload splits them) and the paper ones' alone ("paper"); and how many records are finished ("finished": the
+    page lists the last Bot.CONTROL_HISTORY of them). One walk, each money total one sum() over its terms in the records'
+    order: the same digits sim_stats gives for each set.
+    1.154.89 (an outside audit, 11-29: C05): the page's sticky bar showed one total of both — a real loss of $47 and a paper
+    win of $53 read 已结算 +$6.00 beside 今日 −$47.00 (the real day), 持仓 1 a paper position; the review page told them
+    apart (journal_part), the control page could not."""
+    parts = {name: {"n": 0, "cost": [], "back": [], "held": [], "open": 0, "resting": 0} for name in ("sim", "real", "paper")}
+    finished = 0
+    for t in trades:
+        status = t["status"]
+        for part in (parts["sim"], parts["real" if isinstance(t.get("live"), dict) else "paper"]):
+            part["n"] += 1
+            if status == "settled":
+                part["cost"].append(t["price"] * t["shares"])
+                part["back"].append(t["payout"] * t["shares"])
+            elif status == "filled":
+                part["open"] += 1
+            elif status == "resting":
+                part["resting"] += 1
+            if status in {"filled", "resting"} and float(t.get("shares") or 0) > 0:
+                part["held"].append(t["price"] * t["shares"])
+        finished += status not in {"filled", "resting"}
+    out: dict[str, Any] = {name: {"trades": p["n"], "settled": len(p["cost"]), "pnl": sum(p["back"]) - sum(p["cost"]), "open": p["open"],
+                                  "resting": p["resting"], "open_cost": sum(p["held"])} for name, p in parts.items()}
+    out["finished"] = finished
+    return out
+
+
 # sim_stat_row's fields...
 SIM_STAT_OPENED, SIM_STAT_KIND, SIM_STAT_MAKER, SIM_STAT_STATUS, SIM_STAT_HELD, SIM_STAT_PARTIAL, SIM_STAT_MARKS, SIM_STAT_DONE = range(8)
 # ...and those of its last one, a settled record's terms
@@ -18668,8 +18699,11 @@ body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-syste
 .ex{padding:6px 10px;border-left:3px solid var(--warn);margin:6px 0;font-size:13px;overflow-wrap:anywhere}.ex.bad{border-color:var(--up)}.ex b{font-weight:600}.ex button{margin-top:6px}
 body.locked .acct{display:none}
 .draft{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;background:var(--warn-bg);color:var(--warn);margin-left:6px;align-self:center}
-@media(max-width:560px){#orders table{min-width:0}#orders tr:first-child{display:none}#orders tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}#orders td{display:inline-block;border:0;padding:2px 8px 2px 0;vertical-align:top}
-  #orders td::before{content:attr(data-l);color:var(--muted);font-size:11px;margin-right:4px}#orders td:empty,#orders td[data-l=""]:not(:has(button)){display:none}}
+@media(max-width:720px){#orders table{min-width:0}#orders tr:first-child{display:none}#orders tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}#orders td{display:inline-block;border:0;padding:2px 8px 2px 0;vertical-align:top}
+  #orders td::before{content:attr(data-l);color:var(--muted);font-size:11px;margin-right:4px}#orders td:empty{display:none}
+  /* 1.154.89 (an outside audit, 11-29: UI-P1-12): a cell wraps (a long market name ran off the card), and no :has — an engine
+     without it dropped this whole rule; the cancel cell is empty without its button, :empty hides it */
+  #orders td{white-space:normal;overflow-wrap:anywhere;max-width:100%}}
 header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px;padding:4px 0 10px}
 h1{font-size:20px;font-weight:750;margin:0}h2{font-size:16px;margin:0 0 8px}
 .meta{color:var(--muted);font-size:13px}.mut{color:var(--muted);font-size:13px}
@@ -18681,7 +18715,16 @@ label.f{display:grid;grid-template-columns:1fr;gap:2px;margin:8px 0}label.f span
 input[type=text],input[type=password]{font:inherit;width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
 .state{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--chip);font-size:13px}.state.on{background:var(--down-bg);color:var(--down)}.state.off{background:var(--up-bg);color:var(--up)}.state.warn{background:var(--warn-bg);color:var(--warn)}
 pre{white-space:pre-wrap;word-break:break-all;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:8px 0 0;color:var(--text)}
-#orders,#checks{overflow-x:auto;-webkit-overflow-scrolling:touch}#checks table{min-width:720px}#checks td{white-space:normal;vertical-align:top}#checks td.ok{color:var(--down)}#checks td.no{color:var(--muted)}table{width:100%;min-width:560px;border-collapse:collapse;font-size:13px}td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}td:nth-child(5){white-space:normal;min-width:160px}th{color:var(--muted);font-weight:500}
+#orders,#checks{overflow-x:auto;-webkit-overflow-scrolling:touch}#checks td{white-space:normal;vertical-align:top}#checks td.ok{color:var(--down)}#checks td.no{color:var(--muted)}table{width:100%;min-width:560px;border-collapse:collapse;font-size:13px}td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}th{color:var(--muted);font-weight:500}
+/* 1.154.89 (an outside audit, 11-29: R03, UI-P1-02): the order list's status and market cells wrap by their class — a fifth-cell rule
+   reached every table (挂单检查's 挂单 column too); the cancel cell holds to the right edge of a list wider than its box; 挂单检查
+   at 720px only where it fits — below that each market is a card (below) */
+#orders td.stc{white-space:normal;min-width:160px}#orders td.stc .st{white-space:normal;border-radius:8px}#orders td.mkt{white-space:normal;min-width:9em;max-width:22em;overflow-wrap:anywhere}
+#orders td.act,#orders th:last-child{position:sticky;right:0;background:var(--card);box-shadow:-6px 0 6px -6px rgba(0,0,0,.25)}
+@media(max-width:720px){#orders td.act{position:static;box-shadow:none;background:none}}  /* (each order a card there: the cell in its place) */
+@media(min-width:801px){#checks table{min-width:720px}}
+@media(max-width:800px){#checks table{min-width:0}#checks tr:first-child{display:none}#checks tr{display:block;border-bottom:1px solid var(--line);padding:6px 0}#checks td{display:block;border:0;padding:2px 0}
+  #checks td::before{content:attr(data-l);color:var(--muted);font-size:11px;margin-right:6px}#checks td[data-l=""]::before{content:none}}
 #toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);max-width:90vw;padding:10px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);display:none;z-index:9}#toast.ok{border-color:var(--down)}#toast.bad{border-color:var(--up)}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:8px}.hd h2{margin:0}
 .grp{margin:12px 0 4px;font-size:13px;color:var(--muted);font-weight:600}
@@ -18689,8 +18732,11 @@ pre{white-space:pre-wrap;word-break:break-all;font:13px/1.5 ui-monospace,Menlo,C
 .set .ttl{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 10px}.set .ttl b{font-weight:600;font-size:14px}.set .now{font-size:12px;color:var(--muted)}
 .set .hint{color:var(--muted);font-size:12px;margin:2px 0 8px}
 .opts{display:flex;flex-wrap:wrap;gap:6px}.opt{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:10px;padding:6px 11px;font-size:14px}
-.opt.sel{background:var(--best);color:var(--on-accent);border-color:var(--best)}.opt.off{opacity:.55;text-decoration:line-through}.detail{margin-top:8px}
+.opt.sel{background:var(--best);color:var(--on-accent);border-color:var(--best)}.opt.off{color:var(--muted);text-decoration:line-through}.detail{margin-top:8px}
 .sw.on{background:var(--down-bg);color:var(--down);border-color:var(--down);font-weight:600}.sw.off{background:var(--chip);color:var(--muted)}
+/* 1.154.89 (an outside audit, 11-29: A05, UI-P2-08): a switch that is off was faded to 55% and struck through — 2.1:1; now the muted
+   text on its grey at full strength (4.7:1 light, 6.0:1 dark), a dashed edge, its “· 关” as the word for it */
+.opt.sw.off{text-decoration:none;border-style:dashed;border-color:var(--muted)}
 .sw.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn);font-weight:600}.badge.warn{background:var(--warn-bg);color:var(--warn)}
 .custom{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}.custom input[type=text]{width:130px;padding:5px 9px;font-size:14px}
 .badge{font-size:11px;padding:1px 7px;border-radius:999px;background:var(--chip);color:var(--muted);vertical-align:middle}.badge.saved{background:var(--down-bg);color:var(--down)}
@@ -18724,11 +18770,46 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 .set .hint .more{border:none;background:none;color:var(--best);padding:0 2px;font-size:12px}
 .opts .inl{display:inline-flex;gap:6px;align-items:center}.opts .inl input[type=text]{width:110px;padding:5px 9px;font-size:14px}
 .found{font-size:12px;color:var(--muted);margin:10px 0 0}
+/* 1.154.89 (an outside audit, 11-29): the money on the page and its layout */
+/* A05, UI-P2-08: a state's text on its tint at 4.5:1 or more — the accents are 3.0–3.8:1 there in the light theme (.state.on 3.00:1).
+   Mixed toward the text colour, so it follows the theme (darker on a light tint, lighter on a dark one); without color-mix() the
+   plain accent of the rules above stands */
+.bar .bad b,.bar a.bad{color:var(--up)}.bar .warn b,.bar a.warn{color:var(--warn)}
+.state.on,.sw.on,.kv .v.ok,#checks td.ok,.st.pos,.st.win{color:color-mix(in srgb,var(--down) 70%,var(--text))}
+.state.off,.kv .v.bad,.st.loss,.st.fail,.bar .bad b,.bar a.bad{color:color-mix(in srgb,var(--up) 70%,var(--text))}
+.state.warn,.sw.warn,.kv .v.warn,.bar .warn b,.bar a.warn{color:color-mix(in srgb,var(--warn) 70%,var(--text))}
+/* R03: links in the theme's colour (the browser's blue / purple were left); figures in columns, digits of one width */
+a{color:var(--best)}.bar,.kv,table,.poslist,#simline{font-variant-numeric:tabular-nums}
+/* C09, R03: 待处理, Predict 持仓 and 最近错误 beside 真实交易 (they were under the 51 settings cards: 8,400 px down on a desk, 13,800
+   on a phone); 订单与持仓 and 挂单检查 across both columns (the cancel button sat 166 px right of a 622 px column); a jump list */
+.cols>.span{grid-column:1/-1}
+.jump{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;margin:0 0 4px}.jump a{text-decoration:none;padding:2px 0;white-space:nowrap}
+.card.alert{border-color:var(--warn);box-shadow:inset 4px 0 0 var(--warn),var(--shadow)}.card.alert.alert-bad{border-color:var(--up);box-shadow:inset 4px 0 0 var(--up),var(--shadow)}
+.card.alert #exn{font-weight:600;color:var(--text)}
+/* C06: Predict's positions a line each, the ones to look at marked */
+.poslist{display:grid;gap:4px;font-size:13px}.poslist .pos{padding:4px 8px;border-left:3px solid var(--line);border-radius:4px;overflow-wrap:anywhere}
+.poslist .pos.warn{border-left-color:var(--warn);background:var(--warn-bg)}.poslist .pos.bad{border-left-color:var(--up);background:var(--up-bg);font-weight:600}
+.poslist .pos.dust,.poslist .sum{color:var(--muted)}
+.recnote{font-size:12px;color:var(--muted);margin:2px 0 8px}#simline div{overflow-wrap:anywhere}
+/* C05, UI-P1-03: the bar's figures in groups (真实, 模拟另计), toned as the rows below tone them; what waits for a human a link */
+.bar .who{font-weight:600;padding-left:12px;border-left:1px solid var(--line)}.bar .chip{white-space:nowrap}
+.bar a.chip{text-decoration:none;border:1px solid currentColor;border-radius:999px;padding:0 8px}.bar a.chip .k{color:inherit}
+/* UI-P1-03: a phone's bar one row that scrolls sideways (it wrapped to three or four rows) */
+@media(max-width:560px){.bar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:4px 10px;padding:6px 16px}
+  .bar::-webkit-scrollbar{display:none}.bar>*{flex:none}
+  .jump{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.jump::-webkit-scrollbar{display:none}}
+/* R01: a short window (400% zoom: 320×204) keeps nothing stuck on top — the bar took 108 of its 204 px and hid the focus; elsewhere
+   a focused field or a jump lands below the bar */
+@media(max-height:480px){.bar,.setnav{position:static}}
+@media(min-height:481px){html{scroll-padding-top:calc(var(--barh,44px) + 8px)}}
+/* UI-P1-12: 16 px fields on a touch screen (iOS zooms the page into a smaller one) */
+@media(pointer:coarse){input[type=text],input[type=password],input[type=search],.custom input[type=text],.opts .inl input[type=text],.setnav input[type=search]{font-size:16px}}
 </style></head>
 <body><div class="wrap">
 <header><div><h1>交易控制台</h1><div class="meta" id="meta">加载中…</div></div>
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button id="reload">刷新</button></div></header>
 <div class="bar" id="bar"><span class="mut">加载中…</span></div>
+<nav class="jump acct" id="jump" aria-label="跳到"><a href="#exbox">待处理</a><a href="#posbox" id="jpos">Predict 持仓</a><a href="#errbox" id="jerr">最近错误</a><a href="#recbox">订单与持仓</a><a href="#checksbox">挂单检查</a><a href="#quick">常用开关</a><a href="#settings">参数设置</a></nav>
 <section class="card" id="keycard"><label class="f"><span>控制口令<span class="ok">✓ 口令正确</span></span><input type="password" id="key" autocomplete="off" placeholder="环境变量 WEB_CONTROL_KEY"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></label><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
@@ -18739,20 +18820,23 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 <div class="row"><span class="lbl">工具</span><div class="rb"><button data-act="redeem">领取已结算</button><button data-act="check">自检</button><button data-act="positions">刷新持仓</button><button data-act="test">挂单测试</button></div></div>
 </div>
 <div id="livelines" class="kv"></div><div id="testlines" class="test" style="display:none"></div></section>
+</div><div class="col">
 <section class="card acct" id="exbox"><h2>待处理 <span class="mut" id="exn"></span></h2><div id="exlist" class="mut">加载中…</div></section>
+<section class="card acct" id="posbox"><div class="hd"><h2>Predict 持仓</h2><button id="foldpos" class="lnk">收起</button></div><div id="posbody"><div id="positions" class="poslist"></div></div></section>
+<section class="card acct" id="errbox"><div class="hd"><h2>最近错误</h2><button id="folderr" class="lnk">收起</button></div><div id="errbody"><pre id="errors"></pre></div></section>
+</div><div class="col span">
 <section class="card acct" id="recbox"><div class="hd"><h2>订单与持仓</h2><button id="foldrec" class="lnk">收起</button></div>
 <div id="recbody"><div id="simline" class="mut"></div><div class="tabs" id="rectabs"></div>
 <div class="row"><input type="text" id="recq" placeholder="按市场筛选，如 海力士 / BTC" autocomplete="off"></div><div id="orders"></div></div></section>
 <section class="card acct" id="checksbox"><div class="hd"><h2>挂单检查 <span class="mut" id="checksn"></span></h2><button id="foldchecks" class="lnk">收起</button></div>
 <div id="checksbody"><p class="mut" id="checksnote">每个市场现在会挂什么、为什么不挂；吃单的封顶价和封顶价之下能买到多少。</p><div id="checks"></div></div></section>
 </div><div class="col">
-<section class="card acct" id="quick"><h2>常用开关</h2><p class="mut"><b>绿色 = 开，灰色 = 关</b>。点一下切换，立即生效并保存；带数值的开关用上次的值（没有就用默认值），数值和适用的市场在下面的参数卡片里改。</p><div class="opts" id="quickbtns"></div><div class="row" id="presetrow"><span class="lbl">一键搭配</span><span class="btns" id="presetbtns"></span></div><p class="mut" id="presetnote"></p></section>
+<section class="card acct" id="quick"><h2>常用开关</h2><p class="mut"><b>绿色 = 开，灰色虚线框 = 关</b>。点一下切换，立即生效并保存；带数值的开关用上次的值（没有就用默认值），数值和适用的市场在“参数设置”的卡片里改。</p><div class="opts" id="quickbtns"></div><div class="row" id="presetrow"><span class="lbl">一键搭配</span><span class="btns" id="presetbtns"></span></div><p class="mut" id="presetnote"></p></section>
+</div><div class="col">
 <section class="card acct" id="settings"><div class="hd"><h2>参数设置</h2><button id="fold" class="lnk">收起</button></div>
 <div id="setbody"><div class="setnav"><input type="search" id="setq" placeholder="搜索设置：周末、撤单、份数、BTC 5…" autocomplete="off" enterkeyhint="search"><div class="gtabs" id="gtabs"></div></div>
 <p class="mut" id="setnote">点选项立即生效并保存（重启仍有效）；数字也可以在“自定义”里填。左边蓝条 = 在这里改过的，“恢复环境变量”撤销单项。</p>
 <div id="cards"></div><div class="row"><button id="adv">展开全部说明</button><button id="reset">清除全部，按环境变量运行</button></div></div></section>
-<section class="card acct" id="posbox"><div class="hd"><h2>Predict 持仓</h2><button id="foldpos" class="lnk">收起</button></div><div id="posbody"><div id="positions" class="mut"></div></div></section>
-<section class="card acct" id="errbox"><div class="hd"><h2>最近错误</h2><button id="folderr" class="lnk">收起</button></div><div id="errbody"><pre id="errors"></pre></div></section>
 </div></div>
 </div><div id="toast"></div>
 <script>
@@ -18788,7 +18872,29 @@ async function act(body,urgent){if(busy&&!urgent)return false;const key=$("key")
   busy=true;let ok=false;try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,...body})});
   let j={};try{j=await r.json()}catch(e){}ok=!!j.ok;toast(j.message||("HTTP "+r.status),ok);await load()}catch(e){toast("请求失败："+e.message,false)}finally{busy=false}return ok}
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
-function money(x){return (x>=0?"+$":"−$")+Math.abs(x).toFixed(2)}
+// 1.154.89 (an outside audit, 11-29: UI-P1-07): one way to write an amount — rounded to the cent first (a loss of a fraction of a
+// cent read −$0.00), the sign before the $ (never $-50.00), thousands grouped; a share count without a float's tail (19.999999999999996)
+function money(x){const c=Math.round(Number(x)*100);if(!isFinite(c))return "—";return (c>0?"+$":c<0?"−$":"$")+(Math.abs(c)/100).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}
+function usd(x){const c=Math.round(Number(x)*100);if(!isFinite(c))return "—";return (c<0?"−$":"$")+(Math.abs(c)/100).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}
+function cap(x){return "$"+Number(x).toLocaleString("en-US",{maximumFractionDigits:2})}  // a limit as it is set: $500, $1,000
+function qty(x){const n=Number(x);return isFinite(n)?n.toLocaleString("en-US",{maximumFractionDigits:4}):String(x)}
+// the tones the bar and the rows below share (UI-P1-03: the bar had none): a loss, the open cap 90% used, an order unconfirmed, the
+// account's orders not synced for over 150 s (待处理's own threshold)
+const tonePnl=x=>Math.round(Number(x)*100)<0?"bad":"",toneCap=(used,lim)=>used>=lim*0.9?"warn":"",toneSync=s=>s!=null&&s>150?"warn":"";
+// today's P&L the loss stop goes by (day_pnl) and its parts — the model trader's, the pre-open mode's, the rule taker's (C06: 规则吃单
+// was left out of the brackets, which then did not add up to the sum before them); a part the payload lacks is named 其他, so the
+// parts always add up; no brackets while the model trader's is all there is
+function dayParts(L){const parts=[["原策略",L.daily_pnl],["预挂",L.preopen_pnl],["规则吃单",L.rules_pnl]].filter(([,v])=>v!=null&&isFinite(v)).map(([k,v])=>[k,Number(v)]);
+  const sum=parts.reduce((a,[,v])=>a+v,0),total=L.day_pnl!=null&&isFinite(L.day_pnl)?Number(L.day_pnl):sum;
+  if(Math.abs(total-sum)>=0.005)parts.push(["其他",total-sum]);
+  const cents=v=>Math.round(v*100)!==0;
+  return {total,parts:parts.some(([k,v])=>k!=="原策略"&&cents(v))?parts.filter(([k,v])=>k==="原策略"||cents(v)):[]}}
+// a line of Predict's positions (live.py position_lines): ⚠️ 无记录 — no record holds it; 比记录多 / 少 — the shares differ; 记录？ —
+// it could not be checked; 零头 — dust
+function posTone(line){return /⚠️|无记录/.test(line)?"bad":/比记录[多少]|记录？/.test(line)?"warn":/零头/.test(line)?"dust":""}
+// whose totals the bar and the list's head show (C05): the real orders' with the paper records' apart — the review page's split
+// (journal_part) — while real trading runs or real orders are on record; every record's (data.sim) otherwise
+function splitOf(d){const L=d.live,R=d.real,P=d.paper;return {R,P,split:!!(R&&P)&&(!!L&&L.mode!=="off"||R.trades>0)}}
 function render(){
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
@@ -18801,22 +18907,38 @@ function render(){
   if(L&&L.allowed===false)$("livestate").textContent+="｜硬开关 LIVE_TRADING_ALLOWED=off";
   $("modebtns").querySelectorAll("button").forEach(b=>{b.disabled=!L||!data.enabled;b.className=L&&b.dataset.mode===L.mode?"pri":""});
   $("livebtns").querySelectorAll("button").forEach(b=>{b.disabled=!liveOn||!data.enabled});
-  renderLive(L,liveOn);renderExceptions(L,liveOn);
+  renderLive(L,liveOn);renderExceptions(L,liveOn);renderAlerts();
   renderSettings();renderQuick();renderPresets();
-  $("simline").textContent="记录 "+data.sim.trades+" 笔｜已结算 "+data.sim.settled+" 笔，盈亏 "+money(data.sim.pnl)+"｜持仓 "+data.sim.open+"｜挂单中 "+data.sim.resting+"（成本 $"+data.sim.open_cost.toFixed(2)+"）";
-  renderRecords();renderFolds();renderBar();renderCadence(data.cadence);
-  const cb=$("checks");cb.replaceChildren();
-  if(data.checks&&data.checks.length){const t=el("table");const h=el("tr");["市场","公平价 · 买1 / 卖1","开盘","积分","挂单","吃单"].forEach(x=>h.append(el("th","",x)));t.append(h);
-    const lvl=x=>x?(x[0]*100).toFixed(1)+"¢×"+x[1]:"—";
+  renderSimline();renderRecords();renderFolds();renderBar();renderCadence(data.cadence);
+  renderChecks();renderChecksFold();
+  $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";$("jpos").hidden=$("jerr").hidden=!L;
+  if(L){renderPositions(L);$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
+}
+// 挂单检查: a market a row — a card a market on a narrow screen, each cell named (1.154.89, R03: the table was 720 px in a 582 px column)
+const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂单","吃单"];
+function renderChecks(){const cb=$("checks");cb.replaceChildren();
+  if(data.checks&&data.checks.length){const t=el("table");const h=el("tr");CHECK_LABELS.forEach(x=>h.append(el("th","",x)));t.append(h);
+    const lvl=x=>x?(x[0]*100).toFixed(1)+"¢×"+qty(x[1]):"—";
     data.checks.forEach(r=>{const tr=el("tr");const td0=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";td0.append(a,el("div","mut",r.kind));tr.append(td0);
       tr.append(el("td","",(r.fair*100).toFixed(1)+"¢ · "+lvl(r.bid)+" / "+lvl(r.ask)));tr.append(el("td","",r.session===null?"—":r.session?"盘中":"盘后"));
       tr.append(el("td",r.points_active===true?"ok":"",r.points||"—"));tr.append(el("td",r.maker&&!r.maker_why?"ok":r.maker?"":"no",r.maker?r.maker+(r.maker_why?"｜拦下："+r.maker_why:""):r.maker_why));
-      tr.append(el("td",r.taker_why?"no":"",r.taker||r.taker_why));t.append(tr)});cb.append(t)}
+      tr.append(el("td",r.taker_why?"no":"",r.taker||r.taker_why));[...tr.children].forEach((c,i)=>{c.dataset.l=i?CHECK_LABELS[i]:""});t.append(tr)});cb.append(t)}
   else cb.append(el("p","mut","现在没有可看的市场（还没有盘口，或模拟交易已关闭）。"));
-  $("checksn").textContent=data.checks&&data.checks.length?"（"+data.checks.length+" 个市场）":"";renderChecksFold();
-  $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";
-  if(L){$("positions").textContent=L.positions.length?L.positions.join("\n")+(L.positions_at?"\n（读取于 "+L.positions_at+"）":""):"没有持仓，或还没读取（点“刷新持仓”）";$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
-}
+  $("checksn").textContent=data.checks&&data.checks.length?"（"+data.checks.length+" 个市场）":""}
+// 订单与持仓's head: the records' totals — the real orders' and the paper records' apart (1.154.89, C05: one sum of both), as the bar
+function renderSimline(){const box=$("simline");box.replaceChildren();const {R,P,split}=splitOf(data);
+  const line=(name,s)=>el("div","",(name?name+"：":"")+"记录 "+s.trades+" 笔｜已结算 "+s.settled+" 笔，盈亏 "+money(s.pnl)+"｜持仓 "+s.open+"｜挂单中 "+s.resting+"｜持仓成本 "+usd(s.open_cost));
+  if(split){box.append(line("真实",R));if(P.trades)box.append(line("模拟另计",P))}else box.append(line("",data.sim))}
+// Predict's positions a line each (1.154.89, C06: the lines ran together in a plain div), the ones to look at marked, a count of them first
+function renderPositions(L){const box=$("positions");box.replaceChildren();
+  if(!L.positions.length){box.append(el("div","mut","没有持仓，或还没读取（点“刷新持仓”）"));return}
+  const tones=L.positions.map(posTone),n=t=>tones.filter(x=>x===t).length;
+  const head=[n("bad")?"无记录 "+n("bad")+" 个":"",n("warn")?"份数不符或无法核对 "+n("warn")+" 个":"",n("dust")?"零头 "+n("dust")+" 个":""].filter(Boolean).join("，")||"都与记录一致";
+  const all=L.positions_total||L.positions.length,listed=all>L.positions.length?"共 "+all+" 个，列出前 "+L.positions.length+" 个":L.positions.length+" 个";
+  box.append(el("div","sum",listed+"："+head+(L.positions_at?"｜读取于 "+L.positions_at:"")));
+  L.positions.forEach((line,i)=>box.append(el("div","pos"+(tones[i]?" "+tones[i]:""),line)))}
+// 1.154.89 (an outside audit, 11-29: C09): 待处理 stands out while it lists anything — its edge in the worst one's colour
+function renderAlerts(){const box=$("exlist");$("exbox").classList.toggle("alert",!!box.querySelector(".ex"));$("exbox").classList.toggle("alert-bad",!!box.querySelector(".ex.bad"))}
 function switchMode(v){if(data.live&&v===data.live.mode)return;
   const ask={on:"切到 LIVE=on 后，模拟交易的每个决定都会在 Predict 真实下单。继续？",off:"切到 LIVE=off 会撤掉未成交的真实挂单并回到只记账（已有持仓继续跟踪到结算）。继续？",pause:"切到 LIVE=pause：登录 Predict、可自检和挂单测试，不开新仓。继续？"}[v];
   if(ask&&!confirm(ask))return;act({action:"mode",value:v})}
@@ -18882,9 +19004,12 @@ function card(s){
     c.append(d)}
   const cu=el("div","custom");
   if(s.kind==="number"||s.kind==="text"){const inl=el("span","inl");const inp=el("input");inp.type="text";if(s.kind==="number")inp.inputMode="decimal";inp.placeholder="自定义";inp.dataset.key=s.key;inp.autocomplete="off";inp.disabled=!data.enabled;
+    // 1.154.89 (an outside audit, 11-29: A04): the field and its button named for their setting (its unit with it) — a screen reader
+    // heard 自定义 and 保存, the same on every card
+    const name=s.label+(s.unit&&!s.label.includes(s.unit)?"（"+s.unit+"）":"");inp.setAttribute("aria-label",name);
     inp.value=drafts[s.key]||"";const mark=el("span","draft","未保存");mark.style.display=drafts[s.key]?"":"none";
     inp.addEventListener("input",()=>{if(inp.value.trim())drafts[s.key]=inp.value;else delete drafts[s.key];mark.style.display=drafts[s.key]?"":"none"});
-    const go=el("button","opt","保存");go.disabled=!data.enabled;go.addEventListener("click",async()=>{const v=inp.value.trim();if(v&&await act({action:"set",values:{[s.key]:v}}))delete drafts[s.key]});
+    const go=el("button","opt","保存");go.setAttribute("aria-label","保存 "+name);go.disabled=!data.enabled;go.addEventListener("click",async()=>{const v=inp.value.trim();if(v&&await act({action:"set",values:{[s.key]:v}}))delete drafts[s.key]});
     inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}});inl.append(inp,go,mark);o.append(inl)}  // (1.154.88: beside the presets)
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
@@ -18898,7 +19023,8 @@ function renderSettings(){if(!data)return;
   const shown=data.settings.filter(s=>s.kind!=="detail"),changed=s=>!!(s.saved||s.overridden);
   if(!GROUPS.some(([g])=>g===setTab)&&setTab!=="已改"&&setTab!=="全部")setTab=(data.settings.find(x=>x.key==="PREOPEN_15M")||{}).value==="on"?"预挂":"策略";  // (a first visit: the pre-open group while the mode is on)
   const tabs=$("gtabs");tabs.replaceChildren();
-  const tab=(id,name,n,c)=>{const b=el("button","gtab"+(setTab===id&&!setQ?" sel":""));b.dataset.tab=id;b.append(name,el("span","n",String(n)));if(c)b.append(el("span","chg","改 "+c));tabs.append(b)};
+  const tab=(id,name,n,c)=>{const b=el("button","gtab"+(setTab===id&&!setQ?" sel":""));b.dataset.tab=id;b.append(name,el("span","n",String(n)));if(c)b.append(el("span","chg","改 "+c));
+    b.setAttribute("aria-pressed",setTab===id&&!setQ?"true":"false");tabs.append(b)};  // (1.154.89, A04: the group shown, pressed)
   GROUPS.forEach(([g])=>{const items=shown.filter(s=>s.group===g);if(items.length)tab(g,TAB_NAMES[g]||g,items.length,items.filter(changed).length)});
   tab("已改","已改",shown.filter(changed).length,0);tab("全部","全部",shown.length,0);
   if(a&&a.tagName==="INPUT"&&box.contains(a))return;  // someone is typing a value: leave the cards as they are
@@ -18929,19 +19055,27 @@ $("recq").addEventListener("input",()=>{recQ=$("recq").value.trim().toLowerCase(
 function stClass(r){if(r.group==="resting")return "st rest";if(r.group==="position")return "st pos";if(r.failed)return "st fail";if(r.status.startsWith("赢"))return "st win";if(r.status.startsWith("输"))return "st loss";return "st"}
 const REC_LABELS=["时间","市场","方向","价格×份数","状态","订单",""];
 function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=$("rectabs");tabs.replaceChildren();
-  TABS.forEach(([k,lab])=>{const n=k==="all"?rows.length:rows.filter(r=>r.group===k).length;const b=el("button","tab"+(recTab===k?" sel":""),lab+"（"+n+"）");b.dataset.tab=k;
+  // 1.154.89 (an outside audit, 11-29): C08 — the finished records are the last records_cap of them: the tab says 最近 once older ones
+  // are left out, and a line under the tabs points to the review page (its 全部 read 没有记录 for an order just past the window);
+  // A04 — the tab shown is pressed (aria-pressed), for a screen reader too
+  const older=data.records_older||0,capN=data.records_cap||0;
+  TABS.forEach(([k,lab])=>{const n=k==="all"?rows.length:rows.filter(r=>r.group===k).length;const b=el("button","tab"+(recTab===k?" sel":""),lab+"（"+(older&&k==="history"?"最近 "+n:n)+"）");b.dataset.tab=k;
+    b.setAttribute("aria-pressed",recTab===k?"true":"false");
     b.addEventListener("click",()=>{recTab=k;try{localStorage.setItem("ctlrectab",k)}catch(e){}renderRecords()});tabs.append(b)});
   const shown=rows.filter(r=>(recTab==="all"||r.group===recTab)&&(!recQ||(r.item+" "+r.label).toLowerCase().includes(recQ)));
   const o=$("orders");o.replaceChildren();
-  if(!shown.length){o.append(el("p","mut",rows.length?"这一栏没有记录。":"还没有记录：等有卡片的净优势达到门槛就开始。"));return}
+  if(older&&(recTab==="history"||recTab==="all"||recQ)){const p=el("p","recnote","这里只列出挂单、持仓和最近 "+capN+" 笔已结束的记录，更早的 "+older+" 笔不在这里。"),a=el("a","","到复盘页查全部记录 →");
+    a.href=base+"/journal";p.append(a);o.append(p)}
+  if(!shown.length){o.append(el("p","mut",!rows.length?"还没有记录：等有卡片的净优势达到门槛就开始。":recQ&&older?"最近的记录里没有含“"+recQ+"”的；更早的在复盘页（上面的链接），那里可以搜全部记录。":"这一栏没有记录。"));return}
   const t=el("table");const h=el("tr");["时间","市场","方向","价格×份数","状态","订单",""].forEach(x=>h.append(el("th","",x)));t.append(h);
   shown.forEach(r=>{const tr=el("tr");tr.append(el("td","",r.opened));
-    const tdm=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";tdm.append(a);tr.append(tdm);
-    tr.append(el("td","",r.label));tr.append(el("td","",(r.price*100).toFixed(1)+"¢×"+r.order+(r.shares&&r.group!=="resting"&&r.shares!==r.order?"（成交 "+r.shares+"）":"")));
-    const tds=el("td");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
-    tr.append(el("td","",r.order_id?"#"+r.order_id:r.live_state||(data.live&&data.live.mode!=="off"?"":"纸面")));
+    const tdm=el("td","mkt");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";tdm.append(a);tr.append(tdm);
+    tr.append(el("td","",r.label));tr.append(el("td","",(r.price*100).toFixed(1)+"¢×"+qty(r.order)+(r.shares&&r.group!=="resting"&&r.shares!==r.order?"（成交 "+qty(r.shares)+"）":"")));
+    const tds=el("td","stc");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
+    // (1.154.89, C05: a paper record says so — 模拟 — beside the real ones' order numbers; it was a blank cell while LIVE was on)
+    tr.append(el("td","",r.order_id?"#"+r.order_id:r.live_state||(data.live?"模拟":"纸面")));
     const td=el("td");if(r.cancellable&&data.live){const b=el("button","bad","撤单");b.disabled=!data.enabled;b.addEventListener("click",()=>{if(confirm("撤掉这张真实挂单（#"+r.order_id+"）？"))act({action:"cancel",id:r.order_id})});td.append(b)}tr.append(td);
-    [...tr.children].forEach((c,i)=>{c.dataset.l=REC_LABELS[i]||""});t.append(tr)});
+    [...tr.children].forEach((c,i)=>{c.dataset.l=REC_LABELS[i]||"";if(i===REC_LABELS.length-1)c.classList.add("act")});t.append(tr)});  // (act: the cancel cell, held to the right edge)
   o.append(t)}
 // the real-trading facts as a label / value grid, coloured by state; the last order test as a foldable step list
 function kvRow(k,v,tone){return [el("div","k",k),el("div","v"+(tone?" "+tone:""),v)]}
@@ -18974,26 +19108,47 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
   if(!liveOn){box.append(...kvRow("说明","LIVE=off：模拟交易只记账。点 pause 会登录 Predict、校验钱包、读余额和授权，可自检和挂单测试，但不开新仓；点 on 才真实下单。切换立即生效并保存。",""));return}
   (L.info||[]).forEach(r=>box.append(...kvRow(r.k,r.v,r.tone)));
   box.append(...kvRow("策略",data.scope.join("；"),""));
-  box.append(...kvRow("占用","持仓+挂单 $"+L.exposure.toFixed(2)+"，上限 $"+L.caps.open,L.exposure>=L.caps.open*0.9?"warn":""));
-  // the day's stop counts the pre-open mode's P&L with the model trader's (1.125.0): show that sum, and the split when non-zero
-  const dayPnl=L.day_pnl??L.daily_pnl;
-  box.append(...kvRow("今日","已结算盈亏 "+money(dayPnl)+(L.preopen_pnl?"（原策略 "+money(L.daily_pnl)+" + 预挂 "+money(L.preopen_pnl)+"）":"")+(L.caps.daily_loss?"，亏损上限 $"+L.caps.daily_loss+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限"),dayPnl<0?"bad":""));
+  // 1.154.89 (an outside audit, 11-29: C06): the pre-open mode's reservation beside the cap — its own account (PREOPEN_MAX_OPEN_USD),
+  // in the payload (data.preopen) and never shown
+  const pre=data.preopen,pcap=Number((data.settings.find(x=>x.key==="PREOPEN_MAX_OPEN_USD")||{}).value)||0;
+  box.append(...kvRow("占用","持仓+挂单 "+usd(L.exposure)+"，上限 "+cap(L.caps.open)
+    +(pre&&pre.reserved_usd!=null?"；预挂另预留 "+usd(pre.reserved_usd)+(pcap?"（预挂上限 "+cap(pcap)+"）":"（预挂不设上限）")+"，两边各算各的":""),toneCap(L.exposure,L.caps.open)));
+  // the day's stop counts the pre-open mode's and the rule taker's P&L with the model trader's (1.125.0, 1.153.0): that sum, and
+  // its parts when another is non-zero (dayParts: they add up to it)
+  const day=dayParts(L);
+  box.append(...kvRow("今日","已结算盈亏 "+money(day.total)+(day.parts.length?"（"+day.parts.map(([k,v])=>k+" "+money(v)).join(" + ")+"）":"")+(L.caps.daily_loss?"，亏损上限 "+cap(L.caps.daily_loss)+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限"),tonePnl(day.total)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
-  if(L.synced_at)box.append(...kvRow("订单同步",L.synced_at,""));
-  if(L.unknown_open&&L.unknown_open.length)box.append(...kvRow("注意","账户上有 "+L.unknown_open.length+" 张本机器人没有记录的挂单（#"+L.unknown_open.map(u=>u.id).join("、#")+"）：不计入这里的额度；“撤掉账户全部挂单”可一起撤","warn"))}
+  if(L.synced_at)box.append(...kvRow("订单同步",L.synced_at,toneSync(L.sync_age_s)));
+  // C06: the unrecorded orders this bot withdrew in the last day (/live says so too; never shown here). The ones still open are
+  // under 待处理 alone — they were in both lists
+  const now=Number(data.server_ms)||Date.now(),swept=(L.orphans||[]).filter(o=>now-Number(o.at||0)<=864e5);
+  if(swept.length){const last=swept[swept.length-1];
+    box.append(...kvRow("自动撤单","24 小时内自动撤掉 "+swept.length+" 张本机器人没有记录的挂单（丢失跟踪的单；最近："+(last.brief||"#"+last.id)+"）",""))}}
 let testOpen=false;try{testOpen=localStorage.getItem("ctltest")==="1"}catch(e){}
 function renderTest(text){const box=$("testlines");box.replaceChildren();box.style.display=text?"":"none";if(!text)return;
   const lines=text.split("\n").filter(x=>x.trim());const title=lines[0].replace(/^🧪\s*/,"");const steps=lines.slice(1);const isBad=s=>/失败|✗|超时|错误|无法/.test(s);
   const t=el("div","ttl");t.append(el("b","",(steps.some(isBad)?"✗ ":"✓ ")+title));
   const tg=el("button","lnk",testOpen?"收起步骤":"展开步骤");tg.addEventListener("click",()=>{testOpen=!testOpen;try{localStorage.setItem("ctltest",testOpen?"1":"0")}catch(e){}renderTest(text)});t.append(tg);box.append(t);
   if(testOpen){const ol=el("ol");steps.forEach(s=>{const m=s.match(/^\d+\/\d+\s*(.*)$/);ol.append(el("li",isBad(s)?"bad":"ok",m?m[1]:s))});box.append(ol)}}
-// the sticky bar: the mode, the counts, the limits, when the page last refreshed
+// the sticky bar: the mode, the counts, the limits, when the page last refreshed.
+// 1.154.89 (an outside audit, 11-29): C05 — while real trading runs (or real orders are on record) the totals are the real orders'
+// (data.real), the paper records' 模拟另计 after them: one total of both read 持仓 1 · 已结算 +$6.00 beside 今日 −$47.00 — a paper
+// position, a real loss of $47 and a paper win of $53. UI-P1-03 — each figure toned as the rows below tone it. C09 — what waits
+// for a human (待处理) named, in its worst one's colour, a link to the list
 function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const liveOn=!!L&&L.mode!=="off";
-  const chip=(k,v)=>{const s=el("span");s.append(el("span","k",k+" "),el("b","",String(v)));return s};
+  const chip=(k,v,tone,title)=>{const s=el("span","chip"+(tone?" "+tone:""));s.append(el("span","k",k+" "),el("b","",String(v)));if(title)s.title=title;return s};
   const mode=L?(L.mode==="off"?"LIVE=off 只记账":L.mode==="pause"?"LIVE=pause 不开仓":L.paused?(L.killed?"已暂停｜今日停开新仓":"已暂停"):L.killed?"今日停开新仓":L.ready?(L.gate?"LIVE=on 新单受限":"LIVE=on 运行中"):"LIVE=on 未就绪"):"纸面模拟";
   b.append(el("span","state "+(L?(L.mode==="off"?"":L.mode==="pause"||L.paused||L.killed||(L.ready&&L.gate)?"warn":L.ready?"on":"off"):""),mode));
-  b.append(chip("持仓",data.sim.open),chip("挂单中",data.sim.resting),chip("已结算",data.sim.settled+" 笔 "+money(data.sim.pnl)));
-  if(liveOn)b.append(chip("持仓+挂单","$"+L.exposure.toFixed(2)+" / $"+L.caps.open),chip("今日",money(L.day_pnl??L.daily_pnl)),chip("未确认",L.unconfirmed),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—"));
+  const ex=$("exlist").querySelectorAll(".ex").length;
+  if(ex){const a=el("a","chip "+($("exlist").querySelector(".ex.bad")?"bad":"warn"));a.href="#exbox";a.append(el("span","k","待处理 "),el("b","",String(ex)));b.append(a)}
+  const {R,P,split}=splitOf(data);
+  const totals=(s,tone)=>[chip("持仓",s.open),chip("挂单中",s.resting),chip("已结算",s.settled+" 笔 "+money(s.pnl),tone?tonePnl(s.pnl):"")];
+  if(split){const g=el("span","who","真实");g.title="真实订单：原策略在 Predict 下的单（预挂和规则吃单的累计在复盘页）";b.append(g,...totals(R,true))}
+  else b.append(...totals(data.sim,false));
+  if(liveOn){const day=dayParts(L).total;
+    b.append(chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，亏损停机按这个数"),chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
+      chip("未确认",L.unconfirmed,L.unconfirmed?"warn":""),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—",toneSync(L.sync_age_s)))}
+  if(split&&P.trades){const g=el("span","who","模拟另计");g.title="只记账的模拟记录，不是账户的钱";b.append(g,chip("持仓",P.open));if(P.resting)b.append(chip("挂单中",P.resting));b.append(chip("已结算",P.settled+" 笔 "+money(P.pnl)))}
   b.append(chip("刷新于",new Date().toTimeString().slice(0,8)));
   document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
@@ -29487,7 +29642,9 @@ class Bot:
                   "LIVE_NOTIFY": flag(c.live_notify), "LIVE_ORPHAN_CANCEL": flag(c.live_orphan_cancel)}
         return values.get(key, "")
 
-    def control_records(self, trades: dict[str, dict], history: int = 200) -> list[dict]:
+    CONTROL_HISTORY = 200  # the control page's record list: the resting orders, the positions and this many finished records (control_records)
+
+    def control_records(self, trades: dict[str, dict], history: int = CONTROL_HISTORY) -> list[dict]:
         """The page's record list: every resting order and position, and the last ``history`` finished ones (withdrawn,
         failed, lapsed, settled), newest first — with the group the page files them under (resting / position / history),
         the status and the reason, and the real order's id and state when one was sent."""
@@ -29524,8 +29681,7 @@ class Bot:
         paper trader's totals; the live bot adds its own block."""
         now_ms = self.market.now_ms()
         saved = self.store.get("control:env") or {}
-        trades = list(self.sim_trades().values())
-        stats = sim_stats(trades)
+        totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
                 "enabled": bool(self.config.web_control_key), "mode": "paper", "live": None,
                 "settings": [{"key": key, "label": label, "hint": hint, "value": self.control_value(key),
@@ -29537,8 +29693,11 @@ class Bot:
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
                 "presets": [{"name": n, "label": l, "hint": h, "values": dict(v)} for n, l, h, v in CONTROL_PRESETS],
                 "records": self.control_records(self.sim_trades()),
-                "sim": {"trades": stats["trades"], "settled": stats["settled"], "pnl": stats["pnl"], "open": stats["open"],
-                        "resting": stats["resting"], "open_cost": stats["open_cost"]}}
+                # 1.154.89 (an outside audit, 11-29: C08): the list holds the last CONTROL_HISTORY finished records — the page says so,
+                # and how many older ones the review page has: its 全部 tab read 没有记录 for an order just past the window
+                "records_cap": self.CONTROL_HISTORY, "records_older": max(0, totals["finished"] - self.CONTROL_HISTORY),
+                # every record ("sim", as before), and (1.154.89, C05) the real orders' and the paper records' apart (control_totals)
+                "sim": totals["sim"], "real": totals["real"], "paper": totals["paper"]}
 
     async def control_action(self, data: dict) -> dict:
         """One request from the control page (its key already checked): {"ok", "message"}."""
