@@ -829,7 +829,7 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
         if rolling.key not in settings.markets:
             return "不在 PREOPEN_MARKETS 里"
         if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
-            return weekend_words(settings) + "（PREOPEN_WEEKEND）"
+            return weekend_words(settings) + f"（{weekend_knob(settings)}）"  # (1.154.87: the cards picked)
         if not rolling.on_grid(start):
             return "链接里的时间不在场次边界上"
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
@@ -967,11 +967,33 @@ def weekend_ok(settings: Any, key: str, start_ms: int) -> bool:
     return not only or key in only
 
 
+def weekend_cards(settings: Any) -> list[str] | None:
+    """The cards quoted on the weekend by name (core.tally_name: BTC 15分, BTC 5分…), those PREOPEN_MARKETS has on, in the control
+    page's order — None when the weekend holds no card back (1.154.87)."""
+    only = getattr(settings, "weekend_only", frozenset())
+    if getattr(settings, "weekend", True) and not only:
+        return None
+    on = getattr(settings, "markets", frozenset())
+    return [core.tally_name(c) for c in core.preopen_cards() if c.key in only and c.key in on] if getattr(settings, "weekend", True) else []
+
+
 def weekend_words(settings: Any) -> str:
-    """PREOPEN_WEEKEND in words where it holds anything back (\"\" when the weekend is quoted as any day)."""
+    """PREOPEN_WEEKEND / PREOPEN_WEEKEND_MARKETS in words where they hold anything back (\"\" when the weekend is quoted as any
+    day): 周末不挂; 周末只挂 BTC (btc, nothing picked); 1.154.87 the cards picked — 周末只挂 BTC 15分、BTC 5分, or none of them lit."""
     if not getattr(settings, "weekend", True):
         return "周末不挂"
-    return "周末只挂 BTC" if getattr(settings, "weekend_only", frozenset()) else ""
+    if not getattr(settings, "weekend_only", frozenset()):
+        return ""
+    if getattr(settings, "weekend_pick", None) is None:
+        return "周末只挂 BTC"
+    names = weekend_cards(settings)
+    return "周末只挂 " + "、".join(names) if names else "周末一张都不挂（“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮）"
+
+
+def weekend_knob(settings: Any) -> str:
+    """The setting that holds a weekend window back (1.154.87): PREOPEN_WEEKEND_MARKETS when cards are picked and the weekend is not
+    switched off, else PREOPEN_WEEKEND."""
+    return "PREOPEN_WEEKEND_MARKETS" if getattr(settings, "weekend_pick", None) is not None and getattr(settings, "weekend_mode", "on") != "off" else "PREOPEN_WEEKEND"
 
 
 def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[Any, int]]:
@@ -2252,6 +2274,118 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
             "recent": [{k: q[k] for k in shown} for q in recent], "archived": old is not None}
 
 
+DETAIL_SLOTS = (0, 4, 8, 12, 16, 20)  # /export 预挂's 复盘明细 (1.154.87): 按时段 — every four hours, Beijing time
+DETAIL_COSTS = (20, 50, 100, 200, 500)  # ...按每场成交额 — what a window's fills cost ($), these the edges: under $20, $20–50 … $500 and more
+
+
+def detail_line(name: str, qs: list[dict]) -> dict:
+    """A line of /export 预挂's 复盘明细 (1.154.87): week_line's figures over the records ``qs`` (quote_of) — what filled, the settled
+    P&L against a coin toss bought at the price, its deviation in σ, the hedged windows and the one-sided ones — with what the
+    settled fills cost and the P&L on it (%), the one-sided windows' win rate and the shares still waiting for a result."""
+    r = week_line(name, qs)
+    cost = sum(q["volume"] for q in qs if q["settled"])
+    one = r["one"]
+    return {**r, "settled_cost": round(cost, 4), "roi": round(r["pnl"] / cost * 100, 2) if cost > 1e-9 else None,
+            "one_rate": round(one["won"] / one["windows"] * 100, 1) if one["windows"] else None,
+            "pending_shares": round(sum(q["filled"] for q in qs if q["pending"]), 4)}
+
+
+def detail_slot(hour: int) -> str:
+    """The 4-hour stretch (DETAIL_SLOTS) of a Beijing start hour: 00–04 时."""
+    lo = max(h for h in DETAIL_SLOTS if h <= hour)
+    return f"{lo:02d}–{lo + 4:02d} 时"
+
+
+def detail_cost(cost: float) -> str:
+    """The bucket (DETAIL_COSTS) of what a window's fills cost."""
+    edges = (0, *DETAIL_COSTS)
+    for lo, hi in zip(edges, (*DETAIL_COSTS, None)):
+        if hi is None or cost < hi:
+            return f"${lo} 以上" if hi is None else f"${lo}–{hi}" if lo else f"不到 ${hi}"
+    return ""
+
+
+def detail_tables(qs: Iterable[dict]) -> list[tuple[str, list[dict]]]:
+    """/export 预挂's 复盘明细 (1.154.87; the owner: "导出数据……再弄的详细一点 后面方便复盘"): the records ``qs`` (quote_of) that filled,
+    as (table, its lines — detail_line) — by card (the most bought first), by start hour (Beijing), by 4-hour stretch, by weekday,
+    the weekend (on_weekend: Saturday 00:00 to Monday WEEKEND_END_HOUR) against the weekdays, by level, by what a window's fills
+    cost (a large fill may be one taken by whoever knew the direction), each over every card and by card; and day by day (the
+    window's Beijing date) with the running total (``running``). A record that filled nothing adds to no figure here."""
+    filled = [q for q in qs if q["filled"] > 0]
+    weekday = lambda q: core.WEEKDAYS[dt.datetime.fromtimestamp(q["start_ms"] / 1000, core.BEIJING).weekday()]
+    week = lambda q: "周末" if on_weekend(q["start_ms"]) else "工作日"
+    costs: dict[str, float] = {}
+    for q in filled:
+        costs[q["window"]] = costs.get(q["window"], 0.0) + q["volume"]
+    bucket = lambda q: detail_cost(costs[q["window"]])
+    bought: dict[str, float] = {}
+    for q in filled:
+        bought[q["card"]] = bought.get(q["card"], 0.0) + q["volume"]
+    cards = sorted(bought, key=lambda c: (-bought[c], c))
+    order = {
+        "hour": [f"{h:02d} 时" for h in range(24)], "slot": [detail_slot(h) for h in DETAIL_SLOTS], "weekday": list(core.WEEKDAYS),
+        "week": ["周末", "工作日"], "cost": [detail_cost(c) for c in (0, *DETAIL_COSTS)]}
+
+    def lines(of: Any, names: list[str] | None = None, by_card: bool = False) -> list[dict]:
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for q in filled:
+            groups.setdefault((q["card"] if by_card else "", of(q)), []).append(q)
+        keys = names if names is not None else sorted({k for _, k in groups})
+        return [detail_line(f"{card} · {k}" if card else k, groups[(card, k)]) for card in (cards if by_card else [""]) for k in keys if (card, k) in groups]
+    hour = lambda q: f"{q['hour']:02d} 时"
+    slot = lambda q: detail_slot(q["hour"])
+    levels = [n for n, _ in sorted({(q["level_name"], (-q["price"], q["shares"])) for q in filled}, key=lambda x: x[1])]  # the dearest first
+    out = [("按卡", [detail_line(card, [q for q in filled if q["card"] == card]) for card in cards]),
+           ("按开始小时", lines(hour, order["hour"])), ("按时段（每 4 小时）", lines(slot, order["slot"])),
+           ("按星期几", lines(weekday, order["weekday"])), ("周末对工作日", lines(week, order["week"])),
+           ("按每场成交额", lines(bucket, order["cost"])), ("按档位", lines(lambda q: q["level_name"], levels)),
+           ("按卡和开始小时", lines(hour, order["hour"], True)), ("按卡和时段", lines(slot, order["slot"], True)),
+           ("按卡和星期几", lines(weekday, order["weekday"], True)), ("按卡：周末对工作日", lines(week, order["week"], True)),
+           ("按卡和每场成交额", lines(bucket, order["cost"], True)), ("按卡和档位", lines(lambda q: q["level_name"], levels, True))]
+    days, running = [], 0.0
+    for date in sorted({q["date"] for q in filled}):
+        line = detail_line(f"{date} {core.WEEKDAYS[dt.date.fromisoformat(date).weekday()]}", [q for q in filled if q["date"] == date])
+        running += line["pnl"]
+        days.append({**line, "running": round(running, 4)})
+    out.append(("按天（含累计）", days))
+    return [(name, rows) for name, rows in out if rows]
+
+
+def window_lines(qs: Iterable[dict]) -> list[dict]:
+    """/export 预挂's 每场 (1.154.87): the records ``qs`` (quote_of) a window each — its levels and re-quotes together, as Predict's
+    own list shows a market — the earliest first: the levels quoted and filled, each side's fill and average price, the cost,
+    the hedged pairs and the larger side's excess (window_split), which side's fill was seen first, the result, the P&L and a coin
+    toss's expectation, how long before the start the first fill was seen."""
+    by: dict[str, list[dict]] = {}
+    for q in qs:
+        by.setdefault(q["window"], []).append(q)
+    out = []
+    for window, group in by.items():
+        up, down = sum(q["filled_up"] for q in group), sum(q["filled_down"] for q in group)
+        w = window_split({"up": up, "down": down, "cost_up": sum(q["filled_up"] * q["price"] for q in group),
+                          "cost_down": sum(q["filled_down"] * q["price"] for q in group), "pnl": 0.0})
+        settled = [q for q in group if q["settled"]]
+        pnl = round(sum(q["pnl"] for q in settled), 4) if settled else None
+        firsts = {side: min(t[0][0] for q in group if (t := q["fill_seen"].get(side))) for side in ("up", "down")
+                  if any(q["fill_seen"].get(side) for q in group)}
+        first = ("两边同时" if len(firsts) == 2 and len(set(firsts.values())) == 1 else min(firsts, key=firsts.get)) if firsts else ""
+        leads = [q["fill_lead_min"] for q in group if q["fill_lead_min"] is not None]
+        cost = w["cost_up"] + w["cost_down"]
+        status = ("待结算" if any(q["pending"] for q in group) else "已结算" if settled else "挂着" if any(q["active"] for q in group)
+                  else "撤单中" if any(q["status"] == "撤单中" for q in group) else "已撤")
+        out.append({"window": window, "card": group[0]["card"], "start_ms": group[0]["start_ms"], "hour": group[0]["hour"],
+                    "weekend": on_weekend(group[0]["start_ms"]), "records": len(group), "levels": len({q["level_name"] for q in group}),
+                    "levels_filled": len({q["level_name"] for q in group if q["filled"] > 0}), "up": round(up, 4), "down": round(down, 4),
+                    "avg_up": round(w["cost_up"] / up, 4) if up > 0 else None, "avg_down": round(w["cost_down"] / down, 4) if down > 0 else None,
+                    "cost": round(cost, 4), "both": up > SHARE_EPS and down > SHARE_EPS, "pairs": round(min(up, down), 4),
+                    "heavy": w["heavy"] if w["excess"] > 0 else "", "excess": round(w["excess"], 4), "first": first,
+                    "result": next((q["result"] for q in group if q["result"]), ""), "pnl": pnl,
+                    "roi": round(pnl / sum(q["volume"] for q in settled) * 100, 2) if pnl is not None and sum(q["volume"] for q in settled) > 1e-9 else None,
+                    "ev": round(sum((0.5 - q["price"]) * q["filled"] for q in settled), 4) if settled else None,
+                    "fill_lead_min": round(max(leads), 1) if leads else None, "status": status})
+    return sorted(out, key=lambda r: (r["start_ms"], r["card"], r["window"]))
+
+
 REVIEW_KINDS = ("all", "date", "day", "card", "level", "hour", "week", "cdate", "ldate")  # the review's tables (and 按市场's card by date, 1.151.0; a level by date, 1.154.35), as ArchiveShare keeps the archive's lines of each
 
 
@@ -3026,6 +3160,34 @@ class Controller:
         if bids + pair_usd > float(self.balance) + 1e-9:
             return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${float(self.balance):,.0f}"
         return ""
+
+    def weekend_line(self) -> str:
+        """The status's weekend clause (PREOPEN_WEEKEND; 1.154.87 PREOPEN_WEEKEND_MARKETS, the cards picked): "" when the weekend is
+        quoted as any day."""
+        span = f"北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次"
+        if not self.settings.weekend:
+            return f"；周末不挂（{span}）"
+        names = weekend_cards(self.settings)
+        if names is None:
+            return ""
+        if self.settings.weekend_pick is None:
+            return f"；周末只挂 BTC（{span}只挂 BTC 的卡）"
+        if not names:
+            return f"；周末一张都不挂（{span}：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮）"
+        return f"；周末只挂 {'、'.join(names)}（{span}只挂这几张卡）"
+
+    def weekend_now(self) -> str:
+        """The status's line while it is the weekend and the weekend holds cards back ("" else)."""
+        if not on_weekend(self.now()):
+            return ""
+        back = f"周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复"
+        if not self.settings.weekend:
+            return f"\n周末不挂：现在是周末，不挂新场次，{back}"
+        if not self.settings.weekend_only:
+            return ""
+        if self.settings.weekend_pick is not None and not weekend_cards(self.settings):
+            return f"\n周末一张都不挂：现在是周末，不挂新场次，{back}"
+        return f"\n{weekend_words(self.settings)}：现在是周末，其他卡不挂新场次，{back}"
 
     def room_line(self) -> str:
         """1.154.83: the levels held back for the balance (PREOPEN_BALANCE_CAP), a line of the status; "" with none."""
@@ -6253,8 +6415,7 @@ class Controller:
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历）"
                    + f"，开盘后头 {quiet} 分钟的不挂" if shut_cards["us"] else "")  # the end's date only when not the start's
-                + (f"；周末不挂（北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次）" if not self.settings.weekend
-                   else f"；周末只挂 BTC（北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次只挂 BTC 的卡）" if self.settings.weekend_only else "") + "\n"
+                + self.weekend_line() + "\n"
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
@@ -6278,9 +6439,7 @@ class Controller:
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + f"\n最近问题：{self.error or '无'}"
                 + (f"\n暂不新挂：{why}" if why and state == "运行" else "")
-                + (f"\n周末不挂：现在是周末，不挂新场次，周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复" if not self.settings.weekend and on_weekend(self.now())
-                   else f"\n周末只挂 BTC：现在是周末，其他卡不挂新场次，周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复"
-                   if self.settings.weekend_only and on_weekend(self.now()) else "")
+                + self.weekend_now()
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
                    + ("；其中挂在本机器人市场上的，原策略 2 分钟后自动撤掉（LIVE_ORPHAN_CANCEL）" if getattr(self.owner.config, "live_orphan_cancel", True) else "") if self.unmanaged else "")
                 + ("\n股票卡暂停：" + "；".join(self.card_holds.values()) if self.card_holds else "")

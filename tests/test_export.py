@@ -307,7 +307,8 @@ async def the_preopen_files() -> None:
     bot.preopen_rows = lambda: rows
     bot.preopen_review = lambda: preopen.review(rows, bot.market.now_ms())
     docs = await bot.cmd_export(req("/export", "预挂"))
-    assert [d.filename for d in docs] == ["preopen-records-20261108.csv", "preopen-summary-20261108.csv"], docs
+    assert [d.filename for d in docs] == ["preopen-records-20261108.csv", "preopen-summary-20261108.csv", "preopen-windows-20261108.csv",
+                                          "preopen-detail-20261108.csv"], [d.filename for d in docs]  # (1.154.87: 每场 and 复盘明细)
     assert docs[0].caption.startswith("预挂记录 6 条（全部日期，只有有成交的；其中有成交 6 条）：一条记录 = 一场的一个档位的一次挂单"), docs[0].caption
     recs = table(docs[0])
     assert recs[0] == list(m.Bot.PREOPEN_RECORD_COLUMNS) and len(recs) == 7
@@ -343,6 +344,38 @@ async def the_preopen_files() -> None:
     total = cell(tabs[1])
     assert (total["行"], int(total["挂出记录"]), int(total["场次"]), int(total["还挂着"]), int(total["有成交记录"]), float(total["成交份数"]), float(total["盈亏"])) == (
         "全部", review["total"]["records"], review["total"]["windows"], 1, 6, 540.0, review["total"]["pnl"]), total  # (280 up and 260 down)
+    # 1.154.87 (the owner: "导出数据……再弄的详细一点 后面方便复盘"): 每场 — a window a row, its levels together, as Predict lists a market
+    wins = table(docs[2])
+    assert wins[0] == list(m.Bot.PREOPEN_WINDOW_COLUMNS) and len(wins) == 1 + 5, wins
+    assert docs[2].caption.startswith("预挂每场明细 5 场（全部日期，只有有成交的；其中有成交 5 场）：一行 = 一场"), docs[2].caption
+    w = {dict(zip(wins[0], r))["开场时间"][-8:]: dict(zip(wins[0], r)) for r in wins[1:]}
+    two = w["00:10:00"]  # 47¢ both sides 100, 43¢ Down 60: one window, Up won — 100 pairs at 47¢ + 45.5¢ (+$7.50), 60 Down shares over (−$27.30)
+    assert (two["挂出档位"], two["有成交档位"], two["成交涨"], two["成交跌"], two["涨边均价"], two["跌边均价"], two["成本"], two["两边都成交"], two["配对份数"],
+            two["多出的一边"], two["多出份数"], two["结果"], two["盈亏"], two["盈亏率（%）"], two["按五五开预期"], two["实际−预期"], two["状态"]) == (
+        "2", "2", "100.0", "160.0", "0.47", "0.455", "119.8", "是", "100.0", "跌", "60.0", "涨", "-19.8", "-16.53", "10.2", "-30.0", "已结算"), two
+    one = w["00:50:00"]
+    assert (one["星期"], one["开始小时"], one["周末"], one["两边都成交"], one["多出的一边"], one["先成交的一边"], one["首次成交距开场（分钟）"], one["盈亏率（%）"]) == (
+        "周六", "0", "是", "", "涨", "涨", "10.0", "112.77"), one
+    assert (w["00:15:00"]["结果"], w["00:15:00"]["盈亏"]) == ("50/50", "3.0") and (w["00:20:00"]["状态"], w["00:20:00"]["盈亏"], w["00:20:00"]["按五五开预期"]) == ("待结算", "", "")
+    # ...and 复盘明细: the review's tables over the export's days, a window one coin toss
+    det = table(docs[3])
+    assert det[0] == list(m.Bot.PREOPEN_DETAIL_COLUMNS), det[0]
+    assert docs[3].caption.startswith("预挂复盘明细（全部日期，只算有成交的）：按卡、按开始小时、按时段（每 4 小时）、按星期几、周末对工作日、按每场成交额、按档位、"
+                                      "按卡和开始小时、按卡和时段、按卡和星期几、按卡：周末对工作日、按卡和每场成交额、按卡和档位、按天（含累计）；第一列是表名"), docs[3].caption
+    d = {(r[0], r[1]): dict(zip(det[0], r)) for r in det[1:]}
+    card = d[("按卡", "BTC 5分涨跌")]
+    assert (card["有成交场次"], card["成交份数"], card["成交额"], card["已结算份数"], card["已结算成本"], card["盈亏"], card["盈亏率（%）"], card["按五五开预期"],
+            card["实际−预期"], card["两边都成交场次"], card["两边都成交盈亏"], card["只成交一边场次"], card["只成交一边赢"], card["只成交一边胜率（%）"],
+            card["只成交一边盈亏"], card["均价（保本线）"], card["待结算份数"], card["累计盈亏"]) == (
+        "5", "540.0", "251.4", "490.0", "227.9", "22.1", "9.7", "17.1", "5.0", "1", "7.5", "3", "1", "33.3", "11.6", "0.4656", "50.0", ""), card
+    assert [k[1] for k in d if k[0] == "按每场成交额"] == ["不到 $20", "$20–50", "$100–200"] and d[("按每场成交额", "$100–200")]["盈亏"] == "-19.8"
+    assert [k[1] for k in d if k[0] == "按档位"] == ["47¢×100", "43¢×100"], "the dearest level first"
+    assert [(k[1], d[k]["盈亏"], d[k]["累计盈亏"]) for k in d if k[0] == "按天（含累计）"] == [("2026-11-07 周六", "38.9", "38.9"), ("2026-11-08 周日", "-16.8", "22.1")]
+    assert [k[1] for k in d if k[0] == "按星期几"] == ["周六", "周日"] and d[("周末对工作日", "周末")]["盈亏"] == "22.1" and ("周末对工作日", "工作日") not in d
+    assert [k[1] for k in d if k[0] in {"按开始小时", "按时段（每 4 小时）", "按卡和时段"}] == ["00 时", "00–04 时", "BTC 5分涨跌 · 00–04 时"]
+    # ...over the export's days alone: yesterday's two windows
+    eve_det = {(r[0], r[1]): dict(zip(table(eve[3])[0], r)) for r in table(eve[3])[1:]}
+    assert len(table(eve[2])) == 1 + 2 and eve_det[("按卡", "BTC 5分涨跌")]["盈亏"] == "38.9" and eve[3].caption.startswith("预挂复盘明细（11-07 至 11-07 开场的，"), eve[3].caption
     # 1.154.82 (an outside audit, 11-28): window 2 (Up 100 at 47¢; Down 100 at 47¢ and 60 at 43¢) split — its 100 pairs hedged (+7.50),
     # its 60 extra Down shares a one-sided bet that lost (−27.30, beside windows 10 and 11's +38.90): its whole −19.80 was a hedge's
     assert (int(total["挂出记录"]), int(total["场次"]), float(total["已结算份数"]), float(total["两边都成交盈亏"]), float(total["只成交一边盈亏"])) == (8, 7, 490.0, 7.5, 11.6), total
@@ -380,8 +413,11 @@ async def the_real_trader() -> None:
     bot = L.LiveBot.__new__(L.LiveBot)
     bot.preopen, bot.config, bot.market, bot.store = types.SimpleNamespace(ledger=book), paper.config, paper.market, paper.store
     bot.rules_clear = lambda seconds: True
-    records, tables = await bot.cmd_export(req("/export", "预挂", "全部"))
+    records, tables, windows, detail = await bot.cmd_export(req("/export", "预挂", "全部"))
     recs, tabs = table(records), table(tables)
+    # (1.154.87: with 全部 the windows that filled nothing too — the archived one not among them; 复盘明细 over the fills alone)
+    assert windows.caption.startswith("预挂每场明细 7 场（全部日期，含没成交的；其中有成交 5 场）") and len(table(windows)) == 1 + 7, windows.caption
+    assert {r[-1] for r in table(windows)[1:]} == {"已结算", "待结算", "已撤", "挂着"} and dict(zip(table(detail)[0], table(detail)[1]))["盈亏"] == "22.1"
     assert len(recs) == 1 + 8 and all("旧" not in r[2] for r in recs[1:]) and records.caption.startswith("预挂记录 8 条（全部日期，含没成交的；其中有成交 6 条）")
     total = dict(zip(tabs[0], tabs[1]))
     review = bot.preopen_review()
@@ -475,8 +511,9 @@ async def the_old_files_and_everything() -> None:
     bot.reference_tasks = [asyncio.get_running_loop().create_future()]
     parts = await bot.cmd_export(req("/export", "all"))
     assert [x.filename for x in parts[:-1]] == ["journal-20261005.csv", "summary-20261005.csv", "preopen-records-20261005.csv",
-                                                "calib-report-20261005.txt", "calib-snapshots-20261005.csv"], parts[:-1]
-    assert parts[-1] == "已发 5 个文件；涨跌统计（全部卡，近 7 天）还在读 K 线，算完随后发来；没有数据的：样本、规则。每个文件是什么、怎么单独要：/export", parts[-1]
+                                                "preopen-windows-20261005.csv", "preopen-detail-20261005.csv",  # (1.154.87)
+                                                "calib-report-20261005.txt", "calib-snapshots-20261005.csv"], [x.filename for x in parts[:-1]]
+    assert parts[-1] == "已发 7 个文件；涨跌统计（全部卡，近 7 天）还在读 K 线，算完随后发来；没有数据的：样本、规则。每个文件是什么、怎么单独要：/export", parts[-1]
     await bot.tally_job
     assert len(sent) == 1 and isinstance(sent[0][1], m.Document)
     print("THE_OLD_FILES_AND_EVERYTHING_OK")

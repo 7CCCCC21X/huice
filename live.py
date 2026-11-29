@@ -8759,16 +8759,39 @@ class LiveBot(core.Bot):
             LOG.warning("预挂成交读取失败：%s", core.clean_error(error) or type(error).__name__)
             return {}
 
+    def preopen_weekend_said(self) -> str:
+        """/preopen weekend's answer: the weekend as it is now in force (PREOPEN_WEEKEND; 1.154.87 PREOPEN_WEEKEND_MARKETS, the cards picked)."""
+        from preopen import weekend_cards
+        s = self.config.preopen
+        names = weekend_cards(s)
+        span = "北京时间周六 00:00 到周一 08:00 开始的场次"
+        return (f"周末不挂：{span}不挂，已挂的撤掉，周一 08:00 起恢复" if not s.weekend
+                else "周末照挂（跟平时挂一样的卡）" if names is None
+                else f"周末只挂 BTC：{span}只挂 BTC 的卡，其他卡已挂的撤掉，周一 08:00 起恢复" if s.weekend_pick is None
+                else f"周末只挂 {'、'.join(names)}：{span}只挂这几张卡（周末挂哪几张卡），其他卡已挂的撤掉，周一 08:00 起恢复" if names
+                else f"周末一张都不挂：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮，{span}不挂")
+
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
+        if action == "weekend" and len(req.args) > 2 and req.args[1].lower() in {"cards", "card", "卡"}:
+            # 1.154.87: PREOPEN_WEEKEND_MARKETS from Telegram — /preopen weekend cards btc,btc5 (the weekend's cards; all = every card, none = none)
+            value = ",".join(a.strip() for a in req.args[2:] if a.strip()).replace("，", ",").lower()
+            stems = {r.short.lower() for r in core.preopen_cards()}
+            bad = [w for w in (x.strip() for x in value.split(",")) if w and w not in {*stems, "all", "none"}]
+            if bad:  # (checked here: with the mode off a value that does not parse would be saved, the settings' defaults in force)
+                named = [o[0] for o in core.CONTROL_FORMS["PREOPEN_MARKETS"]["options"] if o[0] in stems]  # (the control page's order)
+                return f"❌ 不认识的卡：{'、'.join(bad[:5])}。可以写 {'、'.join(named)}（逗号分隔），all = 跟平时一样，none = 周末一张都不挂"
+            result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND_MARKETS": value}))
+            if not result["ok"] and "已在运行中生效" not in result["message"]:
+                return "❌ " + result["message"]
+            await self.preopen_apply()
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
         if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off", "btc"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram (btc: 1.154.86)
             result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND": req.args[1].lower()}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:  # (in force, not yet in the database: said in the answer below)
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return (result["message"] + "\n" + ("周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂，已挂的撤掉，周一 08:00 起恢复" if req.args[1].lower() == "off"
-                                                 else "周末只挂 BTC：北京时间周六 00:00 到周一 08:00 开始的场次只挂 BTC 的卡，其他卡已挂的撤掉，周一 08:00 起恢复"
-                                                 if req.args[1].lower() == "btc" else "周末照挂") + ("\n" + self.preopen.status() if self.preopen is not None else ""))
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
         if action in {"on", "off"}:  # saved on the control page's record and applied at once, as the page would
             result = await self.control_kept(self.control_set({"PREOPEN_15M": action}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:

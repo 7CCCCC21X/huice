@@ -1635,6 +1635,21 @@ async def ctrl_saved_means_written():
         assert text.startswith("真实交易模式：pause → off（已保存，重启后仍有效"), text
         text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "on"], 1, 0, 42))
         assert "数据库" not in text and bot.control_value("PREOPEN_WEEKEND") == "on", text
+        # 1.154.87: /preopen weekend cards … — the weekend's cards (PREOPEN_WEEKEND_MARKETS), saved the same way
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "btc5,btc"], 1, 0, 42))
+        assert "数据库" not in text and bot.control_value("PREOPEN_WEEKEND_MARKETS") == "btc,btc5" and "周末只挂 BTC 15分" in text, text
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "nope"], 1, 0, 42))
+        assert text.startswith("❌ 不认识的卡：nope。可以写 btc、eth") and bot.control_value("PREOPEN_WEEKEND_MARKETS") == "btc,btc5", text
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "all"], 1, 0, 42))
+        assert bot.control_value("PREOPEN_WEEKEND_MARKETS") == "all" and "周末照挂" in text, text
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "btc,eth5"], 1, 0, 42))
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "btc"], 1, 0, 42))  # btc over the cards picked: BTC's of them
+        assert bot.control_value("PREOPEN_WEEKEND") == "btc" and "\n周末只挂 BTC 15分：北京时间周六 00:00 到周一 08:00 开始的场次只挂这几张卡（周末挂哪几张卡）" in text, text
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "eth5"], 1, 0, 42))  # (BTC's of ETH 5-minute: none)
+        assert "\n周末不挂：" in text, text
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "on"], 1, 0, 42))
+        text = await bot.cmd_preopen(m.Request("/preopen", ["weekend", "cards", "all"], 1, 0, 42))
+        assert "周末照挂" in text and bot.control_value("PREOPEN_WEEKEND") == "on", text
         # the writer merely behind (a large batch ahead of this write), no error of its own: said as a queue, not as a failing disk
         import threading
         gate = threading.Event()

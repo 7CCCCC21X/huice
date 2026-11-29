@@ -768,7 +768,7 @@ async def the_exports() -> None:
         return out
     bot.preopen_rows, bot.preopen_review = (lambda: rows), review
     req = lambda *args: m.Request("/export", list(args), 1, 0, 42)
-    records, tables = await bot.cmd_export(req("预挂"))
+    records, tables, *_ = await bot.cmd_export(req("预挂"))  # (1.154.87: 每场 and 复盘明细 after these two)
     assert tables.caption.startswith("预挂统计表（全部日期）：合计、按天") and tables.caption.endswith("｜⚠️ 归档的 1,404 条旧记录还在后台计数"), tables.caption
     assert "归档的旧记录也计入" not in tables.caption and bot.archive_note() == word[0]
     summary = await bot.cmd_export(req("汇总"))

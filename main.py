@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.86"
+VERSION = "1.154.87"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -631,6 +631,11 @@ class PreopenSettings:
     app_auto: bool = True      # PREOPEN_APP_AUTO
     weekend: bool = True       # PREOPEN_WEEKEND: off = no window starting Saturday 00:00 to Monday 08:00 (Beijing time) is quoted, resting ones withdrawn (1.136.0; 1.139.2)
     weekend_only: frozenset = frozenset()  # PREOPEN_WEEKEND=btc (1.154.86): on the weekend only these cards (BTC's); empty = every card of markets
+    # 1.154.87 (the owner: "周末只挂 BTC 可以细分5分钟 15分钟这些的"): PREOPEN_WEEKEND as given (on / btc / off — the control page shows it;
+    # weekend and weekend_only above are what is in force) and PREOPEN_WEEKEND_MARKETS, the cards picked for the weekend (None = all of
+    # them, no narrowing; empty = none) — weekend_only is BTC's (btc) and the picked, those in both
+    weekend_mode: str = "on"
+    weekend_pick: frozenset | None = None
     balance_cap: bool = True   # PREOPEN_BALANCE_CAP (1.154.83): a market's bids kept within the USDT balance — a level past it held back, placed once there is room (preopen.room_problem)
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
@@ -706,10 +711,21 @@ class PreopenSettings:
                    else frozenset(stems.get(w.lower(), w.upper()) for w in wanted))  # none = no card: the page's 一键全关 (1.136.0)
         price = D(cents) / 100
         exclusive = str(e.get("PREOPEN_EXCLUSIVE", "off")).strip().lower() == "on"
-        weekend_mode = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower()
-        weekend = weekend_mode != "off"
+        mode = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower()
+        weekend_mode = mode if mode in {"btc", "off"} else "on"
         # 1.154.86 (the owner: "加个周末可以只挂BTC的选项"): btc — on the weekend BTC's cards alone (15-minute, 5-minute, hourly, daily)
-        weekend_only = frozenset(r.key for r in preopen_cards() if str(r.coin) == "BTC") if weekend_mode == "btc" else frozenset()
+        only = frozenset(r.key for r in preopen_cards() if str(r.coin) == "BTC") if weekend_mode == "btc" else None
+        # 1.154.87 (the owner: "周末只挂 BTC 可以细分5分钟 15分钟这些的"): PREOPEN_WEEKEND_MARKETS — the cards quoted on the weekend, named
+        # as PREOPEN_MARKETS's (all = every card, the default; none = none); with btc, BTC's of them
+        picked = [w.strip() for w in str(e.get("PREOPEN_WEEKEND_MARKETS", "all")).replace("，", ",").split(",") if w.strip()]
+        weekend_pick = (None if not picked or any(w.lower() == "all" for w in picked) else frozenset() if any(w.lower() == "none" for w in picked)
+                        else frozenset(stems.get(w.lower(), w.upper()) for w in picked))
+        if weekend_pick is not None and not weekend_pick <= keys:
+            raise ValueError(f"PREOPEN_WEEKEND_MARKETS（周末挂哪几张卡）只能是 {'、'.join(sorted(stems))}（逗号分隔）、all 或 none")
+        if weekend_pick is not None:
+            only = weekend_pick if only is None else only & weekend_pick
+        weekend = weekend_mode != "off" and (only is None or bool(only))  # (none picked, or btc and no BTC card picked: no card on the weekend)
+        weekend_only = only if weekend and only is not None else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
@@ -789,7 +805,8 @@ class PreopenSettings:
             if item != PREOPEN_NOTHING_OWN:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
-                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only, balance_cap=balance_cap, db=cls.db_of(e),
+                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
 
@@ -1068,8 +1085,11 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "每分钟最多 1000 次，不低于原来的 220；关 = 都按每分钟 220 次。11-26 主 Key 报的是 5000、规则吃单 Key 2000，却都按 220 跑：盘口读取在规则吃单 Key 上排队，一分钟里等了 182 秒"),
     ("PREOPEN_EXCLUSIVE", "预挂时原策略暂停开新仓", "开 = 本模式真实运行时普通模型策略不开新仓（原策略也在交易同一批 15 分钟市场时建议开）；关 = 两边同时跑，额度和日亏损合并计算"),
     ("PREOPEN_MARKETS", "预挂哪几张卡", "点亮要挂的卡，可多选，全选 = all（默认只挂 BTC）；BTC 5分、ETH 5分、BNB 5分 是每 5 分钟一场的卡（1.137.0，只给预挂用）；BTC 小时、ETH 小时、BNB 小时 是每小时一场（bitcoin-up-or-down-<日期>-<几点>-et，那一小时开始前撤单），BTC 日、ETH 日、BNB 日 是每天一场（<币>-up-or-down-on-<日期>，前一天 12:00 ET 开始，开始前撤单）（1.142.0，只给预挂用）；“一键全关”= none：一张都不挂、已挂的预挂单撤掉，本模式仍开着，再点亮一张就恢复；和“做哪些市场”互不影响：那边排除 15 分钟卡只管原策略，预挂只认这里"),
-    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
+    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂（只挂下面“周末挂哪几张卡”点亮的，默认全部）；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
+    ("PREOPEN_WEEKEND_MARKETS", "周末挂哪几张卡", "北京时间周六 00:00 到周一 08:00 开始的场次只挂这里点亮的卡，可多选，全选 = all（默认：周末跟平时挂一样的卡）；“一键全关”= none：周末一张都不挂。"
+     "比如周末只挂 BTC 5分和 BTC 15分：先点“一键全关”，再点亮 BTC 和 BTC 5分。只有在上面“预挂哪几张卡”里也点亮的卡才会挂；“周末也挂”选 btc 时只算这里点亮的 BTC 卡，选 off 时这里不起作用。"
+     "周末里没点亮的卡不挂新场次、已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起照常（1.154.87）"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
     ("PREOPEN_PRICE_CENTS", "预挂价格（¢）", "1～50：涨跌两边都按这个价挂买单（默认 49）"),
@@ -14067,6 +14087,10 @@ CONTROL_FORMS: dict[str, dict] = {
 # The settings whose empty value is a choice of its own — every market (the detail lists), nothing left out (SIM_SKIP), every
 # quote source on (SOURCES_OFF) — not "the environment's": the page saves it as "" over a non-empty environment value, and
 # its restore link sends null instead (1.83.0: 全部市场 over SIM_MAKER_DEEP_MARKETS=HSI put HSI back)
+# 1.154.87: the weekend's cards, picked as PREOPEN_MARKETS's (the same chips); its 一键全关 and its "none" in its own words
+CONTROL_FORMS["PREOPEN_WEEKEND_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
+                                           "nonecap": "无（周末一张都不挂）",
+                                           "offask": "一键全关：北京时间周六 00:00 到周一 08:00 开始的场次一张都不挂，周末里已挂的撤掉（再点亮一张卡就恢复）。继续？"}
 CONTROL_CLEARABLE = frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
 # A resting paper order is placed only on a book it could fill in: both sides quoted, no further apart than this. A lone
 # 0.2¢ bid under an 80¢ ask is not a quote anyone sells into: an order joining it would rest until the result and tell
@@ -18790,7 +18814,7 @@ function card(s){
   if(s.kind==="detail")return null;  // drawn inside another card as its market chips (DETAIL)
   const c=el("div","set");c.dataset.key=s.key;
   const t=el("div","ttl");t.append(el("b","",s.label));
-  const now=el("span","now","当前 "+(s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?"无（一键全关）":s.value)+" ");
+  const now=el("span","now","当前 "+(s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value)+" ");
   now.append(s.saved||s.overridden?el("span","badge saved","已保存"):el("span","badge",s.env?"环境变量 "+s.env:"默认值"));
   if(MAKER_MODES.has(s.key)&&s.value!=="0"&&(data.settings.find(x=>x.key==="SIM_WAYS")||{}).value==="taker")now.append(" ",el("span","badge warn","挂单没开，不生效"));
   t.append(now);c.append(t);
@@ -18802,7 +18826,7 @@ function card(s){
   if(s.kind==="multi"&&s.none){const a=el("div","opts");  // 1.136.0: every card on or off in one click (none = no card, the mode stays on)
     const on=el("button","opt","一键全开");on.disabled=!data.enabled||s.value==="all";on.addEventListener("click",()=>act({action:"set",values:{[s.key]:"all"}}));
     const off=el("button","opt","一键全关");off.disabled=!data.enabled||s.value===s.none;
-    off.addEventListener("click",()=>{if(confirm("一键全关：预挂不再挂任何卡，已挂的预挂单会撤掉（本模式仍开着，再点亮一张卡就恢复）。继续？"))act({action:"set",values:{[s.key]:s.none}})});
+    off.addEventListener("click",()=>{if(confirm(s.offask||"一键全关：预挂不再挂任何卡，已挂的预挂单会撤掉（本模式仍开着，再点亮一张卡就恢复）。继续？"))act({action:"set",values:{[s.key]:s.none}})});
     a.append(on,off);c.append(a)}
   const spec=DETAIL[s.key];
   if(spec){const open=!!detailOpen[s.key];const val=((data.settings.find(x=>x.key===spec.key)||{}).value||"");const list=new Set(val?val.split(","):[]);
@@ -21769,6 +21793,14 @@ class Bot:
     PREOPEN_SUMMARY_COLUMNS = ("表", "行", "挂出记录", "场次", "还挂着", "有成交记录", "成交份数", "成交额", "待结算记录", "待结算成本", "已结算记录", "赢", "输", "平",
                                "盈亏", "已撤没成交", "档位价", "每边份数", "已结算份数", "按五五开预期", "偏离σ", "两边都成交场次", "两边都成交盈亏",
                                "只成交一边场次", "只成交一边赢", "只成交一边盈亏")
+    # 1.154.87 (the owner: "导出数据……再弄的详细一点 后面方便复盘"): /export 预挂's 每场 — a window a row, its levels and re-quotes together
+    # (preopen.window_lines) — and 复盘明细, the tables of preopen.detail_tables over the export's days
+    PREOPEN_WINDOW_COLUMNS = ("场次", "卡片", "开场时间", "星期", "开始小时", "周末", "挂出档位", "有成交档位", "成交涨", "成交跌", "涨边均价", "跌边均价", "成本",
+                              "两边都成交", "配对份数", "多出的一边", "多出份数", "先成交的一边", "结果", "盈亏", "盈亏率（%）", "按五五开预期", "实际−预期",
+                              "首次成交距开场（分钟）", "状态")
+    PREOPEN_DETAIL_COLUMNS = ("表", "行", "有成交场次", "成交份数", "成交额", "已结算份数", "已结算成本", "盈亏", "盈亏率（%）", "按五五开预期", "实际−预期", "偏离σ",
+                              "两边都成交场次", "两边都成交盈亏", "只成交一边场次", "只成交一边赢", "只成交一边胜率（%）", "只成交一边盈亏", "均价（保本线）",
+                              "待结算份数", "累计盈亏")
     RULES_COLUMNS = ("场次", "规则", "规则名", "场次名", "开场时间", "方向", "模式", "规则价（¢）", "成交份数", "成交均价", "成本", "其中盘中买的份数", "结果", "盈亏",
                      "卖单出现时间", "卖单出现距开场（分钟）", "卖单最多份数", "多久被吃第一口（毫秒）", "多久被吃光（毫秒）", "开场前要了多少", "开场前买到多少")
     TALLY_WINDOW_COLUMNS = ("卡片", "开始", "结束", "起点价", "终点价", "K线结果", "接近平", "Predict结果", "前面连续方向", "前面连续场数",
@@ -21817,8 +21849,10 @@ class Bot:
                 "/export 日记 [筛选] —— 原策略每一笔：时间、市场、挂 / 吃、价格、公平价、净优势、结果、盈亏、撤单原因、数据来源、成交后市场走向（= /journal）\n"
                 "/export 汇总 [筛选] —— 复盘页的统计表：每日、按市场、按净优势 / 公平价 / 时段、按设置版本、挂单效率与撤单原因、被拦下的机会（= /summary）\n"
                 "/export 样本 —— 模型样本：每个市场在固定剩余时间记的公平价、盘口、σ 和结果（= /samples）\n"
-                "/export 预挂 [范围] [全部] [周末] —— 两个文件：①预挂记录，一条一行（卡、场次、档位、两边挂出和成交、结果、盈亏、提前多久挂上、多久成交）；"
-                "②预挂统计表（合计、按天、按卡、按档位含预期对实际、按开始小时、按方向、周末对工作日）。不写“全部”只出有成交的记录；"
+                "/export 预挂 [范围] [全部] [周末] —— 四个文件：①预挂记录，一条一行（卡、场次、档位、两边挂出和成交、结果、盈亏、提前多久挂上、多久成交）；"
+                "②预挂统计表（全部日期：合计、按天、按卡、按档位含预期对实际、按开始小时、按方向、周末对工作日）；"
+                "③每场明细，一场一行（几个档位合在一起：两边成交、均价、成本、配对和多出的、哪边先成交、结果、盈亏）；"
+                "④复盘明细（按卡、开始小时、每 4 小时、星期几、周末对工作日、每场成交额、档位，再按卡分开，逐日累计盈亏）。不写“全部”只出有成交的记录；"
                 "写“周末”只出北京时间周六 00:00 到周一 08:00 开场的（“工作日”是其余的）\n"
                 "/export 规则 —— 规则吃单每一场：卖单几点出现、多久被吃光、要了多少买到多少、结果、盈亏\n"
                 "/export 校准 —— 两个文件：①概率模型回测报告全文（= /calib all）；②日涨跌卡（三个指数和个股）的模型快照，每 30 分钟一条：当时的公平价、σ、β、盘口价和后来的收盘\n"
@@ -21928,7 +21962,8 @@ class Bot:
     async def export_preopen(self, words: list[str]) -> Any:
         """/export 预挂 [范围] [全部] [周末 | 工作日]: the pre-open mode's records, a row each (preopen_records_csv), and its review's
         tables (preopen_summary_csv). 1.154.80: 周末 — the windows starting on the weekend alone (Saturday 00:00 to Monday 08:00
-        Beijing, as PREOPEN_WEEKEND draws it), 工作日 — the others'."""
+        Beijing, as PREOPEN_WEEKEND draws it), 工作日 — the others'. 1.154.87: and over the same records a window a row and the
+        review's tables over the export's days (preopen_detail_docs)."""
         week = next((self.EXPORT_WEEKS[w.strip().lower()] for w in words if w.strip().lower() in self.EXPORT_WEEKS), "")
         words = [w for w in words if w.strip().lower() not in self.EXPORT_WEEKS]
         d0, d1, _, everything, given = self.export_days(words, "all", CARDS_MAX_DAYS)
@@ -21937,7 +21972,8 @@ class Bot:
         rows = self.preopen_rows()
         if week:
             rows = [p for p in rows if at_week(int(p.get("start_ms") or 0), week)]
-        data, n, filled = await self.preopen_records_csv(rows, lo, hi, everything)
+        quotes: list[dict] = []  # (1.154.87: the records' quotes the two files below are made of)
+        data, n, filled = await self.preopen_records_csv(rows, lo, hi, everything, quotes)
         if not n:
             return ("预挂没有记录（开盘前预挂没开过，或这段时间" + ("的" + JOURNAL_WEEKS[week].removeprefix("仅") if week else "") + "没有"
                     + ("挂单" if everything else "成交；加“全部”连没成交的也导出") + "）")
@@ -21952,7 +21988,49 @@ class Bot:
             docs.append(Document(f"preopen-summary-{self.export_stamp()}.csv", self.preopen_summary_csv(review),
                                  ("预挂统计表（全部日期，归档的旧记录也计入）：" if not note else "预挂统计表（全部日期）：")
                                  + "合计、按天、按卡、按档位（按五五开的预期对实际）、按开始小时、按方向、周末对工作日；第一列是表名" + (f"｜⚠️ {note}" if note else "")))
+        docs.extend(await self.preopen_detail_docs(quotes, span, everything))
         return docs
+
+    async def preopen_detail_docs(self, quotes: list[dict], span: str, everything: bool) -> list:
+        """/export 预挂's 每场 and 复盘明细 (1.154.87; the owner: "导出数据……再弄的详细一点 后面方便复盘") over the records' quotes of the
+        export (its days, its 周末 / 工作日): a window a row (preopen.window_lines: its levels and re-quotes together, as Predict lists
+        a market) and the review's tables over those days (preopen.detail_tables: by card, start hour, 4-hour stretch, weekday,
+        the weekend against the weekdays, what a window's fills cost, level — each also by card — and day by day with the running
+        total). Made in a thread: the quotes are the export's own copies."""
+        from preopen import detail_tables, window_lines
+        windows = await _blocking(window_lines, quotes)
+        tables = await _blocking(detail_tables, quotes)
+        when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, BEIJING)
+        r4 = lambda v: "" if v is None else round(float(v), 4)
+        side = {"up": "涨", "down": "跌", "两边同时": "两边同时"}
+        result = {"up": "涨", "down": "跌", "split": "50/50"}
+        out = []
+        if windows:
+            data = await _blocking(self.export_csv, self.PREOPEN_WINDOW_COLUMNS, [
+                [w["window"], w["card"], when(w["start_ms"]).strftime("%Y-%m-%d %H:%M:%S"), WEEKDAYS[when(w["start_ms"]).weekday()], w["hour"],
+                 "是" if w["weekend"] else "", w["levels"], w["levels_filled"], r4(w["up"]), r4(w["down"]), r4(w["avg_up"]), r4(w["avg_down"]), r4(w["cost"]),
+                 "是" if w["both"] else "", r4(w["pairs"]) if w["both"] else "", side.get(w["heavy"], ""), r4(w["excess"]) if w["heavy"] else "",
+                 side.get(w["first"], ""), result.get(w["result"], ""), r4(w["pnl"]), "" if w["roi"] is None else w["roi"], r4(w["ev"]),
+                 "" if w["pnl"] is None or w["ev"] is None else r4(w["pnl"] - w["ev"]), r4(w["fill_lead_min"]), w["status"]] for w in windows])
+            filled = sum(1 for w in windows if w["up"] > 0 or w["down"] > 0)
+            out.append(Document(f"preopen-windows-{self.export_stamp()}.csv", data,
+                                f"预挂每场明细 {len(windows)} 场（{span}，{'含没成交的' if everything else '只有有成交的'}；其中有成交 {filled} 场）：一行 = 一场"
+                                "（几个档位、几次重挂合在一起，跟 Predict 上的一个市场一样）：两边各成交多少、均价、成本、两边都成交时配对多少、多出哪边多少、"
+                                "哪边先成交、结果、盈亏、按五五开预期；“周末”= 北京时间周六 00:00 到周一 08:00 开场"))
+        if tables:
+            rows = []
+            for table, lines in tables:
+                for r in lines:
+                    both, one = r["both"], r["one"]
+                    rows.append([table, r["name"], r["windows_filled"], r4(r["filled"]), r4(r["volume"]), r4(r["settled_shares"]), r4(r["settled_cost"]),
+                                 r4(r["pnl"]), "" if r["roi"] is None else r["roi"], r4(r["ev"]), r4(r["pnl"] - r["ev"]), "" if r["z"] is None else r["z"],
+                                 both["windows"], r4(both["pnl"]), one["windows"], one["won"], "" if r["one_rate"] is None else r["one_rate"], r4(one["pnl"]),
+                                 r4(r["avg_price"]), r4(r["pending_shares"]) if r["pending_shares"] else "", r4(r["running"]) if "running" in r else ""])
+            out.append(Document(f"preopen-detail-{self.export_stamp()}.csv", await _blocking(self.export_csv, self.PREOPEN_DETAIL_COLUMNS, rows),
+                                f"预挂复盘明细（{span}，只算有成交的）：" + "、".join(t for t, _ in tables) + "；第一列是表名。"
+                                "一场（几个档位、几次重挂合起来）算一次五五开：按五五开预期 = 每份 0.5 − 价格，偏离σ 在 ±2 以内可能只是运气；"
+                                "只成交一边的胜率低于保本线（均价）就是被知道方向的人挑着吃；盈亏率 = 盈亏 ÷ 已结算成本"))
+        return out
 
     EXPORT_SLICE = 2_000  # /export 预挂: this many records are looked at before the trader has its turn (tens of thousands: a second in one go)
 
@@ -22048,11 +22126,12 @@ class Bot:
                        "；撤单后才读到的成交时刻不详，标的价和涨跌留空")
         return [doc, "\n\n".join(texts)]
 
-    async def preopen_records_csv(self, rows: list[dict], lo: int | None, hi: int | None, everything: bool) -> tuple[bytes, int, int]:
+    async def preopen_records_csv(self, rows: list[dict], lo: int | None, hi: int | None, everything: bool,
+                                  keep: list | None = None) -> tuple[bytes, int, int]:
         """The pre-open mode's records as a CSV, a row a record (a window's one level, one attempt; its two sides on the row),
         the earliest window first: those of the windows starting in [lo, hi) (every one with None), those with a fill — every
         record an order of which went out with ``everything``. (the file, its records, those with a fill.) EXPORT_SLICE
-        records at a time, the file itself written in a thread."""
+        records at a time, the file itself written in a thread; ``keep`` (1.154.87) is given each record's quote_of."""
         from preopen import NEVER_PLACED, quote_of
         when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, BEIJING)
         r4 = lambda v: "" if v is None else round(float(v), 4)
@@ -22070,6 +22149,8 @@ class Bot:
                 continue
             q = quote_of(pair)
             filled += int(got)
+            if keep is not None:  # (1.154.87: the quotes the export's 每场 and 复盘明细 are made of)
+                keep.append(q)
             out.append((start, [q["window"], q["card"], q["name"], when(start).strftime("%Y-%m-%d %H:%M:%S"), WEEKDAYS[when(start).weekday()],
                                 r4(q["price"]), r4(q["shares"]), q["attempt"], q["status"], int(q["sent"]["up"]), int(q["sent"]["down"]),
                                 r4(q["filled_up"]), r4(q["filled_down"]), r4(q["filled"]), r4(q["volume"]), result.get(q["result"], ""), r4(q["pnl"]),
@@ -29289,7 +29370,9 @@ class Bot:
                   "PREOPEN_LIMIT_GAP_PCT": f"{c.preopen.limit_gap_pct:g}", "PREOPEN_OPEN_QUIET_MINUTES": str(c.preopen.open_quiet_minutes),
                   "PREOPEN_MARKETS": ("all" if c.preopen.markets >= {r.key for r in preopen_cards()} else "none" if not c.preopen.markets
                                       else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.markets)),
-                  "PREOPEN_WEEKEND": "btc" if c.preopen.weekend and c.preopen.weekend_only else flag(c.preopen.weekend),  # (btc: 1.154.86)
+                  "PREOPEN_WEEKEND": c.preopen.weekend_mode,  # (btc: 1.154.86; 1.154.87: as given — PREOPEN_WEEKEND_MARKETS=none turns the weekend off, not this)
+                  "PREOPEN_WEEKEND_MARKETS": ("all" if c.preopen.weekend_pick is None else "none" if not c.preopen.weekend_pick
+                                              else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.weekend_pick)),  # 1.154.87
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
