@@ -911,13 +911,18 @@ async def browser_check(bot, data):
         await page.click("#fclear")
         assert await page.locator("#list .tr").count() == 6 and await page.locator("#fclear").count() == 0
         # 1.118.1: the search box — every word must appear in a row's market, side, order id, price, count, state or note
+        # (1.154.89, J03: the search waits 180 ms after the last key — each look waits for the count it then says)
         await page.fill("#q", "KOSPI")
+        await page.wait_for_selector("#qn:text-is('匹配 2 笔')")
         assert await page.locator("#list .tr").count() == 2 and await page.inner_text("#qn") == "匹配 2 笔"
         await page.fill("#q", "恒生 吃涨 58.8")
+        await page.wait_for_selector("#qn:text-is('匹配 1 笔')")
         assert await page.locator("#list .tr").count() == 1 and "恒生指数 吃涨 @ 58.8¢" in await page.inner_text("#list .tr .t1")
         await page.fill("#q", "没有这个")
+        await page.wait_for_selector("#qn:text-is('匹配 0 笔')")
         assert await page.locator("#list .tr").count() == 0 and "没有符合条件的交易" in await page.inner_text("#list")
         await page.fill("#q", "")
+        await page.wait_for_selector("#qn:empty", state="attached")
         assert await page.locator("#list .tr").count() == 6 and await page.inner_text("#qn") == ""
         # one trade's whole record, fetched when it is opened
         await page.click(f"#list .tr:has-text('恒生指数 挂涨') button.row")
