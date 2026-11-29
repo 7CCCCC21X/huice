@@ -18658,9 +18658,11 @@ CONTROL_PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>交易控制台</title>
+<script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 :root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#b86e00;--warn-bg:#fff4df;--up:#dd3a40;--down:#17a05b;--up-bg:#fdeaea;--down-bg:#e3f6ec;--shadow:0 1px 2px rgba(18,26,40,.05),0 2px 8px rgba(18,26,40,.05);--r:14px}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--shadow:0 1px 2px rgba(0,0,0,.35),0 2px 8px rgba(0,0,0,.25)}}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--shadow:0 1px 2px rgba(0,0,0,.35),0 2px 8px rgba(0,0,0,.25)}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--shadow:0 1px 2px rgba(0,0,0,.35),0 2px 8px rgba(0,0,0,.25)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
 .wrap{max-width:1360px;margin:0 auto;padding:12px 16px 40px}
@@ -18677,12 +18679,16 @@ h1{font-size:20px;font-weight:750;margin:0}h2{font-size:16px;margin:0 0 8px}
 button.pri{background:var(--best);color:var(--on-accent);border-color:var(--best)}button.bad{color:var(--up);border-color:var(--up)}button:disabled{opacity:.5;cursor:default}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:14px 16px;margin:10px 0}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-label.f{display:grid;grid-template-columns:1fr;gap:2px;margin:8px 0}label.f span{font-size:13px}label.f small{color:var(--muted)}
+.f{display:grid;grid-template-columns:1fr;gap:2px;margin:8px 0}.f span{font-size:13px}.f small{color:var(--muted)}
 input[type=text],input[type=password]{font:inherit;width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
 .state{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--chip);font-size:13px}.state.on{background:var(--down-bg);color:var(--down)}.state.off{background:var(--up-bg);color:var(--up)}.state.warn{background:var(--warn-bg);color:var(--warn)}
 pre{white-space:pre-wrap;word-break:break-all;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:8px 0 0;color:var(--text)}
 #orders,#checks{overflow-x:auto;-webkit-overflow-scrolling:touch}#checks table{min-width:720px}#checks td{white-space:normal;vertical-align:top}#checks td.ok{color:var(--down)}#checks td.no{color:var(--muted)}table{width:100%;min-width:560px;border-collapse:collapse;font-size:13px}td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}td:nth-child(5){white-space:normal;min-width:160px}th{color:var(--muted);font-weight:500}
-#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);max-width:90vw;padding:10px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);display:none;z-index:9}#toast.ok{border-color:var(--down)}#toast.bad{border-color:var(--up)}
+/* 1.154.89 (an outside audit, 11-29: A06, UI-P1-03): the toast as wide as a phone allows (left:50% with a translate shrank it to fit
+   half the screen), clear of the bottom safe area, its lines kept, a long one scrolling under its close button */
+#toast{position:fixed;left:12px;right:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));margin:0 auto;max-width:640px;display:flex;gap:6px;align-items:flex-start;padding:10px 6px 10px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);border-left-width:4px;box-shadow:0 8px 24px rgba(0,0,0,.18);z-index:50}
+#toast[hidden]{display:none}#toast.ok{border-color:var(--down)}#toast.bad{border-color:var(--up)}#toast.info{border-left-color:var(--best)}
+#toast .msg{flex:1;min-width:0;max-height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}#toast .x{flex:none;border:none;background:none;color:var(--muted);font-size:20px;line-height:1;padding:0 8px}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:8px}.hd h2{margin:0}
 .grp{margin:12px 0 4px;font-size:13px;color:var(--muted);font-weight:600}
 .set{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:8px 0;background:var(--bg)}
@@ -18707,7 +18713,7 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 .test{margin-top:10px;border:1px solid var(--line);border-radius:12px;padding:8px 12px;background:var(--bg);font-size:13px}
 .test .ttl{display:flex;justify-content:space-between;align-items:center;gap:8px}.test .ttl b{font-weight:600;overflow-wrap:anywhere}.test .ttl .lnk{white-space:nowrap;flex:none}
 .test ol{margin:6px 0 0;padding-left:1.4em}.test li{margin:2px 0;overflow-wrap:anywhere}.test li.ok{color:var(--down)}.test li.bad{color:var(--up)}
-@media (min-width:640px){label.f{grid-template-columns:260px 1fr;align-items:center}label.f small{grid-column:2}}
+@media (min-width:640px){.f{grid-template-columns:260px 1fr;align-items:center}.f small{grid-column:2}}
 /* 1.154.88 (the owner: "控制台的选项 优化下排版 优化下UI"): the settings a group at a time under tabs, a search, hints folded to their first
    sentence, the cards changed here marked, a number's own value typed beside its presets; the live rows' buttons wrap beside their label */
 .rb{display:flex;flex-wrap:wrap;gap:8px;flex:1;min-width:0}.row>.lbl{align-self:flex-start;padding-top:7px}
@@ -18724,19 +18730,31 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 .set .hint .more{border:none;background:none;color:var(--best);padding:0 2px;font-size:12px}
 .opts .inl{display:inline-flex;gap:6px;align-items:center}.opts .inl input[type=text]{width:110px;padding:5px 9px;font-size:14px}
 .found{font-size:12px;color:var(--muted);margin:10px 0 0}
+/* 1.154.89 (an outside audit, 11-29: UI-P0-04, UI-P0-03): figures that are old said under the sticky bar, the bar itself greyed; the
+   emergency stop in the bar; the questions asked in the page (some in-app browsers never show confirm() / prompt()) */
+#stale{position:sticky;top:44px;z-index:5;margin:0 -16px 8px;padding:7px 16px;background:var(--up-bg);color:var(--up);border-bottom:1px solid var(--up);font-size:13px;font-weight:600;overflow-wrap:anywhere}
+#stale[hidden]{display:none}.bar.stale{border-bottom-color:var(--up)}.bar.stale>*:not(.fstop){opacity:.45;filter:grayscale(1)}
+.bar .fstop{margin-left:auto;padding:3px 10px;font-size:13px;font-weight:600}
+.dlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}
+.dbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(480px,100%);max-height:calc(100vh - 32px);overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.3);display:flex;flex-direction:column;gap:12px}
+.dbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.55;overflow-wrap:anywhere}.dbox h3{margin:0;font-size:16px}
+.dbox input{font:inherit;font-size:16px;width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text)}
+.dbtns{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}.dbtns button{padding:8px 18px}
+button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent);font-weight:600}
+.dbox button:focus-visible,.dbox input:focus-visible{outline:2px solid var(--best);outline-offset:2px}
 </style></head>
 <body><div class="wrap">
 <header><div><h1>交易控制台</h1><div class="meta" id="meta">加载中…</div></div>
-<div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button id="reload">刷新</button></div></header>
-<div class="bar" id="bar"><span class="mut">加载中…</span></div>
-<section class="card" id="keycard"><label class="f"><span>控制口令<span class="ok">✓ 口令正确</span></span><input type="password" id="key" autocomplete="off" placeholder="环境变量 WEB_CONTROL_KEY"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></label><p class="mut" id="authnote"></p></section>
+<div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button type="button" id="theme" title="切换主题">◐ 自动</button><button id="reload">刷新</button></div></header>
+<div class="bar" id="bar"><span class="mut">加载中…</span></div><div id="stale" hidden></div>
+<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok">✓ 口令正确</span></span></label><input type="password" id="key" autocomplete="off" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></div><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
-<div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off">off 只记账</button><button data-mode="pause">pause 登录不开仓</button><button data-mode="on">on 真实下单</button></div></div>
+<div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off" disabled>off 只记账</button><button data-mode="pause" disabled>pause 登录不开仓</button><button data-mode="on" disabled>on 真实下单</button></div></div>
 <div id="livebtns">
-<div class="row"><span class="lbl">操作</span><div class="rb"><button data-act="pause">⏸ 暂停开新仓</button><button data-act="resume" class="pri">▶️ 恢复</button><button data-act="stop" class="bad">⛔ 紧急停止并撤单</button></div></div>
-<div class="row"><span class="lbl">撤单</span><div class="rb"><button data-act="cancelall" class="bad">撤掉本策略挂单</button><button data-act="cancelaccount" class="bad">撤掉账户全部挂单</button></div></div>
-<div class="row"><span class="lbl">工具</span><div class="rb"><button data-act="redeem">领取已结算</button><button data-act="check">自检</button><button data-act="positions">刷新持仓</button><button data-act="test">挂单测试</button></div></div>
+<div class="row"><span class="lbl">操作</span><div class="rb"><button data-act="pause" disabled>⏸ 暂停开新仓</button><button data-act="resume" class="pri" disabled>▶️ 恢复</button><button data-act="stop" class="bad" disabled>⛔ 紧急停止并撤单</button></div></div>
+<div class="row"><span class="lbl">撤单</span><div class="rb"><button data-act="cancelall" class="bad" disabled>撤掉本策略挂单</button><button data-act="cancelaccount" class="bad" disabled>撤掉账户全部挂单</button></div></div>
+<div class="row"><span class="lbl">工具</span><div class="rb"><button data-act="redeem" disabled>领取已结算</button><button data-act="check" disabled>自检</button><button data-act="positions" disabled>刷新持仓</button><button data-act="test" disabled>挂单测试</button></div></div>
 </div>
 <div id="livelines" class="kv"></div><div id="testlines" class="test" style="display:none"></div></section>
 <section class="card acct" id="exbox"><h2>待处理 <span class="mut" id="exn"></span></h2><div id="exlist" class="mut">加载中…</div></section>
@@ -18750,49 +18768,174 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 <section class="card acct" id="settings"><div class="hd"><h2>参数设置</h2><button id="fold" class="lnk">收起</button></div>
 <div id="setbody"><div class="setnav"><input type="search" id="setq" placeholder="搜索设置：周末、撤单、份数、BTC 5…" autocomplete="off" enterkeyhint="search"><div class="gtabs" id="gtabs"></div></div>
 <p class="mut" id="setnote">点选项立即生效并保存（重启仍有效）；数字也可以在“自定义”里填。左边蓝条 = 在这里改过的，“恢复环境变量”撤销单项。</p>
-<div id="cards"></div><div class="row"><button id="adv">展开全部说明</button><button id="reset">清除全部，按环境变量运行</button></div></div></section>
+<div id="cards"></div><div class="row"><button id="adv">展开全部说明</button><button id="reset" disabled>清除全部，按环境变量运行</button></div></div></section>
 <section class="card acct" id="posbox"><div class="hd"><h2>Predict 持仓</h2><button id="foldpos" class="lnk">收起</button></div><div id="posbody"><div id="positions" class="mut"></div></div></section>
 <section class="card acct" id="errbox"><div class="hd"><h2>最近错误</h2><button id="folderr" class="lnk">收起</button></div><div id="errbody"><pre id="errors"></pre></div></section>
 </div></div>
-</div><div id="toast"></div>
+</div><div id="toast" hidden></div>
 <script>
 const base=location.pathname.replace(/\/control\/?$/,"");
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
-let data=null,busy=false,folded=false,detailOpen={},checksFolded=false;
+let data=null,busy="",folded=false,detailOpen={},checksFolded=false;  // (busy: the name of the ordinary action in flight, 1.154.89)
 // 1.154.88: the settings a group at a time (setTab, remembered), or what a search finds (setQ); hints folded unless opened (one card's, or all)
 let setTab="",setQ="",hintsAll=false;const openHints=new Set();
 try{setTab=localStorage.getItem("ctlsettab")||"";hintsAll=localStorage.getItem("ctlhints")==="1";folded=localStorage.getItem("ctlfold")==="1";checksFolded=localStorage.getItem("ctlchecks")==="1";
   const v=JSON.parse(localStorage.getItem("ctldetail")||"{}");detailOpen=v&&typeof v==="object"?v:{SIM_MARKETS:!!v}}catch(e){}
 // the detail chips under a card: SIM_MARKETS excludes single markets (SIM_SKIP); a maker mode's card picks the markets it applies to
 const drafts={};  // custom values typed but not saved yet, per setting: a re-render (the poll) must not wipe them
+let draftSeq=0;  // (1.154.89, C07: each a {v, n} — n numbers every edit, so that a save's answer clears only the value it sent)
 const DETAIL={SIM_MARKETS:{key:"SIM_SKIP",mode:"exclude"},SIM_MAKER_AFTER_HOURS_CENTS:{key:"SIM_MAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
   SIM_TAKER_AFTER_HOURS_CENTS:{key:"SIM_TAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
   SIM_MAKER_DEEP_CENTS:{key:"SIM_MAKER_DEEP_MARKETS",mode:"include"},SIM_MAKER_DEEP_ONLY:{key:"SIM_MAKER_DEEP_ONLY_MARKETS",mode:"include"},SIM_MAKER_FLOOR_SHARES:{key:"SIM_MAKER_FLOOR_MARKETS",mode:"include"}};
 const MAKER_MODES=new Set(["SIM_MAKER_AFTER_HOURS_CENTS","SIM_MAKER_DEEP_CENTS"]);  // resting-order modes: nothing happens while 做哪种单 = 只吃单
-try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;$("remember").checked=true}}catch(e){}
-function keep(){try{if($("remember").checked)sessionStorage.setItem("ctlkey",$("key").value);else sessionStorage.removeItem("ctlkey")}catch(e){}}
+// 1.154.89 (an outside audit, 11-29: UI-P0-02): the key the requests carry is the one submitted (Enter, leaving the field: its change),
+// never one half typed — that went out with the five-second poll, each try counted towards the five that lock this address out for
+// ten minutes. The field's own value is only what is being typed
+let key="";try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;$("remember").checked=true;key=k.trim()}}catch(e){}
+function keep(){try{if($("remember").checked)sessionStorage.setItem("ctlkey",key);else sessionStorage.removeItem("ctlkey")}catch(e){}}
 let keyBad=false;  // the poll stops re-sending a key the server refused: five tries lock the client out for ten minutes
-$("remember").addEventListener("change",keep);$("key").addEventListener("input",()=>{keyBad=false;keep()});$("key").addEventListener("change",load);
-function toast(t,ok){const el=$("toast");el.textContent=t;el.className=ok?"ok":"bad";el.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>{el.style.display="none"},7000)}
-let seq=0,okAt="";
-function lockView(on){document.body.classList.toggle("locked",on);if(on){["modebtns","livebtns","presetbtns"].forEach(id=>$(id).querySelectorAll("button").forEach(b=>b.disabled=true));$("bar").replaceChildren(el("span","mut","需要正确的口令才显示账户数据"))}}
-async function load(){const key=$("key").value.trim();const my=++seq;const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),8000);
-  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
-    if(my!==seq)return;  // a later request already answered: this answer is stale and must not overwrite it
-    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}$("meta").textContent=(j.message||("HTTP "+r.status))+"｜账户、订单与设置只在口令正确时显示"+(key?"｜改一下口令或点“刷新”再试":"");data=null;if(key)keyBad=true;lockView(true);return}
-    if(!r.ok)throw new Error("HTTP "+r.status);const j=await r.json();if(my!==seq)return;data=j;keyBad=false;okAt=new Date().toTimeString().slice(0,8);lockView(false);render()}
-  catch(e){if(my!==seq)return;$("meta").textContent="加载失败："+(e.name==="AbortError"?"请求超时":e.message)+(okAt?"｜下面显示的是 "+okAt+" 的数据":"")}
-  finally{clearTimeout(timer)}}
-async function act(body,urgent){if(busy&&!urgent)return false;const key=$("key").value.trim();if(!key){toast("请先输入控制口令",false);return false}  // urgent (the emergency stop): never held back by another request in flight
-  busy=true;let ok=false;try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,...body})});
-  let j={};try{j=await r.json()}catch(e){}ok=!!j.ok;toast(j.message||("HTTP "+r.status),ok);await load()}catch(e){toast("请求失败："+e.message,false)}finally{busy=false}return ok}
+function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
+$("remember").addEventListener("change",keep);$("key").addEventListener("change",()=>commitKey());
+$("key").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commitKey(true)}});
+// 1.154.89 (an outside audit, 11-29: A06, UI-P1-03): a failure stays until closed (it went in 7 s, its lines run together, nothing read
+// out); its lines kept, a long one scrolls; a success (or a note: "info") read out as a status and gone after a few seconds, a failure as an alert
+function toast(t,ok,stay){const box=$("toast"),x=el("button","x","×");clearTimeout(toast.t);
+  box.className=ok==="info"?"info":ok?"ok":"bad";box.setAttribute("role",ok===false?"alert":"status");
+  x.type="button";x.title="关闭";x.setAttribute("aria-label","关闭提示");x.addEventListener("click",()=>{box.hidden=true});
+  box.replaceChildren(el("div","msg",t),x);box.hidden=false;toast.t=ok!==false&&!stay?setTimeout(()=>{box.hidden=true},ok==="info"?6000:8000):null}
+// 1.154.89 (an outside audit, 11-29: D01, UI-P0-06): the theme the odds page and the review page keep (localStorage "theme": auto, light
+// or dark; <head> applies it before the first paint) — the console showed the system's, whatever was picked there
+const THEMES={auto:["◐","自动"],light:["☀","浅色"],dark:["☾","深色"]};
+function readTheme(){try{const t=JSON.parse(localStorage.getItem("theme"));if(typeof t==="string"&&Object.prototype.hasOwnProperty.call(THEMES,t))return t}catch(e){}return "auto"}
+let theme=readTheme();
+function applyTheme(){const r=document.documentElement;if(theme==="auto")delete r.dataset.theme;else r.dataset.theme=theme;
+  const b=$("theme");b.textContent=THEMES[theme][0]+" "+THEMES[theme][1];b.title="主题："+THEMES[theme][1]+"（点击切换：自动 → 浅色 → 深色）"}
+$("theme").addEventListener("click",()=>{const ks=Object.keys(THEMES);theme=ks[(ks.indexOf(theme)+1)%ks.length];try{localStorage.setItem("theme",JSON.stringify(theme))}catch(e){}applyTheme()});applyTheme();
+addEventListener("storage",e=>{if(e.key==="theme"){theme=readTheme();applyTheme()}});
+// 1.154.89 (an outside audit, 11-29: UI-P0-03): the console's questions asked in the page, not with confirm() / prompt() — some in-app
+// browsers (Telegram's, where this page is mostly opened) show neither. A promise: true (the text typed, with o.input) for the OK button,
+// false (null) for 取消 or Esc; 取消 has the focus first (the field, with o.input), Tab stays in the box, the page behind it is inert, the
+// focus goes back where it was. o.danger: the OK button red
+let asking=null;
+function ask(text,o){o=o||{};if(asking)asking();
+  return new Promise(done=>{const back=el("div","dlg"),box=el("div","dbox"),p=el("p","",text),btns=el("div","dbtns"),no=el("button","","取消"),yes=el("button",o.danger?"danger":"pri",o.ok||"确定");
+    no.type=yes.type="button";p.id="dlgtext";box.setAttribute("role","alertdialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label",o.title||"请确认");box.setAttribute("aria-describedby","dlgtext");
+    const inp=o.input===undefined?null:el("input");if(inp){inp.type="text";inp.value=o.input;inp.placeholder=o.placeholder||"";inp.autocomplete="off";inp.maxLength=200;inp.setAttribute("aria-label",o.title||"输入")}
+    const prev=document.activeElement,wrap=document.querySelector(".wrap");
+    const end=v=>{if(asking!==cancel)return;asking=null;document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;
+      if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};
+    const cancel=()=>end(inp?null:false);
+    const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();cancel()}
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")];const i=f.indexOf(document.activeElement);e.preventDefault();f[(i+(e.shiftKey?f.length-1:1))%f.length].focus()}
+      else if(e.key==="Enter"&&inp&&document.activeElement===inp){e.preventDefault();end(inp.value)}};
+    no.addEventListener("click",cancel);yes.addEventListener("click",()=>end(inp?inp.value:true));
+    if(o.title)box.append(el("h3","",o.title));box.append(p);if(inp)box.append(inp);btns.append(no,yes);box.append(btns);back.append(box);document.body.append(back);
+    asking=cancel;document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;(inp||no).focus()})}
+function lockView(on,msg){document.body.classList.toggle("locked",on);
+  if(on){$("keycard").classList.remove("keyok");$("reset").disabled=true;["modebtns","livebtns","presetbtns"].forEach(id=>$(id).querySelectorAll("button").forEach(b=>b.disabled=true));
+    $("bar").replaceChildren(el("span","mut",msg||"需要正确的口令才显示账户数据"))}}
+// 1.154.89 (an outside audit, 11-29: C03, UI-P0-04): one read at a time. Each poll's new read made the one in flight stale: at 6.15 s an
+// answer, three of them came back and at 17.6 s the page still said 加载中 — the first answer is taken now. A read asked for meanwhile
+// (after an action, 刷新, the tab shown again: load(true)) follows the one in flight; an answer to a key changed since is dropped; 404 ends
+// the polling (the link is gone), 429 holds it for the seconds the server names; a failure, or no answer for READ.staleS, is said under the bar
+let loading=null,again=false,keyGen=0,actGen=0,ctlRead=null,okMs=0,okFrom=0,okAt="",failMsg="",gone=false,lockUntil=0,lockMsg="",lockShown=false;
+const READ={ms:15000,staleS:20};  // a read's deadline; figures this old are said to be stale
+function canPoll(){return !keyBad&&!gone&&Date.now()>=lockUntil}
+function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)again=true;return loading}
+  loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
+async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
+  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});
+    if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
+    if(r.status===404){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
+    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const j=await r.json();if(kg!==keyGen)return false;
+    if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
+    data=j;keyBad=false;failMsg="";okMs=Date.now();okFrom=from;okAt=new Date().toTimeString().slice(0,8);lockView(false);render();barStop();showStale();return true}
+  catch(e){if(kg!==keyGen)return false;failMsg=e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e);
+    $("meta").textContent="加载失败："+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
+  finally{clearTimeout(timer);if(ctlRead===ctl)ctlRead=null}}
+function lockFor(msg){const s=/(\d+)\s*秒后再试/.exec(msg||"");lockUntil=Date.now()+(s?Number(s[1]):60)*1000;lockMsg=(msg||"").split("，")[0]||"口令错误次数过多"}
+function refused(st,msg,k){data=null;if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
+  $("meta").textContent=(msg||("HTTP "+st))+"｜账户、订单与设置只在口令正确时显示"+(k&&st===403?"｜改一下口令再按回车，或点“刷新”再试":"");
+  lockView(true);$("authnote").textContent=st===429?"":(msg||"")+(k&&st===403?"：输入正确的口令后按回车（错 5 次会锁 10 分钟）":"");showStale()}
+function showStale(){const s=$("stale"),b=$("bar"),now=Date.now(),age=okMs?Math.round((now-okMs)/1000):0;let t="";
+  if(lockShown&&now>=lockUntil){lockShown=false;$("authnote").textContent="锁定已结束："+(keyBad?"输入正确的口令后按回车再试":"自动刷新已恢复")}
+  if(gone)t="页面链接已失效（HTTP 404）：机器人可能换了网页链接。请在 Telegram 重新发 /web，用新的链接打开控制台。已停止自动刷新。";
+  else if(now<lockUntil){t=lockMsg+"：还要等 "+Math.ceil((lockUntil-now)/1000)+" 秒才能再试（这期间不自动刷新）";$("authnote").textContent=t;lockShown=true}
+  else if(!data)t=failMsg?"读取失败："+failMsg+"｜还没有读到账户数据，每 5 秒重试":"";
+  else if(keyBad)t="口令被拒绝，已停止自动刷新｜下面是 "+okAt+" 的数据：输入正确的口令后按回车";
+  else if(failMsg)t="读取失败："+failMsg+"｜下面是 "+age+" 秒前（"+okAt+"）的数据，可能已过期";
+  else if(age>=READ.staleS)t="数据已过期 "+age+" 秒"+(document.visibilityState==="visible"?"：最近一次读取还没有返回":"（页面在后台时不刷新）")+"｜下面是 "+okAt+" 的数据";
+  if(s.textContent!==t)s.textContent=t;s.hidden=!t;b.classList.toggle("stale",!!t&&!!data);
+  s.style.top=b.offsetHeight+"px";document.documentElement.style.setProperty("--barh",(b.offsetHeight+(t?s.offsetHeight:0))+"px")}  // (the settings' tabs stick under both)
+async function reread(){const t=Date.now();await load(true);return okFrom>=t}  // a read begun now: whether it was taken
+// 1.154.89 (an outside audit, 11-29: C02, C04, UI-P0-01): one ordinary action at a time, and one emergency stop, each counted on its own
+// (the stop's answer freed the lock of an action still in flight; a second click sent a second stop); an action that cannot go now is
+// said before any question is asked (after 确定 it was dropped without a word). Every request has its deadline — none had, a request
+// that hung held every other action back for good — and an answer that does not come back whole (the deadline, the connection cut, a
+// gateway's page) is 结果未知: the state is read again and what it shows is said. The action itself is never sent again
+let stopping=false;
+const ACT_MS={plain:30000,slow:90000},SLOW=new Set(["stop","cancel","test","redeem","check","positions","mode","reset","release"]);
+const ACT_NAMES={pause:"暂停开新仓",resume:"恢复",stop:"紧急停止",test:"挂单测试",redeem:"领取已结算",check:"自检",positions:"刷新持仓",mode:"切换模式",
+  set:"保存设置",preset:"套用搭配",reset:"清除全部设置",release:"释放额度"};
+function actName(b){return b.action==="cancel"?(b.id==="all"?"撤掉本策略挂单":b.id==="account"?"撤掉账户全部挂单":"撤单 #"+b.id):ACT_NAMES[b.action]||b.action}
+function canAct(name,urgent){
+  if(gone){toast("页面链接已失效：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false);return false}
+  if(!data){toast("还没有读到账户状态：等页面读到数据再操作",false);return false}
+  if(!key){toast("请先输入控制口令（输完按回车）",false);return false}
+  if(keyBad){toast("口令被拒绝：请重新输入口令后按回车",false);return false}
+  if(Date.now()<lockUntil){toast(lockMsg+"：还要等 "+Math.ceil((lockUntil-Date.now())/1000)+" 秒才能操作",false);return false}
+  if(urgent){if(stopping){toast("紧急停止正在执行，等它返回（不会重复发送）","info");return false}return true}
+  if(busy){toast("正在执行“"+busy+"”，请稍候再"+name+"（紧急停止随时可用）","info");return false}
+  return true}
+async function askAct(body,q,o){o=o||{};if(!canAct(o.label||actName(body),o.urgent))return false;if(q&&!await ask(q,o))return false;return act(body,o.urgent,o)}
+async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!canAct(name,urgent))return false;
+  if(urgent)stopping=true;else busy=name;
+  const was=data.live||{},ms=SLOW.has(body.action)?ACT_MS.slow:ACT_MS.plain,ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
+  let ok=false,lost="",reload=false;
+  try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,...body}),signal:ctl.signal});
+    let j=null;try{j=await r.json()}catch(e){}
+    if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
+      toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
+    else if(r.status===404||r.status===405){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
+    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&o.onOk)o.onOk();toast(j.message||("HTTP "+r.status),ok)}
+    else lost="HTTP "+r.status+"，不是机器人的回执"}
+  catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
+  finally{clearTimeout(timer);if(urgent)stopping=false;else busy=""}
+  actGen++;
+  if(lost){toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();toast(verify(body,name,fresh,was),false)}
+  else if(reload)load(true);
+  return ok}
+// what the state read after an answer went missing shows of the action (C04)
+function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
+  if(a!==""&&c!==""&&!isNaN(Number(a))&&!isNaN(Number(c)))return Number(a)===Number(c);
+  const n=x=>x.toUpperCase().split(",").map(y=>y.trim()).filter(Boolean).sort().join(",");return n(a)===n(c)}
+function verify(b,name,fresh,was){
+  if(!fresh)return "“"+name+"”结果未知，核对也没读到状态（"+(gone?"页面链接已失效":failMsg||"读取没有返回")+"）：操作可能已经执行，也可能没有。稍后点“刷新”看清状态再决定，不要直接重复操作。";
+  const L=data.live||{},S={};(data.settings||[]).forEach(s=>{S[s.key]=s});let t;
+  const anew=L.paused&&L.pause_id!==(was||{}).pause_id;  // a pause written since the request went out
+  if(b.action==="pause")t=anew?"已暂停开新仓（"+L.paused+"）。":L.paused?"还是之前的暂停（"+L.paused+"）——这次可能没有执行。":"没有暂停——这次可能没有执行，需要的话再点一次“暂停开新仓”。";
+  else if(b.action==="stop")t=anew&&L.paused==="紧急停止"?"紧急停止已生效：已暂停开新仓；本策略挂单还剩 "+L.resting+" 张（撤单以 Predict 的确认为准，看下面的订单）。"
+    :"没有看到这次的紧急停止"+(L.paused?"（现在是之前的暂停："+L.paused+"）":"")+"——它可能没有执行：请立即再点“⛔ 紧急停止”。";
+  else if(b.action==="resume"){const left=[L.paused&&"暂停（"+L.paused+"）",L.killed&&"今日亏损停机",L.preopen_paused&&"预挂的手动暂停"].filter(Boolean);
+    t=left.length?"还在"+left.join("、")+"——这次可能没有执行。":"已恢复：没有暂停，也没有停机。"}
+  else if(b.action==="mode")t=L.mode===b.value?"模式已是 LIVE="+b.value+"。":"模式现在是 LIVE="+(L.mode||"?")+"，不是 "+b.value+"——这次可能没有执行。";
+  else if(b.action==="cancel"&&b.id!=="all"&&b.id!=="account"){const row=(data.records||[]).find(r=>r.order_id===String(b.id));
+    t=row&&row.cancellable?"订单 #"+b.id+" 还在挂单中——撤单可能没有执行。":"订单 #"+b.id+" 已不在挂单中（已撤，或在等 Predict 确认）。"}
+  else if(b.action==="cancel")t="本策略挂单还剩 "+(L.resting??"?")+" 张"+(L.unconfirmed?"，未确认 "+L.unconfirmed+" 张":"")+"（以 Predict 的确认为准，看下面的订单）。";
+  else if(b.action==="set"){const diff=Object.keys(b.values||{}).filter(k=>!same(S[k],b.values[k]));
+    t=diff.length?"这些设置和要保存的不一样："+diff.map(k=>(S[k]?S[k].label+" 现在是 "+(S[k].value||"空"):k)+"，要保存的是 "+(b.values[k]===null?"环境变量的值":b.values[k]||"空")).join("；")+"——可能没有保存。":"设置已是要保存的值。"}
+  else t="请看下面的状态，确认它是否已执行。";
+  return "“"+name+"”的回执丢了，已重新读取状态（"+okAt+"）："+t+"\n没有自动重发。"}
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
 function money(x){return (x>=0?"+$":"−$")+Math.abs(x).toFixed(2)}
 function render(){
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
-  $("keycard").classList.toggle("keyok",!!data.enabled&&!!$("key").value.trim());  // (1.154.88: the key taken — the card shrinks to its field)
+  $("keycard").classList.toggle("keyok",!!data.enabled&&!!key);  // (1.154.88: the key taken — the card shrinks to its field)
   const L=data.live;
   const liveOn=!!L&&L.mode!=="off";
   // 1.150.0: a pause and today's loss stop side by side — the pause alone was shown, and 恢复, clicked to end it, lifts the stop as well
@@ -18801,6 +18944,9 @@ function render(){
   if(L&&L.allowed===false)$("livestate").textContent+="｜硬开关 LIVE_TRADING_ALLOWED=off";
   $("modebtns").querySelectorAll("button").forEach(b=>{b.disabled=!L||!data.enabled;b.className=L&&b.dataset.mode===L.mode?"pri":""});
   $("livebtns").querySelectorAll("button").forEach(b=>{b.disabled=!liveOn||!data.enabled});
+  // 1.154.89 (an outside audit, 11-29: C01): 恢复 with something to lift — a pause, today's loss stop, the pre-open mode's own pause
+  const rb=$("livebtns").querySelector('[data-act="resume"]'),hold=!!L&&!!(L.paused||L.killed||L.preopen_paused);
+  if(rb){rb.disabled=rb.disabled||!hold;rb.title=hold?"":"现在没有暂停，也没有停机：不需要恢复"}
   renderLive(L,liveOn);renderExceptions(L,liveOn);
   renderSettings();renderQuick();renderPresets();
   $("simline").textContent="记录 "+data.sim.trades+" 笔｜已结算 "+data.sim.settled+" 笔，盈亏 "+money(data.sim.pnl)+"｜持仓 "+data.sim.open+"｜挂单中 "+data.sim.resting+"（成本 $"+data.sim.open_cost.toFixed(2)+"）";
@@ -18817,9 +18963,9 @@ function render(){
   $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";
   if(L){$("positions").textContent=L.positions.length?L.positions.join("\n")+(L.positions_at?"\n（读取于 "+L.positions_at+"）":""):"没有持仓，或还没读取（点“刷新持仓”）";$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
 }
-function switchMode(v){if(data.live&&v===data.live.mode)return;
-  const ask={on:"切到 LIVE=on 后，模拟交易的每个决定都会在 Predict 真实下单。继续？",off:"切到 LIVE=off 会撤掉未成交的真实挂单并回到只记账（已有持仓继续跟踪到结算）。继续？",pause:"切到 LIVE=pause：登录 Predict、可自检和挂单测试，不开新仓。继续？"}[v];
-  if(ask&&!confirm(ask))return;act({action:"mode",value:v})}
+async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
+  const q={on:"切到 LIVE=on 后，模拟交易的每个决定都会在 Predict 真实下单。继续？",off:"切到 LIVE=off 会撤掉未成交的真实挂单并回到只记账（已有持仓继续跟踪到结算）。继续？",pause:"切到 LIVE=pause：登录 Predict、可自检和挂单测试，不开新仓。继续？"}[v];
+  askAct({action:"mode",value:v},q,{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
 const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E5","开盘前预挂 · ETH 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
 function fmt(s,v){return s.unit==="$"?"$"+v:s.unit==="¢"?v+"¢":s.unit?v+" "+s.unit:v}
@@ -18851,7 +18997,8 @@ function card(s){
   if(s.kind==="multi"&&s.none){const a=el("div","opts");  // 1.136.0: every card on or off in one click (none = no card, the mode stays on)
     const on=el("button","opt","一键全开");on.disabled=!data.enabled||s.value==="all";on.addEventListener("click",()=>act({action:"set",values:{[s.key]:"all"}}));
     const off=el("button","opt","一键全关");off.disabled=!data.enabled||s.value===s.none;
-    off.addEventListener("click",()=>{if(confirm(s.offask||"一键全关：预挂不再挂任何卡，已挂的预挂单会撤掉（本模式仍开着，再点亮一张卡就恢复）。继续？"))act({action:"set",values:{[s.key]:s.none}})});
+    off.addEventListener("click",async()=>{if(!canAct("一键全关"))return;
+      if(await ask(s.offask||"一键全关：预挂不再挂任何卡，已挂的预挂单会撤掉（本模式仍开着，再点亮一张卡就恢复）。继续？",{ok:"一键全关",danger:true}))act({action:"set",values:{[s.key]:s.none}},false,{label:"一键全关"})});
     a.append(on,off);c.append(a)}
   const spec=DETAIL[s.key];
   if(spec){const open=!!detailOpen[s.key];const val=((data.settings.find(x=>x.key===spec.key)||{}).value||"");const list=new Set(val?val.split(","):[]);
@@ -18882,9 +19029,12 @@ function card(s){
     c.append(d)}
   const cu=el("div","custom");
   if(s.kind==="number"||s.kind==="text"){const inl=el("span","inl");const inp=el("input");inp.type="text";if(s.kind==="number")inp.inputMode="decimal";inp.placeholder="自定义";inp.dataset.key=s.key;inp.autocomplete="off";inp.disabled=!data.enabled;
-    inp.value=drafts[s.key]||"";const mark=el("span","draft","未保存");mark.style.display=drafts[s.key]?"":"none";
-    inp.addEventListener("input",()=>{if(inp.value.trim())drafts[s.key]=inp.value;else delete drafts[s.key];mark.style.display=drafts[s.key]?"":"none"});
-    const go=el("button","opt","保存");go.disabled=!data.enabled;go.addEventListener("click",async()=>{const v=inp.value.trim();if(v&&await act({action:"set",values:{[s.key]:v}}))delete drafts[s.key]});
+    inp.value=(drafts[s.key]||{}).v||"";const mark=el("span","draft","未保存");mark.style.display=drafts[s.key]?"":"none";
+    // 1.154.89 (an outside audit, 11-29: C07, UI-P1-01): a save's answer clears the draft only when nothing was typed after it went
+    // (12.3 sent, 13.7 typed meanwhile: the answer wiped 13.7 and its 未保存) — and before the page is drawn again (act's onOk)
+    inp.addEventListener("input",()=>{if(inp.value.trim())drafts[s.key]={v:inp.value,n:++draftSeq};else delete drafts[s.key];mark.style.display=drafts[s.key]?"":"none"});
+    const go=el("button","opt","保存");go.disabled=!data.enabled;go.addEventListener("click",()=>{const v=inp.value.trim();if(!v)return;const n=(drafts[s.key]||{}).n;
+      act({action:"set",values:{[s.key]:v}},false,{onOk:()=>{const d=drafts[s.key];if(d&&d.n===n){delete drafts[s.key];mark.style.display="none"}}})});
     inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}});inl.append(inp,go,mark);o.append(inl)}  // (1.154.88: beside the presets)
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
@@ -18940,7 +19090,7 @@ function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=
     tr.append(el("td","",r.label));tr.append(el("td","",(r.price*100).toFixed(1)+"¢×"+r.order+(r.shares&&r.group!=="resting"&&r.shares!==r.order?"（成交 "+r.shares+"）":"")));
     const tds=el("td");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
     tr.append(el("td","",r.order_id?"#"+r.order_id:r.live_state||(data.live&&data.live.mode!=="off"?"":"纸面")));
-    const td=el("td");if(r.cancellable&&data.live){const b=el("button","bad","撤单");b.disabled=!data.enabled;b.addEventListener("click",()=>{if(confirm("撤掉这张真实挂单（#"+r.order_id+"）？"))act({action:"cancel",id:r.order_id})});td.append(b)}tr.append(td);
+    const td=el("td");if(r.cancellable&&data.live){const b=el("button","bad","撤单");b.disabled=!data.enabled;b.addEventListener("click",()=>askAct({action:"cancel",id:r.order_id},"撤掉这张真实挂单（#"+r.order_id+"）？",{ok:"撤单",danger:true}));td.append(b)}tr.append(td);
     [...tr.children].forEach((c,i)=>{c.dataset.l=REC_LABELS[i]||""});t.append(tr)});
   o.append(t)}
 // the real-trading facts as a label / value grid, coloured by state; the last order test as a foldable step list
@@ -18952,7 +19102,7 @@ function renderExceptions(L,liveOn){const box=$("exlist");box.replaceChildren();
     (L.unknown||[]).forEach(u=>{const d=el("div");d.append(el("b","",u.item+" "+u.label+(u.order_id?"（订单 #"+u.order_id+"）":"（没拿到订单号）")+"：状态未知"),
         el("div","why",u.why+"｜自 "+u.since+"（"+u.age_s+" 秒）"+(u.deadline?"｜"+u.deadline+" 后自动按未成交结束":"｜没有到期时间，要人工确认")+"｜占用 $"+Number(u.reserved).toFixed(2)));
       const b=el("button","bad","已在 Predict 核对不存在，释放额度");b.disabled=!data.enabled;
-      b.addEventListener("click",()=>{if(confirm("确认已在 Predict 网站核对过这张订单"+(u.order_id?"（#"+u.order_id+"）":"")+"不存在？释放后它若再出现在盘口会自动恢复跟踪。"))act({action:"release",id:u.order_id||u.id})});d.append(b);items.push(["bad",d])});
+      b.addEventListener("click",()=>askAct({action:"release",id:u.order_id||u.id},"确认已在 Predict 网站核对过这张订单"+(u.order_id?"（#"+u.order_id+"）":"")+"不存在？释放后它若再出现在盘口会自动恢复跟踪。",{ok:"释放额度",danger:true}));d.append(b);items.push(["bad",d])});
     if(L.oldest_cancel_s!=null&&L.oldest_cancel_s>60)items.push(["warn","有撤单请求发出 "+L.oldest_cancel_s+" 秒仍未得到 Predict 确认：额度照旧占用，每轮重试"]);
     if(L.sync_age_s!=null&&L.sync_age_s>150)items.push(["warn","账户订单已 "+L.sync_age_s+" 秒没有同步成功"]);
     if(L.balance_error)items.push(["warn","余额刷新失败："+L.balance_error+(L.balance_age_s!=null?"（上次成功读取 "+L.balance_age_s+" 秒前）":"")]);
@@ -18965,6 +19115,7 @@ function renderExceptions(L,liveOn){const box=$("exlist");box.replaceChildren();
     if(L.unknown_open&&L.unknown_open.length)items.push(["warn","账户上有 "+L.unknown_open.length+" 张本机器人没有记录的挂单（#"+L.unknown_open.map(u=>u.id).join("、#")+"）：不计入这里的额度；“撤掉账户全部挂单”可一起撤"]);
     if(L.killed)items.push(["bad","今日停止开新仓："+L.killed]);
     if(L.paused)items.push(["warn","已暂停开新仓："+L.paused]);
+    if(L.preopen_paused)items.push(["warn","开盘前预挂已手动暂停（撤单、紧急停止或 /preopen pause 时暂停的）：不挂新单，点“恢复”重新挂单"]);  // (1.154.89, C01: 恢复 lifts it too)
     if(L.allowed===false)items.push(["warn","部署变量 LIVE_TRADING_ALLOWED=off：不会真实下单"])}
   $("exn").textContent=items.length?"（"+items.length+"）":"";
   if(!items.length){box.append(el("span","mut",liveOn?"没有待处理的异常。":"真实交易未开启（LIVE=off）。"));return}
@@ -19019,22 +19170,49 @@ function renderPresets(){const box=$("presetbtns");box.replaceChildren();if(!dat
     const b=el("button",match?"pri":"",p.label+(match?" · 当前":""));b.title=p.hint;b.disabled=!data.enabled;
     b.addEventListener("click",()=>{const lines=keys.filter(k=>(v[k]||"")!==(p.values[k]||"")).map(k=>(lab[k]||k)+"："+(v[k]||"空")+" → "+(p.values[k]||"空"));
       if(!lines.length){toast("当前参数已经是「"+p.label+"」",true);return}
-      if(confirm("套用「"+p.label+"」？"+p.hint+"。\n\n会改这些（现在 → 之后）：\n"+lines.join("\n")+"\n\n不改做哪些市场、份数、组上限、积分开关和真实交易额度；挂着的单按新规则重新判断。"))act({action:"preset",name:p.name})});
+      askAct({action:"preset",name:p.name},"套用「"+p.label+"」？"+p.hint+"。\n\n会改这些（现在 → 之后）：\n"+lines.join("\n")+"\n\n不改做哪些市场、份数、组上限、积分开关和真实交易额度；挂着的单按新规则重新判断。",{label:"套用「"+p.label+"」",ok:"套用"})});
     box.append(b)});
   $("presetnote").textContent=(current?"当前参数 = "+current+"。":"当前参数不是三种搭配中的任何一种。")+"三种搭配只改策略参数（怎么挂、怎么吃、盘后、低价挂单、撤单线、结束前几分钟停、检查频率），不改做哪些市场、份数、组上限、积分开关和真实交易额度；点一下会先列出要改的项再确认。"}
 $("adv").addEventListener("click",()=>{hintsAll=!hintsAll;try{localStorage.setItem("ctlhints",hintsAll?"1":"0")}catch(e){}renderSettings()});
-$("livebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;const a=b.dataset.act;
-  if(a==="pause"){const why=prompt("暂停原因（可留空）","");if(why===null)return;act({action:"pause",why})}
-  else if(a==="stop"){if(confirm("紧急停止：暂停开新仓，并撤掉本策略在 Predict 上的全部挂单（以 Predict 的确认为准，确认前额度仍占用；已成交的持仓继续持有，领取不受影响）。继续？"))act({action:"stop"},true)}
-  else if(a==="test"){if(confirm("在 Predict 上挂一张远离盘口的限价单（不高于 2¢，份数按 Predict 最低订单金额 $1 取，2¢ 时 50 份），确认它出现在盘口后立即撤掉，用来验证真实下单链路。最多锁定约 1 美元，极少数情况下可能成交。继续？"))act({action:"test"})}
-  else if(a==="cancelall"){if(confirm("撤掉本策略在 Predict 上的全部真实挂单？已成交的份数继续持有；以 Predict 的确认为准，确认前额度仍占用。"))act({action:"cancel",id:"all"})}
-  else if(a==="cancelaccount"){if(confirm("撤掉这个 Predict 账户上的全部挂单，包括手动单和本机器人没有记录的单？"))act({action:"cancel",id:"account"})}
-  // 1.150.0: 恢复 also lifts today's loss stop (as /live resume does): asked first while one stands — the button ends a pause too, and went straight through
-  else if(a==="resume"){const k=data&&data.live&&data.live.killed;if(!k||confirm("今日亏损停机正在生效（"+k+"）。\n\n点“恢复”会同时解除它：之后要再亏满一个 LIVE_MAX_DAILY_LOSS_USD 才会再次停机。不点的话，它到明天 0 点（北京时间）自动解除。继续？"))act({action:"resume"})}
-  else act({action:a})});
-$("reset").addEventListener("click",()=>{if(confirm("清除网页上保存的全部设置，恢复为环境变量？真实交易模式也回到环境变量的 LIVE 值（回到 off 会撤掉未成交的真实挂单），挂着的单按恢复后的设置重新判断。"))act({action:"reset"})});
-$("reload").addEventListener("click",()=>{keyBad=false;load()});
-load();setInterval(()=>{if(!busy&&!keyBad&&document.visibilityState==="visible")load()},5000);
+$("livebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled||!data)return;const a=b.dataset.act;
+  if(a==="pause")pauseAsk();
+  else if(a==="stop")stopAsk();
+  else if(a==="test")askAct({action:"test"},"在 Predict 上挂一张远离盘口的限价单（不高于 2¢，份数按 Predict 最低订单金额 $1 取，2¢ 时 50 份），确认它出现在盘口后立即撤掉，用来验证真实下单链路。最多锁定约 1 美元，极少数情况下可能成交。继续？",{ok:"挂单测试"});
+  else if(a==="cancelall")askAct({action:"cancel",id:"all"},"撤掉本策略在 Predict 上的全部真实挂单？已成交的份数继续持有；以 Predict 的确认为准，确认前额度仍占用。",{ok:"撤掉本策略挂单",danger:true});
+  else if(a==="cancelaccount")askAct({action:"cancel",id:"account"},"撤掉这个 Predict 账户上的全部挂单，包括手动单和本机器人没有记录的单？",{ok:"撤掉账户全部挂单",danger:true});
+  else if(a==="resume")resumeAsk();
+  else askAct({action:a})});
+async function pauseAsk(){if(!canAct("暂停开新仓"))return;const why=await ask("暂停开新仓：不再开新仓，已有挂单保留。\n\n暂停原因（可留空）：",{input:"",ok:"暂停",title:"暂停开新仓",placeholder:"例如 午休、调参数"});
+  if(why!==null)act({action:"pause",why})}
+// the emergency stop: asked in the page as well, its own count (stopping) — never held back by an ordinary action in flight
+async function stopAsk(){if(!canAct("紧急停止",true))return;
+  if(await ask("紧急停止：暂停开新仓，并撤掉本策略在 Predict 上的全部挂单（以 Predict 的确认为准，确认前额度仍占用；已成交的持仓继续持有，领取不受影响）。继续？",{ok:"⛔ 紧急停止",danger:true,title:"紧急停止"}))act({action:"stop"},true)}
+// 1.154.89 (an outside audit, 11-29: C01): 恢复 says, from the state read when it is clicked, everything it lifts — the pause, today's loss
+// stop with the line it will stand at, the pre-open mode's own pause (1.150.0 asked about the stop alone, from what the page last had:
+// opened on a pause, the stop tripped behind it, and 恢复 lifted it unasked) — and sends their names back: the server refuses a resume
+// whose names are not what stands then (live_resume_stale), and asks for it again
+function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
+  if(L.paused)lines.push("· 暂停开新仓（"+L.paused+"）");
+  if(L.killed)lines.push("· 今日亏损停机正在生效（"+L.killed+"）："+(cap&&L.resume_floor!=null?"今日已结算 "+money(L.day_pnl??L.daily_pnl)+"，解除后停机线变为 "+money(L.resume_floor)
+    +"——要再亏满一个 LIVE_MAX_DAILY_LOSS_USD（$"+cap+"）才会再次停机":"现在不设亏损上限（LIVE_MAX_DAILY_LOSS_USD=0），解除后不再按亏损停机")+"。不解除的话，它到明天 0 点（北京时间）自动解除");
+  if(L.preopen_paused)lines.push("· 开盘前预挂的手动暂停（撤单、紧急停止或 /preopen pause 时暂停的）：预挂会重新挂单");
+  if(!lines.length)return "";
+  return "点“恢复”会同时解除：\n"+lines.join("\n")+"\n\n之后满足条件的建议会重新在 Predict 真实下单"+(L.mode==="on"?"":"（现在是 LIVE="+L.mode+"，不开新仓）")+"。"
+    +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
+async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
+  const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
+  const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。",true);return}$("toast").hidden=true;
+  if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
+// 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
+// the page is scrolled (the bar's own figures are renderBar's; this button is put after them)
+const fstop=el("button","bad fstop","⛔ 急停");fstop.type="button";fstop.title="紧急停止：暂停开新仓，并撤掉本策略的全部挂单";fstop.addEventListener("click",stopAsk);
+function barStop(){const L=data&&data.live;if(L&&L.mode!=="off"&&data.enabled)$("bar").append(fstop);else fstop.remove()}
+$("reset").addEventListener("click",()=>askAct({action:"reset"},"清除网页上保存的全部设置，恢复为环境变量？真实交易模式也回到环境变量的 LIVE 值（回到 off 会撤掉未成交的真实挂单），挂着的单按恢复后的设置重新判断。",{ok:"清除全部",danger:true}));
+$("reload").addEventListener("click",()=>{gone=false;if($("key").value.trim()!==key)commitKey();else{keyBad=false;load(true)}});
+// (1.154.89, UI-P0-04: the poll goes on while an action is in flight — one read at a time; a tab shown again reads at once)
+load();setInterval(()=>{if(canPoll()&&document.visibilityState==="visible")load()},5000);setInterval(showStale,1000);
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&canPoll())load(true);showStale()});
+addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();if(canPoll())load(true)}});
 </script></body></html>
 """
 

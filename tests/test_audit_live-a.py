@@ -1021,7 +1021,13 @@ async def resume_rearms_loss_stop():
     assert st["paused"] == "午休" and st["killed"] == "今日已结算亏损 −$60.00 达到 LIVE_MAX_DAILY_LOSS_USD $50" and st["loss_floor"] is None
     assert "⏸ 已暂停（午休）｜🛑 今日停开新仓（今日已结算亏损 −$60.00 达到 LIVE_MAX_DAILY_LOSS_USD $50）" in c.live_text(NOW), c.live_text(NOW).split("\n")[0]
     assert "真实交易 已暂停、今日停开新仓｜" in c.status("1:0"), c.status("1:0")
-    got = await c.control_action({"action": "resume"})  # the page's 恢复 (the same code as /live resume)
+    # 1.154.89 (an outside audit, 11-29: C01): the page's 恢复 names what its question showed (live_status' pause_id / kill_id /
+    # preopen_paused, with the line the stop will stand at); a request naming none is refused while a stop stands, nothing lifted
+    assert st["kill_id"] and st["pause_id"] and st["preopen_paused"] is False and st["resume_floor"] == -110.0, st
+    refused = await c.control_action({"action": "resume"})
+    assert not refused["ok"] and "今日亏损停机" in refused["message"] and "刷新" in refused["message"], refused
+    assert c.live_killed() and c.live_paused() == "午休"
+    got = await c.control_action({"action": "resume", "pause_id": st["pause_id"], "kill_id": st["kill_id"], "preopen_paused": False})  # the page's 恢复 (the same code as /live resume)
     assert got == {"ok": True, "message": lifted("−$60.00", "−$110.00")}, got
     st = c.live_status(NOW)
     assert (st["paused"], st["killed"], st["loss_floor"], st["caps"]["daily_loss"]) == ("", "", -110.0, 50), (st["paused"], st["killed"], st["loss_floor"])
@@ -1029,7 +1035,9 @@ async def resume_rearms_loss_stop():
     assert "🟢 运行中" in text.split("\n")[0] and "今日已结算盈亏 −$60.00（上限 −$50；今天手动恢复过，停机线 −$110.00）" in text, text
     assert "真实交易 运行中｜" in c.status("1:0")
     page = m.CONTROL_PAGE
-    assert 'else if(a==="resume"){const k=data&&data.live&&data.live.killed;if(!k||confirm("今日亏损停机正在生效（"+k+"）' in page  # asked first while a stop stands
+    # asked first while a stop stands — 1.154.89: in the page (ask), from a state read on the click, with all it lifts, the names sent back
+    assert 'else if(a==="resume")resumeAsk();' in page and 'if(L.killed)lines.push("· 今日亏损停机正在生效（"+L.killed+"）：' in page
+    assert 'act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})' in page
     assert '"已暂停："+L.paused+(L.killed?"｜今日停开新仓："+L.killed:"")' in page and 'L.paused?(L.killed?"已暂停｜今日停开新仓":"已暂停")' in page
     assert 'L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）"' in page
 

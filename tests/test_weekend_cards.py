@@ -73,7 +73,7 @@ class WeekendCardsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("只挂下面“周末挂哪几张卡”点亮的", dict((k, h) for k, _, h in m.CONTROL_KEYS)["PREOPEN_WEEKEND"])
         page = m.CONTROL_PAGE
         self.assertIn('s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value', page)
-        self.assertIn('if(confirm(s.offask||"一键全关：预挂不再挂任何卡', page)
+        self.assertIn('if(await ask(s.offask||"一键全关：预挂不再挂任何卡', page)  # (1.154.89: asked in the page, not with confirm())
         for value in ("all", "none", "btc5", ",".join(o[0] for o in form["options"])):  # every value the page can save parses
             m.PreopenSettings.from_env({"PREOPEN_15M": "on", "PREOPEN_WEEKEND_MARKETS": value})
 
