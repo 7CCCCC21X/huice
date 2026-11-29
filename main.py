@@ -7108,6 +7108,27 @@ PREDICT_MARKETS_PAGE = 20      # markets per GraphQL page: a category answering 
 PREDICT_DEPTH = 20            # levels kept per side: a fill for the trade size is judged on these (a book "too thin" at
 #                               5 levels was often only cut off there), the page and the evidence show the top of them
 PREDICT_SHOW_DEPTH = 10       # levels sent to the page per side (it recomputes the edges for the viewer's trade size)
+# 1.154.89 (an outside audit, 11-29: BE-02): ...and, past those, the levels after them (all PREDICT_DEPTH at the most) while the ones sent
+# are worth less than this — the money the side's levels take to buy out (page_levels). A thin book's ten levels cost a few dollars:
+# the page priced a $100 buy on them alone (深度不足), at an average the levels the server walks next never let it have, and framed
+# that edge red, put it in 机会条. A side cut short of what the server holds says so (the block's "more"): the page leaves an edge
+# that runs past what it was sent out of the suggestions
+PREDICT_PAGE_DEPTH_USD = 1000.0
+
+
+def page_levels(levels: Iterable[tuple[D, D]], yes: bool, worth: float) -> tuple[list[list[float]], bool]:
+    """(a book side's levels as the page gets them — [price, size], best first — whether the book holds more than those): the
+    first PREDICT_SHOW_DEPTH, then more while those sent are worth less than ``worth`` (the money buying them all takes: the
+    Yes price for an ask, the No price 1 − bid for a bid, ``yes`` False)."""
+    out: list[list[float]] = []
+    spent = 0.0
+    for p, q in levels:
+        if len(out) >= PREDICT_SHOW_DEPTH and spent >= worth:
+            return out, True
+        p, q = float(p), float(q)
+        out.append([p, q])
+        spent += (p if yes else 1 - p) * q
+    return out, False
 MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
           "november", "december")
 
@@ -16614,7 +16635,10 @@ def sim_fill_expectation(trade: dict) -> float:
 
 def sim_stats(trades: list[dict]) -> dict:
     """Totals for a set of paper trades: settled count and result split, money in and out, the model's own expectation
-    for those positions (at the decision, and at the fills), how they were settled, and what is still open."""
+    for those positions (at the decision, and at the fills), how they were settled, and what is still open.
+    1.154.89 (an outside audit, 11-29: BE-03): ``open`` counts the positions held — a filled record, or a resting one with shares
+    filled — the very records ``open_cost`` sums, as summary_of counts them; it counted the filled ones alone, and with only a
+    part-filled order left the page read 持仓 0 笔（$25.00）. A part-filled order is still counted in ``resting`` too, as there."""
     done = [t for t in trades if t["status"] == "settled"]
     held = [t for t in trades if t["status"] in {"filled", "resting"} and float(t.get("shares") or 0) > 0]
     cost = sum(t["price"] * t["shares"] for t in done)
@@ -16627,7 +16651,7 @@ def sim_stats(trades: list[dict]) -> dict:
             "confirmed": sum(t.get("confirm") == "confirmed" for t in done),
             "mismatch": sum(t.get("confirm") == "mismatch" for t in done),
             "local": sum(t.get("confirm") not in {"confirmed", "mismatch"} for t in done),
-            "open": sum(t["status"] == "filled" for t in trades), "open_cost": sum(t["price"] * t["shares"] for t in held),
+            "open": len(held), "open_cost": sum(t["price"] * t["shares"] for t in held),
             "resting": sum(t["status"] == "resting" for t in trades),
             "partial": sum(bool(t.get("maker")) and 0 < float(t.get("shares") or 0) < float(t.get("order") or 0) - 1e-9
                            for t in trades if t["status"] not in {"expired", "cancelled"}),
@@ -16677,6 +16701,7 @@ def sim_stats_of(rows: list[tuple]) -> dict:
     cost, back = sum(of_done[SIM_DONE_COST]), sum(of_done[SIM_DONE_BACK])
     status = collections.Counter([c[SIM_STAT_STATUS] for c in rows])
     marked = [x for c in rows if (x := c[SIM_STAT_MARKS]) is not None]
+    held = [h for c in rows if (h := c[SIM_STAT_HELD]) is not None]  # (a position's or a part-filled order's cost: 1.154.89, ``open`` counts them)
     markout = {}
     for i, (_, label) in enumerate(MARKOUT_HORIZONS):
         marks = [y for x in marked if (y := x[i]) is not None]
@@ -16687,7 +16712,7 @@ def sim_stats_of(rows: list[tuple]) -> dict:
             "expected": sum(of_done[SIM_DONE_EXPECTED]), "expected_fill": sum(of_done[SIM_DONE_EXPECTED_FILL]),
             "confirmed": of_done[SIM_DONE_CONFIRM].count("confirmed"), "mismatch": of_done[SIM_DONE_CONFIRM].count("mismatch"),
             "local": of_done[SIM_DONE_CONFIRM].count("local"),
-            "open": status["filled"], "open_cost": sum([h for c in rows if (h := c[SIM_STAT_HELD]) is not None]), "resting": status["resting"],
+            "open": len(held), "open_cost": sum(held), "resting": status["resting"],
             "partial": [c[SIM_STAT_PARTIAL] for c in rows].count(True), "expired": status["expired"], "cancelled": status["cancelled"],
             "markout": markout}
 
@@ -16743,7 +16768,7 @@ body.olddata h1:before{background:var(--warn);animation:none;box-shadow:0 0 0 3p
 .tog:hover{border-color:var(--best-soft);color:var(--text)}.tog input{margin:0;accent-color:var(--best)}
 body.nobook .pb{display:none}
 .meta{color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:2px 10px;font-variant-numeric:tabular-nums}
-.legend{color:var(--faint);font-size:11.5px;margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px}.legend .sw{white-space:nowrap}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin:0 3px 0 6px;vertical-align:-1px}.legend .sw i:first-child{margin-left:0}.legend .hot i{background:var(--hot)}
+.legend{color:var(--muted);font-size:11.5px;margin:0 0 6px;display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px}.legend .sw{white-space:nowrap}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin:0 3px 0 6px;vertical-align:-1px}.legend .sw i:first-child{margin-left:0}.legend .hot i{background:var(--hot)}
 h2{font-size:13px;font-weight:700;color:var(--text);letter-spacing:.02em;margin:18px 2px 8px;display:flex;align-items:center;gap:6px;line-height:1.4}
 .grid{display:grid;gap:12px;align-items:stretch;grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
 .skel{height:168px;border-radius:var(--r);border:1px solid var(--line);background:linear-gradient(100deg,var(--card) 30%,var(--chip) 50%,var(--card) 70%);background-size:300% 100%;animation:shimmer 1.6s linear infinite}
@@ -16754,7 +16779,7 @@ h2{font-size:13px;font-weight:700;color:var(--text);letter-spacing:.02em;margin:
 .head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px}
 .tags{display:flex;align-items:center;gap:5px;margin-left:auto;flex:none}
 .star{flex:none;border:0;background:none;padding:4px;margin:-4px -3px -4px -5px;font-size:15px;line-height:1;cursor:pointer;color:var(--faint);transition:color .15s,transform .15s}
-@media (pointer:coarse){.star{padding:8px;margin:-8px -6px -8px -9px}.grip{padding:8px 8px;margin:-8px 0 -8px -10px}}.star.on{color:var(--star)}.star:hover{color:var(--star);transform:scale(1.15)}
+.star.on{color:var(--star)}.star:hover{color:var(--star);transform:scale(1.15)}
 .name{font-weight:700;font-size:15px;min-width:0;max-width:calc(100% - 20px);flex:1 0 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.005em}
 .tag{border-radius:999px;padding:2px 8px;font-size:11.5px;font-weight:600;line-height:1.35;background:var(--chip);color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .tag.next{background:var(--best-bg);color:var(--best)}.tag.auc{background:var(--warn);color:var(--on-accent)}.tag.open{background:var(--down-bg);color:var(--down)}.tag.new{background:var(--best);color:var(--on-accent)}.tag.hotk{background:var(--hot);color:var(--on-accent)}
@@ -16773,7 +16798,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:7px 0 3px;fon
 .card.missing p{margin:0;color:var(--muted);font-size:12.5px}
 .pb{margin-top:auto;border-top:1px solid var(--line2);padding-top:8px;font-size:12.5px;font-variant-numeric:tabular-nums}
 .quote a.open{font-weight:650;color:var(--best);text-decoration:none;white-space:nowrap;border:1px solid var(--best-soft);border-radius:999px;padding:1px 10px;background:var(--best-bg);transition:background .15s,color .15s}
-.quote a.open:hover{background:var(--best);color:#fff;border-color:var(--best)}@media (pointer:coarse){.quote a.open{padding:4px 11px}}
+.quote a.open:hover{background:var(--best);color:var(--on-accent);border-color:var(--best)}
 .quote{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;color:var(--muted)}.quote span{white-space:nowrap}.quote b{color:var(--text);font-weight:600}.quote .pt{font-weight:600;color:var(--best)}
 .edges{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-top:6px}
 .edge{display:flex;flex-direction:column;align-items:center;justify-content:center;background:var(--chip);border:1.5px solid transparent;border-radius:10px;padding:5px 3px;min-width:0;line-height:1.25;overflow:hidden;font:inherit;color:inherit;cursor:pointer;min-height:44px;transition:border-color .15s,background .15s}
@@ -16815,7 +16840,7 @@ body.flatview .wrap>h2:not(#h-flat),body.flatview .wrap>.grid:not(#g-flat){displ
 .simtop{display:flex;align-items:baseline;gap:8px}.simpnl{font-size:28px;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .simln{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:13px;color:var(--muted)}
 .tk{margin-top:6px;font-size:12px;color:var(--muted);line-height:1.45;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px}
-.tk b{color:var(--text);font-variant-numeric:tabular-nums}.tk.ready{color:var(--best);font-weight:600}.tk.wait,.tk.held{color:var(--faint)}.tk.blocked{color:var(--warn)}
+.tk b{color:var(--text);font-variant-numeric:tabular-nums}.tk.ready{color:var(--best);font-weight:600}.tk.wait,.tk.held{color:var(--muted)}.tk.blocked{color:var(--warn)}
 .tkm{font-size:10.5px;border-radius:6px;padding:0 5px;background:var(--chip);color:var(--muted);font-weight:600}
 .why{margin-top:4px;font-size:12px}.whyh{background:none;border:0;padding:0;color:var(--muted);font:inherit;cursor:pointer;text-align:left}.whyh:hover{color:var(--text)}
 .whyb{margin-top:4px;padding:6px 8px;border-radius:8px;background:var(--chip);display:flex;flex-direction:column;gap:6px;line-height:1.45}
@@ -16826,7 +16851,7 @@ body.flatview .wrap>h2:not(#h-flat),body.flatview .wrap>.grid:not(#g-flat){displ
 .simrows{display:flex;flex-direction:column;gap:2px;margin-top:4px}
 a.simrow{display:grid;grid-template-columns:auto 1fr auto auto;gap:2px 8px;font-size:12.5px;color:inherit;text-decoration:none;font-variant-numeric:tabular-nums;padding:4px 6px;margin:0 -6px;border-radius:8px;border-top:1px dashed var(--line)}
 a.simrow>*{min-width:0}a.simrow>:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}a.simrow:hover{background:var(--chip)}.simj{font-size:12.5px;color:var(--best);text-decoration:none;align-self:flex-start}.simj:hover{text-decoration:underline}.panel a.cb{text-decoration:none;color:var(--best)}
-.small{font-size:12px;margin-top:3px}.mut{color:var(--faint)}.warn{color:var(--warn)}footer{color:var(--faint);font-size:11.5px;margin-top:22px;padding-top:12px;border-top:1px solid var(--line);line-height:1.6;max-width:760px}
+.small{font-size:12px;margin-top:3px}.mut{color:var(--muted)}.warn{color:var(--warn)}footer{color:var(--faint);font-size:11.5px;margin-top:22px;padding-top:12px;border-top:1px solid var(--line);line-height:1.6;max-width:760px}
 #opps{display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:8px 0 4px;padding:8px 11px;font-size:12px;border-radius:12px;border:1px solid var(--hot-soft);background:linear-gradient(90deg,var(--hot-bg),var(--card) 85%)}
 #opps .orow{display:flex;flex-wrap:wrap;align-items:center;gap:5px 6px}#opps .ok{color:var(--hot);font-weight:700;white-space:nowrap}#opps .og{color:var(--muted);font-weight:600;white-space:nowrap;margin-left:2px}
 .opp{display:inline-flex;align-items:baseline;gap:4px;max-width:100%;border:1px solid var(--hot-soft);background:var(--card);color:var(--text);border-radius:999px;padding:3px 10px;font:inherit;font-size:12px;line-height:1.4;cursor:pointer;font-variant-numeric:tabular-nums;box-shadow:var(--shadow);transition:border-color .15s,box-shadow .15s}
@@ -16886,6 +16911,14 @@ button.tog{font-family:inherit;padding:4px 11px}.tog.on{border-color:var(--best)
 h2{margin:12px 2px 6px}.legend{margin-bottom:4px}.edge{min-height:40px}.pb{padding-top:6px}.odds{margin-top:0}.tag,.cd{padding:1px 7px}.quote a.open{padding:3px 10px}.skel{height:150px}}
 #fsent{height:1px;margin-top:-1px}
 .kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
+#empty,.emptyc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;font-size:13px;line-height:1.5;color:var(--text);box-shadow:var(--shadow)}
+#empty b,.emptyc b{font-weight:650}.grid>.emptyc{grid-column:1/-1;margin:0}h2 .peekn{font-weight:400;color:var(--warn);letter-spacing:0}.whyerr{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+/* a touch screen (1.154.89, an outside audit, 11-29: UI-P1-12): last, so no later rule of the same weight undoes it — the grips, edge chips
+   and the market button a finger can hit (they were the base rules' size again: .grip, h2 .grip, .ctl .grip and the phone's .edge and
+   a.open come after the old touch rule), and every text box and list at 16px, under which iOS zooms the page in on focus */
+@media (pointer:coarse){.star{padding:8px;margin:-8px -6px -8px -9px}.grip{padding:8px;margin:-8px 0 -8px -10px}h2 .grip{padding:8px;margin:-8px 2px -8px -6px}
+.ctl .grip{padding:6px 12px;margin:0}.edge{min-height:44px}.quote a.open{padding:4px 11px}
+input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!important}}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1>收盘涨跌概率</h1><div class="meta" id="meta">加载中…</div></div><div class="hr"><label class="tog"><input type="checkbox" id="showbook" checked>显示 Predict 盘口</label><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button><button type="button" class="tog" id="edit" title="调整卡片和栏目顺序、隐藏卡片或栏目、改高亮门槛">✎ 自定义</button><a class="tog" id="ctl" href="#" title="交易控制台：真实交易、订单、参数">⚙ 控制台</a><a class="tog" id="jrn" href="#" title="模拟交易复盘：每笔证据、导出">📒 复盘</a></div></header>
 <div class="legend" id="legend"></div>
@@ -16906,6 +16939,7 @@ h2{margin:12px 2px 6px}.legend{margin-bottom:4px}.edge{min-height:40px}.pb{paddi
 <div class="pr"><label>高亮门槛 <input type="number" id="hotin" min="1" max="50" step="1"> ¢</label><span class="mut">净优势达到这个值的卡片标红框、进机会条（和模型的“建议门槛”不是一回事：没超过建议门槛的方向不会被建议）。栏目标题和每张卡的工具条（自定义时）、每一档的说明（点开档位）旁各有一个“红框 ¢”框：填了按它，空着跟随上一级（档位 → 卡片 → 栏目 → 这里）</span></div>
 <div class="pr"><span class="mut" id="hidn"></span><span class="sp"></span><button type="button" class="cb" id="showall">全部显示</button><button type="button" class="cb" id="reset" title="还原卡片和栏目顺序、隐藏与高亮门槛（收藏保留）">恢复默认布局</button><button type="button" class="cb pri" id="done">完成</button></div>
 </div>
+<div id="empty" role="status" hidden></div>
 <h2 id="h-flat" hidden></h2><div class="grid" id="g-flat" hidden></div>
 <h2 id="h-fav" hidden>⭐ 收藏</h2><div class="grid" id="g-fav"></div>
 <h2 id="h-index">指数</h2><div class="grid" id="g-index"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
@@ -16927,25 +16961,32 @@ function applyTheme(){const r=document.documentElement;if(theme==="auto")delete 
   document.querySelectorAll("meta[name=theme-color]").forEach(m=>m.content=theme==="dark"?"#0d1014":theme==="light"?"#f2f4f8":m.dataset.c)}
 const changedAt={};  // card key -> when its fair price last moved between two refreshes (the number flashes once)
 // saved in this browser only (localStorage), keyed by the ticker (or the index name) so a renamed card keeps its star
-const favKey=it=>it.symbol||it.name;let favs=[];try{favs=JSON.parse(localStorage.getItem("favs")||"[]")}catch(e){}
-if(!Array.isArray(favs))favs=[];
-favs=[...new Set(favs.filter(k=>typeof k==="string").map(k=>k.includes("|")?(k.split("|")[1]||k.split("|")[0]):k))];  // old "name|symbol" keys
-function toggleFav(k){favs=favs.includes(k)?favs.filter(x=>x!==k):[...favs,k];keep("favs",favs);if(last)render(last)}
+const favKey=it=>it.symbol||it.name;
+function readFavs(){let v=[];try{v=JSON.parse(localStorage.getItem("favs")||"[]")}catch(e){}if(!Array.isArray(v))v=[];
+  return[...new Set(v.filter(k=>typeof k==="string").map(k=>k.includes("|")?(k.split("|")[1]||k.split("|")[0]):k))]}  // old "name|symbol" keys
+let favs=readFavs();
+// 1.154.89 (an outside audit, 11-29: B04): a star goes on or comes off the list as it is stored now, not this tab's copy of it — of two
+// tabs starring different cards one after the other the second one's list alone was kept; another tab's changes are followed ("storage" below)
+function toggleFav(k){const cur=readFavs();favs=favs.includes(k)?cur.filter(x=>x!==k):cur.includes(k)?cur:[...cur,k];keep("favs",favs);if(last)render(last)}
 // the viewer's layout, also in this browser only: card order per section, hidden cards and sections, the red-frame bar
 const SECTIONS=["index","contract","crypto","levels","ladder","sim"],SEC_NAMES={fav:"⭐ 收藏",index:"指数",contract:"合约标的",crypto:"加密",levels:"价格阶梯",ladder:"市值阶梯",sim:"模拟交易"};
 function keep(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
 function stored(k,d,ok){try{const v=JSON.parse(localStorage.getItem(k));return ok(v)?v:d}catch(e){return d}}
 const strs=v=>Array.isArray(v)&&v.every(x=>typeof x==="string");
-let order=stored("order",{},v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(strs));
+const okOrder=v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(strs);
+function flip(key,def,k,on){  // 1.154.89 (B04): one item put in (on) or taken out of a stored list as it stands now — another tab's own left as they are
+  const cur=stored(key,def,strs),out=on?(cur.includes(k)?cur:[...cur,k]):cur.filter(x=>x!==k);keep(key,out);return out}
+let order=stored("order",{},okOrder);
 let hidden=stored("hidden",[],strs),hideSec=stored("hideSec",["sim","levels"],strs),oneRow=stored("oneRow",[],strs);  // oneRow: ladder sections shown one card per row
 try{if(!localStorage.getItem("simDefault")){if(!hideSec.includes("sim"))hideSec=[...hideSec,"sim"];keep("hideSec",hideSec);localStorage.setItem("simDefault","1")}}catch(e){}  // 模拟交易 starts hidden (show it in 自定义)
 try{if(!localStorage.getItem("levelsDefault")){if(!hideSec.includes("levels"))hideSec=[...hideSec,"levels"];  // 价格阶梯 starts hidden too
   if(localStorage.getItem("ladderDefault")){hideSec=hideSec.filter(x=>x!=="ladder");localStorage.removeItem("ladderDefault")}  // 1.21.5 hid 市值阶梯 instead: undo that once
   keep("hideSec",hideSec);localStorage.setItem("levelsDefault","1")}}catch(e){}
-let hotCents=stored("hot",10,v=>typeof v==="number"&&v>=1&&v<=50),HOT=hotCents/100;  // an edge this large gets the red frame
+const okHot=v=>typeof v==="number"&&v>=1&&v<=50,okHotMap=v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(okHot);
+let hotCents=stored("hot",10,okHot),HOT=hotCents/100;  // an edge this large gets the red frame
 // the red-frame bar can also be set per section ("sec:<group>"), per card ("card:<key>") or per ladder level ("row:<key>#<label>"),
 // in cents; the most specific one set wins, the global one stands in otherwise
-let hotMap=stored("hotmap",{},v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(x=>typeof x==="number"&&x>=1&&x<=50));
+let hotMap=stored("hotmap",{},okHotMap);
 const hotByCard={};  // card key -> the bar it was last drawn with (for the chips in its book block)
 function hotCentsFor(it,label){const k=favKey(it),g=it.group||"contract",row=label!=null?hotMap["row:"+k+"#"+label]:undefined;
   return row??hotMap["card:"+k]??hotMap["sec:"+g]??hotCents}
@@ -16959,31 +17000,33 @@ function hotInput(key,inherit,tip){  // a small ¢ box: empty = inherit (the inh
   const commit=()=>{const t=i.value.trim(),n=Math.round(Number(t)),v=t!==""&&Number.isFinite(n)?Math.min(50,Math.max(1,n)):null;
     if(v!==(hotMap[key]??null))setHot(key,v)};  // Chrome repeats change when a box is taken out of the page: the same value changes nothing
   i.addEventListener("change",()=>{commit();i.blur()});  // the rebuild the new bar needs runs once the box has let go of the focus (below)
-  i.addEventListener("blur",()=>{commit();if(pending&&!drag){const d=pending;pending=null;render(d)}});
+  i.addEventListener("blur",()=>{commit();if(pending&&!drag){const d=pending;pending=null;drawSafe(d)}});
   l.append("红框 ",i," ¢");return l}
 const isBool=v=>typeof v==="boolean";
 let oppOff=stored("oppOff",[],strs),oppMakers=stored("oppMakers",true,isBool),oppTakers=stored("oppTakers",true,isBool),oppPoints=stored("oppPoints",true,isBool);  // the strip on top: sections left out, which sides, makers only where points are earned
 try{if(localStorage.getItem("oppTaker")==="true"){oppMakers=false;keep("oppMakers",false)}localStorage.removeItem("oppTaker")}catch(e){}  // the old "只列吃单" switch carries over, once
 let folded=stored("folded",[],strs);  // sections folded away: the title stays, with how many cards it holds and how many are red-framed
-function toggleFold(g){folded=folded.includes(g)?folded.filter(x=>x!==g):[...folded,g];keep("folded",folded);if(last)render(last)}
-let secOrder=stored("secs",SECTIONS,strs);secOrder=[...new Set(secOrder.filter(g=>SECTIONS.includes(g)))];
-SECTIONS.forEach((g,i)=>{if(!secOrder.includes(g)){const prev=SECTIONS.slice(0,i).reverse().find(x=>secOrder.includes(x));  // a new section joins after its default neighbour
-  secOrder.splice(prev?secOrder.indexOf(prev)+1:0,0,g)}});
-let editing=false,drag=null,pending=null;
+function toggleFold(g){folded=flip("folded",[],g,!folded.includes(g));if(last)render(last)}
+function readSecs(){let s=stored("secs",SECTIONS,strs);s=[...new Set(s.filter(g=>SECTIONS.includes(g)))];
+  SECTIONS.forEach((g,i)=>{if(!s.includes(g)){const prev=SECTIONS.slice(0,i).reverse().find(x=>s.includes(x));  // a new section joins after its default neighbour
+    s.splice(prev?s.indexOf(prev)+1:0,0,g)}});return s}
+let secOrder=readSecs();
+let editing=false,drag=null,pending=null,peek=null;  // peek: a hidden section shown for now (a tap in 机会条 on one of its cards: B02), never stored
 function ctlBtn(t,tip,fn,dis){const b=$("button","cb",t);b.type="button";b.title=tip;b.disabled=!!dis;b.addEventListener("click",e=>{e.preventDefault();fn()});return b}
 function arrange(items,g){  // the viewer's order first; cards it has not placed yet follow in the page's own order
   const pos=new Map((order[g]||[]).map((k,i)=>[k,i])),at=(it,i)=>pos.has(favKey(it))?pos.get(favKey(it)):1e6+i;
   return items.map((it,i)=>[at(it,i),it]).sort((a,b)=>a[0]-b[0]).map(x=>x[1])}
 function saveOrder(g,keys){  // keys = the section's cards as they now stand; cards not on screen (hidden) keep their place after them
-  if(g==="fav"){favs=[...keys.filter(k=>favs.includes(k)),...favs.filter(k=>!keys.includes(k))];keep("favs",favs)}
-  else{order[g]=[...keys,...(order[g]||[]).filter(k=>!keys.includes(k))];keep("order",order)}}
+  // (1.154.89, B04: into the stars and the order as stored now — what another tab starred, unstarred or moved meanwhile stays so)
+  if(g==="fav"){const cur=readFavs();favs=[...keys.filter(k=>cur.includes(k)),...cur.filter(k=>!keys.includes(k))];keep("favs",favs)}
+  else{const cur=stored("order",{},okOrder);order={...cur,[g]:[...keys,...(cur[g]||[]).filter(k=>!keys.includes(k))]};keep("order",order)}}
 function keysOf(g){return[...document.getElementById("g-"+g).children].map(x=>x.dataset.key)}
 function nudge(g,key,step){const keys=keysOf(g),i=keys.indexOf(key),j=i+step;
   if(i<0||j<0||j>=keys.length)return;[keys[i],keys[j]]=[keys[j],keys[i]];saveOrder(g,keys);if(last)render(last)}
 function moveSec(g,step){  // past the next section that is on the page (sections without cards are skipped)
   const vis=secOrder.filter(s=>(plan[s]||[]).length),i=vis.indexOf(g),j=i+step;if(i<0||j<0||j>=vis.length)return;
   const rest=secOrder.filter(s=>s!==g);rest.splice(rest.indexOf(vis[j])+(step>0?1:0),0,g);secOrder=rest;keep("secs",secOrder);drawPanel();if(last)render(last)}
-function toggleHidden(k){hidden=hidden.includes(k)?hidden.filter(x=>x!==k):[...hidden,k];keep("hidden",hidden);drawPanel();if(last)render(last)}
+function toggleHidden(k){hidden=flip("hidden",[],k,!hidden.includes(k));drawPanel();if(last)render(last)}
 function startSecDrag(e,g){  // 自定义: a section title (its ⠿) dragged past another section moves the whole section, as a card does
   if(e.button>0||drag)return;e.preventDefault();
   const id=e.pointerId,h=document.getElementById("h-"+g),foot=document.getElementById("foot");let at=null;drag={sec:g};h.classList.add("dragging");document.body.classList.add("sorting");
@@ -16999,7 +17042,7 @@ function startSecDrag(e,g){  // 自定义: a section title (its ⠿) dragged pas
   const move=ev=>{if(ev.pointerId!==id)return;if(ev.pointerType==="mouse"&&!ev.buttons)return end(ev);at={x:ev.clientX,y:ev.clientY};place()};
   const end=ev=>{if(ev.type!=="blur"&&ev.pointerId!==id)return;clearInterval(scroll);
     document.removeEventListener("pointermove",move);document.removeEventListener("pointerup",end);document.removeEventListener("pointercancel",end);removeEventListener("blur",end);
-    h.classList.remove("dragging");document.body.classList.remove("sorting");drag=null;const d=pending||last;pending=null;if(d){drawPanel();render(d)}};
+    h.classList.remove("dragging");document.body.classList.remove("sorting");drag=null;const d=pending||last;pending=null;if(d){drawPanel();drawSafe(d)}};
   document.addEventListener("pointermove",move);document.addEventListener("pointerup",end);document.addEventListener("pointercancel",end);addEventListener("blur",end)}
 function startDrag(e,c,g){
   // pointer events (mouse, pen and touch alike); the card moves in front of or behind the card under the pointer once
@@ -17020,15 +17063,16 @@ function startDrag(e,c,g){
     document.removeEventListener("pointermove",move);document.removeEventListener("pointerup",end);
     document.removeEventListener("pointercancel",end);removeEventListener("blur",end);
     c.classList.remove("dragging");document.body.classList.remove("sorting");saveOrder(g,keysOf(g));
-    drag=null;const d=pending||last;pending=null;if(d)render(d)};
+    drag=null;const d=pending||last;pending=null;if(d)drawSafe(d)};
   document.addEventListener("pointermove",move);document.addEventListener("pointerup",end);document.addEventListener("pointercancel",end);
   addEventListener("blur",end)}
-const two=n=>String(n).padStart(2,"0"),pct=x=>(x*100).toFixed(1),cent=x=>(x*100).toFixed(1)+"¢";
+const fin=x=>typeof x==="number"&&isFinite(x);  // 1.154.89 (an outside audit, 11-29: F02): a figure to show — a missing one, null, NaN or ±Infinity reads "—"
+const two=n=>String(n).padStart(2,"0"),pct=x=>fin(x)?(x*100).toFixed(1):"—",cent=x=>fin(x)?(x*100).toFixed(1)+"¢":"—";
 const like=(v,ref)=>{const d=(String(ref).split(".")[1]||"").length,n=Number(String(v).replace(/,/g,""));
   if(!isFinite(n))return v;const k=d>=2?d:(Math.abs(n)>=1000?0:2);return n.toLocaleString("en-US",{minimumFractionDigits:k,maximumFractionDigits:k})};
 const qk=n=>n>=1000?(n/1000).toFixed(n>=9950?0:1).replace(/\\.0$/,"")+"k":qty(n);  // 1,609 -> 1.6k: quote lines stay on one line
 const qty=n=>Number(n).toLocaleString("en-US",{maximumFractionDigits:n>=100?0:n>=10?1:2});
-const sg=x=>(x>=0?"+":"")+cent(x);
+const sg=x=>fin(x)?(x>=0?"+":"")+cent(x):"—";
 // --- the trade size taker edges are priced for (0 = the server's own), the filter / sort bar, data freshness ----------
 let amount=stored("amount",0,v=>typeof v==="number"&&v>=0&&v<=1e6);
 let filt=stored("filt",[],strs),sortBy=stored("sort","",v=>["","edge","time"].includes(v));
@@ -17041,7 +17085,9 @@ function secMetric(it,k){  // the number a section sort key reads off a card: it
   if(k==="cap"||k==="capasc")return L.cap_usd??null;
   if(k==="pp"){const v=rows.filter(r=>r.points_active===true&&r.points_rate!=null).map(r=>r.points_rate);return v.length?Math.max(...v):null}
   if(k==="edge"){const b=view(it).best;return b?b.edge:null}
-  if(k==="near"){const v=rows.filter(r=>r.dist!=null&&r.dist>0).map(r=>r.dist);return v.length?Math.min(...v):null}
+  // 1.154.89 (an outside audit, 11-29: B01): a price ladder's levels lie both ways — the nearest is the least distance either way (−1%
+  // and +30% is nearer than +5% alone; the levels below the price were left out); a market-cap ladder's lie above alone, as before
+  if(k==="near"){const both=L.kind==="price",v=rows.filter(r=>fin(r.dist)&&(both||r.dist>0)).map(r=>both?Math.abs(r.dist):r.dist);return v.length?Math.min(...v):null}
   if(k==="sigma")return L.sigma??null;
   if(k==="time")return it.close_ms||null;
   return null}
@@ -17054,24 +17100,30 @@ const FILTERS=[["sug","有建议","只看现在有建议的卡片"],["no","仅 N
 const SOON_MS=3*3600e3,STALE_MS=60e3;  // no successful refresh for a minute: every highlight comes off
 let openChip={},okAt=0,failMsg="",hots=[];  // hots: this render's red-framed suggestions, for the strip on top
 function takerFill(levels,notional){  // [average price, shares, short?] buying `notional` USD across [[price, size]], best first
-  if(!levels.length)return[0,0,true];let spent=0,shares=0;
-  for(const[p,q]of levels){const take=Math.min(q,(notional-spent)/p);spent+=take*p;shares+=take;if(spent>=notional-1e-9)return[spent/shares,shares,false]}
+  // (1.154.89, F02: a level whose price or size is not a number above 0 buys nothing — at a price of 0 or no shares the average was NaN¢)
+  const lv=levels.filter(l=>Array.isArray(l)&&fin(l[0])&&fin(l[1])&&l[0]>0&&l[1]>0);
+  if(!lv.length)return[0,0,true];if(!(notional>0))return[lv[0][0],lv[0][1],false];let spent=0,shares=0;
+  for(const[p,q]of lv){const take=Math.min(q,(notional-spent)/p);spent+=take*p;shares+=take;if(spent>=notional-1e-9)return[spent/shares,shares,false]}
   return[spent/shares,shares,true]}
+const sideOf=x=>Array.isArray(x)?x.filter(l=>Array.isArray(l)&&fin(l[0])&&fin(l[1])&&l[0]>0&&l[0]<1&&l[1]>0):[];  // a book side's readable levels (F02)
 function edgesFor(p,fair){  // the server's four edges, for the viewer's trade size: 挂涨@买1, 挂跌@1−卖1, 吃涨@卖1, 吃跌@1−买1
+  // 1.154.89 (an outside audit, 11-29: BE-02): cut — the buy ran past the levels this page was sent while the server holds more
+  // (the block's "more": a deep side comes cut at the levels worth PREDICT_PAGE_DEPTH_USD): its average is too good, never suggested
   const n=amount||p.notional||100,bps=p.fee_bps||0,fd=1-fair,fee=x=>bps/1e4*Math.min(x,1-x),[up,dn]=p.sides||["涨","跌"],out=[];
-  if(p.bids&&p.bids.length){const[bid,size]=p.bids[0];out.push({label:"挂"+up,up:true,maker:true,price:bid,edge:fair-bid,size,gross:fair-bid,fee:0,slip:0,short:false});
-    const[avg,sh,short]=takerFill(p.bids.map(([x,q])=>[1-x,q]),n),f=fee(avg);
-    out.push({label:"吃"+dn,up:false,maker:false,price:1-bid,edge:fd-avg-f,size:sh,gross:fd-(1-bid),fee:f,slip:avg-(1-bid),short})}
-  if(p.asks&&p.asks.length){const[ask,size]=p.asks[0];out.push({label:"挂"+dn,up:false,maker:true,price:1-ask,edge:fd-(1-ask),size,gross:fd-(1-ask),fee:0,slip:0,short:false});
-    const[avg,sh,short]=takerFill(p.asks,n),f=fee(avg);out.push({label:"吃"+up,up:true,maker:false,price:ask,edge:fair-avg-f,size:sh,gross:fair-ask,fee:f,slip:avg-ask,short})}
+  const bids=sideOf(p.bids),asks=sideOf(p.asks),more=Array.isArray(p.more)?p.more:[];
+  if(bids.length){const[bid,size]=bids[0];out.push({label:"挂"+up,up:true,maker:true,price:bid,edge:fair-bid,size,gross:fair-bid,fee:0,slip:0,short:false});
+    const[avg,sh,short]=takerFill(bids.map(([x,q])=>[1-x,q]),n),f=fee(avg);
+    out.push({label:"吃"+dn,up:false,maker:false,price:1-bid,edge:fd-avg-f,size:sh,gross:fd-(1-bid),fee:f,slip:avg-(1-bid),short,cut:short&&!!more[0]})}
+  if(asks.length){const[ask,size]=asks[0];out.push({label:"挂"+dn,up:false,maker:true,price:1-ask,edge:fd-(1-ask),size,gross:fd-(1-ask),fee:0,slip:0,short:false});
+    const[avg,sh,short]=takerFill(asks,n),f=fee(avg);out.push({label:"吃"+up,up:true,maker:false,price:ask,edge:fair-avg-f,size:sh,gross:fair-ask,fee:f,slip:avg-ask,short,cut:short&&!!more[1]})}
   return out.sort((a,b)=>(a.maker===b.maker?0:a.maker?-1:1)||(a.up===b.up?0:a.up?-1:1))}
 const rank=e=>Math.round(e.edge*1e4);
 function bestOf(edges,need){  // the largest net edge above the bar; a maker wins a tie (as on the server)
   return edges.filter(e=>e.edge>need).reduce((a,b)=>!a||rank(b)>rank(a)||(rank(b)===rank(a)&&b.maker&&!a.maker)?b:a,null)}
 function bookView(p){  // a book block's edges for the chosen size, its suggestion, and every direction that may be suggested
   if(!p||p.fair==null||p.need==null)return{edges:[],pool:[],best:null,ok:[]};  // priced blocks carry need; the chips are computed here from the depth (data.json carries no edges)
-  const edges=edgesFor(p,p.fair),pool=p.makers===false?edges.filter(e=>!e.maker):edges,blocked=!!(p.stale||p.hold),need=p.need||0;
-  return{edges,pool,best:blocked?null:bestOf(pool,need),ok:blocked?[]:pool.filter(e=>e.edge>need)}}  // pool: the directions that may be suggested
+  const edges=edgesFor(p,p.fair),pool=(p.makers===false?edges.filter(e=>!e.maker):edges).filter(e=>!e.cut),blocked=!!(p.stale||p.hold),need=p.need||0;
+  return{edges,pool,best:blocked?null:bestOf(pool,need),ok:blocked?[]:pool.filter(e=>e.edge>need)}}  // pool: the directions that may be suggested (a cut buy never: BE-02)
 function view(it){  // a card's suggestions (a ladder: every level's) and its best one, for highlights, filters and sorting
   if(it.kind==="ladder"){const ok=[];let best=null;
     (it.ladder.rows||[]).filter(r=>!r.touched).forEach(r=>{const v=bookView(r);ok.push(...v.ok);if(v.best&&(!best||v.best.edge>best.edge))best=v.best});
@@ -17083,9 +17135,10 @@ function chipDetail(e,ctx){  // everything behind one edge chip, readable on a p
   line("模型公平价 "+cent(fair)+" − "+cent(e.price)+" = 毛优势 "+sg(e.gross));
   if(e.maker)line("这个价位已有 "+qty(e.size)+" 份在排队");
   else line("按 $"+(amount||ctx.notional)+" 吃单：均价 "+cent(e.price+e.slip)+"（深度滑点 "+sg(e.slip)+"）· 手续费 "+cent(e.fee)+"/份 · "+
-    (e.short?"盘口只够买 "+qty(e.size)+" 份，金额超出已读取的深度":"约 "+qty(e.size)+" 份"));
-  const counted=!(e.maker&&ctx.makers===false),ok=counted&&e.edge>ctx.need;
-  if(!counted)line($("span","warn",ctx.maker_note||"这类档位的挂单不算建议：挂的价位往往只是对面一张远离行情的挂单，基本不会成交"));
+    (e.cut?"本页收到的档位只够买 "+qty(e.size)+" 份":e.short?"盘口只够买 "+qty(e.size)+" 份，金额超出已读取的深度":"约 "+qty(e.size)+" 份"));
+  const counted=!(e.maker&&ctx.makers===false)&&!e.cut,ok=counted&&e.edge>ctx.need;
+  if(e.cut)line($("span","warn","这个金额要吃到本页没收到的更深档位，实际均价更高、净优势更低：不算建议，也不标红框"));  // (1.154.89, BE-02)
+  else if(!counted)line($("span","warn",ctx.maker_note||"这类档位的挂单不算建议：挂的价位往往只是对面一张远离行情的挂单，基本不会成交"));
   line("净优势 "+sg(e.edge)+" · 建议门槛 "+cent(ctx.need)+(ctx.swing&&ctx.swing>=ctx.need-1e-9?"（模型误差）":"（最低净优势）")+" → ",$("b",ok?"ok":"no",ok?"满足":counted?"不满足":"不计入"));
   const hb=ctx.hot??HOT;if(ok)line("高亮门槛 "+Math.round(hb*100)+"¢ → "+(e.edge>=hb?"标红框":"不标红框"));
   if(ctx.stale)line($("span","warn","盘口过期：不给建议"));else if(ctx.hold)line($("span","warn","暂不建议："+ctx.hold));
@@ -17102,7 +17155,7 @@ const ctxOf=p=>({fair:p.fair,need:p.need||0,swing:p.swing||0,hold:p.hold||"",sta
 function ageSpan(ms,old){const s=$("span","age");s.dataset.ms=ms;s.dataset.old=old;return s}
 function ages(it){  // when this card's price and book were last read, and what the price is (spot, a proxy's estimate, ...)
   const row=$("div","ages"),book=it.kind==="ladder"?Math.min(...(it.ladder.rows||[]).map(r=>r.fetched_ms||Infinity)):it.predict&&it.predict.fetched_ms;
-  if(it.quote_ms){const s=$("span");s.append("行情 ",ageSpan(it.quote_ms,300e3));row.append(s)}
+  if(it.quote_ms){const s=$("span"),a=ageSpan(it.quote_ms,300e3);a.dataset.k="quote";s.append("行情 ",a);row.append(s)}  // (data-k: the stream moves its time in place, patchLive)
   if(book&&isFinite(book)){const s=$("span");s.append("盘口 ",ageSpan(book,90e3));row.append(s)}  // a ladder: its oldest level
   if(it.source)row.append($("span","src",it.source));
   return row.childNodes.length?row:null}
@@ -17127,9 +17180,9 @@ function pointsPill(p){  // LP points: blue ● with the hourly rate when a quot
   x.title=(rate?"有积分（每小时 "+rate+" PP），但现在拿不到：":"")+(p.points_why||p.points_note||"积分未激活");x.setAttribute("aria-label",x.title);return x}
 function book(p,key){
   const w=$("div","pb"),q=$("div","quote");q.append(openLink(p.url));w.append(q);
-  const has=p.bids||p.asks;
-  if(has&&!(p.bids||[]).length&&!(p.asks||[]).length){q.append($("span","mut","暂无挂单"));if(p.stale)q.append($("span","warn",p.age+" 秒前"))}
-  else if(has){const b=p.bids[0],k=p.asks[0],lv=(t,l)=>{const x=$("span","",t+" ");x.append($("b","",l?cent(l[0]):"无"));if(l)x.append("×"+qk(l[1]));if(l)x.title=qty(l[1])+" 份";return x};
+  const has=p.bids||p.asks,bids=Array.isArray(p.bids)?p.bids:[],asks=Array.isArray(p.asks)?p.asks:[];  // (1.154.89, F02: one side null — p.bids[0] threw)
+  if(has&&!bids.length&&!asks.length){q.append($("span","mut","暂无挂单"));if(p.stale)q.append($("span","warn",p.age+" 秒前"))}
+  else if(has){const b=bids[0],k=asks[0],lv=(t,l)=>{const x=$("span","",t+" ");x.append($("b","",l?cent(l[0]):"无"));if(l)x.append("×"+qk(l[1]));if(l)x.title=qty(l[1])+" 份";return x};
     q.append(lv("买1",b),lv("卖1",k));if(b&&k)q.title="价差 "+cent(k[0]-b[0]);
     if(p.stale)q.append($("span","warn",p.age+" 秒前"))}
   else if(!p.error)q.append($("span","","等待获取"));
@@ -17157,7 +17210,7 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
 // control key (WEB_CONTROL_KEY) once and keeps it in this tab, as the review page does. 1.150.0: a real account with no
 // WEB_CONTROL_KEY configured answers 403 with "nokey": there is no key to type, so the row shows the server's message once
 // (no prompt, no 5 s re-polls; a click on the title reads again) instead of asking after every value typed
-let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false;
+let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false,whySig="";
 function whyKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
@@ -17169,17 +17222,30 @@ function keyDialog(msg){  // the control key asked for in the page (1.154.36): p
     back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null)});box.append(p,inp,row);back.append(box);document.body.append(back);setTimeout(()=>inp.focus(),0)})}
 async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实盘账户的挂单和持仓，需要控制口令（环境变量 WEB_CONTROL_KEY）：");
   if(k===null||!k.trim()){whyKeyBad=true;return false}try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}whyKeyBad=false;return true}
+// 1.154.89 (an outside audit, 11-29: UI-P1-11): a read is cut off after WHY_TIMEOUT_MS (it waited for ever, and no other read went out
+// meanwhile); an answer whose reasons are the same as the last one's moves its time in place, nothing rebuilt; a refused key is typed
+// again with the row's own button (the words said to tap the title, which folds the row away)
+const WHY_TIMEOUT_MS=8000;
+async function whyFetch(){  // [status, the answer's JSON or null] of one read of why.json, within WHY_TIMEOUT_MS
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),WHY_TIMEOUT_MS),key=whyKey();
+  try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
+    let j=null;try{j=await r.json()}catch(e){if(e.name==="AbortError")throw e}
+    return[r.status,j]}
+  finally{clearTimeout(timer)}}
 async function loadWhy(force){
-  if(whyBusy||(!force&&(whyKeyBad||Date.now()-whyAt<5000)))return;whyBusy=true;let again=false;
-  try{const key=whyKey(),r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:key?{"X-Control-Key":key}:{}});
-    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}
-      whyNoKey=r.status===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(r.status===403&&await whyAsk(j.message||"需要控制口令"))again=true;
-      throw new Error(j.message||("HTTP "+r.status))}
-    if(!r.ok)throw new Error("HTTP "+r.status);whyData=await r.json();whyAt=Date.now();whyErr=""}
-  catch(e){whyErr="读取失败："+(e.message||"网络错误")+(whyKeyBad&&!whyNoKey?"（点标题重新输入口令）":"")}
+  if(whyBusy||(!force&&(whyKeyBad||Date.now()-whyAt<5000)))return;whyBusy=true;let again=false,same=false;
+  try{const[st,body]=await whyFetch(),j=body&&typeof body==="object"?body:{};
+    if(st===403||st===429){whyNoKey=st===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(st===403&&await whyAsk(j.message||"需要控制口令"))again=true;
+      throw new Error(j.message||("HTTP "+st))}
+    if(st<200||st>=300)throw new Error("HTTP "+st);if(j!==body)throw new Error("数据格式不对");
+    const sig=JSON.stringify({...j,server_ms:0,generated_at:""});same=!!whyData&&!whyErr&&sig===whySig;
+    whyData=j;whyAt=Date.now();whyErr="";whySig=sig}
+  catch(e){whyErr="读取失败："+(e.name==="AbortError"?"超过 "+WHY_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误"))}
   finally{whyBusy=false}
   if(again)return loadWhy(true);
-  if(last)render(last)}
+  if(same){document.querySelectorAll(".whyat").forEach(e=>{e.textContent="数据 "+whyData.generated_at});return}
+  if(last){try{show(last)}catch(e){}}}
+async function whyRekey(){whyKeyBad=false;if(await whyAsk("重新输入控制口令"))loadWhy(true);else if(last)render(last)}
 function whyRow(p){
   if(!p||!p.market_id||!p.taker)return null;  // the books the trader prices: they carry its distance to a taker buy (with real trading set up only a stub of it, state off: the lines themselves are an account's orders and come with the key, in this row)
   const id="why#"+p.market_id,on=open.has(id),d=$("div","why"),h=$("button","whyh",(on?"▾ ":"▸ ")+"为什么挂 / 不挂单");
@@ -17187,19 +17253,24 @@ function whyRow(p){
   h.addEventListener("click",e=>{e.stopPropagation();if(open.has(id))open.delete(id);else{open.add(id);loadWhy(true)}if(last)render(last)});
   d.append(h);
   if(on){const w=whyData&&whyData.markets?whyData.markets[p.market_id]:null;
-    d.append(w?whyBody(w):$("div","small mut",whyErr||(whyBusy||!whyData?"读取中…":"机器人现在没给这个盘口定价（概率暂缺或盘口没读到）")))}
+    if(w)d.append(whyBody(w));
+    if(whyErr){const e=$("div","small warn whyerr",whyErr+(w?"（下面是上次读到的）":""));  // (1.154.89, UI-P1-11: the key typed again by its own button)
+      if(whyKeyBad&&!whyNoKey){const b=$("button","cb","重新输入口令");b.type="button";b.title="输入控制口令后重新读取";b.addEventListener("click",ev=>{ev.stopPropagation();whyRekey()});e.append(b)}
+      if(w)d.insertBefore(e,d.lastChild);else d.append(e)}
+    else if(!w)d.append($("div","small mut",whyBusy||!whyData?"读取中…":"机器人现在没给这个盘口定价（概率暂缺或盘口没读到）"))}
   return d}
 function whyBody(w){const b=$("div","whyb");
   if(w.error){b.append($("div","warn","读取失败："+w.error));return b}
   const part=(title,x)=>{if(!x)return;const s=$("div","whys");s.append($("div","whyt",title+(x.text?"："+x.text:"")));
     for(const r of x.sides||[]){const l=$("div","whyl "+(r.state||""));l.append($("b","",r.label+"："),r.text);s.append(l)}b.append(s)};
   part("挂单",w.maker);part("吃单",w.taker);
-  if(whyData&&whyData.generated_at)b.append($("div","small mut","数据 "+whyData.generated_at));
+  if(whyData&&whyData.generated_at)b.append($("div","small mut whyat","数据 "+whyData.generated_at));
   return b}
 function upColor(){return style==="us"?"var(--down)":"var(--up)"}function downColor(){return style==="us"?"var(--up)":"var(--down)"}
 function simCard(c,it){
   // paper trading: would buying every suggestion of 10¢ or more have made money? Results only, nothing is ever ordered
-  const s=it.sim,t=s.total,cents=(s.edge*100).toFixed(0),money=x=>(x>=0?"+$":"−$")+Math.abs(x).toFixed(2),usd=x=>"$"+x.toFixed(2);
+  // (1.154.89, an outside audit, 11-29: F02: a sum that is missing, null or not finite reads "—" — it read +$0.00, −$NaN, +$Infinity; a real 0 is +$0.00)
+  const s=it.sim,t=s.total,cents=fin(s.edge)?(s.edge*100).toFixed(0):"—",money=x=>fin(x)?(x>=0?"+$":"−$")+Math.abs(x).toFixed(2):"—",usd=x=>fin(x)?"$"+x.toFixed(2):"—";
   const col=x=>x>0?upColor():x<0?downColor():"var(--muted)";
   const how=[];if(s.ways!=="只挂单")how.push("吃单按这么多份吃到的均价和手续费成交");if(s.ways!=="只吃单")how.push("挂单跟有效买1，只按盘口出现的卖单数量推定成交，出结果时没成交的部分作废，不再做的挂单撤掉");
   c.append($("div","small mut","净优势 ≥"+cents+"¢ 时按卡片建议买 "+s.shares+" 份，只记账不下单。"+(s.scope?"范围："+s.scope+"；"+s.ways+"。":"")+how.join("；")+"。先预结算，再以 Predict 结果确认。"));
@@ -17208,7 +17279,7 @@ function simCard(c,it){
     it.near.forEach(g=>{const s=$("div","tk "+g.state);s.append($("span","it",g.item)," ",g.short);if(g.after)s.append($("span","tkm","盘后"));s.title=g.text;nd.append(s)});c.append(nd)}
   if(!t.trades){c.append($("p","","还没有触发过：等有卡片的净优势达到 "+cents+"¢ 就开始记录。"));return c}
   const top=$("div","simtop"),big=$("b","simpnl",money(t.pnl));big.style.color=col(t.pnl);
-  top.append($("span","mut","已结算盈亏"),big);if(t.cost)top.append($("span","mut",(t.roi>=0?"+":"")+(t.roi*100).toFixed(1)+"%"));c.append(top);
+  top.append($("span","mut","已结算盈亏"),big);if(t.cost&&fin(t.roi))top.append($("span","mut",(t.roi>=0?"+":"")+(t.roi*100).toFixed(1)+"%"));c.append(top);
   const line=(...xs)=>{const d=$("div","simln");xs.forEach(x=>d.append(typeof x==="string"?$("span","",x):x));c.append(d)};
   line("已结算 "+t.settled+" 笔：赢 "+t.wins+" · 输 "+t.losses+(t.ties?" · 平 "+t.ties:""),"成本 "+usd(t.cost)+" → 回款 "+usd(t.payout));
   line("已确认 "+t.confirmed+" 笔","预结算 "+t.local+" 笔",...(t.mismatch?[$("b","warn","结果不一致 "+t.mismatch+" 笔")]:[]));
@@ -17237,7 +17308,7 @@ function simCard(c,it){
   det.append($("summary","","最近 "+s.rows.length+" 笔"));const list=$("div","simrows");
   s.rows.forEach(r=>{const a=$("a","simrow");a.href=jl.href+"#"+encodeURIComponent(r.id);a.title=(r.note?r.note+"；":"")+"点开看这笔的完整复盘";
     const st=$("b","",r.text+(r.state?" · "+r.state:""));if(r.pnl!=null)st.style.color=col(r.pnl);if(r.state==="结果不一致")st.style.color="var(--hot)";
-    a.append($("span","mut",r.opened),$("span","",r.item+" "+r.label+" "+(r.price*100).toFixed(1)+"¢×"+r.shares+(r.maker&&r.shares<r.order?"/"+r.order:"")),$("span","mut",(r.edge>=0?"+":"")+(r.edge*100).toFixed(1)+"¢"),st);list.append(a)});
+    a.append($("span","mut",r.opened),$("span","",r.item+" "+r.label+" "+cent(r.price)+"×"+r.shares+(r.maker&&r.shares<r.order?"/"+r.order:"")),$("span","mut",sg(r.edge)),st);list.append(a)});
   det.append(list);c.append(det);return c}
 function ladder(c,it){
   c.classList.add("lad");
@@ -17331,11 +17402,11 @@ function priceLadderBook(c,it,L,live){
         if(ok){a.classList.add("pos");if(e.edge>=hotFor(it,r.label))a.classList.add("hot")}
         const line=$("span","pa");line.append($("b","",e.up?"Yes":"No"),$("span","",cent(e.price)),$("span","pv",sg(e.edge)));a.append(line);
         const tk=!maker&&r.taker&&(r.taker.state==="near"||r.taker.state==="ready")?r.taker:null;  // 距吃单, the trader's own distance
-        if(r.error||r.hold||r.stale)a.append($("span","pwhy",r.stale?"盘口过期":"暂不建议"));else if(ok&&!maker&&e.short)a.append($("span","pwhy","深度不足"));
+        if(r.error||r.hold||r.stale)a.append($("span","pwhy",r.stale?"盘口过期":"暂不建议"));else if(!maker&&e.short&&(ok||e.cut))a.append($("span","pwhy","深度不足"));
         else if(tk)a.append($("span","pwhy"+(tk.state==="ready"?" ok":""),tk.state==="ready"?"可吃单":"距吃单 "+cent(tk.gap)));
         else if(!ok&&e.edge>0)a.append($("span","pwhy","低于门槛"));  // a positive edge the model's own error swallows: say so without a hover
         const bar=r.need!=null?"未过建议门槛 "+cent(r.need)+"（"+(r.swing!=null&&r.swing>=r.need-1e-9&&r.swing>0?"σ ×/÷1.25 的敏感性范围":"最低净优势")+"）":"未过建议门槛";
-        a.title=e.label+" @ "+cent(e.price)+"；净优势 "+sg(e.edge)+(maker?"，挂单排队，成交不保证":"，约 "+qty(e.size)+" 份；已扣手续费与滑点")+(r.error?"；"+r.error:r.hold?"；"+r.hold:r.stale?"；盘口过期":!ok?"；"+bar:"");return a};
+        a.title=e.label+" @ "+cent(e.price)+"；净优势 "+sg(e.edge)+(maker?"，挂单排队，成交不保证":"，约 "+qty(e.size)+" 份；已扣手续费与滑点")+(r.error?"；"+r.error:r.hold?"；"+r.hold:r.stale?"；盘口过期":e.cut?"；这个金额要吃到本页没收到的更深档位，不算建议":!ok?"；"+bar:"");return a};
       g.append(target,model,action(true),action(false));
       if(openChip[rk]){const d=$("div","lrow");d.append(rowNote(r,L,it));if(v.edges.length)d.append(chips(rk+"/",v,{...ctxOf(r),hot:hotFor(it,r.label)}));g.append(d)}});
     if(!marked&&L.spot!=null)g.append(spot());w.append(g)
@@ -17355,7 +17426,11 @@ function drawOpps(){  // every red-framed suggestion on the page in one strip on
   const n=makers.length+takers.length;el.hidden=editing||!n;if(el.hidden){el.replaceChildren();return}
   el.replaceChildren();let head=$("span","ok","🔥 机会 "+n);
   const jump=h=>{const find=()=>[...document.querySelectorAll(".card")].find(x=>x.dataset.key===h.key);let c=find();if(!c)return;
-    const g=c.parentElement.id.slice(2);if(folded.includes(g)){folded=folded.filter(x=>x!==g);keep("folded",folded);if(last)render(last);c=find()}
+    const g=c.parentElement.id.slice(2);if(folded.includes(g)){folded=flip("folded",[],g,false);if(last)render(last);c=find()}
+    // 1.154.89 (an outside audit, 11-29: B02): a card of a section hidden in 自定义 (机会条 still lists that section) had no size: the tap
+    // went nowhere. Its section is shown for now (peek: never stored, the layout and the stars as they were), the title saying so
+    if(c&&g!=="fav"&&g!=="flat"&&hideSec.includes(g)&&peek!==g){peek=g;if(last)render(last);c=find()}
+    if(!c||!c.getClientRects().length)return;
     c.style.scrollMarginTop=(document.getElementById("fbar").offsetHeight+8)+"px";c.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth",block:"start"});
     c.classList.remove("flash");void c.offsetWidth;c.classList.add("flash")};
   const group=(label,list,title)=>{if(!list.length)return;const row=$("div","orow");if(head){row.append(head);head=null}
@@ -17418,7 +17493,7 @@ function card(it,g){
                taker:tk&&tk.edge>=hb?{text:text(tk),edge:tk.edge}:null})}
   if(it.missing){c.append($("p","","概率暂缺："+it.missing));tail(c,it);return c}
   const o=$("div","odds"),a=$("b",style==="us"?"d":"u"),b=$("b",style==="us"?"u":"d");
-  const lb=it.labels||["涨","跌"];a.append($("span","lbl",lb[0]),pct(it.fair_up)+"¢");b.append(pct(it.fair_down)+"¢",$("span","lbl",lb[1]));
+  const lb=it.labels||["涨","跌"];a.append($("span","lbl",lb[0]),cent(it.fair_up));b.append(cent(it.fair_down),$("span","lbl",lb[1]));
   const bar=$("div","bar");[[it.up,upColor()],[it.flat,"var(--flat)"],[it.down,downColor()]].forEach(([w,col])=>{const i=$("i");i.style.width=(w*100)+"%";i.style.background=col;bar.append(i)});
   const sw=it.predict&&it.predict.swing;if(sw>0)o.title="模型敏感性范围约 ±"+cent(sw)+"（σ ×/÷1.25、代理系数、漂移口径各变一次取最大；参数敏感性，不是统计置信区间）：优势不超过它的方向不算建议；/calib 看模型是否真的赢过市场";
   o.append(a,bar,b);c.append(o);const ch=changedAt[fk];if(ch&&Date.now()-ch.at<2500)o.classList.add(ch.up===(style!=="us")?"chg-r":"chg-g");  // a moved fair price flashes once, in the scheme's colour
@@ -17463,13 +17538,15 @@ function tail(c,it){const ag=ages(it);if(ag)c.append(ag);if(it.predict)c.append(
 function tick(){
   const now=Date.now()+skew;
   document.querySelectorAll(".cd").forEach(el=>{const left=Math.floor((Number(el.dataset.close)-now)/1000);
+    if(!fin(left)){el.className="cd";el.textContent="⏳ —";return}  // (1.154.89, F02: a close time that does not read — it said NaN天 NaN:NaN:NaN)
     if(left<=0){el.className="cd done";el.textContent="已到收盘";return}
     const d=Math.floor(left/86400),h=Math.floor(left%86400/3600),m=Math.floor(left%3600/60),s=left%60;
     el.className="cd"+(left<1800?" soon":"");el.textContent="⏳ "+(d?d+"天 ":"")+two(h)+":"+two(m)+":"+two(s)});
   const ago=document.getElementById("ago");if(ago&&fetchedAt)ago.textContent=Math.max(0,Math.round((Date.now()-fetchedAt)/1000))+" 秒前刷新";
-  document.querySelectorAll(".age").forEach(el=>{const a=Math.max(0,now-Number(el.dataset.ms));
+  document.querySelectorAll(".age").forEach(el=>{const ms=Number(el.dataset.ms);if(!fin(ms)||ms<=0){el.textContent="—";el.classList.remove("old");return}  // (F02)
+    const a=Math.max(0,now-ms);
     el.textContent=a<60e3?Math.round(a/1000)+" 秒前":a<3600e3?Math.floor(a/60e3)+" 分钟前":Math.floor(a/3600e3)+" 小时前";el.classList.toggle("old",a>Number(el.dataset.old))});
-  drawStale()}
+  drawStale();watchLive()}
 function drawStale(){  // a failed refresh says the cards are old; past STALE_MS their suggestions stop being highlighted
   const el=document.getElementById("stale"),gone=okAt?Date.now()-okAt:Infinity,old=gone>STALE_MS,bad=!!failMsg||old&&!!okAt;
   document.body.classList.toggle("olddata",old&&(!!okAt||!!failMsg));el.hidden=!bad;if(!bad)return;
@@ -17483,48 +17560,96 @@ function scrollMarks(){  // where each card's table (.pg, scrolling inside a wid
 function restoreScroll(marks){if(marks.size)document.querySelectorAll(".card .pg").forEach(e=>{const t=marks.get(e.closest(".card").dataset.key);if(t)e.scrollTop=t})}
 function render(d){
   if(drag||hotTyping()){pending=d;return}  // never rebuild the cards under a drag or while a ¢ box is being typed in; the latest data is drawn when that ends
-  const marks=scrollMarks();drawBar();hots=[];
-  const flat=!editing&&(filt.length>0||sortBy!=="");document.body.classList.toggle("flatview",flat);
+  pending=null;  // (what waited is never newer than what is drawn now: the latest answer is always ``last``)
+  // 1.154.89 (an outside audit, 11-29: F01): every card is made before the page is touched — one that cannot be drawn (a field missing)
+  // throws here with the screen as it was; load() then keeps the last answer, its time and its signature, and says the refresh failed
+  const items=Array.isArray(d.items)?d.items:[],flat=!editing&&(filt.length>0||sortBy!==""),wasHots=hots,wasPlan=plan;hots=[];
+  let view;
+  try{view=flat?flatView(items):sectionView(items)}catch(err){hots=wasHots;plan=wasPlan;throw err}
+  const marks=scrollMarks(),focus=focusMark();drawBar();
+  document.body.classList.toggle("flatview",flat);
   const fh=document.getElementById("h-flat"),fg=document.getElementById("g-flat");fh.hidden=fg.hidden=!flat;
-  if(flat){  // every visible card that passes the bar, in one list (cards and sections hidden in 自定义 stay hidden)
-    const got=new Set(),pool=[...favs.map(k=>d.items.find(i=>favKey(i)===k)).filter(Boolean),
-      ...d.items.filter(i=>!favs.includes(favKey(i))&&!hideSec.includes(i.group||"contract"))].filter(i=>!hidden.includes(favKey(i))&&!got.has(favKey(i))&&got.add(favKey(i)));
-    const hits=pool.map((it,i)=>({it,i,score:matches(it)})).filter(x=>x.score!==null&&(filt.length||x.it.kind!=="sim"));
-    if(sortBy==="edge")hits.sort((a,b)=>b.score-a.score||a.i-b.i);
-    else if(sortBy==="time")hits.sort((a,b)=>(a.it.close_ms||Infinity)-(b.it.close_ms||Infinity)||a.i-b.i);
-    const clear=ctlBtn("清除筛选","回到按栏目分组的页面",()=>{filt=[];sortBy="";keep("filt",filt);keep("sort",sortBy);if(last)render(last)});
-    fh.replaceChildren($("span","hn",(filt.length?"筛选结果":"全部卡片")+" "+hits.length+" 张"+(sortBy==="edge"?" · 按净优势":sortBy==="time"?" · 按剩余时间":"")),clear);
-    fg.replaceChildren(...(hits.length?hits.map(x=>card(x.it,"flat")):[$("p","mut","没有符合条件的卡片")]));
-    restoreScroll(marks);drawOpps();tick();return}
+  if(flat){
+    fh.replaceChildren($("span","hn",(filt.length?"筛选结果":"全部卡片")+" "+view.hits.length+" 张"+(sortBy==="edge"?" · 按净优势":sortBy==="time"?" · 按剩余时间":"")),
+      ctlBtn("清除筛选","回到按栏目分组的页面",clearFilters));
+    fg.replaceChildren(...view.nodes)}
+  else drawSections(view);
+  drawEmpty(items,view,flat);
+  restoreScroll(marks);focusBack(focus);drawOpps();tick()}
+function clearFilters(){filt=[];sortBy="";keep("filt",filt);keep("sort",sortBy);if(last)render(last)}
+function flatView(items){  // every visible card that passes the bar, in one list (cards and sections hidden in 自定义 stay hidden)
+  const got=new Set(),pool=[...favs.map(k=>items.find(i=>favKey(i)===k)).filter(Boolean),
+    ...items.filter(i=>!favs.includes(favKey(i))&&!hideSec.includes(i.group||"contract"))].filter(i=>!hidden.includes(favKey(i))&&!got.has(favKey(i))&&got.add(favKey(i)));
+  const hits=pool.map((it,i)=>({it,i,score:matches(it)})).filter(x=>x.score!==null&&(filt.length||x.it.kind!=="sim"));
+  if(sortBy==="edge")hits.sort((a,b)=>b.score-a.score||a.i-b.i);
+  else if(sortBy==="time")hits.sort((a,b)=>(a.it.close_ms||Infinity)-(b.it.close_ms||Infinity)||a.i-b.i);
+  return{pool,hits,nodes:hits.length?hits.map(x=>card(x.it,"flat")):pool.length?[noMatch()]:[]}}
+function noMatch(){  // the filter bar lets nothing through (1.154.89, B03): said in the list, with the way back
+  const el=$("div","emptyc");el.dataset.kind="filter";
+  el.append($("b","","没有符合条件的卡片"),$("span","mut",filt.length?"筛选："+FILTERS.filter(f=>filt.includes(f[0])).map(f=>f[1]).join(" + "):"排序只列出显示中的卡片"),
+    ctlBtn("清除筛选","回到按栏目分组的页面",clearFilters));
+  return el}
+function sectionView(items){
   // starred cards leave their own section for the one on top, in the order the viewer keeps them (drag ⠿ to change);
   // hidden cards and sections are left out, except in 自定义 where they show faded so they can be brought back
   const shown=i=>editing||!hidden.includes(favKey(i));
-  const lists={fav:favs.map(k=>d.items.find(i=>favKey(i)===k)).filter(i=>i&&shown(i))};
-  for(const g of SECTIONS){const own=arrange(d.items.filter(i=>(i.group||"contract")===g&&!favs.includes(favKey(i))&&shown(i)),g);lists[g]=editing?own:sortSection(own,g)}
+  const lists={fav:favs.map(k=>items.find(i=>favKey(i)===k)).filter(i=>i&&shown(i))};
+  for(const g of SECTIONS){const own=arrange(items.filter(i=>(i.group||"contract")===g&&!favs.includes(favKey(i))&&shown(i)),g);lists[g]=editing?own:sortSection(own,g)}
   plan=Object.fromEntries(Object.entries(lists).map(([g,l])=>[g,l.map(favKey)]));
-  const vis=secOrder.filter(s=>lists[s].length),foot=document.getElementById("foot");
+  const nodes={};for(const[g,l]of Object.entries(lists))nodes[g]=l.map(it=>card(it,g));
+  return{lists,nodes}}
+function drawSections(view){
+  const lists=view.lists,vis=secOrder.filter(s=>lists[s].length),foot=document.getElementById("foot");
   for(const[g,items]of Object.entries(lists)){
-    const grid=document.getElementById("g-"+g),h=document.getElementById("h-"+g),off=g!=="fav"&&hideSec.includes(g),i=vis.indexOf(g);
+    const grid=document.getElementById("g-"+g),h=document.getElementById("h-"+g),i=vis.indexOf(g),cards=view.nodes[g];
+    const hid=g!=="fav"&&hideSec.includes(g),peeked=hid&&peek===g&&!editing,off=hid&&!peeked;  // peeked: shown for now from 机会条 (B02)
     const fold=!editing&&folded.includes(g);  // 自定义 shows every section open, so cards can be arranged
-    grid.replaceChildren(...items.map(it=>card(it,g)));
+    grid.replaceChildren(...cards);
     h.hidden=!items.length||(off&&!editing);grid.hidden=h.hidden||fold;grid.classList.toggle("off",off);
     grid.classList.toggle("wide",["levels","ladder","sim"].includes(g)&&!oneRow.includes(g));  // 自定义 "整行显示": one wide card per row, as in the starred section
     const name=$("span","hn",SEC_NAMES[g]+(off?"（已隐藏）":""));let head=name,sum=null;
     if(!editing){head=$("button","fold");head.type="button";head.setAttribute("aria-expanded",fold?"false":"true");
       head.title=fold?"展开这一栏":"折叠这一栏（标题留着，写明张数和红框机会数）";head.append(name);head.addEventListener("click",()=>toggleFold(g))}
-    if(fold){const hot=grid.querySelectorAll(".card.hot").length;sum=$("span","fs",items.length+" 张");if(hot)sum.append(" · ",$("b","","🔥 "+hot))}
+    if(fold){const hot=cards.filter(c=>c.classList.contains("hot")).length;sum=$("span","fs",items.length+" 张");if(hot)sum.append(" · ",$("b","","🔥 "+hot))}
     const sg=editing&&g!=="fav"?$("button","grip","⠿"):null;  // 自定义: drag the title to move the whole section (↑ ↓ do the same)
     if(sg){sg.type="button";sg.title="按住拖动，调整栏目顺序";sg.setAttribute("aria-label","拖动栏目");sg.addEventListener("pointerdown",e=>startSecDrag(e,g))}
-    h.replaceChildren(...(sg?[sg]:[]),head,...(sum?[sum]:[]),
+    const pk=peeked?[$("span","peekn","已隐藏，临时显示"),ctlBtn("再隐藏","这一栏在自定义里是隐藏的：点机会条里的卡片时临时显示，布局没改",()=>{peek=null;if(last)render(last)})]:[];
+    h.replaceChildren(...(sg?[sg]:[]),head,...(sum?[sum]:[]),...pk,
       ...(editing&&g!=="fav"?[ctlBtn("↑","栏目上移",()=>moveSec(g,-1),i<=0),ctlBtn("↓","栏目下移",()=>moveSec(g,1),i<0||i>=vis.length-1)]:[]));
     if(!editing&&SEC_SORTS[g]&&items.length>1){  // the ladder sections: a sort of their own (the filter bar's sort flattens the page instead)
       const l=$("label","fsort secsort"),s=$("select");l.append("排序 ",s);SEC_SORTS[g].forEach(([v,t])=>{const o=$("option","",t);o.value=v;s.append(o)});s.value=secSort[g]||"";
       s.title="这一栏卡片的排列顺序（只影响本浏览器；默认顺序 = 自定义里拖出来的顺序）";l.addEventListener("click",e=>e.stopPropagation());
-      s.addEventListener("change",()=>{secSort={...secSort,[g]:s.value};keep("secsort",secSort);if(last)render(last)});h.append(l)}
+      s.addEventListener("change",()=>{secSort={...secSort,[g]:s.value};keep("secsort",secSort);s.blur();if(last)render(last)});h.append(l)}
     if(editing&&g!=="fav"&&g!=="sim")h.append(hotInput("sec:"+g,hotCents,"这一栏的红框门槛（空 = 全局）"))}  // 自定义: the section's own bar
   const now=[...document.querySelectorAll(".wrap>.grid")].map(e=>e.id.slice(2)).filter(g=>g!=="fav");
-  if(now.join()!==secOrder.join())for(const g of secOrder)foot.before(document.getElementById("h-"+g),document.getElementById("g-"+g));
-  restoreScroll(marks);drawOpps();tick()}
+  if(now.join()!==secOrder.join())for(const g of secOrder)foot.before(document.getElementById("h-"+g),document.getElementById("g-"+g))}
+function drawEmpty(items,view,flat){  // 1.154.89 (an outside audit, 11-29: B03): an empty page says why — no market yet, a layout hiding every card, or a filter nothing passes
+  const el=document.getElementById("empty");
+  const kind=!items.length?"wait":flat?(view.pool.length?"":"layout"):  // (a filter nothing passes: said in the list itself, noMatch)
+    Object.entries(view.lists).some(([g,l])=>l.length&&(g==="fav"||editing||!hideSec.includes(g)||peek===g))?"":"layout";
+  el.hidden=!kind;el.dataset.kind=kind;
+  if(kind==="wait"&&last&&typeof last.note==="string"&&last.note.startsWith("概率功能已关闭"))el.replaceChildren($("b","","没有可显示的卡片"),$("span","mut",last.note));
+  else if(kind==="wait")el.replaceChildren($("b","","还没有市场"),$("span","mut","机器人正在读取行情和 Predict 的市场列表，读到后卡片会自己出现（本页每 5 秒刷新）"),
+    ctlBtn("立即刷新","马上重新读取",()=>load()));
+  else if(kind==="layout"){const secs=SECTIONS.filter(g=>hideSec.includes(g)&&items.some(i=>(i.group||"contract")===g)).map(g=>SEC_NAMES[g]);
+    el.replaceChildren($("b","","所有卡片都被自定义布局隐藏了"),$("span","mut",(secs.length?"隐藏的栏目："+secs.join("、"):"")+(secs.length&&hidden.length?"；":"")+(hidden.length?"隐藏的卡片 "+hidden.length+" 张":"")),
+      ctlBtn("一键全部显示","显示所有栏目和卡片（之后在 ✎ 自定义 里可以再隐藏）",showEverything))}
+  else el.replaceChildren()}
+function showEverything(){hideSec=[];keep("hideSec",hideSec);hidden=[];keep("hidden",hidden);peek=null;if(editing)drawPanel();if(last)render(last)}
+function focusMark(){  // 1.154.89 (UI-P0-08): the control inside a card that has the focus, by its card and its place in it — a rebuild puts it back
+  const a=document.activeElement,c=a&&a!==document.body&&a.closest?a.closest(".card"):null;if(!c||!c.dataset.key)return null;
+  const i=[...c.querySelectorAll("button,a,summary,input,select")].indexOf(a);return i<0?null:{key:c.dataset.key,grid:c.parentElement?c.parentElement.id:"",i}}
+function focusBack(f){if(!f)return;const c=[...document.querySelectorAll(".card")].find(x=>x.dataset.key===f.key&&(x.parentElement?x.parentElement.id:"")===f.grid);if(!c)return;
+  const el=[...c.querySelectorAll("button,a,summary,input,select")][f.i];if(el&&document.activeElement!==el)try{el.focus({preventScroll:true})}catch(e){}}
+// 1.154.89 (UI-P0-08): a refresh or the stream redraws the page (show) — but not while a section's sort list is open (a rebuild closed
+// it under the finger), SORT_HOLD_MS at the most; the latest data is drawn when it lets go of the focus
+const SORT_HOLD_MS=8e3;let sortFocusAt=0;
+const sortOpen=()=>{const a=document.activeElement;return!!a&&!!a.matches&&a.matches("h2 select")&&Date.now()-sortFocusAt<SORT_HOLD_MS};
+function show(d){if(sortOpen()){pending=d;return}render(d)}
+function drawSafe(d){try{render(d)}catch(err){failMsg="数据不完整（"+((err&&err.message)||err)+"）";drawStale()}}  // (a redraw that waited: F01's words, the view as it was)
+function flushPending(){if(!pending||drag||hotTyping()||sortOpen())return;const d=pending;pending=null;drawSafe(d)}
+document.addEventListener("focusin",e=>{if(e.target&&e.target.matches&&e.target.matches("h2 select"))sortFocusAt=Date.now()});
+document.addEventListener("focusout",e=>{if(e.target&&e.target.matches&&e.target.matches("h2 select"))setTimeout(flushPending,0)});
 function drawLegend(){
   const lg=document.getElementById("legend");const sw=$("span","sw");[["涨",upColor()],["平","var(--flat)"],["跌",downColor()]].forEach(([t,col])=>{const i=$("i");i.style.background=col;sw.append(i,t)});
   const own=Object.keys(hotMap).length,hot=$("span","sw hot");hot.append($("i"),"红框 = 净优势 ≥"+hotCents+"¢（高亮门槛"+(own?"，另有 "+own+" 处单独设置":"")+"）");
@@ -17534,22 +17659,22 @@ function drawLegend(){
 function drawPanel(){
   const secs=document.getElementById("secs");secs.replaceChildren($("span","mut","显示的栏目："));
   secOrder.forEach(g=>{const l=$("label","tog"),i=$("input");i.type="checkbox";i.checked=!hideSec.includes(g);i.dataset.sec=g;
-    i.addEventListener("change",()=>{hideSec=i.checked?hideSec.filter(x=>x!==g):[...hideSec,g];keep("hideSec",hideSec);if(last)render(last)});
+    i.addEventListener("change",()=>{hideSec=flip("hideSec",["sim","levels"],g,!i.checked);if(i.checked&&peek===g)peek=null;if(last)render(last)});
     l.append(i,SEC_NAMES[g]);secs.append(l)});
   // every card, by section: untick to hide it (the same as the card's own 隐藏 button), tick to bring it back
   const cl=document.getElementById("cards");cl.replaceChildren($("span","mut","显示的卡片："));
   if(last)for(const g of secOrder){const items=last.items.filter(it=>(it.group||"contract")===g);if(!items.length)continue;
     const grp=$("span","cgrp");grp.append($("span","mut",SEC_NAMES[g]+"："));
     items.forEach(it=>{const k=favKey(it),l=$("label","tog"),i=$("input");i.type="checkbox";i.checked=!hidden.includes(k);i.dataset.card=k;
-      i.addEventListener("change",()=>{hidden=i.checked?hidden.filter(x=>x!==k):[...hidden,k];keep("hidden",hidden);drawPanel();if(last)render(last)});
+      i.addEventListener("change",()=>{hidden=flip("hidden",[],k,!i.checked);drawPanel();if(last)render(last)});
       l.append(i,it.name);grp.append(l)});cl.append(grp)}
   const orw=document.getElementById("onerow");orw.replaceChildren($("span","mut","整行显示（每行一张卡）："));
   ["levels","ladder"].forEach(g=>{const l=$("label","tog"),i=$("input");i.type="checkbox";i.checked=oneRow.includes(g);i.dataset.row=g;
-    i.addEventListener("change",()=>{oneRow=i.checked?[...oneRow,g]:oneRow.filter(x=>x!==g);keep("oneRow",oneRow);if(last)render(last)});
+    i.addEventListener("change",()=>{oneRow=flip("oneRow",[],g,i.checked);if(last)render(last)});
     l.append(i,SEC_NAMES[g]);l.title="这一栏每行只放一张卡，表格和收藏栏里一样宽";orw.append(l)});
   const os=document.getElementById("oppsrc");os.replaceChildren($("span","mut","🔥 机会条列出："));
   SECTIONS.filter(g=>g!=="sim").forEach(g=>{const l=$("label","tog"),i=$("input");i.type="checkbox";i.checked=!oppOff.includes(g);i.dataset.opp=g;
-    i.addEventListener("change",()=>{oppOff=i.checked?oppOff.filter(x=>x!==g):[...oppOff,g];keep("oppOff",oppOff);if(last)render(last)});l.append(i,SEC_NAMES[g]);os.append(l)});
+    i.addEventListener("change",()=>{oppOff=flip("oppOff",[],g,!i.checked);if(last)render(last)});l.append(i,SEC_NAMES[g]);os.append(l)});
   const ow=document.getElementById("oppway");ow.replaceChildren($("span","mut","机会条的方向："));
   [["opp-maker","挂单",oppMakers,v=>{oppMakers=v;keep("oppMakers",v)},"列出挂单机会（排队等成交，不保证成交）"],
    ["opp-taker","吃单",oppTakers,v=>{oppTakers=v;keep("oppTakers",v)},"列出吃单机会（立即成交，已扣手续费与滑点）"],
@@ -17575,10 +17700,11 @@ let armed=0;  // 恢复默认布局 takes a second click within 4 s: no dialog, 
 document.getElementById("reset").addEventListener("click",e=>{const b=e.currentTarget,idle=()=>{b.textContent="恢复默认布局";b.classList.remove("arm")};
   if(Date.now()-armed>4000){armed=Date.now();b.textContent="再点一次确认";b.classList.add("arm");setTimeout(()=>{if(Date.now()-armed>=4000)idle()},4100);return}
   armed=0;idle();  // the layout only: stars stay, their order too
-  order={};hidden=[];hideSec=["sim","levels"];secOrder=[...SECTIONS];hotCents=10;HOT=.1;oppOff=[];oppMakers=oppTakers=oppPoints=true;folded=[];oneRow=[];secSort={};hotMap={};
+  order={};hidden=[];hideSec=["sim","levels"];secOrder=[...SECTIONS];peek=null;hotCents=10;HOT=.1;oppOff=[];oppMakers=oppTakers=oppPoints=true;folded=[];oneRow=[];secSort={};hotMap={};
   ["order","hidden","secs","hot","oppOff","oppTaker","oppMakers","oppTakers","oppPoints","folded","oneRow","secsort","hotmap"].forEach(k=>{try{localStorage.removeItem(k)}catch(e){}});keep("hideSec",hideSec);
   drawPanel();drawLegend();if(last)render(last)});
-let loading=null,lastSig="",dead=false;  // the fetch in flight: a slow answer never piles up behind the next tick, and a hung one is cut off
+let loading=null,lastSig="",dead=false,behind=false;  // the fetch in flight: a slow answer never piles up behind the next tick, and a hung one is cut off
+// (behind: something came in while the tab was hidden and was not drawn — its next answer is drawn whatever it is: 1.154.89, P04)
 const LOAD_TIMEOUT_MS=8000;
 function load(){
   if(loading||dead)return loading;
@@ -17586,12 +17712,19 @@ function load(){
   loading=(async()=>{try{
     const r=await fetch(location.pathname.replace(/\\/$/,"")+"/data.json",{cache:"no-store",signal:ctl.signal});
     if(!r.ok)throw new Error("HTTP "+r.status);
-    const d=await r.json();if(d.server_ms)skew=d.server_ms-Date.now();fetchedAt=okAt=Date.now();failMsg="";style=d.color_style||"cn";
-    if(last)for(const it of d.items){const k=favKey(it),o=last.items.find(x=>favKey(x)===k);  // a fair price that moved since the last refresh
+    const d=await r.json();
+    if(!d||typeof d!=="object"||!Array.isArray(d.items))throw new Error("数据格式不对");
+    if(fin(d.server_ms))skew=d.server_ms-Date.now();
+    if(last)for(const it of d.items){const k=it&&favKey(it),o=last.items.find(x=>favKey(x)===k);  // a fair price that moved since the last refresh
       if(o&&o.fair_up!=null&&it.fair_up!=null&&Math.abs(o.fair_up-it.fair_up)>=5e-4)changedAt[k]={at:Date.now(),up:it.fair_up>o.fair_up}}
-    const sig=JSON.stringify(d.items),same=!!last&&sig===lastSig;lastSig=sig;  // books move every 15 s, crypto quotes every 30 s: a repeat
-    last=d;if(!same||drag)render(d);                                            // rebuilds nothing (a drag still notes it); the stream patches the daily cards between answers
-    drawMeta(d);
+    // 1.154.89 (an outside audit, 11-29: F01): the answer counts only once the whole page is drawn from it — a card that cannot be (a
+    // field missing) keeps the last view, its time, its signature, and says so; it kept the old cards under the new version and "0 秒前刷新",
+    // and the same broken answer again (its signature already taken) was never drawn at all, the warning gone
+    const sig=JSON.stringify(d.items),same=!!last&&sig===lastSig&&!behind,was=last,wasStyle=style;  // books move every 15 s, crypto quotes every 30 s: a repeat
+    style=d.color_style||"cn";last=d;                                                                    // rebuilds nothing (a drag still notes it); the stream patches the daily cards between answers
+    if(!same||drag){try{show(d)}catch(err){last=was;style=wasStyle;throw new Error("数据不完整（"+((err&&err.message)||err)+"）")}}
+    lastSig=sig;behind=false;fetchedAt=okAt=Date.now();failMsg="";
+    pruneOpen(d);drawMeta(d);
     if([...open].some(k=>k.startsWith("why#")))loadWhy(false);  // an open 为什么挂 / 不挂单 row follows the refreshes (at most every 5 s)
     if(!same)drawLegend();
     document.getElementById("foot").textContent=d.note;tick();
@@ -17600,29 +17733,62 @@ function load(){
     if(!okAt){document.getElementById("meta").replaceChildren($("span","warn","刷新失败："+failMsg+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove())}drawStale()}
   finally{clearTimeout(timer);loading=null}})();
   return loading}
+function pruneOpen(d){  // 1.154.89 (an outside audit, 11-29: UI-P1-11): what is open (details, a 为什么挂 / 不挂单 row, an edge chip) of cards and markets that are gone
+  // goes — a 5- or 15-minute card's next window is a market of another id: its why#<id> stayed open for ever, a why.json read and a whole redraw every 5 s
+  const keep=new Set(),chip=new Set();
+  for(const it of d.items){if(!it||typeof it!=="object")continue;const fk=favKey(it);chip.add(fk);
+    for(const x of["","#touched","#all-levels"])keep.add(it.name+x);
+    if(it.predict&&it.predict.market_id)keep.add("why#"+it.predict.market_id);
+    for(const r of(it.ladder&&Array.isArray(it.ladder.rows)?it.ladder.rows:[])){if(!r||typeof r!=="object")continue;if(r.market_id)keep.add("why#"+r.market_id);chip.add(fk+"#"+r.label);chip.add(fk+"#"+r.label+"/")}}
+  for(const k of[...open])if(!keep.has(k))open.delete(k);
+  for(const k of Object.keys(openChip))if(!chip.has(k))delete openChip[k]}
 function drawMeta(d){const ago=$("span","","");ago.id="ago";
   document.getElementById("meta").replaceChildren(...(d.today?[$("span","","今天 "+d.today)]:[]),$("span","","数据 "+d.generated_at),ago,
     ...(live?[$("span","","实时推送")]:[]),$("span","","基准 "+d.mode),$("span","","v"+d.version))}
 // The event stream (/events): the index and contract cards' numbers arrive within a second of a change and are patched into the
 // last full answer; data.json still brings the books, the crypto cards and the texts every 10 seconds, and is the fallback.
-let es=null,live=false,pushReload=0;  // pushReload: a fair price moved by the stream — the books' suggestions are re-read soon after
+let es=null,live=false,pushReload=0,esBeat=0,esTries=0,esTimer=0;  // pushReload: a fair price moved by the stream — the books' suggestions are re-read soon after
 const LIVE_KEYS=["quote_ms","effective","move","ref","up","flat","down","z","fair_up","fair_down","sigma","remaining","warn","proxy_note","source","eff_label","missing"];
 function patchLive(d){
-  if(!last||!Array.isArray(d.items))return;if(d.server_ms)skew=d.server_ms-Date.now();
-  let changed=false,fairMoved=false;
-  for(const li of d.items){const it=last.items.find(x=>x.name===li.name&&(x.symbol||"")===(li.symbol||""));if(!it)continue;
+  if(!last||!d||!Array.isArray(d.items))return;if(fin(d.server_ms))skew=d.server_ms-Date.now();
+  let changed=false,looks=false,fairMoved=false;const timed=[];
+  for(const li of d.items){const it=li&&last.items.find(x=>x.name===li.name&&(x.symbol||"")===(li.symbol||""));if(!it)continue;
     if(!!li.missing!==!!it.missing)continue;  // a card that just appeared or paused: the next full answer draws it whole
+    let mine=false,seen=false;
     for(const k of LIVE_KEYS){if(!(k in li)||JSON.stringify(li[k])===JSON.stringify(it[k]))continue;
       if(k==="fair_up"&&it.fair_up!=null&&li.fair_up!=null&&Math.abs(li.fair_up-it.fair_up)>=5e-4){changedAt[favKey(it)]={at:Date.now(),up:li.fair_up>it.fair_up};fairMoved=true}
-      it[k]=li[k];changed=true}}
+      it[k]=li[k];mine=true;if(k!=="quote_ms")seen=true}
+    if(!mine)continue;changed=true;
+    if(!seen){timed.push(it);continue}  // the quote's time alone: its age moves in place, nothing is rebuilt
+    looks=true;
+    // 1.154.89 (an outside audit, 11-29: UI-P1-11): the card's book block was priced at the card's fair price (and held back by its
+    // warning) — they follow it now; the chips under the new headline were the old fair price's until the next full answer
+    const p=it.predict;if(it.kind!=="ladder"&&p&&typeof p==="object"&&"fair" in p){if(fin(it.fair_up))p.fair=it.fair_up;if("hold" in p&&"warn" in li)p.hold=it.warn||""}}
   if(!changed)return;if(d.generated_at)last.generated_at=d.generated_at;fetchedAt=Date.now();  // okAt / failMsg are the full refresh's: a stream patch is not one (the books it leaves are as old as before)
-  if(document.visibilityState!=="hidden")render(last);drawMeta(last);tick();
-  if(fairMoved){clearTimeout(pushReload);pushReload=setTimeout(load,1000)}}  // the book suggestions are computed on the server from the fair price it had: re-read them for the moved one
+  // 1.154.89 (an outside audit, 11-29: UI-P0-08): the page is rebuilt only for a change it shows (and not while a sort list is open: show)
+  if(document.visibilityState==="hidden")behind=true;
+  else if(looks){try{show(last)}catch(err){failMsg="实时推送的数据不完整（"+((err&&err.message)||err)+"）";drawStale()}}  // (F01: the view as it was, and said)
+  else for(const it of timed){const k=favKey(it);document.querySelectorAll(".card").forEach(c=>{if(c.dataset.key===k)c.querySelectorAll(".age").forEach(a=>{if(a.dataset.k==="quote")a.dataset.ms=it.quote_ms})})}
+  drawMeta(last);tick();
+  if(fairMoved){clearTimeout(pushReload);pushReload=setTimeout(reloadSoon,1000)}}  // the book suggestions are computed on the server from the fair price it had: re-read them for the moved one
+function reloadSoon(){if(document.visibilityState==="hidden"){behind=true;return}load()}  // 1.154.89 (P04): a hidden tab reads nothing for a stream patch — once, on its return
+// 1.154.89 (an outside audit, 11-29: UI-P0-08): a stream the browser gives up on (refused: a 503 while every slot is taken — EventSource
+// then stays CLOSED for good) is opened again after a pause that grows each time (2 s … 60 s); one that has said nothing — no change,
+// no beat (the server's, every 20 s) — for ES_QUIET_MS is dead whatever it says, and opened anew
+const ES_QUIET_MS=65e3;
 function connectLive(){
   if(!("EventSource" in window)||dead||es)return;
-  try{es=new EventSource(location.pathname.replace(/\\/$/,"")+"/events")}catch(e){es=null;return}
-  es.addEventListener("live",e=>{live=true;try{patchLive(JSON.parse(e.data))}catch(err){}});
-  es.onerror=()=>{live=false;if(last)drawMeta(last);if(dead&&es){es.close();es=null}}}  // EventSource reconnects on its own; the polling carries on meanwhile
+  try{es=new EventSource(location.pathname.replace(/\\/$/,"")+"/events")}catch(e){es=null;liveAgain();return}
+  const me=es,heard=()=>{if(es===me){esBeat=Date.now();esTries=0}};esBeat=Date.now();
+  me.addEventListener("open",heard);
+  me.addEventListener("live",e=>{if(es!==me)return;heard();live=true;try{patchLive(JSON.parse(e.data))}catch(err){}});
+  me.addEventListener("beat",()=>{if(es!==me)return;heard();if(!live){live=true;if(last)drawMeta(last)}});
+  me.onerror=()=>{if(es!==me)return;live=false;if(last)drawMeta(last);  // EventSource reconnects on its own after a dropped line; the polling carries on meanwhile
+    if(dead){me.close();es=null;return}
+    if(me.readyState===2){me.close();es=null;liveAgain()}}}
+function liveAgain(){if(dead||esTimer)return;const wait=Math.min(60e3,2e3*2**Math.min(esTries,5))*(.75+Math.random()*.5);esTries++;
+  esTimer=setTimeout(()=>{esTimer=0;connectLive()},wait)}
+function watchLive(){if(es&&es.readyState===1&&Date.now()-esBeat>ES_QUIET_MS){const old=es;es=null;old.close();live=false;if(last)drawMeta(last);connectLive()}}
 function drawBar(){  // the filter chips, the sort and the trade size, as this browser keeps them
   const fc=document.getElementById("fchips");fc.replaceChildren(...FILTERS.map(([k,t,tip])=>{const b=$("button","tog"+(filt.includes(k)?" on":""),t);b.type="button";b.title=tip;
     b.setAttribute("aria-pressed",filt.includes(k)?"true":"false");
@@ -17645,7 +17811,18 @@ const fbarEl=document.getElementById("fbar");  // a shadow under the bar once it
 if("IntersectionObserver" in window)new IntersectionObserver(([e])=>fbarEl.classList.toggle("stuck",!e.isIntersecting),{threshold:0}).observe(document.getElementById("fsent"));
 const totop=document.getElementById("totop");addEventListener("scroll",()=>totop.classList.toggle("show",scrollY>600),{passive:true});
 totop.addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}));
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")load()});  // back from another tab: fetch at once
+// 1.154.89 (an outside audit, 11-29: B04): another tab of this page changed the stars or the layout — this one follows at once (every
+// change is stored as it is made, merged item by item: nothing of this tab's own is lost by it)
+const SYNC={favs:()=>{favs=readFavs()},hidden:()=>{hidden=stored("hidden",[],strs)},hideSec:()=>{hideSec=stored("hideSec",["sim","levels"],strs)},
+  folded:()=>{folded=stored("folded",[],strs)},oneRow:()=>{oneRow=stored("oneRow",[],strs)},order:()=>{order=stored("order",{},okOrder)},secs:()=>{secOrder=readSecs()},
+  hot:()=>{hotCents=stored("hot",10,okHot);HOT=hotCents/100},hotmap:()=>{hotMap=stored("hotmap",{},okHotMap)},oppOff:()=>{oppOff=stored("oppOff",[],strs)},
+  oppMakers:()=>{oppMakers=stored("oppMakers",true,isBool)},oppTakers:()=>{oppTakers=stored("oppTakers",true,isBool)},oppPoints:()=>{oppPoints=stored("oppPoints",true,isBool)},
+  secsort:()=>{secSort=stored("secsort",{},v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(x=>typeof x==="string"))},
+  theme:()=>{theme=stored("theme","auto",v=>typeof v==="string"&&Object.prototype.hasOwnProperty.call(THEMES,v));applyTheme()}};
+addEventListener("storage",e=>{if(e.storageArea&&e.storageArea!==localStorage)return;
+  const run=e.key===null?Object.values(SYNC):SYNC[e.key]?[SYNC[e.key]]:[];if(!run.length)return;run.forEach(f=>f());
+  if(editing)drawPanel();drawLegend();if(last)render(last)});
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")load()});  // back from another tab: fetch at once (what came in hidden with it: behind)
 load();connectLive();setInterval(()=>{if(document.visibilityState!=="hidden")load()},5000);setInterval(tick,1000);  // a hidden tab waits: visibilitychange fetches at once on return
 </script></body></html>"""
 
@@ -19088,6 +19265,34 @@ def page_payload(payload: dict, private: bool = False) -> dict:
     return {**payload, "items": items}
 
 
+def finite_json(value: Any, path: tuple = ()) -> Any:
+    """``value`` with every float that is not finite (NaN, ±Infinity) as None — what a browser's JSON.parse can read — dicts,
+    lists and tuples walked; anything else left as it is (json's ``default=str`` turns it into text later). 1.154.89 (an
+    outside audit, 11-29: UI-P0-10): a key that is such a float becomes None too (json writes it "null")."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (dict, list, tuple)):
+        if id(value) in path:  # (what json.dumps says of it)
+            raise ValueError("Circular reference detected")
+        inner = path + (id(value),)
+        if isinstance(value, dict):
+            return {(None if isinstance(k, float) and not math.isfinite(k) else k): finite_json(v, inner) for k, v in value.items()}
+        return [finite_json(v, inner) for v in value]
+    return value
+
+
+def web_json(payload: Any) -> tuple[bytes, bool]:
+    """(the UTF-8 JSON of ``payload`` as the web server sends it — ensure_ascii off, anything json cannot write as its str —,
+    whether a float that is not finite had to be written as null). 1.154.89 (an outside audit, 11-29: UI-P0-10): json.dumps
+    writes NaN and Infinity by default, which no browser parses — one such figure anywhere and the page's whole read failed.
+    Tried strictly first (allow_nan off: the same bytes as before for any payload without one, and no second walk of a large
+    one); only when that fails, written again with those floats as null (finite_json)."""
+    try:
+        return json.dumps(payload, ensure_ascii=False, default=str, allow_nan=False).encode("utf-8"), False
+    except ValueError:
+        return json.dumps(finite_json(payload), ensure_ascii=False, default=str, allow_nan=False).encode("utf-8"), True
+
+
 class WebBusy(Exception):
     """A heavy body is not built now (WebServer.cached: the rule taker goes first): the request is told to come back."""
 
@@ -19160,6 +19365,12 @@ class WebServer:
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
         self.gzipped: dict[bytes, bytes] = {body: gzip.compress(body, compresslevel=9) for body in self.pages.values()}
+        # 1.154.89 (an outside audit, 11-29: UI-P1-13): a cached body's gzip, kept with it — name -> (body, gzip, or the compression
+        # under way) — and gone with it (zips_prune). Every distinct body went into ``gzipped``, wiped whole past eight: data.json and
+        # control.json, new every second or five, wiped it again and again, and the review page's journal.json — megabytes — was
+        # compressed afresh on the event loop at nearly every request
+        self.zips: dict[str, tuple[bytes, Any]] = {}
+        self.live_sig: tuple[bytes, bytes] = (b"", b"")  # (live.json's body, the same without its clock: what the streams compare, UI-P0-08)
 
     def busy(self) -> bool:
         """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first, or will within HEAVY_CLEAR_S (priority) —
@@ -19227,16 +19438,78 @@ class WebServer:
                 self.forced_note(name, began)
             self.built[name] = time.monotonic()
             entry = self.cache[name] = (time.monotonic() + keep, body)
+            self.zips_prune()  # (the body replaced, or trimmed away above: its gzip goes with it)
         return entry[1]
 
+    def json_body(self, payload: Any) -> bytes:
+        """The UTF-8 JSON of an answer (web_json, 1.154.89: a figure that is not finite written as null, never as NaN / Infinity,
+        which no browser parses — said in the log, rate-limited, so the figure's source can be found)."""
+        body, patched = web_json(payload)
+        if patched:
+            with contextlib.suppress(Exception):
+                self.bot.log_limited("web-nan", "网页数据里有非有限数（NaN / Infinity），已按 null 输出（页面照常读取）")
+        return body
+
+    GZIP_THREAD_BYTES = 64 * 1024     # 1.154.89 (UI-P1-13): a body at least this long is compressed in a thread of its own (GZIP_POOL)...
+    GZIP_FAST_BYTES = 4 * 1024 * 1024  # ...and one this long at GZIP_FAST_LEVEL: a few seconds of CPU fewer for every whole-history read
+    GZIP_LEVEL = 6
+    GZIP_FAST_LEVEL = 1
+    GZIP_POOL_WORKERS = 2
+    _gzip_pool: ThreadPoolExecutor | None = None
+
+    @classmethod
+    def gzip_pool(cls) -> ThreadPoolExecutor:
+        """The threads a large answer is compressed on: never the default pool, which the Binance and Telegram requests share."""
+        if WebServer._gzip_pool is None:
+            WebServer._gzip_pool = ThreadPoolExecutor(max_workers=cls.GZIP_POOL_WORKERS, thread_name_prefix="web-gzip")
+        return WebServer._gzip_pool
+
+    def zips_prune(self) -> None:
+        """Drop the gzip of every body no longer in the cache, or replaced there (1.154.89: a body's gzip lives as long as it does)."""
+        if self.zips:
+            self.zips = {k: z for k, z in self.zips.items() if (entry := self.cache.get(k)) is not None and entry[1] is z[0]}
+
     def compressed(self, body: bytes) -> bytes:
-        """gzip of ``body``, computed once per distinct body (the pages forever, a JSON answer for its cache interval)."""
-        found = self.gzipped.get(body)
-        if found is None:
-            if len(self.gzipped) > 8:
-                self.gzipped = {page: self.gzipped[page] for page in self.pages.values()}
-            found = self.gzipped[body] = gzip.compress(body, compresslevel=6)
-        return found
+        """gzip of ``body`` on the event loop (the pages: made once; anything else at GZIP_LEVEL) — compress() is what a request uses."""
+        for page in self.pages.values():
+            if body is page:
+                return self.gzipped[page]
+        return gzip.compress(body, compresslevel=self.GZIP_LEVEL)
+
+    async def compress(self, body: bytes) -> bytes:
+        """gzip of an answer's ``body`` (1.154.89, an outside audit, 11-29: UI-P1-13). The pages': made at the start. A cached body's
+        (WebServer.cached): made once and kept with the body, for as long as the body is (zips; a second request while it is being
+        made waits for the same one). A body of GZIP_THREAD_BYTES or more is compressed on GZIP_POOL's threads, never on the
+        event loop (zlib lets go of the interpreter while it works); one of GZIP_FAST_BYTES or more at GZIP_FAST_LEVEL. What is
+        sent unpacks to the very same bytes, whatever the level."""
+        for page in self.pages.values():
+            if body is page:
+                return self.gzipped[page]
+        name = next((k for k, entry in self.cache.items() if entry[1] is body), None)
+        if name is not None and (held := self.zips.get(name)) is not None and held[0] is body:
+            got = held[1]
+            if isinstance(got, bytes):
+                return got
+            if not got.done() or (not got.cancelled() and got.exception() is None):
+                return await asyncio.shield(got)  # (one being made: the same one; a failed one is made again below)
+        level = self.GZIP_FAST_LEVEL if len(body) >= self.GZIP_FAST_BYTES else self.GZIP_LEVEL
+        if len(body) < self.GZIP_THREAD_BYTES:
+            out = gzip.compress(body, compresslevel=level)
+        else:
+            job = asyncio.get_running_loop().run_in_executor(self.gzip_pool(), functools.partial(gzip.compress, body, compresslevel=level))
+            if name is not None:
+                self.zips[name] = (body, job)
+
+                def done(job: Any, name: str = name) -> None:  # (made, while the body still stands: kept as bytes)
+                    held = self.zips.get(name)
+                    if held is not None and held[1] is job and not job.cancelled() and job.exception() is None:
+                        self.zips[name] = (held[0], job.result())
+                job.add_done_callback(done)
+            out = await asyncio.shield(job)  # (a request that goes away leaves it to finish for the next one)
+        if name is not None and (entry := self.cache.get(name)) is not None and entry[1] is body:
+            self.zips[name] = (body, out)
+        self.zips_prune()
+        return out
 
     async def start(self) -> int:
         self.server = await asyncio.start_server(self.handle, "0.0.0.0", self.port)
@@ -19273,18 +19546,18 @@ class WebServer:
                 # why.json, journal.json and control.json go behind the key. A body is cached per case: a copy built just
                 # before the first real order is never served after it.
                 private = self.account_private()
-                return 200, "application/json; charset=utf-8", self.cached("data.json?private" if private else "data.json", lambda: json.dumps(
-                    page_payload(self.bot.odds_payload(), private), ensure_ascii=False, default=str).encode("utf-8"))
+                return 200, "application/json; charset=utf-8", self.cached("data.json?private" if private else "data.json", lambda: self.json_body(
+                    page_payload(self.bot.odds_payload(), private)))
             if parts[2] == "journal":
                 return 200, "text/html; charset=utf-8", self.pages["journal"]
             if parts[2] in self.HEAVY:
                 try:
                     return self.heavy(parts[2], query)
                 except WebBusy as busy:  # 1.154.26: the rule taker goes first — nothing built now (cached)
-                    return 503, "application/json; charset=utf-8", json.dumps({"ok": False, "busy": True, "message": str(busy)}, ensure_ascii=False).encode("utf-8")
+                    return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "busy": True, "message": str(busy)})
             if parts[2] == "why.json":  # the cards' "为什么挂 / 不挂单": an account's orders, keyed as the review data is (handle)
                 return 200, "application/json; charset=utf-8", self.cached(
-                    "why.json", lambda: json.dumps(self.bot.why_payload(), ensure_ascii=False, default=str).encode("utf-8"))
+                    "why.json", lambda: self.json_body(self.bot.why_payload()))
             if parts[2] == "control":
                 return 200, "text/html; charset=utf-8", self.pages["control"]
         return 404, "text/plain; charset=utf-8", b"not found"
@@ -19321,18 +19594,18 @@ class WebServer:
         if tid:
             row = self.bot.journal_trade(tid)
             if row is None:
-                return 404, ctype, json.dumps({"ok": False, "message": "没有这笔记录"}, ensure_ascii=False).encode("utf-8")
-            return 200, ctype, json.dumps({"version": VERSION, "trade": row}, ensure_ascii=False, default=str).encode("utf-8")
+                return 404, ctype, self.json_body({"ok": False, "message": "没有这笔记录"})
+            return 200, ctype, self.json_body({"version": VERSION, "trade": row})
         if (params.get("tally") or [""])[0].strip():  # 1.143.0: 市场涨跌统计 — not cached: it turns ready within seconds of the candles' read
             if self.busy():
                 raise WebBusy(self.busy_text())
             arg = lambda key: (params.get(key) or [""])[0].strip()
             payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
-            return 200, ctype, json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            return 200, ctype, self.json_body(payload)
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
             flt = journal_filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_analysis(flt), ensure_ascii=False, default=str).encode("utf-8"))
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_analysis(flt)))
         arg = lambda key: (params.get(key) or [""])[0].strip()[:10]
         since = (params.get("since") or [""])[0].strip()[:16]  # 1.154.70: from a version's first run (ms), to the minute
         week = journal_week(arg("week"))  # 1.154.80: 按市场 / 模型 EV / a line's records over the weekend's alone, or the weekdays'
@@ -19340,20 +19613,17 @@ class WebServer:
             scope = "all" if arg("scope") == "all" else "crypto"
             span = arg("span") if arg("span") in WEEKEND_SPANS else "" if (arg("from") or since) else "4w"
             name = f"journal.json?weekend&span={span}&from={arg('from')}&to={arg('to')}&since={since}&scope={scope}"
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope),
-                                                                    ensure_ascii=False, default=str).encode("utf-8"))
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope)))
         if flag("cards"):  # 按市场 over a range of days (1.151.0): today, yesterday, 7d, 30d, all, or from..to — or since a version (1.154.70)
             flt = journal_filter_of(params)
             name = (f"journal.json?cards&range={arg('range')}&from={arg('from')}&to={arg('to')}&since={since}&week={week}"
                     + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week),
-                                                                    ensure_ascii=False, default=str).encode("utf-8"))
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week)))
         if flag("ev"):  # 模型 EV 对实际盈亏 over a span (1.154.70): the same presets, days, or since a version
             flt = journal_filter_of(params)
             name = (f"journal.json?ev&range={arg('range')}&from={arg('from')}&to={arg('to')}&since={since}&week={week}"
                     + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week),
-                                                                    ensure_ascii=False, default=str).encode("utf-8"))
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week)))
         if flag("rows"):  # the records of a card (the filter) opened on a day, as list rows: under a line of 今日按市场 (1.114.0); or over a range (1.151.0)
             flt, day, lean = journal_filter_of(params), arg("day"), flag("lean")
             # 1.154.82 (an outside audit, 11-28): ...or since a version, as 按市场's line above it (journal_span) — the page sends
@@ -19364,12 +19634,11 @@ class WebServer:
                                                         self.bot.version_starts())
             name = ("journal.json?rows&day=" + day + (f"&from={first}&to={last}" if ranged else "") + (f"&since={since_ms}" if since_ms else "")
                     + ("&lean=1" if lean else "") + (f"&week={week}" if week else "") + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: json.dumps(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms),
-                                                                    ensure_ascii=False, default=str).encode("utf-8"))
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
-        return 200, ctype, self.cached(name, lambda: json.dumps(
-            self.bot.journal_payload(full=full, history=0 if full or everything else None), ensure_ascii=False, default=str).encode("utf-8"))
+        return 200, ctype, self.cached(name, lambda: self.json_body(
+            self.bot.journal_payload(full=full, history=0 if full or everything else None)))
 
     def is_control(self, path: str, name: str = "control") -> bool:
         parts = path.strip("/").split("/")
@@ -19449,8 +19718,8 @@ class WebServer:
             # uncounted 403): the odds page's 为什么挂 / 不挂单 row and the review page then show the message once instead of
             # prompting for a key that cannot exist, re-prompting after every value typed. The 403 itself is unchanged.
             nokey = not self.bot.config.web_control_key
-            return failed[0], "application/json; charset=utf-8", json.dumps(
-                {"ok": False, "locked": True, "nokey": nokey, "message": failed[1]}, ensure_ascii=False).encode("utf-8")
+            return failed[0], "application/json; charset=utf-8", self.json_body(
+                {"ok": False, "locked": True, "nokey": nokey, "message": failed[1]})
         # 1.154.78: the review page's 强制刷新 (force=1) — the key checked above: the owner's own request, built now in the rule taker's
         # priority too (busy: all but that taker's own seconds); the page sends it for a minute after the button, nothing else does
         token = WEB_FORCE.set(self.force_asked(query))
@@ -19505,9 +19774,9 @@ class WebServer:
         With WEB_CONTROL_KEY set it needs the key in X-Control-Key: the page token alone shows the odds page, never the
         account. A wrong key counts towards the client's lock like a wrong action key."""
         answer = lambda status, message: (status, "application/json; charset=utf-8",
-                                          json.dumps({"ok": False, "locked": True, "message": message}, ensure_ascii=False).encode("utf-8"))
+                                          self.json_body({"ok": False, "locked": True, "message": message}))
         full = lambda: (200, "application/json; charset=utf-8", self.cached(
-            "control.json", lambda: json.dumps(self.bot.control_payload(), ensure_ascii=False, default=str).encode("utf-8")))
+            "control.json", lambda: self.json_body(self.bot.control_payload())))
         if not self.bot.config.web_control_key and not self.account_private():
             return full()  # no key configured and no real account behind it: the page is view-only and says so
         if failed := self.key_check(head, client):
@@ -19519,7 +19788,7 @@ class WebServer:
         time; CONTROL_TRIES wrong keys lock the route for CONTROL_LOCK_SECONDS (CONTROL_GLOBAL_TRIES from every address
         together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"}."""
         answer = lambda status, ok, message: (status, "application/json; charset=utf-8",
-                                              json.dumps({"ok": ok, "message": message}, ensure_ascii=False).encode("utf-8"))
+                                              self.json_body({"ok": ok, "message": message}))
         match = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
         length = int(match.group(1)) if match else 0
         if length > self.CONTROL_BODY_MAX:
@@ -19586,7 +19855,10 @@ class WebServer:
             status, ctype, body, method, gzip_ok = 500, "text/plain; charset=utf-8", b"error", "GET", False
         encoding = ""
         if gzip_ok and status == 200 and len(body) >= self.GZIP_MIN_BYTES:
-            body, encoding = self.compressed(body), "Content-Encoding: gzip\r\n"
+            try:
+                body, encoding = await self.compress(body), "Content-Encoding: gzip\r\n"
+            except Exception as error:  # (never seen: the plain body then)
+                self.bot.log_limited("web", f"web gzip failed: {clean_error(error) or type(error).__name__}")
         reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
@@ -19605,10 +19877,27 @@ class WebServer:
         return (len(parts) == 3 and parts[0] == "p" and parts[2] == "events" and parts[1].isascii()
                 and hmac.compare_digest(parts[1], self.token))
 
+    LIVE_CLOCK = ("server_ms", "generated_at")  # live.json's clock: what it says of when, not of the cards (live_body)
+
+    def live_body(self) -> tuple[bytes, bytes]:
+        """(live.json's body, the same without LIVE_CLOCK): built once a second for every stream (cached). 1.154.89 (an outside
+        audit, 11-29: UI-P0-08): the streams compared the whole body, whose clock changes every second — a closed market's
+        unchanged cards went to every open page once a second, and every page rebuilt itself at each. What they compare now is
+        the cards' figures alone; an event sent carries the whole body, clock and all, as before."""
+        def build() -> bytes:
+            payload = self.bot.live_payload()
+            body = self.json_body(payload)
+            self.live_sig = (body, self.json_body({k: v for k, v in payload.items() if k not in self.LIVE_CLOCK}))
+            return body
+        body = self.cached("live.json", build)
+        return body, self.live_sig[1] if self.live_sig[0] is body else body
+
     async def stream(self, writer: asyncio.StreamWriter) -> None:
-        """Server-sent events: Bot.live_payload as an ``event: live`` whenever it changes, checked every second (one build
-        per second shared by every open stream), a comment every STREAM_PING_SECONDS otherwise. Ends when the viewer
-        leaves, the bot stops, or after STREAM_LIFE_SECONDS (the browser reconnects)."""
+        """Server-sent events: Bot.live_payload as an ``event: live`` whenever the cards' figures change (its clock aside:
+        live_body), checked every second (one build per second shared by every open stream); otherwise an ``event: beat``
+        every STREAM_PING_SECONDS — the page's sign that the stream still stands (1.154.89: it reconnects when none comes; a
+        comment, as before, it could not see). Ends when the viewer leaves, the bot stops, or after STREAM_LIFE_SECONDS (the
+        browser reconnects)."""
         if self.streams >= self.STREAM_MAX:
             with contextlib.suppress(Exception):
                 writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n"
@@ -19625,15 +19914,15 @@ class WebServer:
             sent, wrote, started = b"", time.monotonic(), time.monotonic()
             while not writer.is_closing() and not self.bot.stopping.is_set() and time.monotonic() - started < self.STREAM_LIFE_SECONDS:
                 try:
-                    body = self.cached("live.json", lambda: json.dumps(self.bot.live_payload(), ensure_ascii=False, default=str).encode("utf-8"))
+                    body, sig = self.live_body()
                 except Exception as error:  # a broken card must not end every stream: try again next second
                     self.bot.log_limited("web", f"event stream build failed: {clean_error(error) or type(error).__name__}")
-                    body = sent
-                if body != sent:
+                    body = sig = sent
+                if sig != sent:
                     writer.write(b"event: live\ndata: " + body + b"\n\n")
-                    sent, wrote = body, time.monotonic()
+                    sent, wrote = sig, time.monotonic()
                 elif time.monotonic() - wrote >= self.STREAM_PING_SECONDS:
-                    writer.write(b": ping\n\n")
+                    writer.write(b"event: beat\ndata: " + self.json_body({"server_ms": self.bot.market.now_ms()}) + b"\n\n")
                     wrote = time.monotonic()
                 await self.drain(writer)  # (bounded: a viewer that stopped reading ends its stream, 1.154.76)
                 await asyncio.sleep(self.STREAM_SECONDS)
@@ -27547,11 +27836,13 @@ class Bot:
         trades = [t for t in (self.sim_trades().values() if trades is None else trades) if t["status"] == "settled" and t.get("settled")]
         return {label: sim_stats([t for t in trades if int(t["settled"]) >= since]) for label, since in windows.items()}
 
-    def journal_part(self, trades: list[dict], marks: Mapping) -> dict:
+    def journal_part(self, trades: list[dict], marks: Mapping, figs: list[tuple] | None = None) -> dict:
         """The review page's four tiles over some of the records (1.154.82): the totals (sim_stats), the last days'
-        (sim_recent_stats) and the open positions at the books' middles — journal_payload's ``real`` and ``paper``."""
+        (sim_recent_stats) and the open positions at the books' middles — journal_payload's ``real`` and ``paper``. ``figs``:
+        those records' sim_stat_row, in their order (1.154.89: the totals added up from them — sim_stats_of, the same figures)."""
         held = summary_of([t for t in trades if t.get("status") in {"filled", "resting"}], marks)
-        return {"total": sim_stats(trades), "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
+        return {"total": sim_stats(trades) if figs is None else sim_stats_of(figs),
+                "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
                 "unrealized": held["unrealized"], "marked": held["marked"]}
 
     JOURNAL_HISTORY = 300  # finished trades the review page lists at first; the older ones come on request (journal.json?all=1)
@@ -27596,32 +27887,50 @@ class Bot:
                 markets = {mk.market: mk for mk in self.sim_markets(now_ms)}
             except Exception as error:  # the journal is still served; open trades just cannot say where the book stands
                 LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
-        rows = [self.journal_row(tid, t, markets.get(t["market"]), now_ms, full) for tid, t in trades]
+        limit = self.JOURNAL_HISTORY if history is None else int(history)
+        # 1.154.89 (an outside audit, 11-29: J03): the trades listed are picked first — every open one and the latest ``limit``
+        # finished ones, newest first as before — and only they are made into rows (journal_row: the sellers against a resting
+        # price, the result's words, the link...). Every record was made into one and all but these thrown away: 100,001 rows
+        # for the 300 a page lists, seconds of the event loop at each cold build. The totals, groups and tables below are over
+        # every record as before (values)
+        picked = trades
+        if limit > 0:
+            finished = 0
+            picked = []
+            for tid, t in trades:
+                if t["status"] in {"resting", "filled"}:
+                    picked.append((tid, t))
+                elif finished < limit:
+                    finished += 1
+                    picked.append((tid, t))
+        shown = [self.journal_row(tid, t, markets.get(t["market"]), now_ms, full) for tid, t in picked]
         marks = self.sim_marks(markets, now_ms)
         totals = summary_of(values, marks)
-        limit = self.JOURNAL_HISTORY if history is None else int(history)
-        shown = rows
-        if limit > 0:
-            kept = {r["id"] for r in [r for r in rows if r["status"] not in {"resting", "filled"}][:limit]}
-            shown = [r for r in rows if r["status"] in {"resting", "filled"} or r["id"] in kept]
+        # (1.154.89, J03: each record's terms of sim_stats worked out once, in this order — sim_stat_row — and added up for the
+        # total, each kind, each way and the real orders apart (sim_stats_of: the same figures to the last digit, the same sums
+        # over the same terms in the same order); it was five walks of every record, each working out every term again)
+        figs = [sim_stat_row(t) for t in values]
+        real_figs = [c for c, t in zip(figs, values) if isinstance(t.get("live"), dict)] if real else []
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
                 "enabled": self.config.sim and self.config.predict, "mode": "paper",
                 "live_mode": str(getattr(self.config, "live_mode", "off") or "off"), "edge": self.config.sim_edge,
                 "shares": self.config.sim_shares, "ways": sim_scope(self.config)[0], "scope": sim_scope(self.config)[1],
-                "total": sim_stats(values),
+                "total": sim_stats_of(figs),
                 "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats().items()],
-                "kinds": [{"key": kind, "name": name, **sim_stats([t for t in values if t["kind"] == kind])}
-                          for kind, name in SIM_KINDS.items() if any(t["kind"] == kind for t in values)],
-                "modes": [{"name": name, **sim_stats([t for t in values if t["maker"] == maker])}
-                          for name, maker in (("挂单", True), ("吃单", False)) if any(t["maker"] == maker for t in values)],
+                "kinds": [{"key": kind, "name": name, **sim_stats_of(part)}
+                          for kind, name in SIM_KINDS.items() if (part := [c for c in figs if c[SIM_STAT_KIND] == kind])],
+                "modes": [{"name": name, **sim_stats_of(part)}
+                          for name, maker in (("挂单", True), ("吃单", False)) if (part := [c for c in figs if c[SIM_STAT_MAKER] == maker])],
                 "groups": sim_groups(values), "sources": sim_sources(values), "blocks": self.sim_blocks(),
                 "versions": self.version_starts(),  # 1.154.70: the review page's ranges 从某个版本更新起
                 "summary": self.summary_rows(values, marks),  # per day the records were opened on, per kind and way under each, and 累计 (the pre-open quotes counted in)
                 "analysis": self.sim_analysis(values, marks),  # per underlying, per edge / fair bucket, per session part, the makers, the refused buys
                 "unrealized": totals["unrealized"], "marked": totals["marked"],  # the open positions at the fresh books' middles
-                **({"real": self.journal_part(real, marks), "paper": self.journal_part([t for t in values if not isinstance(t.get("live"), dict)], marks)}
+                **({"real": self.journal_part(real, marks, real_figs),
+                    "paper": self.journal_part([t for t in values if not isinstance(t.get("live"), dict)], marks,
+                                               [c for c, t in zip(figs, values) if not isinstance(t.get("live"), dict)])}
                    if real else {}),  # 1.154.82: the tiles' real orders apart from the paper records
-                "group_cap": self.config.sim_group_usd, "history": limit, "more": len(rows) - len(shown), "trades": shown}
+                "group_cap": self.config.sim_group_usd, "history": limit, "more": len(trades) - len(shown), "trades": shown}
 
     @staticmethod
     def sim_marks(markets: Mapping, now_ms: int) -> dict:
@@ -29181,8 +29490,14 @@ class Bot:
         the bar a suggestion must clear and why none is made, and the four edges for PREDICT_TRADE_USD. The page
         recomputes the edges from the same depth for the trade size the viewer picks. ``makers`` False: only the taker
         edges may be suggested (the maker ones are shown, never best)."""
-        out.update(bids=[[float(p), float(q)] for p, q in book.bids[:PREDICT_SHOW_DEPTH]],
-                   asks=[[float(p), float(q)] for p, q in book.asks[:PREDICT_SHOW_DEPTH]],
+        # (1.154.89, BE-02: a thin side's levels past PREDICT_SHOW_DEPTH too — page_levels — and "more" when the page has fewer than the server)
+        worth = max(PREDICT_PAGE_DEPTH_USD, 2 * float(self.config.predict_trade_usd))
+        (bids, bids_more), (asks, asks_more) = page_levels(book.bids, False, worth), page_levels(book.asks, True, worth)
+        if bids_more or asks_more:
+            out["more"] = [bids_more, asks_more]
+        else:
+            out.pop("more", None)
+        out.update(bids=bids, asks=asks,
                    age=max(0, (now_ms - book.fetched_ms) // 1000), stale=book.stale(now_ms), fetched_ms=book.fetched_ms,
                    fee_bps=book.fee_bps if book.fee_bps is not None else self.config.predict_fee_bps, sides=list(sides),
                    notional=self.config.predict_trade_usd, makers=makers,
