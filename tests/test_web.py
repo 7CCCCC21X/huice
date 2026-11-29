@@ -85,13 +85,14 @@ async def layout_check(browser, page):
     g = await phone.locator("#g-fav .card:nth-child(1) .grip").bounding_box()
     t = await phone.locator("#g-fav .card:nth-child(3)").bounding_box()
     x, y = g["x"] + g["width"] / 2, g["y"] + g["height"] / 2
+    held = await phone.evaluate("scrollY")  # (1.154.89: the touch screen's larger targets, UI-P1-12 — a tap above may have scrolled a little)
     await touch("touchStart", x, y)
     for i in range(1, 13):
         await touch("touchMove", x, y + (t["y"] + t["height"] * 0.8 - y) * i / 12)
     await touch("touchEnd")
     # (the page held still while a card was dragged: a pixel's give allowed — Chromium 1243's touch emulation scrolls by 1, an
     # outside audit's run of 1.154.71 by none)
-    assert await phone.evaluate("scrollY") <= 1 and await phone.evaluate("localStorage.getItem('favs')") == '["SOLUSDT","BTCUSDT","BNBUSDT"]'
+    assert await phone.evaluate("scrollY") - held <= 1 and await phone.evaluate("localStorage.getItem('favs')") == '["SOLUSDT","BTCUSDT","BNBUSDT"]'
     b = await phone.locator("#g-index .card .odds").bounding_box()
     await touch("touchStart", b["x"] + 20, b["y"] + 5)
     for i in range(1, 9):

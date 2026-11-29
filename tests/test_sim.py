@@ -1942,7 +1942,9 @@ async def open_quiet():
     assert m.Config.from_env(env).hl_refresh == 10 and m.Config.from_env({**env, "HL_REFRESH_SECONDS": "5"}).hl_refresh == 5 and m.Hyperliquid({}).refresh_seconds == 10
     try: m.Config.from_env({**env, "HL_REFRESH_SECONDS": "1"}); assert False
     except ValueError: pass
-    assert m.WEB_PAGE.count('fetchedAt=okAt=Date.now();failMsg=""') == 1 and "pushReload=setTimeout(load,1000)" in m.WEB_PAGE, "a stream patch is not a full refresh"
+    # (1.154.89, an outside audit, 11-29: P04 — the re-read a stream patch asks for waits while the tab is hidden: reloadSoon)
+    assert m.WEB_PAGE.count('fetchedAt=okAt=Date.now();failMsg=""') == 1 and "pushReload=setTimeout(reloadSoon,1000)" in m.WEB_PAGE, "a stream patch is not a full refresh"
+    assert 'function reloadSoon(){if(document.visibilityState==="hidden"){behind=true;return}load()}' in m.WEB_PAGE
     print("OPEN_QUIET_OK")
 
 
