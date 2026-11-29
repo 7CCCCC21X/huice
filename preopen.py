@@ -2386,6 +2386,84 @@ def window_lines(qs: Iterable[dict]) -> list[dict]:
     return sorted(out, key=lambda r: (r["start_ms"], r["card"], r["window"]))
 
 
+SLOT_DAYS = ((5, "Sat"), (6, "Sun"))  # /export 周末时段 (1.154.88): the weekend's days as the others' weekend_idle file names them
+
+
+def slot_lines(rows: Iterable[dict], first: str, last: str, now_ms: int, old: ArchiveShare | None = None) -> tuple[list[dict], dict]:
+    """slot_table over the records ``rows`` an order of which went out (quote_of each)."""
+    return slot_table([quote_of(p) for p in rows if any(o.get("state") not in NEVER_PLACED for o in (p.get("orders") or {}).values())],
+                      first, last, now_ms, old)
+
+
+def slot_table(quotes: Iterable[dict], first: str, last: str, now_ms: int, old: ArchiveShare | None = None) -> tuple[list[dict], dict]:
+    """/export 周末时段 (1.154.88; the owner, with three other traders' weekend_idle_combined.csv: "如何导出我的数据 对比下"): the
+    round-the-clock cards' windows (BTC, ETH, BNB: 5- and 15-minute, hourly, daily) by Saturday's and Sunday's Beijing half hours
+    over the dates ``first``..``last`` (ISO), as that file counts its traders' — ``avail`` the windows of the cards quoted that day
+    (a card's whole day by its schedule, the day it was quoted: a record of it that day, or the archive's count of one), ``part``
+    those with a fill, what the fills cost (``usd``), the settled P&L (``pnl``, on ``cost``) — and beside each half hour the
+    weekdays' (Monday to Friday, by the calendar as that file has it). Only windows started by ``now_ms``. A line for the cards
+    together ("全部加密"), then a card's own, the most bought first. (the lines, {"Sat": days, "Sun": days, "weekday": days})."""
+    keep = scope_keep("crypto")
+    specs = {c.key: c for c in core.preopen_cards()}
+    names: dict[str, str] = {}  # a card's name in the records -> its key (the archive keeps names)
+    quoted: set[tuple[str, str]] = set()
+    windows: dict[str, dict] = {}
+    for q in quotes:  # (the records quoted: quote_of's)
+        if q["key"] not in specs or not keep(q["card"]):
+            continue
+        names[q["card"]] = q["key"]
+        if not first <= q["date"] <= last:
+            continue
+        quoted.add((q["key"], q["date"]))
+        if q["filled"] > 0 and q["start_ms"] <= now_ms:
+            w = windows.setdefault(q["window"], {"key": q["key"], "start": q["start_ms"], "usd": 0.0, "pnl": 0.0, "cost": 0.0})
+            w["usd"] += q["volume"]
+            if q["settled"]:
+                w["pnl"] += q["pnl"]
+                w["cost"] += q["volume"]
+    if old is not None:
+        quoted |= {(names[card], date) for card, date in old.lines["cdate"] if first <= date <= last and card in names}
+    zero = lambda: {"avail": 0, "part": 0, "usd": 0.0, "pnl": 0.0, "cost": 0.0}
+    cells: dict[tuple, dict] = {}  # (key, weekday — 5, 6 or "wd", hour, half) -> the figures
+    days: dict[str, set] = {"Sat": set(), "Sun": set(), "weekday": set()}
+    slot = lambda ms: (lambda at: (at.weekday() if at.weekday() >= 5 else "wd", at.hour, at.minute // 30))(dt.datetime.fromtimestamp(ms / 1000, core.BEIJING))
+    for key, date in quoted:
+        d = dt.date.fromisoformat(date)
+        days["Sat" if d.weekday() == 5 else "Sun" if d.weekday() == 6 else "weekday"].add(date)
+        lo = int(dt.datetime(d.year, d.month, d.day, tzinfo=core.BEIJING).timestamp() * 1000)
+        hi, spec = min(lo + core.DAY_MS, now_ms + 1), specs[key]
+        start = spec.first_start(lo)
+        while start < hi:
+            if spec.exists(start, frozenset()):
+                cells.setdefault((key, *slot(start)), zero())["avail"] += 1
+            start = spec.next_start(start)
+    for w in windows.values():
+        c = cells.setdefault((w["key"], *slot(w["start"])), zero())
+        c["part"] += 1
+        c["usd"] += w["usd"]
+        c["pnl"] += w["pnl"]
+        c["cost"] += w["cost"]
+    bought: dict[str, float] = {}
+    for (key, *_), c in cells.items():
+        bought[key] = bought.get(key, 0.0) + c["usd"]
+    order = sorted((k for k in bought if any(c["avail"] or c["part"] for (kk, *_), c in cells.items() if kk == k)), key=lambda k: (-bought[k], k))
+    out = []
+    for card in (None, *order):
+        for day, dow in SLOT_DAYS:
+            for h in range(24):
+                for half in (0, 1):
+                    we, wd = zero(), zero()
+                    for key in ([card] if card else order):
+                        for into, at in ((we, day), (wd, "wd")):
+                            c = cells.get((key, at, h, half))
+                            if c:
+                                for k in into:
+                                    into[k] += c[k]
+                    out.append({"card": core.tally_name(specs[card]) if card else "全部加密", "dow": dow, "slot": f"{h:02d}:{30 * half:02d}",
+                                "weekend": we, "weekday": wd})
+    return out, {k: len(v) for k, v in days.items()}
+
+
 REVIEW_KINDS = ("all", "date", "day", "card", "level", "hour", "week", "cdate", "ldate")  # the review's tables (and 按市场's card by date, 1.151.0; a level by date, 1.154.35), as ArchiveShare keeps the archive's lines of each
 
 

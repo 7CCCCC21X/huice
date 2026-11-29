@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.87"
+VERSION = "1.154.88"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -18708,19 +18708,35 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 .test .ttl{display:flex;justify-content:space-between;align-items:center;gap:8px}.test .ttl b{font-weight:600;overflow-wrap:anywhere}.test .ttl .lnk{white-space:nowrap;flex:none}
 .test ol{margin:6px 0 0;padding-left:1.4em}.test li{margin:2px 0;overflow-wrap:anywhere}.test li.ok{color:var(--down)}.test li.bad{color:var(--up)}
 @media (min-width:640px){label.f{grid-template-columns:260px 1fr;align-items:center}label.f small{grid-column:2}}
+/* 1.154.88 (the owner: "控制台的选项 优化下排版 优化下UI"): the settings a group at a time under tabs, a search, hints folded to their first
+   sentence, the cards changed here marked, a number's own value typed beside its presets; the live rows' buttons wrap beside their label */
+.rb{display:flex;flex-wrap:wrap;gap:8px;flex:1;min-width:0}.row>.lbl{align-self:flex-start;padding-top:7px}
+#keycard.keyok{padding:8px 16px}#keycard.keyok small,#keycard.keyok #authnote{display:none}#keycard .ok{display:none;color:var(--down);font-size:13px;margin-left:6px}#keycard.keyok .ok{display:inline}
+.setnav{position:sticky;top:var(--barh,44px);z-index:4;background:var(--card);margin:6px -16px 0;padding:8px 16px 4px;border-bottom:1px solid var(--line)}
+.setnav input[type=search]{font:inherit;width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+.gtabs{display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:8px 24px 4px 0;
+  -webkit-mask-image:linear-gradient(to right,#000 88%,transparent);mask-image:linear-gradient(to right,#000 88%,transparent)}.gtabs::-webkit-scrollbar{display:none}
+.gtab{flex:none;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:5px 11px;font-size:13px;white-space:nowrap}
+.gtab .n{color:var(--muted);font-size:12px;margin-left:4px}.gtab.sel{background:var(--text);color:var(--bg);border-color:var(--text)}.gtab.sel .n{color:inherit;opacity:.7}
+.gtab .chg{display:inline-block;min-width:16px;padding:0 5px;margin-left:4px;border-radius:999px;background:var(--best);color:var(--on-accent);font-size:11px;line-height:16px;text-align:center}
+@media(min-width:1000px){.gtabs{flex-wrap:wrap;overflow:visible;padding-right:0;-webkit-mask-image:none;mask-image:none}}
+.set.changed{border-left:3px solid var(--best)}.set .now b{font-weight:600;color:var(--text)}
+.set .hint .more{border:none;background:none;color:var(--best);padding:0 2px;font-size:12px}
+.opts .inl{display:inline-flex;gap:6px;align-items:center}.opts .inl input[type=text]{width:110px;padding:5px 9px;font-size:14px}
+.found{font-size:12px;color:var(--muted);margin:10px 0 0}
 </style></head>
 <body><div class="wrap">
 <header><div><h1>交易控制台</h1><div class="meta" id="meta">加载中…</div></div>
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button id="reload">刷新</button></div></header>
 <div class="bar" id="bar"><span class="mut">加载中…</span></div>
-<section class="card"><label class="f"><span>控制口令</span><input type="password" id="key" autocomplete="off" placeholder="环境变量 WEB_CONTROL_KEY"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></label><p class="mut" id="authnote"></p></section>
+<section class="card" id="keycard"><label class="f"><span>控制口令<span class="ok">✓ 口令正确</span></span><input type="password" id="key" autocomplete="off" placeholder="环境变量 WEB_CONTROL_KEY"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></label><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
-<div class="row" id="modebtns"><span class="lbl">模式</span><button data-mode="off">off 只记账</button><button data-mode="pause">pause 登录不开仓</button><button data-mode="on">on 真实下单</button></div>
+<div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off">off 只记账</button><button data-mode="pause">pause 登录不开仓</button><button data-mode="on">on 真实下单</button></div></div>
 <div id="livebtns">
-<div class="row"><span class="lbl">操作</span><button data-act="pause">⏸ 暂停开新仓</button><button data-act="resume" class="pri">▶️ 恢复</button><button data-act="stop" class="bad">⛔ 紧急停止并撤单</button></div>
-<div class="row"><span class="lbl">撤单</span><button data-act="cancelall" class="bad">撤掉本策略挂单</button><button data-act="cancelaccount" class="bad">撤掉账户全部挂单</button></div>
-<div class="row"><span class="lbl">工具</span><button data-act="redeem">领取已结算</button><button data-act="check">自检</button><button data-act="positions">刷新持仓</button><button data-act="test">挂单测试</button></div>
+<div class="row"><span class="lbl">操作</span><div class="rb"><button data-act="pause">⏸ 暂停开新仓</button><button data-act="resume" class="pri">▶️ 恢复</button><button data-act="stop" class="bad">⛔ 紧急停止并撤单</button></div></div>
+<div class="row"><span class="lbl">撤单</span><div class="rb"><button data-act="cancelall" class="bad">撤掉本策略挂单</button><button data-act="cancelaccount" class="bad">撤掉账户全部挂单</button></div></div>
+<div class="row"><span class="lbl">工具</span><div class="rb"><button data-act="redeem">领取已结算</button><button data-act="check">自检</button><button data-act="positions">刷新持仓</button><button data-act="test">挂单测试</button></div></div>
 </div>
 <div id="livelines" class="kv"></div><div id="testlines" class="test" style="display:none"></div></section>
 <section class="card acct" id="exbox"><h2>待处理 <span class="mut" id="exn"></span></h2><div id="exlist" class="mut">加载中…</div></section>
@@ -18731,9 +18747,10 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 <div id="checksbody"><p class="mut" id="checksnote">每个市场现在会挂什么、为什么不挂；吃单的封顶价和封顶价之下能买到多少。</p><div id="checks"></div></div></section>
 </div><div class="col">
 <section class="card acct" id="quick"><h2>常用开关</h2><p class="mut"><b>绿色 = 开，灰色 = 关</b>。点一下切换，立即生效并保存；带数值的开关用上次的值（没有就用默认值），数值和适用的市场在下面的参数卡片里改。</p><div class="opts" id="quickbtns"></div><div class="row" id="presetrow"><span class="lbl">一键搭配</span><span class="btns" id="presetbtns"></span></div><p class="mut" id="presetnote"></p></section>
-<section class="card acct" id="settings"><div class="hd"><h2>策略与风控参数</h2><button id="fold" class="lnk">收起</button></div>
-<div id="setbody"><p class="mut">点一个选项就立即生效，并保存到数据库（重启仍有效）；数字项点预设值，或填自定义值后按保存。标“环境变量”的是部署时的值，标“已保存”的是在这里改过的，“恢复环境变量”撤销单项。</p>
-<div id="cards"></div><div class="row"><button id="adv">显示高级参数</button><button id="reset">清除全部，按环境变量运行</button></div></div></section>
+<section class="card acct" id="settings"><div class="hd"><h2>参数设置</h2><button id="fold" class="lnk">收起</button></div>
+<div id="setbody"><div class="setnav"><input type="search" id="setq" placeholder="搜索设置：周末、撤单、份数、BTC 5…" autocomplete="off" enterkeyhint="search"><div class="gtabs" id="gtabs"></div></div>
+<p class="mut" id="setnote">点选项立即生效并保存（重启仍有效）；数字也可以在“自定义”里填。左边蓝条 = 在这里改过的，“恢复环境变量”撤销单项。</p>
+<div id="cards"></div><div class="row"><button id="adv">展开全部说明</button><button id="reset">清除全部，按环境变量运行</button></div></div></section>
 <section class="card acct" id="posbox"><div class="hd"><h2>Predict 持仓</h2><button id="foldpos" class="lnk">收起</button></div><div id="posbody"><div id="positions" class="mut"></div></div></section>
 <section class="card acct" id="errbox"><div class="hd"><h2>最近错误</h2><button id="folderr" class="lnk">收起</button></div><div id="errbody"><pre id="errors"></pre></div></section>
 </div></div>
@@ -18742,8 +18759,10 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px}
 const base=location.pathname.replace(/\/control\/?$/,"");
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
-let data=null,busy=false,adv=false,folded=false,detailOpen={},checksFolded=false;
-try{adv=localStorage.getItem("ctladv")==="1";folded=localStorage.getItem("ctlfold")==="1";checksFolded=localStorage.getItem("ctlchecks")==="1";
+let data=null,busy=false,folded=false,detailOpen={},checksFolded=false;
+// 1.154.88: the settings a group at a time (setTab, remembered), or what a search finds (setQ); hints folded unless opened (one card's, or all)
+let setTab="",setQ="",hintsAll=false;const openHints=new Set();
+try{setTab=localStorage.getItem("ctlsettab")||"";hintsAll=localStorage.getItem("ctlhints")==="1";folded=localStorage.getItem("ctlfold")==="1";checksFolded=localStorage.getItem("ctlchecks")==="1";
   const v=JSON.parse(localStorage.getItem("ctldetail")||"{}");detailOpen=v&&typeof v==="object"?v:{SIM_MARKETS:!!v}}catch(e){}
 // the detail chips under a card: SIM_MARKETS excludes single markets (SIM_SKIP); a maker mode's card picks the markets it applies to
 const drafts={};  // custom values typed but not saved yet, per setting: a re-render (the poll) must not wipe them
@@ -18773,6 +18792,7 @@ function money(x){return (x>=0?"+$":"−$")+Math.abs(x).toFixed(2)}
 function render(){
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
+  $("keycard").classList.toggle("keyok",!!data.enabled&&!!$("key").value.trim());  // (1.154.88: the key taken — the card shrinks to its field)
   const L=data.live;
   const liveOn=!!L&&L.mode!=="off";
   // 1.150.0: a pause and today's loss stop side by side — the pause alone was shown, and 恢复, clicked to end it, lifts the stop as well
@@ -18810,15 +18830,20 @@ function pick(s,v){
   if(s.kind==="multi"){const sel=selected(s);if(sel.has(v)){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
     const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none}})}
   if(v!==s.value)act({action:"set",values:{[s.key]:v}})}
+function shortHint(t){if(t.length<=60)return t;const i=t.slice(0,60).search(/[。；]/);return (i>=12?t.slice(0,i+1):t.slice(0,56))+"…"}
+function hintEl(s){const h=el("div","hint"),t=s.hint||"",sh=shortHint(t);  // 1.154.88: the first sentence; 展开说明 the rest
+  if(sh===t||hintsAll){h.textContent=t;return h}
+  const open=openHints.has(s.key);h.append(open?t:sh," ");
+  const b=el("button","more",open?"收起":"展开说明");b.addEventListener("click",()=>{if(open)openHints.delete(s.key);else openHints.add(s.key);renderSettings()});h.append(b);return h}
 function card(s){
   if(s.kind==="detail")return null;  // drawn inside another card as its market chips (DETAIL)
-  const c=el("div","set");c.dataset.key=s.key;
+  const c=el("div","set"+(s.saved||s.overridden?" changed":""));c.dataset.key=s.key;
   const t=el("div","ttl");t.append(el("b","",s.label));
-  const now=el("span","now","当前 "+(s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value)+" ");
+  const now=el("span","now");now.append("当前 ",el("b","",s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value)," ");
   now.append(s.saved||s.overridden?el("span","badge saved","已保存"):el("span","badge",s.env?"环境变量 "+s.env:"默认值"));
   if(MAKER_MODES.has(s.key)&&s.value!=="0"&&(data.settings.find(x=>x.key==="SIM_WAYS")||{}).value==="taker")now.append(" ",el("span","badge warn","挂单没开，不生效"));
   t.append(now);c.append(t);
-  c.append(el("div","hint",s.hint));
+  c.append(hintEl(s));
   const sel=selected(s),o=el("div","opts");
   (s.kind==="number"||s.kind==="text"?s.presets.map(v=>[v,v===""?(s.empty||"清空"):fmt(s,v)+(s.zero&&v==="0"?"（"+s.zero+"）":"")+capOf(s,v)]):s.options).forEach(([v,cap])=>{
     const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v));o.append(b)});
@@ -18856,22 +18881,38 @@ function card(s){
       if(!any&&!extra.length)d.append(el("div","mut","所选类型下还没有可列出的市场（等卡片加载后再看）"))}
     c.append(d)}
   const cu=el("div","custom");
-  if(s.kind==="number"||s.kind==="text"){const inp=el("input");inp.type="text";if(s.kind==="number")inp.inputMode="decimal";inp.placeholder="自定义";inp.dataset.key=s.key;inp.autocomplete="off";inp.disabled=!data.enabled;
+  if(s.kind==="number"||s.kind==="text"){const inl=el("span","inl");const inp=el("input");inp.type="text";if(s.kind==="number")inp.inputMode="decimal";inp.placeholder="自定义";inp.dataset.key=s.key;inp.autocomplete="off";inp.disabled=!data.enabled;
     inp.value=drafts[s.key]||"";const mark=el("span","draft","未保存");mark.style.display=drafts[s.key]?"":"none";
     inp.addEventListener("input",()=>{if(inp.value.trim())drafts[s.key]=inp.value;else delete drafts[s.key];mark.style.display=drafts[s.key]?"":"none"});
     const go=el("button","opt","保存");go.disabled=!data.enabled;go.addEventListener("click",async()=>{const v=inp.value.trim();if(v&&await act({action:"set",values:{[s.key]:v}}))delete drafts[s.key]});
-    inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}});cu.append(inp,go,mark)}
+    inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}});inl.append(inp,go,mark);o.append(inl)}  // (1.154.88: beside the presets)
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
   return c}
+const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","预挂5":"BTC 5分","预挂E5":"ETH 5分","预挂E15":"ETH 15分","规则":"规则","高级":"高级"};
 function renderSettings(){if(!data)return;
   const box=$("cards"),a=document.activeElement;
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
-  $("adv").textContent=(adv?"收起高级参数":"显示高级参数")+"（"+data.settings.filter(s=>s.group==="高级").length+"）";
+  $("adv").textContent=hintsAll?"收起全部说明":"展开全部说明";
+  // 1.154.88: a tab a group (its cards, how many changed here), 已改 (every card changed here), 全部; a search over every card
+  const shown=data.settings.filter(s=>s.kind!=="detail"),changed=s=>!!(s.saved||s.overridden);
+  if(!GROUPS.some(([g])=>g===setTab)&&setTab!=="已改"&&setTab!=="全部")setTab=(data.settings.find(x=>x.key==="PREOPEN_15M")||{}).value==="on"?"预挂":"策略";  // (a first visit: the pre-open group while the mode is on)
+  const tabs=$("gtabs");tabs.replaceChildren();
+  const tab=(id,name,n,c)=>{const b=el("button","gtab"+(setTab===id&&!setQ?" sel":""));b.dataset.tab=id;b.append(name,el("span","n",String(n)));if(c)b.append(el("span","chg","改 "+c));tabs.append(b)};
+  GROUPS.forEach(([g])=>{const items=shown.filter(s=>s.group===g);if(items.length)tab(g,TAB_NAMES[g]||g,items.length,items.filter(changed).length)});
+  tab("已改","已改",shown.filter(changed).length,0);tab("全部","全部",shown.length,0);
   if(a&&a.tagName==="INPUT"&&box.contains(a))return;  // someone is typing a value: leave the cards as they are
   box.replaceChildren();
-  GROUPS.forEach(([g,title])=>{if(g==="高级"&&!adv)return;const items=data.settings.filter(s=>s.group===g);if(!items.length)return;
-    box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k)box.append(k)})})}
+  const q=setQ.toLowerCase(),many=!!q||setTab==="已改"||setTab==="全部";
+  const want=s=>q?(s.label+" "+s.hint+" "+s.key).toLowerCase().includes(q):setTab==="全部"||(setTab==="已改"?changed(s):s.group===setTab);
+  let n=0;
+  GROUPS.forEach(([g,title])=>{const items=shown.filter(s=>s.group===g&&want(s));if(!items.length)return;
+    if(many||title!==(TAB_NAMES[g]||g))box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k){box.append(k);n++}})});
+  if(q)box.prepend(el("div","found",n?"找到 "+n+" 项（清空搜索框回到分组）":"没有找到含“"+setQ+"”的设置"));
+  else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"))}
+$("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";
+  try{localStorage.setItem("ctlsettab",setTab)}catch(e){}renderSettings();if($("settings").getBoundingClientRect().top<0)$("settings").scrollIntoView({block:"start"})});
+$("setq").addEventListener("input",()=>{setQ=$("setq").value.trim();renderSettings()});
 $("fold").addEventListener("click",()=>{folded=!folded;try{localStorage.setItem("ctlfold",folded?"1":"0")}catch(e){}renderSettings()});
 function renderCadence(c){if(!c)return;$("checksnote").textContent="每个市场现在会挂什么、为什么不挂；吃单的封顶价和封顶价之下能买到多少。盘口每 "+c.book+" 秒刷新（没人靠近的冷门市场每 "+(c.cold||c.book)+" 秒，另开一轮不占热门市场的时间），盘口刷新完或公平价变动时立刻看一轮，最多每 "+c.sim+" 秒一轮；积分和费率每 10 分钟读一次（参数里的“检查订单的频率”“盘口刷新间隔”“冷门盘口刷新间隔”可改）。"}
 function renderChecksFold(){$("checksbody").style.display=checksFolded?"none":"";$("foldchecks").textContent=checksFolded?"展开":"收起"}
@@ -18953,7 +18994,8 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   b.append(el("span","state "+(L?(L.mode==="off"?"":L.mode==="pause"||L.paused||L.killed||(L.ready&&L.gate)?"warn":L.ready?"on":"off"):""),mode));
   b.append(chip("持仓",data.sim.open),chip("挂单中",data.sim.resting),chip("已结算",data.sim.settled+" 笔 "+money(data.sim.pnl)));
   if(liveOn)b.append(chip("持仓+挂单","$"+L.exposure.toFixed(2)+" / $"+L.caps.open),chip("今日",money(L.day_pnl??L.daily_pnl)),chip("未确认",L.unconfirmed),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—"));
-  b.append(chip("刷新于",new Date().toTimeString().slice(0,8)))}
+  b.append(chip("刷新于",new Date().toTimeString().slice(0,8)));
+  document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
 const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15"};
 function quickChip(label,on,key,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;b.addEventListener("click",fn);return b}
@@ -18980,7 +19022,7 @@ function renderPresets(){const box=$("presetbtns");box.replaceChildren();if(!dat
       if(confirm("套用「"+p.label+"」？"+p.hint+"。\n\n会改这些（现在 → 之后）：\n"+lines.join("\n")+"\n\n不改做哪些市场、份数、组上限、积分开关和真实交易额度；挂着的单按新规则重新判断。"))act({action:"preset",name:p.name})});
     box.append(b)});
   $("presetnote").textContent=(current?"当前参数 = "+current+"。":"当前参数不是三种搭配中的任何一种。")+"三种搭配只改策略参数（怎么挂、怎么吃、盘后、低价挂单、撤单线、结束前几分钟停、检查频率），不改做哪些市场、份数、组上限、积分开关和真实交易额度；点一下会先列出要改的项再确认。"}
-$("adv").addEventListener("click",()=>{adv=!adv;try{localStorage.setItem("ctladv",adv?"1":"0")}catch(e){}renderSettings()});
+$("adv").addEventListener("click",()=>{hintsAll=!hintsAll;try{localStorage.setItem("ctlhints",hintsAll?"1":"0")}catch(e){}renderSettings()});
 $("livebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;const a=b.dataset.act;
   if(a==="pause"){const why=prompt("暂停原因（可留空）","");if(why===null)return;act({action:"pause",why})}
   else if(a==="stop"){if(confirm("紧急停止：暂停开新仓，并撤掉本策略在 Predict 上的全部挂单（以 Predict 的确认为准，确认前额度仍占用；已成交的持仓继续持有，领取不受影响）。继续？"))act({action:"stop"},true)}
@@ -21773,6 +21815,7 @@ class Bot:
                     "预挂": "preopen", "preopen": "preopen", "规则": "rules", "rules": "rules", "涨跌": "tally", "连涨": "tally", "tally": "tally",
                     "校准": "calib", "回测": "calib", "calib": "calib",  # 1.154.68
                     "预挂明细": "fills", "明细": "fills", "fills": "fills",  # 1.154.75
+                    "周末时段": "slots", "时段": "slots", "slots": "slots",  # 1.154.88
                     "全部": "all", "所有": "all", "all": "all"}
     EXPORT_BREATH_S = 1.0  # /export 全部: this long between two files — each is a second or more of the loop in one piece: the trader catches up
     TALLY_WAIT_S = 90.0   # /tally: a card's candles are waited for this long at the most
@@ -21801,6 +21844,10 @@ class Bot:
     PREOPEN_DETAIL_COLUMNS = ("表", "行", "有成交场次", "成交份数", "成交额", "已结算份数", "已结算成本", "盈亏", "盈亏率（%）", "按五五开预期", "实际−预期", "偏离σ",
                               "两边都成交场次", "两边都成交盈亏", "只成交一边场次", "只成交一边赢", "只成交一边胜率（%）", "只成交一边盈亏", "均价（保本线）",
                               "待结算份数", "累计盈亏")
+    # 1.154.88 (/export 周末时段): the weekend's half hours as three other traders' weekend_idle_combined.csv counts theirs — its first two
+    # columns the same (dow, slot_bj), so the two files line up row by row (preopen.slot_table)
+    SLOT_COLUMNS = ("dow", "slot_bj", "卡片", "周末可挂场次", "周末有成交场次", "周末成交率（%）", "周末成交额", "周末盈亏", "周末盈亏率（%）",
+                    "工作日可挂场次", "工作日有成交场次", "工作日成交率（%）", "工作日成交额", "工作日盈亏", "工作日盈亏率（%）")
     RULES_COLUMNS = ("场次", "规则", "规则名", "场次名", "开场时间", "方向", "模式", "规则价（¢）", "成交份数", "成交均价", "成本", "其中盘中买的份数", "结果", "盈亏",
                      "卖单出现时间", "卖单出现距开场（分钟）", "卖单最多份数", "多久被吃第一口（毫秒）", "多久被吃光（毫秒）", "开场前要了多少", "开场前买到多少")
     TALLY_WINDOW_COLUMNS = ("卡片", "开始", "结束", "起点价", "终点价", "K线结果", "接近平", "Predict结果", "前面连续方向", "前面连续场数",
@@ -21854,6 +21901,8 @@ class Bot:
                 "③每场明细，一场一行（几个档位合在一起：两边成交、均价、成本、配对和多出的、哪边先成交、结果、盈亏）；"
                 "④复盘明细（按卡、开始小时、每 4 小时、星期几、周末对工作日、每场成交额、档位，再按卡分开，逐日累计盈亏）。不写“全部”只出有成交的记录；"
                 "写“周末”只出北京时间周六 00:00 到周一 08:00 开场的（“工作日”是其余的）\n"
+                "/export 周末时段 [范围] —— 周六、周日每个北京时间半小时：可挂场次、有成交场次、成交率、成交额、盈亏，旁边是工作日同一个半小时的；"
+                "格式跟别人的 weekend_idle 表一样（前两列 dow、slot_bj），可以并排比；只算 BTC、ETH、BNB 的卡，先合计再每张卡一块；“全部”里不含它\n"
                 "/export 规则 —— 规则吃单每一场：卖单几点出现、多久被吃光、要了多少买到多少、结果、盈亏\n"
                 "/export 校准 —— 两个文件：①概率模型回测报告全文（= /calib all）；②日涨跌卡（三个指数和个股）的模型快照，每 30 分钟一条：当时的公平价、σ、β、盘口价和后来的收盘\n"
                 "/export 预挂明细 [卡] [范围] —— 预挂每条有成交的记录：两边各自几点第一次成交（距开场几秒）、那一刻的标的价、起点价和终点价、成交到开场标的走了多少、结果、盈亏；"
@@ -21892,6 +21941,8 @@ class Bot:
             return await self.calib_files()
         if kind == "fills":
             return await self.export_fill_detail(words[1:])
+        if kind == "slots":
+            return await self.export_slots(words[1:])
         if kind == "json":
             return await self.export_json(words[1:])
         parts: list = []
@@ -22033,6 +22084,38 @@ class Bot:
         return out
 
     EXPORT_SLICE = 2_000  # /export 预挂: this many records are looked at before the trader has its turn (tens of thousands: a second in one go)
+
+    async def export_slots(self, words: list[str]) -> Any:
+        """/export 周末时段 [范围] (1.154.88; the owner, with three other traders' weekend_idle_combined.csv: "如何导出我的数据 对比下"):
+        Saturday's and Sunday's Beijing half hours of the round-the-clock cards (preopen.slot_table) — the windows quoted, those
+        filled, the fill rate, what the fills cost and made, beside the weekdays' of the same half hour — in that file's shape
+        (dow, slot_bj first), the cards together and then each card. All dates by default. The records' quotes are made here
+        EXPORT_SLICE at a time (the ledger's records change under a thread's hands), the table and the file in a thread."""
+        from preopen import NEVER_PLACED, quote_of, slot_table
+        d0, d1, _, _, given = self.export_days(words, "all", CARDS_MAX_DAYS)
+        rows, share = self.preopen_range("周末时段")
+        quotes = []
+        for n, pair in enumerate(rows or []):
+            if n and n % self.EXPORT_SLICE == 0:
+                await asyncio.sleep(0)
+            if any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
+                quotes.append(quote_of(pair))
+        first, last = (d0.isoformat(), d1.isoformat()) if given else ("", "9999-12-31")
+        lines, days = await _blocking(slot_table, quotes, first, last, self.market.now_ms(), share)
+        if not any(x["weekend"]["avail"] or x["weekday"]["avail"] for x in lines):
+            return "预挂没有加密卡（BTC、ETH、BNB）的记录" + ("（这段时间）" if given else "")
+        r2 = lambda v: round(float(v), 2)
+        pct = lambda a, b: round(a / b * 100, 1) if b else ""
+        data = await _blocking(self.export_csv, self.SLOT_COLUMNS, [
+            [x["dow"], x["slot"], x["card"], we["avail"], we["part"], pct(we["part"], we["avail"]), r2(we["usd"]), r2(we["pnl"]), pct(we["pnl"], we["cost"]),
+             wd["avail"], wd["part"], pct(wd["part"], wd["avail"]), r2(wd["usd"]), r2(wd["pnl"]), pct(wd["pnl"], wd["cost"])]
+            for x in lines for we, wd in [(x["weekend"], x["weekday"])]])
+        span = f"{d0:%m-%d} 至 {d1:%m-%d}" if given else "全部日期"
+        return Document(f"preopen-slots-{self.export_stamp()}.csv", data,
+                        f"预挂周末每半小时（{span}：周六 {days['Sat']} 天、周日 {days['Sun']} 天，工作日 {days['weekday']} 天）：跟别人的 weekend_idle 表一样，"
+                        "前两列 dow、slot_bj 对得上，可以并排比。可挂场次 = 这张卡那天在这半小时里开始的场次（那天挂过这张卡才算）；有成交场次 = 其中有成交的；"
+                        "成交率 = 有成交 ÷ 可挂；盈亏是已结算的，盈亏率 = 盈亏 ÷ 已结算成本；后面几列是工作日（周一到周五）同一个半小时的。"
+                        "第一块是 BTC、ETH、BNB 加密卡合计，后面每张卡一块")
 
     async def minute_closes(self, card: Any, from_ms: int, to_ms: int) -> dict[int, float]:
         """Binance's 1-minute closes of a card's underlying over [from_ms, to_ms), by the candle's open (tally_source: spot for BTC / ETH /
@@ -27588,6 +27671,11 @@ class Bot:
     def rules_review(self) -> dict | None:
         """The review page's 规则吃单 section (rules.review); None here, where there is no real trading module."""
         return None
+
+    def preopen_range(self, what: str) -> tuple[list[dict] | None, Any]:
+        """(the pre-open mode's records, the archive's share standing for its archived ones) for a table over a range of days —
+        the live bot's (LiveBot.preopen_range); here the records alone (1.154.88: /export 周末时段)."""
+        return self.preopen_rows(), None
 
     def preopen_rows(self) -> list[dict]:
         """The pre-open mode's ledger records (LiveBot.preopen_rows); none here, where there is no mode."""
