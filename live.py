@@ -8669,6 +8669,13 @@ class LiveBot(core.Bot):
         rows, share = self.preopen_range("按价格档位")
         return levels_between(rows, first, last, share, since_ms, week) if rows else None
 
+    def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
+        """The review page's 预挂按开始小时 over the Beijing dates ``first``..``last`` (preopen.hours_between, 1.154.86) — under 按市场,
+        on its days, as preopen_levels. None when the mode has no record at all (the block is not shown)."""
+        from preopen import hours_between
+        rows, _ = self.preopen_range("按开始小时")
+        return hours_between(rows, first, last, since_ms, week) if rows else None
+
     def preopen_weekend(self, first: str, last: str, since_ms: int = 0, scope: str = "crypto") -> dict | None:
         """The review page's 周末数据 of the pre-open mode (preopen.weekend_review, 1.154.80) over the Beijing dates ``first``..``last``,
         as preopen_cards reads the records; ``archive_note`` when the archive's counts could not stand for its records (the
@@ -8728,13 +8735,14 @@ class LiveBot(core.Bot):
     def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None) -> dict:
         out = super().sim_analysis(trades, marks, flt)
         if not flt:  # the filter bar picks the model trader's records; the pre-open mode's rows stand beside them unfiltered
-            from preopen import cards_today, levels_between
+            from preopen import cards_today, hours_between, levels_between
             rows = self.preopen_rows()
             if rows:
                 out["cards_today"] = [*out.get("cards_today", []), *cards_today(rows, self.market.now_ms())]  # 1.131.5: the 49¢ pairs in 今日按市场
                 # 1.154.35: 预挂按价格档位 under 按市场, today's (none of today's windows is archived yet: no share needed)
                 today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
                 out["preopen_levels_today"] = levels_between(rows, today, today)
+                out["preopen_hours_today"] = hours_between(rows, today, today)  # 1.154.86: 预挂按开始小时, today's
         return out
 
     def preopen_filled(self, days: int = 30) -> dict[tuple[str, int], float]:

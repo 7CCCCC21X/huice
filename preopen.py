@@ -1218,6 +1218,23 @@ def since_day(since_ms: int) -> str:
     return dt.datetime.fromtimestamp(since_ms / 1000, core.BEIJING).date().isoformat() if since_ms > 0 else ""
 
 
+def hours_between(rows: Iterable[dict], first: str, last: str, since_ms: int = 0, week: str = "", scope: str = "") -> list[dict]:
+    """The review page's 预挂按开始小时 under 按市场, on its days (1.154.86; the owner: "复盘可以看主要盈利都在哪个时间段不" — "要，加上按小时
+    的盈亏表"): every card's windows that start in one Beijing hour (00–23), the days' together — week_line's figures: what filled,
+    the settled P&L against a coin toss bought at the price (预期, its deviation in σ), the hedged windows and the one-sided ones.
+    The archive's records filled nothing and are counted by date alone (not by hour): left out — what filled, the P&L, the
+    expectations and the win rates are whole; the windows quoted are not shown. ``week`` and ``scope`` as cards_between's."""
+    keep = scope_keep(scope)
+    hourly: dict[int, list[dict]] = {}
+    for pair in rows:
+        if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()) or int(pair.get("start_ms") or 0) < since_ms:
+            continue
+        q = quote_of(pair)
+        if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"]):
+            hourly.setdefault(int(q["hour"]), []).append(q)
+    return [{**week_line(f"{h:02d} 时", hourly[h]), "hour": h} for h in sorted(hourly)]
+
+
 def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShare | None = None, since_ms: int = 0, week: str = "",
                    scope: str = "") -> dict:
     """The review page's 预挂按价格档位 over the Beijing dates ``first``..``last`` (ISO; by the window's start) — under 按市场
