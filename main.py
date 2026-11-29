@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.85"
+VERSION = "1.154.86"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -630,6 +630,7 @@ class PreopenSettings:
     # 1.154.64: neither given, the limits Predict's own answers on the mode's key say (core.preopen_app_limits) — the user: "默认这个速度"
     app_auto: bool = True      # PREOPEN_APP_AUTO
     weekend: bool = True       # PREOPEN_WEEKEND: off = no window starting Saturday 00:00 to Monday 08:00 (Beijing time) is quoted, resting ones withdrawn (1.136.0; 1.139.2)
+    weekend_only: frozenset = frozenset()  # PREOPEN_WEEKEND=btc (1.154.86): on the weekend only these cards (BTC's); empty = every card of markets
     balance_cap: bool = True   # PREOPEN_BALANCE_CAP (1.154.83): a market's bids kept within the USDT balance — a level past it held back, placed once there is room (preopen.room_problem)
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
@@ -705,7 +706,10 @@ class PreopenSettings:
                    else frozenset(stems.get(w.lower(), w.upper()) for w in wanted))  # none = no card: the page's 一键全关 (1.136.0)
         price = D(cents) / 100
         exclusive = str(e.get("PREOPEN_EXCLUSIVE", "off")).strip().lower() == "on"
-        weekend = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower() != "off"
+        weekend_mode = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower()
+        weekend = weekend_mode != "off"
+        # 1.154.86 (the owner: "加个周末可以只挂BTC的选项"): btc — on the weekend BTC's cards alone (15-minute, 5-minute, hourly, daily)
+        weekend_only = frozenset(r.key for r in preopen_cards() if str(r.coin) == "BTC") if weekend_mode == "btc" else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
@@ -785,7 +789,7 @@ class PreopenSettings:
             if item != PREOPEN_NOTHING_OWN:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
-                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, balance_cap=balance_cap, db=cls.db_of(e),
+                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only, balance_cap=balance_cap, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
 
@@ -1064,7 +1068,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "每分钟最多 1000 次，不低于原来的 220；关 = 都按每分钟 220 次。11-26 主 Key 报的是 5000、规则吃单 Key 2000，却都按 220 跑：盘口读取在规则吃单 Key 上排队，一分钟里等了 182 秒"),
     ("PREOPEN_EXCLUSIVE", "预挂时原策略暂停开新仓", "开 = 本模式真实运行时普通模型策略不开新仓（原策略也在交易同一批 15 分钟市场时建议开）；关 = 两边同时跑，额度和日亏损合并计算"),
     ("PREOPEN_MARKETS", "预挂哪几张卡", "点亮要挂的卡，可多选，全选 = all（默认只挂 BTC）；BTC 5分、ETH 5分、BNB 5分 是每 5 分钟一场的卡（1.137.0，只给预挂用）；BTC 小时、ETH 小时、BNB 小时 是每小时一场（bitcoin-up-or-down-<日期>-<几点>-et，那一小时开始前撤单），BTC 日、ETH 日、BNB 日 是每天一场（<币>-up-or-down-on-<日期>，前一天 12:00 ET 开始，开始前撤单）（1.142.0，只给预挂用）；“一键全关”= none：一张都不挂、已挂的预挂单撤掉，本模式仍开着，再点亮一张就恢复；和“做哪些市场”互不影响：那边排除 15 分钟卡只管原策略，预挂只认这里"),
-    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
+    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
@@ -13931,7 +13935,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "LIVE": {"kind": "choice", "group": "策略", "options": [["off", "off 只记账"], ["pause", "pause 登录不开仓"], ["on", "on 真实下单"]]},
     "PREOPEN_15M": {"kind": "choice", "group": "预挂", "options": [["off", "off 关"], ["on", "on 开（需要 LIVE=on）"]]},
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none", "options": [["btc", "BTC"], ["eth", "ETH"], ["bnb", "BNB"], ["btc5", "BTC 5分"], ["eth5", "ETH 5分"], ["bnb5", "BNB 5分"], ["btc1h", "BTC 小时"], ["eth1h", "ETH 小时"], ["bnb1h", "BNB 小时"], ["btc1d", "BTC 日"], ["eth1d", "ETH 日"], ["bnb1d", "BNB 日"], ["xau", "黄金"], ["cl", "原油"], ["skhynix", "SK 海力士"], ["unitree", "宇树"], ["zhipu", "智谱"], ["mu", "美光"], ["sndk", "闪迪"], ["avgo", "博通"], ["spcx", "SPCX"], ["nvda", "英伟达"], ["googl", "谷歌"], ["meta", "Meta"], ["tsm", "台积电"], ["amzn", "亚马逊"], ["qqq", "纳指ETF"], ["spy", "标普ETF"], ["msft", "微软"]]},  # 1.130.7: pick the cards one by one; 1.134.0: 黄金、原油、智谱; 1.135.0: 美股 12 张; 1.136.0: "none" = the page's 一键全关
-    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"]]},
+    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["btc", "btc 周末只挂 BTC"], ["off", "off 周末不挂"]]},  # (btc: 1.154.86)
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
     "PREOPEN_APP_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 自动（照 Predict 报的）"], ["off", "off 不自动"]]},  # 1.154.64
     "PREDICT_RATE_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 按各自报的限额"], ["off", "off 都按 220"]]},  # 1.154.66
@@ -29265,7 +29269,8 @@ class Bot:
                   "PREOPEN_LIMIT_GAP_PCT": f"{c.preopen.limit_gap_pct:g}", "PREOPEN_OPEN_QUIET_MINUTES": str(c.preopen.open_quiet_minutes),
                   "PREOPEN_MARKETS": ("all" if c.preopen.markets >= {r.key for r in preopen_cards()} else "none" if not c.preopen.markets
                                       else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.markets)),
-                  "PREOPEN_WEEKEND": flag(c.preopen.weekend), "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
+                  "PREOPEN_WEEKEND": "btc" if c.preopen.weekend and c.preopen.weekend_only else flag(c.preopen.weekend),  # (btc: 1.154.86)
+                  "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
                   "PREOPEN_BTC5_CANCEL_SECONDS": str(c.preopen.btc5_cancel_seconds), "PREOPEN_BTC5_EXPIRY_SECONDS": str(c.preopen.btc5_expiry_seconds),

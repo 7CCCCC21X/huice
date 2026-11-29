@@ -828,6 +828,8 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
             continue
         if rolling.key not in settings.markets:
             return "不在 PREOPEN_MARKETS 里"
+        if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
+            return weekend_words(settings) + "（PREOPEN_WEEKEND）"
         if not rolling.on_grid(start):
             return "链接里的时间不在场次边界上"
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
@@ -953,6 +955,25 @@ def on_weekend(ms: int) -> bool:
     return at.weekday() >= 5 or (at.weekday() == 0 and at.hour < WEEKEND_END_HOUR)
 
 
+def weekend_ok(settings: Any, key: str, start_ms: int) -> bool:
+    """Whether a card's window starting at ``start_ms`` may be quoted under PREOPEN_WEEKEND: any on a weekday; on the weekend
+    (on_weekend) none when it is off, and with it btc (1.154.86, the owner: \"加个周末可以只挂BTC的选项\") only the cards of
+    ``weekend_only`` — BTC's 15-minute, 5-minute, hourly and daily, those PREOPEN_MARKETS has on."""
+    if not on_weekend(start_ms):
+        return True
+    if not getattr(settings, "weekend", True):
+        return False
+    only = getattr(settings, "weekend_only", frozenset())
+    return not only or key in only
+
+
+def weekend_words(settings: Any) -> str:
+    """PREOPEN_WEEKEND in words where it holds anything back (\"\" when the weekend is quoted as any day)."""
+    if not getattr(settings, "weekend", True):
+        return "周末不挂"
+    return "周末只挂 BTC" if getattr(settings, "weekend_only", frozenset()) else ""
+
+
 def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[Any, int]]:
     """The windows this mode looks for now: each configured card's quarter hours from PREOPEN_ENTRY_SECONDS ahead to
     PREOPEN_AHEAD_MINUTES ahead, whatever the day, on the card's exchange session, a stock card's first windows after each
@@ -960,7 +981,6 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
     PREOPEN_WEEKEND is off — (card, start_ms), soonest first."""
     out = []
     quiet_ms = open_quiet_ms(settings)
-    weekend = getattr(settings, "weekend", True)
     for rolling in core.preopen_cards():
         if rolling.key not in settings.markets:
             continue
@@ -969,7 +989,7 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
         start = rolling.first_start(now_ms + timed.entry_seconds * 1000)
         while start <= now_ms + timed.ahead_minutes * 60_000:
             if (rolling.exists(start, holidays) and not market_shut(rolling, start) and not session_opening(rolling, start, holidays, quiet_ms)
-                    and not leaning_window(rolling, start) and (weekend or not on_weekend(start))):
+                    and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)):  # (1.154.86: btc)
                 out.append((rolling, start))
             start = rolling.next_start(start)  # a quarter hour, five minutes, an hour, a day (noon ET to noon ET: 23 or 25 hours over a switch)
     return sorted(out, key=lambda rs: (rs[1], rs[0].key))
@@ -3812,8 +3832,8 @@ class Controller:
             return False  # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn
         if leaning_window(rolling, int(pair["start_ms"])):
             return False  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
-        if not self.settings.weekend and on_weekend(int(pair["start_ms"])):
-            return False  # 1.136.0: the weekend switched off since it was quoted: withdrawn
+        if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
+            return False  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
         expires = int(pair.get("expires") or 0)
         if not expires or expires > pair["start_ms"] // 1000 - self.settings.timing(str(pair.get("key") or "")).expiry_seconds:
             return False  # signed to stay on the book longer than the card's expiry says now (1.152.0: BTC 5-minute's own); 1.154.54: an earlier one rests on
@@ -6216,7 +6236,8 @@ class Controller:
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历）"
                    + f"，开盘后头 {quiet} 分钟的不挂" if shut_cards["us"] else "")  # the end's date only when not the start's
-                + (f"；周末不挂（北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次）" if not self.settings.weekend else "") + "\n"
+                + (f"；周末不挂（北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次）" if not self.settings.weekend
+                   else f"；周末只挂 BTC（北京时间周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00 开始的场次只挂 BTC 的卡）" if self.settings.weekend_only else "") + "\n"
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
@@ -6240,7 +6261,9 @@ class Controller:
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + f"\n最近问题：{self.error or '无'}"
                 + (f"\n暂不新挂：{why}" if why and state == "运行" else "")
-                + (f"\n周末不挂：现在是周末，不挂新场次，周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复" if not self.settings.weekend and on_weekend(self.now()) else "")
+                + (f"\n周末不挂：现在是周末，不挂新场次，周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复" if not self.settings.weekend and on_weekend(self.now())
+                   else f"\n周末只挂 BTC：现在是周末，其他卡不挂新场次，周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复"
+                   if self.settings.weekend_only and on_weekend(self.now()) else "")
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
                    + ("；其中挂在本机器人市场上的，原策略 2 分钟后自动撤掉（LIVE_ORPHAN_CANCEL）" if getattr(self.owner.config, "live_orphan_cancel", True) else "") if self.unmanaged else "")
                 + ("\n股票卡暂停：" + "；".join(self.card_holds.values()) if self.card_holds else "")

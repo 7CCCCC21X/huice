@@ -8753,13 +8753,14 @@ class LiveBot(core.Bot):
 
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
-        if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram
+        if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off", "btc"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram (btc: 1.154.86)
             result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND": req.args[1].lower()}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:  # (in force, not yet in the database: said in the answer below)
                 return "❌ " + result["message"]
             await self.preopen_apply()
             return (result["message"] + "\n" + ("周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂，已挂的撤掉，周一 08:00 起恢复" if req.args[1].lower() == "off"
-                                                 else "周末照挂") + ("\n" + self.preopen.status() if self.preopen is not None else ""))
+                                                 else "周末只挂 BTC：北京时间周六 00:00 到周一 08:00 开始的场次只挂 BTC 的卡，其他卡已挂的撤掉，周一 08:00 起恢复"
+                                                 if req.args[1].lower() == "btc" else "周末照挂") + ("\n" + self.preopen.status() if self.preopen is not None else ""))
         if action in {"on", "off"}:  # saved on the control page's record and applied at once, as the page would
             result = await self.control_kept(self.control_set({"PREOPEN_15M": action}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:
