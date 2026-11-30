@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.89"
+VERSION = "1.154.90"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -20917,7 +20917,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("sim", "模拟交易：净优势 ≥10¢ 时买 100 份，看长期是赚还是亏（只记账，不下单）"),
     Command("live", "真实交易（LIVE=on）：钱包、余额、真实订单、持仓与风控；暂停/恢复/撤单/领取；fills 把账户持仓和记录逐项核对", "pause|resume|cancel all|redeem|redeem check|redeem forget 市场号|check|fills",
             "LIVE=on 时模拟交易的每个决定都会在 Predict 真实下单；/live pause 停止开新仓，/live resume 恢复"),
-    Command("preopen", "15 分钟市场开盘前双边预挂（PREOPEN_15M=on，真实交易）：状态；check 体检（限流、卡住的撤单、最近问题）；pause / resume 暂停恢复；probe 只读探测市场列表", "check|pause|resume|probe"),
+    Command("preopen", "15 分钟市场开盘前双边预挂（PREOPEN_15M=on，真实交易）：状态；check 体检（限流、卡住的撤单、最近问题）；pause / resume 暂停恢复；probe 只读探测市场列表；"
+            "排队 新发布的场次多快挂上、挂上时前面排了多少", "check|pause|resume|probe|排队"),
     Command("rules", "规则吃单（RULE_TAKER，真实交易模块里）：黄金、原油几个固定时段开场前按规则价吃单——状态、每条规则的下一场、下单速度、"
                      "最近几场的抢单记录（卖单几点出现、多久被别人吃光、我们买到多少）、今天的成交"),
     Command("diag", "逐个检测数据源（币安/交易所/上证/A50/恒指/KOSPI/HL/汇率），找出哪里出问题"),
@@ -22628,7 +22629,11 @@ class Bot:
     TALLY_LINES = 15      # /tally over several cards: this many cards' own lines (the most filled windows first), the rest counted
     PREOPEN_RECORD_COLUMNS = ("场次", "卡片", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "状态", "挂出涨", "挂出跌", "成交涨", "成交跌",
                               "成交份数", "成交额", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "按五五开预期", "挂出时距开场（分钟）",
-                              "首次成交距开场（分钟）", "撤单用时（秒）")
+                              "首次成交距开场（分钟）", "撤单用时（秒）",
+                              # 1.154.90 (/preopen 排队): a record placed the moment its window was listed — the moments around the listing,
+                              # and what stood ahead on the book as it rested (preopen.look_queue); empty on the others
+                              "发布就挂", "上次查还没发布", "查到发布", "两边挂上", "查到→挂上（秒）", "Predict创建时间",
+                              "涨同价位前面份数", "涨更高价份数", "跌同价位前面份数", "跌更高价份数", "读盘口时刻")
     # 1.154.75 (/export 预挂明细): a settled record with a fill a row — when each side's first fill was seen, the underlying's price then and at the
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
@@ -23041,9 +23046,24 @@ class Bot:
                                 r4(q["side_pnl"]["up"]) if q["filled_up"] > 0 else "", r4(q["side_pnl"]["down"]) if q["filled_down"] > 0 else "",
                                 r4((0.5 - q["price"]) * q["filled"]) if q["filled"] > 0 else "",
                                 "" if q["lead_min"] is None else round(q["lead_min"], 1), "" if q["fill_lead_min"] is None else round(q["fill_lead_min"], 1),
-                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1)]))
+                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1), *self.preopen_listing_cells(pair)]))
         out.sort(key=lambda x: x[0])
         return await _blocking(self.export_csv, self.PREOPEN_RECORD_COLUMNS, [row for _, row in out]), len(out), filled
+
+    @staticmethod
+    def preopen_listing_cells(pair: dict) -> list:
+        """1.154.90: a record's 发布就挂 columns (PREOPEN_RECORD_COLUMNS' last eleven) — the moments around its window's listing to the
+        millisecond (Beijing), and what stood ahead of it on each side as it rested (preopen.queue_figures); empty for a record
+        not placed at its listing, a figure the record has not got empty too."""
+        if not pair.get("fresh"):
+            return [""] * 11
+        stamp = lambda ms: dt.datetime.fromtimestamp(int(ms) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if ms else ""
+        seen, placed = int(pair.get("seen_ms") or 0), int(pair.get("placed_ms") or 0)
+        q = pair.get("queue") if isinstance(pair.get("queue"), dict) else {}
+        side = lambda name, field: round(float(q[name][field]), 4) if isinstance(q.get(name), dict) else ""
+        return ["是", stamp(pair.get("miss_ms")), stamp(seen), stamp(placed), round((placed - seen) / 1000, 3) if seen and placed else "",
+                stamp(pair.get("listed_ms")), side("up", "same"), side("up", "better"), side("down", "same"), side("down", "better"),
+                stamp(q.get("at")) if q.get("at") else ""]
 
     def preopen_summary_csv(self, review: dict) -> bytes:
         """The review page's 开盘前预挂 tables (preopen.review) as one CSV, the table's name in the first column."""

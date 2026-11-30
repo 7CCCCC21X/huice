@@ -548,9 +548,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         found = []
         real = ctl.enqueue
 
-        def noting(market, slug, wanted, attempts, st, fresh=False):
+        def noting(market, slug, wanted, attempts, st, fresh=False, miss_ms=0):  # (1.154.90: miss_ms)
             found.append((slug, fresh))
-            return real(market, slug, wanted, attempts, st, fresh)
+            return real(market, slug, wanted, attempts, st, fresh, miss_ms)
         ctl.enqueue = noting
         await ctl.discover()
         self.assertTrue(found and all(fresh for _, fresh in found), found)

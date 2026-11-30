@@ -106,6 +106,18 @@ FILL_SETTLE_MS = 45 * 60_000  # a pair with a fill is cleared by the result: "st
 # called stuck half an hour on, while Predict was still to write 已结算
 SETTLE_WAIT_MAX_MS = 6 * 3600_000
 REFUSALS_KEPT = 1000  # 1.154.81: the refusals checked against the balance (refusal_context) kept for the status, since the start
+# 1.154.90 (the owner: "预挂怎么看比如挂最新的场次 前面有多少人提前挂好了 / 目前会不会一出就立马挂上 / 观察下新的市场是多久更新一次"): a
+# window found at its listing and placed (a fresh record) keeps the moments around its listing — the last probe that found it not
+# listed yet (miss_ms: it was listed after that probe went out), the read that found it (seen_ms), both sides answered (placed_ms),
+# Predict's own createdAt (listed_ms) — and its book is read once right after (look_queue): what stood ahead of each level, by
+# side (queue_figures). /preopen 排队 says it all (queue_text); the records export has it a column each
+QUEUE_LOOKS_KEPT = 400  # the windows whose book read is remembered (one read a window), the finished ones let go past this many
+QUEUE_REPORT = 20       # /preopen 排队: the latest this many fresh windows counted
+QUEUE_SHOWN = 8         # ...and this many of them a line each
+LISTING_MISS_KEPT = 64  # the probes that found a window not listed yet, kept by window until it is (miss_ms)
+FRESH_GAP_MS = 60_000   # ...and a window found listed no later than this after such a probe is one placed at its listing (fresh): one found
+#                         after a restart, or after a pause of the discovery, was listed some time before — what stood ahead of it then is
+#                         not what the question is about, nor is how soon it was found
 # 1.154.82 (an outside audit, 11-28) — refusal_line's verdict on its table (refusal_table): 基本可以确定 only with REFUSAL_MIN refusals, the
 # refusal rate of the levels placed past the balance REFUSAL_RATIO times the others' or more, and so many levels under the balance that
 # at the past-the-balance rate REFUSAL_EXPECT of them would have been refused; 看不出来 once REFUSAL_PLACED_MIN levels are out with
@@ -1105,6 +1117,195 @@ async def category_market(api: Any, slug: str) -> dict | None:
         return {**node, "categorySlug": slug, "id": str(node["id"]), "_from": "category"}
     market = await api.market(found[0]["id"])
     return {**market, "categorySlug": slug, "id": market.get("id") or found[0]["id"], "_from": "details"}
+
+
+def created_ms(market: Any) -> int:
+    """1.154.90: Predict's own creation time of a market (its createdAt, ISO 8601; one without a zone read as UTC) in ms; 0 when
+    the market object carries none (a category answer may not)."""
+    text = str(market.get("createdAt") or "") if isinstance(market, dict) else ""
+    if not text:
+        return 0
+    try:
+        at = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    return int((at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)).timestamp() * 1000)
+
+
+def book_bids(answer: Any, priced: bool) -> list[tuple[D, D]]:
+    """1.154.90: one side's bids on an order book answer (GET /markets/<id>/orderbook: [[price, size], …] — sizes summed by price,
+    for the outcome the book prices, the first by indexSet: main.market_details), every level: that outcome's own bids
+    (``priced``), else the other outcome's — a bid for it shows on the book as an ask at 1 − its price (main.flip_book). Not cut
+    at PREDICT_DEPTH (predict_levels): a deeper level of ours may stand below twenty others."""
+    data = answer.get("data", answer) if isinstance(answer, dict) else {}
+    rows = data.get("bids" if priced else "asks") if isinstance(data, dict) else None
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            price, size = (row[0], row[1]) if isinstance(row, (list, tuple)) else (row.get("price"), row.get("size", row.get("quantity")))
+            price, size = D(str(price)), D(str(size))
+        except (IndexError, TypeError, AttributeError, ValueError, ArithmeticError):
+            continue
+        if price.is_finite() and size.is_finite() and 0 < price < 1 and size > 0:
+            out.append((price if priced else D(1) - price, size))
+    return out
+
+
+QUEUE_RESTING = ("open", "placing", "unknown")  # an order's states in which it may stand on the book (queue_figures: our own there)
+
+
+def queue_figures(answer: Any, pairs: list[dict]) -> dict[str, dict]:
+    """1.154.90: what stood ahead of each of one window's records resting when its book was read (``pairs``), a side at a time:
+    ``same`` — the shares bid at the record's price besides its own: at most this many were before it in that price's queue (any
+    that came in the moment between our placement and the read are in it too); ``better`` — the shares bid above its price
+    besides our own higher levels there: they fill first whatever the time; ``best`` — the side's best bid. A book
+    showing less at the price than the record rests there was read before its order came onto it: everything there was before
+    it (``early``). Record slug -> {"up": …, "down": …}; {} when the sides' outcomes cannot be told apart."""
+    if not pairs:
+        return {}
+    orders = pairs[0].get("orders") or {}
+    up_ix, down_ix = (int((orders.get(side) or {}).get("index_set") or 0) for side in ("up", "down"))
+    if not up_ix or not down_ix or up_ix == down_ix:
+        return {}
+    priced = "up" if up_ix < down_ix else "down"
+    book = {side: book_bids(answer, side == priced) for side in ("up", "down")}
+
+    def resting(p: dict, side: str) -> D:
+        order = (p.get("orders") or {}).get(side) or {}
+        if order.get("state") not in QUEUE_RESTING:
+            return D(0)
+        return max(D(0), D(str(pair_quote(p)[1])) - D(str(order.get("filled") or 0)))
+    out = {}
+    for p in pairs:
+        price = D(str(p.get("price") or pair_quote(p)[0]))
+        figures = {}
+        for side in ("up", "down"):
+            levels = book[side]
+            there = sum((q for px, q in levels if px == price), D(0))
+            above = sum((q for px, q in levels if px > price), D(0))
+            mine = resting(p, side)
+            ours_above = sum((resting(o, side) for o in pairs if o is not p and D(str(o.get("price") or pair_quote(o)[0])) > price), D(0))
+            early = there < mine
+            figures[side] = {"same": float(there if early else there - mine), "better": float(max(D(0), above - ours_above)),
+                             "best": float(max(px for px, _ in levels)) if levels else None, **({"early": True} if early else {})}
+        out[p["slug"]] = figures
+    return out
+
+
+def fresh_windows(rows: Iterable[dict]) -> list[list[dict]]:
+    """1.154.90: the windows found at their listing and placed (fresh records), each window's records together, its first level
+    first — the latest placed window first."""
+    by: dict[str, list[dict]] = {}
+    for p in rows:
+        if p.get("fresh") and int(p.get("placed_ms") or 0):
+            by.setdefault(window_of(p), []).append(p)
+    out = [sorted(ps, key=lambda p: (int(p.get("level") or 0), int(p.get("attempt") or 0))) for ps in by.values()]
+    return sorted(out, key=lambda ps: -min(int(p["placed_ms"]) for p in ps))
+
+
+def upper_mid(values: list[float]) -> float:
+    """The middle of ``values`` as the status reads its medians (the upper one of an even count)."""
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def span_words(seconds: float) -> str:
+    """23 小时 58 分 35 秒; 4 分 5 秒; 12.3 秒."""
+    if seconds < 60:
+        return f"{seconds:.1f} 秒"
+    whole = int(round(seconds))
+    h, m, s = whole // 3600, whole % 3600 // 60, whole % 60
+    return (f"{h} 小时 " if h else "") + (f"{m} 分" if m or h else "") + (f" {s} 秒" if s else "")
+
+
+def card_words(key: str) -> str:
+    """A card's name for the queue's report: BTC 5分, ETH 15分, BTC 小时."""
+    card = core.tally_card(key)
+    return core.tally_name(card) if card is not None else key
+
+
+def cycle_words(ms: int) -> str:
+    """How often a card's windows come: 每 5 分钟, 每 15 分钟, 每小时, 每天."""
+    return {3_600_000: "每小时", core.DAY_MS: "每天"}.get(ms, f"每 {ms // 60_000} 分钟")
+
+
+def cadence_text(wins: list[list[dict]]) -> str:
+    """/preopen 排队's 发布节奏: each card's fresh windows one after the other (starts a cycle apart) — how long between the reads
+    that found them listed, and how long before its start a window was found listed."""
+    per: dict[str, list[dict]] = {}
+    for ps in wins:
+        if ps[0].get("seen_ms") and ps[0].get("key"):
+            per.setdefault(str(ps[0]["key"]), []).append(ps[0])
+    parts = []
+    for key in sorted(per, key=lambda k: (cycle_ms(k), k)):
+        ps, cycle = sorted(per[key], key=lambda p: int(p["start_ms"])), cycle_ms(key)
+        steps = [(int(b["seen_ms"]) - int(a["seen_ms"])) / 1000 for a, b in zip(ps, ps[1:]) if int(b["start_ms"]) - int(a["start_ms"]) == cycle]
+        text = f"{card_words(key)} {cycle_words(cycle)}一场"
+        if steps:
+            text += f"（实测相邻两场查到的间隔中位 {upper_mid(steps):.1f} 秒，最短 {min(steps):.1f}、最长 {max(steps):.1f}；{len(steps)} 次）"
+        parts.append(text + f"，开场前 {span_words(upper_mid([(int(p['start_ms']) - int(p['seen_ms'])) / 1000 for p in ps]))}发布")
+    return "；".join(parts) or "还没有"
+
+
+def queue_side_words(figures: dict) -> str:
+    """前面 30 份（更高价 0）, the book read before our order showed on it said."""
+    return (f"前面 {figures['same']:g} 份（更高价 {figures['better']:g}）"
+            + ("——读到的盘口里还没有我们这一单，同价位的都比我们早" if figures.get("early") else ""))
+
+
+def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, shown: int = QUEUE_SHOWN) -> str:
+    """1.154.90: /preopen 排队 — the latest fresh windows (found at their listing and placed): the listing rhythm by card, how soon
+    after the listing the orders rested, and what stood ahead of them on the book as they did (look_queue), a window a line."""
+    head = "新发布的场次：一出就挂了没有、挂上时前面排了多少（北京时间）"
+    wins = fresh_windows(rows)
+    if not wins:
+        return (head + "\n还没有数据：从 1.154.90 起，每发布一个新场次、两边挂上后读一次盘口记下来"
+                "（只记一发布就挂的；补挂、重挂、开场前才挂的深档不记）")
+    recent = wins[:limit]
+    firsts = [ps[0] for ps in recent]
+    lines = [f"{head}，最近 {len(recent)} 场", "发布节奏：" + cadence_text(wins)]
+    gaps = [(int(p["seen_ms"]) - int(p["miss_ms"])) / 1000 for p in firsts if p.get("miss_ms") and p.get("seen_ms")]
+    spans = [(int(p["placed_ms"]) - int(p["seen_ms"])) / 1000 for p in firsts if p.get("seen_ms")]
+    said = []
+    if gaps:
+        said.append(f"查到的那一次离上一次查（那时还没发布）中位 {upper_mid(gaps):.1f} 秒（最长 {max(gaps):.1f}）——发布就在这段时间里，从发布到查到不超过这么久")
+    if spans:
+        said.append(f"查到→两边挂上中位 {upper_mid(spans):.1f} 秒（最长 {max(spans):.1f}）")
+    if said:
+        lines.append("一出就挂：" + "；".join(said))
+    made = [(int(p["seen_ms"]) - int(p["listed_ms"])) / 1000 for p in firsts if p.get("listed_ms") and p.get("seen_ms")]
+    if made:
+        lines.append(f"Predict 记的创建时间：比我们查到早中位 {upper_mid(made):.1f} 秒（最多 {max(made):.1f}；{len(made)} 场）")
+    looked = [p for p in firsts if isinstance(p.get("queue"), dict) and "up" in p["queue"]]
+    if looked:
+        mid = lambda ps, side, field: upper_mid([float(p["queue"][side][field]) for p in ps])
+        alone = sum(1 for p in looked if all(float(p["queue"][s]["same"]) == 0 and float(p["queue"][s]["better"]) == 0 for s in ("up", "down")))
+        lines.append(f"挂上那一刻排在我们前面的（第 1 档，{len(looked)} 场）：涨 同价位中位 {mid(looked, 'up', 'same'):g} 份、更高价中位 {mid(looked, 'up', 'better'):g} 份；"
+                     f"跌 同价位中位 {mid(looked, 'down', 'same'):g} 份、更高价中位 {mid(looked, 'down', 'better'):g} 份；{alone} 场两边都没人在前面（我们是第一个）")
+        deeper = [p for ps in recent for p in ps[1:] if isinstance(p.get("queue"), dict) and "up" in p["queue"]]
+        if deeper:
+            lines.append(f"更深的档（{len(deeper)} 条，和第 1 档一起挂上的）：同价位中位 涨 {mid(deeper, 'up', 'same'):g}、跌 {mid(deeper, 'down', 'same'):g} 份")
+    failed = [p for p in firsts if isinstance(p.get("queue"), dict) and p["queue"].get("error")]
+    if failed:
+        lines.append(f"{len(failed)} 场盘口没读成，如：{failed[0]['queue']['error']}")
+    lines.append("盘口只按价位合计份数，看不出是几个人；“同价位前面”是挂上那一刻这个价已有的份数（挂上后零点几秒内进来的也算在里面，所以是最多这么多）")
+    lines.append("最近几场：")
+    for ps in recent[:shown]:
+        p = ps[0]
+        bits = [f"{hms(int(p['placed_ms']))} 挂上"]
+        if p.get("miss_ms") and p.get("seen_ms"):
+            bits.append(f"查到离上次查 {(int(p['seen_ms']) - int(p['miss_ms'])) / 1000:.1f} 秒")
+        if p.get("seen_ms"):
+            bits.append(f"查到→挂上 {(int(p['placed_ms']) - int(p['seen_ms'])) / 1000:.1f} 秒")
+        q = p.get("queue")
+        if isinstance(q, dict) and "up" in q:
+            bits.append(f"{float(pair_quote(p)[0]) * 100:g}¢ 涨 {queue_side_words(q['up'])}、跌 {queue_side_words(q['down'])}")
+        elif isinstance(q, dict) and q.get("error"):
+            bits.append("盘口没读成：" + str(q["error"]))
+        else:
+            bits.append("盘口还没读")
+        lines.append(f"· {card_words(str(p.get('key') or ''))} {when(int(p['start_ms']), now_ms)} 开场的：" + "，".join(bits))
+    return "\n".join(lines)
 
 
 def fills_by_outcome(rows: list[dict], now_ms: int, days: int = 3) -> dict[tuple[str, int], float]:
@@ -2985,6 +3186,8 @@ class Controller:
         self.category_full: bool | None = None  # whether the category answers carried everything an order needs (no details read) — None until a listing was read
         self.awaiting: dict[str, int] = {}  # card -> when its next window (beyond the known listing, not listed yet) entered the range: the sprint runs from then (1.133.1)
         self.listing_lags: collections.deque = collections.deque(maxlen=LISTING_LAGS)  # ms from a window's entry into the range to its listing seen (sprint_lead_ms)
+        self.listing_miss: dict[str, int] = {}  # 1.154.90: window -> when the last probe that found it not listed yet went out (miss_ms), the latest last
+        self.queue_looks: dict[str, asyncio.Task] = {}  # 1.154.90: window -> its book read right after its fresh placement (look_queue)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
         self.account_started_ms = 0  # when the snapshot read under way began (1.154.8: the hold says how far the first has come)
@@ -3298,6 +3501,69 @@ class Controller:
             self.refusal_table["refused_over" if pair["bids_over"] else "refused_under"] += 1
         else:
             self.refusal_table["before"] += 1
+
+    def queue_soon(self, pair: dict) -> None:
+        """1.154.90: a window found at its listing (fresh) now resting on both sides: its book read once (look_queue), asked for
+        by the first of its records to rest — its other levels resting by then are counted with it."""
+        window = str(pair.get("window") or window_of(pair))
+        if window in self.queue_looks or not pair.get("market_id"):
+            return
+        if len(self.queue_looks) >= QUEUE_LOOKS_KEPT:  # (one a window: the finished ones let go, the oldest first)
+            for key in [k for k, task in self.queue_looks.items() if task.done()][:QUEUE_LOOKS_KEPT // 4]:
+                del self.queue_looks[key]
+        self.queue_looks[window] = asyncio.create_task(self.look_queue(window, str(pair["market_id"])), name="preopen-queue-look")
+
+    def window_rows(self, window: str) -> list[dict]:
+        """A window's records, every level and attempt (the ledger's index: Ledger.tries)."""
+        if not self.ledger.in_step():
+            self.ledger.reindex()
+        out = []
+        for level in range(core.PREOPEN_MAX_LEVELS):
+            for slug in self.ledger.tries.get(window if not level else f"{window}#{level}", {}):
+                if (p := self.ledger.rows.get(slug)) is not None:
+                    out.append(p)
+        return out
+
+    async def look_queue(self, window: str, market_id: str) -> None:
+        """1.154.90 (the owner: "挂最新的场次 前面有多少人提前挂好了"): the book of a window just listed and placed, read once —
+        what stood ahead of each of its fresh records resting by then (queue_figures) goes on the record as ``queue``, with when
+        the read went out (``at``) and how long its answer took (``ms``); a read that fails leaves its reason (``error``). On
+        the mode's low traffic: never ahead of an order. One read a window, a minute's worth at the most of the listings."""
+        asked = self.now()
+        answer, error = None, ""
+        try:
+            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.urllib.parse.quote(market_id)}/orderbook"))
+            data = answer.get("data", answer) if isinstance(answer, dict) else None
+            if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
+                error = "订单簿格式异常"
+        except asyncio.CancelledError:
+            raise
+        except Exception as failure:
+            error = core.clean_error(failure) or type(failure).__name__
+        took = self.now() - asked
+        rows = [p for p in self.window_rows(window) if p.get("fresh") and str(p.get("market_id") or "") == market_id
+                and 0 < int(p.get("placed_ms") or 0) <= asked and not p.get("queue")]
+        if not rows:
+            return
+        figures = {} if error else queue_figures(answer, rows)
+        for p in rows:
+            p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or "涨跌两边的结果编号认不出，盘口分不清哪边"})}
+        self.ledger.save_many(rows)
+
+    def queue_report(self) -> str:
+        """/preopen 排队 (1.154.90): queue_text over the ledger's records."""
+        return queue_text(self.ledger.rows.values(), self.now())
+
+    def queue_brief(self) -> str:
+        """The status's 实测 clause on the fresh windows' queue (1.154.90): what stood at our first level's price as it rested,
+        the latest QUEUE_REPORT windows' median — "" before any was read."""
+        looked = [ps[0] for ps in fresh_windows(self.ledger.rows.values())[:QUEUE_REPORT]
+                  if isinstance(ps[0].get("queue"), dict) and "up" in ps[0]["queue"]]
+        if not looked:
+            return ""
+        same = upper_mid([float(p["queue"][side]["same"]) for p in looked for side in ("up", "down")])
+        alone = sum(1 for p in looked if all(float(p["queue"][s]["same"]) == 0 and float(p["queue"][s]["better"]) == 0 for s in ("up", "down")))
+        return f"新发布的场次挂上时同价位排在前面中位 {same:g} 份（{len(looked)} 场里 {alone} 场两边都是第一个；/preopen 排队 看每一场）"
 
     def refusal_line(self) -> str:
         """1.154.81: the refusals since the start checked against the balance (refusal_context), in a line: how many, the medians,
@@ -4318,6 +4584,7 @@ class Controller:
                 if not wanted:
                     continue
                 st["asked"] += 1
+                asked_ms = self.now()  # (1.154.90: a probe answered "not listed" — the listing came after this moment: miss_ms)
                 try:
                     # (1.154.21: a listing's probe ahead of the mode's low traffic on its key — first — or on the borrowed key)
                     market = await self.through(self.first(), lambda api: category_market(api, slug))
@@ -4326,6 +4593,10 @@ class Controller:
                     self.error = f"扫描 {st['stopped']}"
                     return  # this card's pass ends here (a 429, the cooldown, a timeout): what was found is queued, the rest read next time
                 if market is None:
+                    self.listing_miss.pop(slug, None)
+                    self.listing_miss[slug] = asked_ms  # (the latest last: the oldest let go past LISTING_MISS_KEPT)
+                    while len(self.listing_miss) > LISTING_MISS_KEPT:
+                        self.listing_miss.pop(next(iter(self.listing_miss)))
                     if first:  # the card's next window is in the range and not listed yet: Predict lists it about a minute on — the sprint (poll_wait)
                         self.awaiting[rolling.key] = start - self.settings.timing(rolling.key).ahead_minutes * 60_000
                     first = False
@@ -4338,7 +4609,8 @@ class Controller:
                     self.listing_lags.append(self.now() - entered)  # how long after its entry Predict listed it (sprint_lead_ms)
                 self.awaiting.pop(rolling.key, None)
                 self.note_listing(rolling, start, known_before)
-                self.enqueue(market, slug, wanted, attempts, st, fresh=True)  # beyond the known listing: a new one, ahead of the backlog
+                self.enqueue(market, slug, wanted, attempts, st, fresh=True,  # beyond the known listing: a new one, ahead of the backlog
+                             miss_ms=self.listing_miss.pop(slug, 0))
 
         async def lead(leader: str, followers: list[str]) -> None:
             await one_card(per_card[leader])
@@ -4450,10 +4722,11 @@ class Controller:
             self.listed_at[rolling.key] = self.now()
         self.listed_by_card[rolling.key] = max(self.listed_by_card.get(rolling.key, 0), start)
 
-    def enqueue(self, market: dict, slug: str, wanted: list, attempts: dict, st: dict, fresh: bool = False) -> None:
+    def enqueue(self, market: dict, slug: str, wanted: list, attempts: dict, st: dict, fresh: bool = False, miss_ms: int = 0) -> None:
         """A listed window judged (candidate) and its wanted levels queued at once, the details just read carried along
         (placed on, not read again: MARKET_FRESH_MS); a window that is no candidate is noted (skipped). ``fresh``: found at its
-        listing (probe_listings) — queued ahead of the backlog (queue_rank, 1.154.8)."""
+        listing (probe_listings) — queued ahead of the backlog (queue_rank, 1.154.8); ``miss_ms`` (1.154.90): when the last
+        probe that found it not listed yet went out (0: none kept) — its records keep it."""
         self.category_full = market.get("_from") == "category"
         if market.get("id") is not None:
             self.keep_details(str(market["id"]), market)
@@ -4471,7 +4744,7 @@ class Controller:
             self.queued.add(key)
             st["found"] += 1
             item = {**c, "slug": key, "window": slug, "level": level, "price": str(price), "shares": str(shares),
-                    "attempt": attempts.get(key, 0), "market": market, "read_ms": self.now(), "fresh": fresh}
+                    "attempt": attempts.get(key, 0), "market": market, "read_ms": self.now(), "fresh": fresh, "miss_ms": miss_ms}
             self.queue.put_nowait((queue_rank(item), key, item))
 
     def keep_details(self, market_id: str, market: dict) -> None:
@@ -4594,6 +4867,13 @@ class Controller:
                     "phase": "active", "orders": orders, "created_ms": self.now(), "tries": 0, "retry_ms": 0,
                     "open_seen_ms": self.now() if str(market.get("tradingStatus") or "").upper() == "OPEN" else 0,
                     "seen_ms": int(c.get("read_ms") or 0)}  # when the discovery read it listed (the 发现→挂上 of the status)
+            missed = int(c.get("miss_ms") or 0)
+            if c.get("fresh") and missed and 0 <= int(c.get("read_ms") or 0) - missed <= FRESH_GAP_MS:
+                # 1.154.90: found at its listing (a probe found it not listed yet a moment before) — the moments around it kept, its
+                # book read once it rests (look_queue)
+                pair.update(fresh=True, miss_ms=missed)
+                if listed := created_ms(market):
+                    pair["listed_ms"] = listed
             if not getattr(self.settings, "balance_cap", True):
                 pair["cap_off"] = True  # 1.154.83: placed with PREOPEN_BALANCE_CAP off — a refusal past the balance counts (counts_against)
             # 1.154.42: among the records from here (Ledger.hold: the gates below find it by its hashes, its money is reserved),
@@ -4660,6 +4940,8 @@ class Controller:
                 pair["placed_ms"] = self.now()
                 if pair["phase"] == "active":  # (both sides confirmed: the level rests, and Predict may invalidate it there)
                     self.note_placed(pair)  # 1.154.82: refusal_line's control
+                    if pair.get("fresh"):
+                        self.queue_soon(pair)  # 1.154.90: its book read once, what stood ahead of it kept on the record
             self.ledger.save(pair)
         if sides:
             await asyncio.gather(*(send(side) for side in sides))  # 1.131.0: side by side — the second side no longer waits a round trip
@@ -6311,8 +6593,9 @@ class Controller:
                     if job.done() and not job.cancelled() and job.exception():
                         raise job.exception()
             finally:
-                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers)
-                        if task is not None]  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64)
+                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
+                                          *self.queue_looks.values())
+                        if task is not None]  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
                 for job in [*stops, *jobs, *bulk]:
                     job.cancel()
                 await asyncio.gather(*stops, *jobs, *bulk, return_exceptions=True)
@@ -6371,6 +6654,8 @@ class Controller:
             lags = sorted(d / 1000 for d in self.listing_lags)
             parts.append(f"进入范围到发布中位 {lags[len(lags) // 2]:.0f} 秒（最早 {lags[0]:.0f}；{len(lags)} 次），"
                          + (f"进入范围 {self.sprint_lead_ms() / 1000:.0f} 秒后开始每 {FAST_POLL_S:g} 秒探测" if self.sprint_lead_ms() else "进入范围就开始快速探测（样本还不够）"))
+        if brief := self.queue_brief():  # 1.154.90
+            parts.append(brief)
         return "；".join(parts)
 
     def finals_line(self) -> str:

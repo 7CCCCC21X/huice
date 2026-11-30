@@ -8875,6 +8875,12 @@ class LiveBot(core.Bot):
             asyncio.create_task(later(), name="preopen-probe")
             return (f"探测中：{len(settings.markets)} 张卡，各问最近 {PROBE_PER_CARD} 个刻钟（{hours:g} 小时内），最多 {PROBE_BUDGET_S:g} 秒，结果随后发来"
                     "（/preopen probe 6 = 看 6 小时内）")
+        if action in {"排队", "queue"}:  # 1.154.90: the fresh windows — the listing rhythm, how soon they rested, what stood ahead (preopen.queue_text)
+            from preopen import queue_text
+            if self.preopen is not None:
+                return self.preopen.queue_report()
+            rows = await asyncio.to_thread(self.preopen_rows)  # (the mode off: its file, read off the event loop)
+            return queue_text(rows, self.market.now_ms()) + "\n（预挂现在没开，上面是记录里的）"
         if self.preopen is None:
             return "开盘前预挂模式未启用（PREOPEN_15M=off）；/preopen probe 只读探测市场列表的字段和现在会挂的场次，/preopen on 开启（也可在控制台改）"
         if action == "check":  # what is wrong now, in one message (1.130.1)
@@ -8902,7 +8908,7 @@ class LiveBot(core.Bot):
             if unsaved:
                 return unsaved + "\n" + self.preopen.status()
         elif action:
-            return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速"
+            return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速｜/preopen 排队"
         return self.preopen.status() + self.preopen_share_line()
 
     async def run(self) -> int:
