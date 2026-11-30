@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.92"
+VERSION = "1.154.93"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -22635,7 +22635,9 @@ class Bot:
                               "发布就挂", "上次查还没发布", "查到发布", "两边挂上", "查到→挂上（秒）", "Predict创建时间",
                               "涨同价位前面份数", "涨更高价份数", "跌同价位前面份数", "跌更高价份数", "读盘口时刻",
                               # 1.154.91: the book again as matching came on (preopen.look_open) — at most this many still ahead at our price
-                              "撮合开启时涨前面最多还剩", "撮合开启时涨更高价份数", "撮合开启时跌前面最多还剩", "撮合开启时跌更高价份数", "撮合开启时读盘口时刻")
+                              "撮合开启时涨前面最多还剩", "撮合开启时涨更高价份数", "撮合开启时跌前面最多还剩", "撮合开启时跌更高价份数", "撮合开启时读盘口时刻",
+                              # 1.154.93: read by its market's id before the category answered (preopen.sniff_round) — when, its status, its book then
+                              "按编号读到", "按编号读到时状态", "按编号读到时盘口买单份数", "按编号读到时盘口卖单份数")
     # 1.154.75 (/export 预挂明细): a settled record with a fill a row — when each side's first fill was seen, the underlying's price then and at the
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
@@ -23052,7 +23054,7 @@ class Bot:
         out.sort(key=lambda x: x[0])
         return await _blocking(self.export_csv, self.PREOPEN_RECORD_COLUMNS, [row for _, row in out]), len(out), filled
 
-    PREOPEN_LISTING_CELLS = 16  # PREOPEN_RECORD_COLUMNS' last ones: 发布就挂 to 撮合开启时读盘口时刻 (preopen_listing_cells)
+    PREOPEN_LISTING_CELLS = 20  # PREOPEN_RECORD_COLUMNS' last ones: 发布就挂 to 按编号读到时盘口卖单份数 (preopen_listing_cells)
 
     @staticmethod
     def preopen_listing_cells(pair: dict) -> list:
@@ -23070,7 +23072,20 @@ class Bot:
         return ["是", stamp(pair.get("miss_ms")), stamp(seen), stamp(placed), round((placed - seen) / 1000, 3) if seen and placed else "",
                 stamp(pair.get("listed_ms")), side(q, "up", "same"), side(q, "up", "better"), side(q, "down", "same"), side(q, "down", "better"),
                 stamp(q.get("at")) if q.get("at") else "",
-                side(o, "up", "left"), side(o, "up", "better"), side(o, "down", "left"), side(o, "down", "better"), stamp(o.get("at")) if o.get("at") else ""]
+                side(o, "up", "left"), side(o, "up", "better"), side(o, "down", "left"), side(o, "down", "better"), stamp(o.get("at")) if o.get("at") else "",
+                *Bot.preopen_sniff_cells(pair)]
+
+    @staticmethod
+    def preopen_sniff_cells(pair: dict) -> list:
+        """1.154.93: a fresh record's read by its market's id before the category answered (preopen.sniff_round): when (Beijing, to the
+        millisecond), the market's status and trading status then, the shares bid and asked on its book then; empty without one."""
+        sn = pair.get("sniff") if isinstance(pair.get("sniff"), dict) else {}
+        if not sn.get("at"):
+            return [""] * 4
+        book = sn.get("book") if isinstance(sn.get("book"), dict) and "bids" in sn["book"] else {}
+        return [dt.datetime.fromtimestamp(int(sn["at"]) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                " / ".join(x for x in (str(sn.get("status") or ""), str(sn.get("trading") or "")) if x),
+                round(float(book["bids"]), 4) if book else "", round(float(book["asks"]), 4) if book else ""]
 
     def preopen_summary_csv(self, review: dict) -> bytes:
         """The review page's 开盘前预挂 tables (preopen.review) as one CSV, the table's name in the first column."""

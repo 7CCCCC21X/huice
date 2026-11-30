@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import copy
 import dataclasses
 import datetime as dt
 import hashlib
@@ -118,6 +119,17 @@ LISTING_MISS_KEPT = 64  # the probes that found a window not listed yet, kept by
 FRESH_GAP_MS = 60_000   # ...and a window found listed no later than this after such a probe is one placed at its listing (fresh): one found
 #                         after a restart, or after a pause of the discovery, was listed some time before — what stood ahead of it then is
 #                         not what the question is about, nor is how soon it was found
+# 1.154.93 (the owner picked a read-only test of it): Predict's createdAt came 54 s before the category answered a new 5- or 15-minute
+# window (9 minutes for an hourly one) — /preopen 排队, 12-01. Is the market readable — and on sale, and bid on by others — by its id
+# before that? While a card's next window is awaited (awaiting, entered the range at most SNIFF_WINDOW_MS ago), the ids above the
+# highest known are read (sniff_round); a market found is kept (sniffed) with its book as then, and a fresh record of it carries that
+SNIFF_S = 1.0            # a round this often (when it found nothing)
+SNIFF_SPAN = 3           # ...reading this many ids above the highest known, side by side
+SNIFF_BURST = 60         # ...and the ids after those found at once, up to this many a round (a catch-up after a start)
+SNIFF_WINDOW_MS = 15 * 60_000  # an awaited window entered the range this long ago at the most (a card never listed is not sniffed for)
+SNIFF_KEPT = 500         # markets read by id kept, the oldest let go
+SNIFF_REST_S = 600.0     # a read answered otherwise than with the market or a 404: no more rounds for this long
+SNIFF_FRESH_MS = 300_000  # a market read by id has its book read too when created this recently (or of no stated age): not a catch-up's
 # 1.154.82 (an outside audit, 11-28) — refusal_line's verdict on its table (refusal_table): 基本可以确定 only with REFUSAL_MIN refusals, the
 # refusal rate of the levels placed past the balance REFUSAL_RATIO times the others' or more, and so many levels under the balance that
 # at the past-the-balance rate REFUSAL_EXPECT of them would have been refused; 看不出来 once REFUSAL_PLACED_MIN levels are out with
@@ -1342,7 +1354,29 @@ def queue_side_words(figures: dict) -> str:
             + ("——读到的盘口里还没有我们这一单，同价位的都比我们早" if figures.get("early") else ""))
 
 
-def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, shown: int = QUEUE_SHOWN) -> str:
+def sniff_text(firsts: list[dict], note: str = "") -> str:
+    """1.154.93: /preopen 排队's line on the read-by-id test — of the latest fresh windows' first levels, those read by their market's
+    id before the category answered: how much sooner, whether they were on sale then, whether others' orders stood on them then.
+    ``note``: the sniffer's own word when none was (Controller.sniff_note)."""
+    sniffed = [p for p in firsts if isinstance(p.get("sniff"), dict) and p.get("seen_ms") and int(p["sniff"].get("at") or 0)]
+    sooner = [p for p in sniffed if int(p["sniff"]["at"]) < int(p["seen_ms"])]
+    if not sooner:
+        tried = bool(sniffed) or note.startswith("按编号读了")
+        return "按编号提前看（只读实验）：" + ((f"最近 {len(firsts)} 场一场也没在按链接查到之前读到" + (f"；{note}" if note else "")) if tried
+                                         else note or "还没有数据")
+    leads = [(int(p["seen_ms"]) - int(p["sniff"]["at"])) / 1000 for p in sooner]
+    on_sale = sum(1 for p in sooner if p["sniff"].get("status", "").upper() == "REGISTERED"
+                  and p["sniff"].get("trading", "").upper() in {"OPEN", "MATCHING_NOT_ENABLED"})
+    read = [p for p in sooner if isinstance(p["sniff"].get("book"), dict) and "bids" in p["sniff"]["book"]]
+    bid_on = [float(p["sniff"]["book"]["bids"]) + float(p["sniff"]["book"]["asks"]) for p in read]
+    made = [(int(p["sniff"]["at"]) - int(p["sniff"]["created"])) / 1000 for p in sooner if int(p["sniff"].get("created") or 0)]
+    return (f"按编号提前看（只读实验）：最近 {len(firsts)} 场里 {len(sooner)} 场在按链接查到之前就按市场编号读到了，早中位 {upper_mid(leads):.1f} 秒"
+            f"（最多 {max(leads):.1f}）" + (f"，离 Predict 创建中位 {upper_mid(made):.1f} 秒" if made else "")
+            + f"；那时 {on_sale} 场已经能下单（状态 REGISTERED）"
+            + (f"；读了盘口的 {len(read)} 场里 {sum(1 for v in bid_on if v > 0)} 场那时已经有别人的单（买卖合计中位 {upper_mid(bid_on):g} 份）" if read else ""))
+
+
+def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, shown: int = QUEUE_SHOWN, sniff: str = "") -> str:
     """1.154.90: /preopen 排队 — the latest fresh windows (found at their listing and placed): the listing rhythm by card, how soon
     after the listing the orders rested, and what stood ahead of them on the book as they did (look_queue), a window a line."""
     head = "新发布的场次：一出就挂了没有、挂上时前面排了多少（北京时间）"
@@ -1366,6 +1400,8 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
     made = [(int(p["seen_ms"]) - int(p["listed_ms"])) / 1000 for p in firsts if p.get("listed_ms") and p.get("seen_ms")]
     if made:
         lines.append(f"Predict 记的创建时间：比我们查到早中位 {upper_mid(made):.1f} 秒（最多 {max(made):.1f}；{len(made)} 场）")
+    if sniff or any(isinstance(p.get("sniff"), dict) for p in firsts):  # 1.154.93
+        lines.append(sniff_text(firsts, sniff))
     looked = [p for p in firsts if isinstance(p.get("queue"), dict) and "up" in p["queue"]]
     if looked:
         mid = lambda ps, side, field: upper_mid([float(p["queue"][side][field]) for p in ps])
@@ -3295,6 +3331,13 @@ class Controller:
         self.listing_miss: dict[str, int] = {}  # 1.154.90: window -> when the last probe that found it not listed yet went out (miss_ms), the latest last
         self.queue_looks: dict[str, asyncio.Task] = {}  # 1.154.90: window -> its book read right after its fresh placement (look_queue)
         self.queue_wait: dict[str, set[str]] = {}  # 1.154.92: window -> its fresh records resting whose book read is still to come
+        # 1.154.93: the markets read by id before the category answers (sniff_round) — id -> when read, its createdAt, status, title,
+        # its book as then (sniff_book); the highest id known (the records', the listings', those read so); the reads' counts
+        self.sniffed: dict[str, dict] = {}
+        self.id_top = 0
+        self.sniff_stats: dict = {"reads": 0, "found": 0, "rounds": 0, "error": "", "error_at": 0}
+        self.sniff_rest_until = 0.0
+        self.sniff_tasks: set[asyncio.Task] = set()
         self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
@@ -3716,9 +3759,108 @@ class Controller:
             p["queue_open"] = {"at": asked, "ms": took, **(queue_left(p, got) if got else {"error": error or QUEUE_UNSIDED})}
         self.ledger.save_many(rows)
 
+    def sniffing(self) -> bool:
+        """1.154.93: whether a card's next window is awaited — entered the range SNIFF_WINDOW_MS ago at the most, not listed yet (the
+        sniffer reads then; a card never listed is not read for past that)."""
+        now = self.now()
+        return any(0 <= now - entered <= SNIFF_WINDOW_MS for entered in self.awaiting.values())
+
+    async def sniff_loop(self) -> None:
+        while not self.stopped():
+            await self.sniff_tick()
+            await asyncio.sleep(SNIFF_S)
+
+    async def sniff_tick(self) -> None:
+        """A round of the sniffer while a window is awaited, the mode not held and no rest under way; a read answered otherwise than
+        with a market or a 404 ends it, and rounds rest SNIFF_REST_S (said in /preopen 排队)."""
+        if not self.sniffing() or self.blocked() or time.monotonic() < self.sniff_rest_until:
+            return
+        try:
+            await self.sniff_round()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.sniff_stats.update(error=core.clean_error(error) or type(error).__name__, error_at=self.now())
+            self.sniff_rest_until = time.monotonic() + SNIFF_REST_S
+
+    def top_market_id(self) -> int:
+        """The highest market id among the records (the sniffer's start before a listing has been read)."""
+        return max((int(p["market_id"]) for p in self.ledger.rows.values() if str(p.get("market_id") or "").isdigit()), default=0)
+
+    async def sniff_round(self) -> None:
+        """1.154.93: the SNIFF_SPAN ids above the highest known read side by side; those found kept (note_sniffed) and the ids after
+        them read at once — SNIFF_BURST at the most a round."""
+        self.id_top = self.id_top or self.top_market_id()
+        if not self.id_top:
+            return
+        self.sniff_stats["rounds"] += 1
+        looked = 0
+        while looked < SNIFF_BURST:
+            ids = [self.id_top + k for k in range(1, SNIFF_SPAN + 1)]
+            looked += len(ids)
+            got = await asyncio.gather(*(self.sniff_read(i) for i in ids))
+            found = [(i, m) for i, m in zip(ids, got) if m is not None]
+            if not found:
+                return
+            for i, market in found:
+                self.note_sniffed(i, market)
+            self.id_top = max(self.id_top, *(i for i, _ in found))
+
+    async def sniff_read(self, market_id: int) -> dict | None:
+        """A market by its id on the mode's low traffic: its object, or None for a 404 (none by that id yet)."""
+        self.sniff_stats["reads"] += 1
+        try:
+            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{market_id}"))
+        except core.RemoteError as error:
+            if "HTTP 404" in str(error):
+                return None
+            raise
+        data = answer.get("data", answer) if isinstance(answer, dict) else None
+        return data if isinstance(data, dict) and data.get("id") is not None else None
+
+    def note_sniffed(self, market_id: int, market: dict) -> None:
+        """A market read by its id: kept with when, its createdAt, status and title; its book read once (sniff_book)."""
+        key = str(market_id)
+        if key in self.sniffed:
+            return
+        self.sniff_stats["found"] += 1
+        self.sniffed[key] = {"at": self.now(), "created": created_ms(market), "status": str(market.get("status") or ""),
+                             "trading": str(market.get("tradingStatus") or ""), "title": str(market.get("title") or market.get("question") or "")[:80]}
+        while len(self.sniffed) > SNIFF_KEPT:
+            self.sniffed.pop(next(iter(self.sniffed)))
+        created = self.sniffed[key]["created"]
+        if created and self.now() - created > SNIFF_FRESH_MS:
+            return  # (an older market, found catching up: whose orders stood on it then is not the question)
+        task = asyncio.create_task(self.sniff_book(key), name="preopen-sniff-book")
+        self.sniff_tasks.add(task)
+        task.add_done_callback(self.sniff_tasks.discard)
+
+    async def sniff_book(self, market_id: str) -> None:
+        """A sniffed market's book, read once at once: whose orders stand on it already (none of ours: we have not seen it listed) —
+        the shares bid and asked in all, and the levels."""
+        answer, error = await self.read_book(market_id)
+        kept = self.sniffed.get(market_id)
+        if kept is None:
+            return
+        if error:
+            kept["book"] = {"error": error}
+            return
+        data = answer.get("data", answer) if isinstance(answer, dict) else {}
+        sides = {name: book_bids({"bids": data.get(name)}, True) for name in ("bids", "asks")}  # (each side's rows as they stand: no flip)
+        kept["book"] = {"at": self.now(), "bids": float(sum((q for _, q in sides["bids"]), D(0))), "asks": float(sum((q for _, q in sides["asks"]), D(0))),
+                        "levels": len(sides["bids"]) + len(sides["asks"])}
+
+    def sniff_note(self) -> str:
+        """/preopen 排队's word on the sniffer when no fresh record carries a sniff: what it has read, and its last trouble."""
+        st = self.sniff_stats
+        if not st["reads"]:
+            return "还没开始（等下一场新场次进入 24 小时范围）"
+        return (f"按编号读了 {st['reads']} 次（{st['rounds']} 轮），读到 {st['found']} 个新市场（最新编号 {self.id_top}）"
+                + (f"；{hms(int(st['error_at']))} 出错：{st['error']}，停了 {SNIFF_REST_S / 60:.0f} 分钟再读" if st["error"] else ""))
+
     def queue_report(self) -> str:
         """/preopen 排队 (1.154.90): queue_text over the ledger's records."""
-        return queue_text(self.ledger.rows.values(), self.now())
+        return queue_text(self.ledger.rows.values(), self.now(), sniff=self.sniff_note())
 
     def queue_brief(self) -> str:
         """The status's 实测 clause on the fresh windows' queue (1.154.90): what stood at our first level's price as it rested,
@@ -4894,6 +5036,8 @@ class Controller:
         listing (probe_listings) — queued ahead of the backlog (queue_rank, 1.154.8); ``miss_ms`` (1.154.90): when the last
         probe that found it not listed yet went out (0: none kept) — its records keep it."""
         self.category_full = market.get("_from") == "category"
+        if str(market.get("id") or "").isdigit():
+            self.id_top = max(self.id_top, int(market["id"]))  # 1.154.93: the sniffer reads above it
         if market.get("id") is not None:
             self.keep_details(str(market["id"]), market)
         c = candidate(market, self.now(), self.owner.config, self.settings)
@@ -5040,6 +5184,8 @@ class Controller:
                 pair.update(fresh=True, miss_ms=missed)
                 if listed := created_ms(market):
                     pair["listed_ms"] = listed
+                if (sniff := self.sniffed.get(str(current["market_id"]))) is not None:
+                    pair["sniff"] = copy.deepcopy(sniff)  # 1.154.93: read by its id before the category answered
             if not getattr(self.settings, "balance_cap", True):
                 pair["cap_off"] = True  # 1.154.83: placed with PREOPEN_BALANCE_CAP off — a refusal past the balance counts (counts_against)
             # 1.154.42: among the records from here (Ledger.hold: the gates below find it by its hashes, its money is reserved),
@@ -6752,6 +6898,7 @@ class Controller:
                         asyncio.create_task(self.discovery_loop(), name="preopen-discovery"),
                         asyncio.create_task(self.refresh_loop(), name="preopen-refresh"),
                         asyncio.create_task(self.cancellation_loop(), name="preopen-cancel"),
+                        asyncio.create_task(self.sniff_loop(), name="preopen-sniff"),  # 1.154.93
                         *(asyncio.create_task(self.placement_worker(), name=f"preopen-place-{i}") for i in range(self.workers_started))]
                 if self.auto_pending():  # 1.154.64: Predict's limits from the first answers (the snapshot's first page, a probe)
                     self.auto_task = asyncio.create_task(self.auto_limits(), name="preopen-auto-limits")
@@ -6762,7 +6909,7 @@ class Controller:
                         raise job.exception()
             finally:
                 bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
-                                          *self.queue_looks.values(), *self.open_looks.values())
+                                          *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks)
                         if task is not None]  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
                 for job in [*stops, *jobs, *bulk]:
                     job.cancel()

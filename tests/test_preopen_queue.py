@@ -208,9 +208,9 @@ async def controller_flow() -> None:
     assert "新发布的场次挂上时同价位排在前面中位 30 份（1 场里 0 场两边都是第一个；/preopen 排队 看每一场）" in status, status
     cells = m.Bot.preopen_listing_cells(pair)
     assert cells == ["是", "2026-11-06 09:00:00.000", "2026-11-06 09:00:00.600", "2026-11-06 09:00:01.000", 0.4, "2026-11-06 09:00:00.300",
-                     0.0, 0.0, 30.0, 10.0, "2026-11-06 09:00:01.000", "", "", "", "", ""], cells  # (matching not on yet: 1.154.91's empty)
-    assert m.Bot.preopen_listing_cells({"slug": "x"}) == [""] * 16 == [""] * m.Bot.PREOPEN_LISTING_CELLS
-    assert len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 16
+                     0.0, 0.0, 30.0, 10.0, "2026-11-06 09:00:01.000", "", "", "", "", "", "", "", "", ""], cells  # (matching not on yet, not read by id)
+    assert m.Bot.preopen_listing_cells({"slug": "x"}) == [""] * 20 == [""] * m.Bot.PREOPEN_LISTING_CELLS
+    assert len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 20
 
     # 1.154.91 — matching comes on: the book once more, what at most is still ahead (no more than stood there as ours came on,
     # nor than stands there now besides ours; none once ours has a fill)
@@ -230,7 +230,7 @@ async def controller_flow() -> None:
     report = ctl.queue_report()
     assert "撮合开启时还排在前面的（第 1 档，1 场）：涨 同价位最多还剩中位 0 份、更高价中位 9 份；跌 同价位最多还剩中位 12 份、更高价中位 4 份" in report, report
     assert "撮合开启时 涨 前面最多还剩 0 份（更高价 9）、跌 最多还剩 12 份（更高价 4）" in report, report
-    assert m.Bot.preopen_listing_cells(pair)[-5:] == [0.0, 9.0, 12.0, 4.0, "2026-11-06 09:10:00.000"]
+    assert m.Bot.preopen_listing_cells(pair)[-9:-4] == [0.0, 9.0, 12.0, 4.0, "2026-11-06 09:10:00.000"]
     await tp.PreopenTests.finish(None, ctl)
 
     # a window placed from the backlog (not at its listing): nothing read; a read that fails: its reason kept
