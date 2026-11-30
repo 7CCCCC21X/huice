@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.90"
+VERSION = "1.154.91"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -22633,7 +22633,9 @@ class Bot:
                               # 1.154.90 (/preopen 排队): a record placed the moment its window was listed — the moments around the listing,
                               # and what stood ahead on the book as it rested (preopen.look_queue); empty on the others
                               "发布就挂", "上次查还没发布", "查到发布", "两边挂上", "查到→挂上（秒）", "Predict创建时间",
-                              "涨同价位前面份数", "涨更高价份数", "跌同价位前面份数", "跌更高价份数", "读盘口时刻")
+                              "涨同价位前面份数", "涨更高价份数", "跌同价位前面份数", "跌更高价份数", "读盘口时刻",
+                              # 1.154.91: the book again as matching came on (preopen.look_open) — at most this many still ahead at our price
+                              "撮合开启时涨前面最多还剩", "撮合开启时涨更高价份数", "撮合开启时跌前面最多还剩", "撮合开启时跌更高价份数", "撮合开启时读盘口时刻")
     # 1.154.75 (/export 预挂明细): a settled record with a fill a row — when each side's first fill was seen, the underlying's price then and at the
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
@@ -23050,20 +23052,25 @@ class Bot:
         out.sort(key=lambda x: x[0])
         return await _blocking(self.export_csv, self.PREOPEN_RECORD_COLUMNS, [row for _, row in out]), len(out), filled
 
+    PREOPEN_LISTING_CELLS = 16  # PREOPEN_RECORD_COLUMNS' last ones: 发布就挂 to 撮合开启时读盘口时刻 (preopen_listing_cells)
+
     @staticmethod
     def preopen_listing_cells(pair: dict) -> list:
-        """1.154.90: a record's 发布就挂 columns (PREOPEN_RECORD_COLUMNS' last eleven) — the moments around its window's listing to the
-        millisecond (Beijing), and what stood ahead of it on each side as it rested (preopen.queue_figures); empty for a record
-        not placed at its listing, a figure the record has not got empty too."""
+        """1.154.90: a record's 发布就挂 columns (PREOPEN_RECORD_COLUMNS' last PREOPEN_LISTING_CELLS) — the moments around its window's
+        listing to the millisecond (Beijing), what stood ahead of it on each side as it rested (preopen.queue_figures), and
+        (1.154.91) what at most was still ahead as matching came on (preopen.look_open); empty for a record not placed at its
+        listing, a figure the record has not got empty too."""
         if not pair.get("fresh"):
-            return [""] * 11
+            return [""] * Bot.PREOPEN_LISTING_CELLS
         stamp = lambda ms: dt.datetime.fromtimestamp(int(ms) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if ms else ""
         seen, placed = int(pair.get("seen_ms") or 0), int(pair.get("placed_ms") or 0)
         q = pair.get("queue") if isinstance(pair.get("queue"), dict) else {}
-        side = lambda name, field: round(float(q[name][field]), 4) if isinstance(q.get(name), dict) else ""
+        o = pair.get("queue_open") if isinstance(pair.get("queue_open"), dict) else {}
+        side = lambda look, name, field: round(float(look[name].get(field, look[name].get("same", 0))), 4) if isinstance(look.get(name), dict) else ""
         return ["是", stamp(pair.get("miss_ms")), stamp(seen), stamp(placed), round((placed - seen) / 1000, 3) if seen and placed else "",
-                stamp(pair.get("listed_ms")), side("up", "same"), side("up", "better"), side("down", "same"), side("down", "better"),
-                stamp(q.get("at")) if q.get("at") else ""]
+                stamp(pair.get("listed_ms")), side(q, "up", "same"), side(q, "up", "better"), side(q, "down", "same"), side(q, "down", "better"),
+                stamp(q.get("at")) if q.get("at") else "",
+                side(o, "up", "left"), side(o, "up", "better"), side(o, "down", "left"), side(o, "down", "better"), stamp(o.get("at")) if o.get("at") else ""]
 
     def preopen_summary_csv(self, review: dict) -> bytes:
         """The review page's 开盘前预挂 tables (preopen.review) as one CSV, the table's name in the first column."""

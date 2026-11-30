@@ -106,6 +106,56 @@ assert "涨 前面 30 份（更高价 10）" in lines[-2] and len(lines) == line
 assert P.queue_text([], NOW).endswith("（只记一发布就挂的；补挂、重挂、开场前才挂的深档不记）")
 none_read = P.queue_text([fresh(starts[0]), fresh(starts[1], queue={"at": 1, "ms": 5, "error": "HTTP 500"})], NOW)
 assert "1 场盘口没读成，如：HTTP 500" in none_read and "盘口还没读" in none_read and "排在我们前面的" not in none_read, none_read
+# --- 1.154.91: what is still ahead as matching comes on; the groups by the shares ahead ----------------------------------------
+side_q = lambda same, better=0.0, **kw: {"same": same, "better": better, "best": 0.47, **kw}
+ack = {"queue": {"up": side_q(30.0), "down": side_q(0.0)}, "orders": {"up": {"filled": 0.0}, "down": {"filled": 0.0}}}
+assert P.queue_left(ack, {"up": side_q(50.0, 5.0), "down": side_q(20.0)}) == {"up": side_q(50.0, 5.0, left=30.0), "down": side_q(20.0, left=0.0)}, \
+    "no more than stood there as ours came on"
+assert P.queue_left(ack, {"up": side_q(10.0), "down": side_q(20.0)})["up"]["left"] == 10.0, "nor than stands there now"
+filled_up = {**ack, "orders": {"up": {"filled": 5.0}, "down": {"filled": 0.0}}}
+assert P.queue_left(filled_up, {"up": side_q(80.0), "down": side_q(3.0)})["up"]["left"] == 0.0, "a fill: all before it went first"
+assert P.queue_left({"queue": {"error": "x"}}, {"up": side_q(7.0), "down": side_q(2.0)})["up"]["left"] == 7.0, "no first figure: what stands now"
+assert [P.queue_group(x) for x in (0, 0.5, 99.9, 100, 499, 500, 1999, 2000, 9999, 10_000, 1e6)] == [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+
+
+def done(slug, up, down, result, queue, queue_open=None, level=0, accounted=True, is_fresh=True):
+    row = {"slug": slug, "price": "0.47", "shares": "30", "level": level, "accounted": accounted, "result": result, "queue": queue,
+           "orders": {"up": {"filled": float(up)}, "down": {"filled": float(down)}}}
+    if is_fresh:
+        row["fresh"] = True
+    if queue_open is not None:
+        row["queue_open"] = queue_open
+    return row
+
+
+ended = [done("r1", 30, 30, "up", {"up": side_q(0.0), "down": side_q(0.0)}, {"up": side_q(0.0, left=0.0), "down": side_q(5.0, left=0.0)}),
+         done("r2", 30, 0, "down", {"up": side_q(150.0), "down": side_q(0.0)}, {"up": side_q(200.0, left=80.0), "down": side_q(0.0, left=0.0)}),
+         done("r3", 0, 30, "down", {"up": side_q(3000.0, 100.0), "down": side_q(20.0)}),
+         done("r4", 30, 0, "", {"up": side_q(0.0), "down": side_q(0.0)}, accounted=False),          # waiting for its result: not counted
+         done("r5", 30, 0, "up", {"up": side_q(0.0), "down": side_q(0.0)}, level=1),               # a deeper level: not counted
+         done("r6", 30, 0, "up", {"up": side_q(0.0), "down": side_q(0.0)}, is_fresh=False),        # not placed at its listing
+         done("r7", 0, 0, "", {"up": side_q(0.0), "down": side_q(600.0)}),                          # withdrawn, nothing filled
+         done("r8", 0, 0, "", {"at": 1, "ms": 1, "error": "HTTP 500"})]                             # no figures: not counted
+groups = {g["name"]: g for g in P.queue_groups(ended)}
+assert list(groups) == ["0 份", "1–99 份", "100–499 份", "500–1999 份", "2000–9999 份"], list(groups)
+assert groups["0 份"] == {"group": 0, "name": "0 份", "orders": 4, "filled": 2, "both": 2, "alone": 0, "alone_won": 0, "shares": 60.0,
+                         "pnl": groups["0 份"]["pnl"]} and abs(groups["0 份"]["pnl"] - (0.53 * 30 - 0.47 * 30)) < 1e-9, groups["0 份"]
+assert (groups["1–99 份"]["orders"], groups["1–99 份"]["alone"], groups["1–99 份"]["alone_won"]) == (1, 1, 1), "r3 跌: 20 ahead, filled alone, won"
+assert (groups["100–499 份"]["alone"], groups["100–499 份"]["alone_won"]) == (1, 0) and abs(groups["100–499 份"]["pnl"] + 0.47 * 30) < 1e-9, "r2 涨: lost"
+assert (groups["500–1999 份"]["orders"], groups["500–1999 份"]["filled"], groups["2000–9999 份"]["filled"]) == (1, 0, 0), "3,100 ahead (better too)"
+opened_groups = {g["name"]: (g["orders"], g["filled"], g["alone"]) for g in P.queue_groups(ended, "queue_open")}
+assert opened_groups == {"0 份": (3, 2, 0), "1–99 份": (1, 1, 1)}, opened_groups  # (r2 涨: at most 80 left)
+said = P.queue_group_lines(ended, "queue")
+assert said[0] == "· 前面 0 份：4 单，有成交 2（50%），其中两边都成交 2；每份盈亏 +3.0¢（合计 +$1.80）", said[0]
+assert said[2] == "· 前面 100–499 份：1 单，有成交 1（100%），其中两边都成交 0；只成交这一边 1 单、赢 0（0%）；每份盈亏 −47.0¢（合计 −$14.10）", said[2]
+assert said[3] == "· 前面 500–1999 份：1 单，有成交 0（0%）", said[3]
+grouped_text = P.queue_text(rows + [{**r, "key": "BTC-5M", "start_ms": starts[0] - 86_400_000, "seen_ms": 1, "placed_ms": 2} for r in ended], NOW)
+assert "按挂上时排在前面的份数（同价位 + 更高价）分组（已结束的第 1 档，涨跌两边各算一单）：\n· 前面 0 份：4 单" in grouped_text, grouped_text
+assert "按撮合开启时前面最多还剩的份数（同价位 + 更高价）分组（已结束的第 1 档，涨跌两边各算一单）：\n· 前面 0 份：3 单" in grouped_text
+assert "怎么看：排得靠后的那几组如果只成交一边的多" in grouped_text and "怎么看" not in text, "said once there are groups"
+assert P.signed_cents(-0.04) == "+0.0¢" and P.signed_cents(-0.06) == "−0.1¢" and P.signed_usd(-3.2) == "−$3.20" and P.signed_usd(-0.001) == "+$0.00", \
+    "never a minus zero"
+
 assert P.span_words(12.34) == "12.3 秒" and P.span_words(245) == "4 分 5 秒" and P.span_words(3600) == "1 小时 0 分" and P.span_words(86_315) == "23 小时 58 分 35 秒"
 assert P.cycle_words(300_000) == "每 5 分钟" and P.cycle_words(3_600_000) == "每小时" and P.cycle_words(m.DAY_MS) == "每天"
 
@@ -158,8 +208,29 @@ async def controller_flow() -> None:
     assert "新发布的场次挂上时同价位排在前面中位 30 份（1 场里 0 场两边都是第一个；/preopen 排队 看每一场）" in status, status
     cells = m.Bot.preopen_listing_cells(pair)
     assert cells == ["是", "2026-11-06 09:00:00.000", "2026-11-06 09:00:00.600", "2026-11-06 09:00:01.000", 0.4, "2026-11-06 09:00:00.300",
-                     0.0, 0.0, 30.0, 10.0, "2026-11-06 09:00:01.000"], cells
-    assert m.Bot.preopen_listing_cells({"slug": "x"}) == [""] * 11 and len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 11
+                     0.0, 0.0, 30.0, 10.0, "2026-11-06 09:00:01.000", "", "", "", "", ""], cells  # (matching not on yet: 1.154.91's empty)
+    assert m.Bot.preopen_listing_cells({"slug": "x"}) == [""] * 16 == [""] * m.Bot.PREOPEN_LISTING_CELLS
+    assert len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 16
+
+    # 1.154.91 — matching comes on: the book once more, what at most is still ahead (no more than stood there as ours came on,
+    # nor than stands there now besides ours; none once ours has a fill)
+    clock.ms = NOW + 600_000
+    api.book = {"data": {"bids": [[0.5, 4], [0.49, 50 + 12]], "asks": [[0.51, 50 + 70], [0.5, 9]]}}  # 跌: 12 at ours, 4 above; 涨: 70 at ours, 9 above (50¢)
+    ctl.note_open({**mk, "categorySlug": slug, "tradingStatus": "MATCHING_NOT_ENABLED"})
+    assert not ctl.open_looks, "not on yet"
+    ctl.note_open({**mk, "categorySlug": slug, "tradingStatus": "OPEN"})
+    assert list(ctl.open_looks) == [slug] and pair["open_seen_ms"] == NOW + 600_000
+    await asyncio.gather(*ctl.open_looks.values())
+    assert pair["queue_open"] == {"at": NOW + 600_000, "ms": 0, "down": {"same": 12.0, "better": 4.0, "best": 0.5, "left": 12.0},
+                                  "up": {"same": 70.0, "better": 9.0, "best": 0.5, "left": 0.0}}, pair["queue_open"]  # (涨: none ahead as ours came on)
+    assert json.loads(ctl.ledger.conn.execute("SELECT body FROM pairs WHERE slug=?", (slug,)).fetchone()[0])["queue_open"] == pair["queue_open"]
+    ctl.note_open({**mk, "categorySlug": slug, "tradingStatus": "OPEN"})
+    await asyncio.gather(*ctl.open_looks.values())
+    assert sum(1 for x in api.calls if x.endswith("/orderbook")) == 2, "one more read a window"
+    report = ctl.queue_report()
+    assert "撮合开启时还排在前面的（第 1 档，1 场）：涨 同价位最多还剩中位 0 份、更高价中位 9 份；跌 同价位最多还剩中位 12 份、更高价中位 4 份" in report, report
+    assert "撮合开启时 涨 前面最多还剩 0 份（更高价 9）、跌 最多还剩 12 份（更高价 4）" in report, report
+    assert m.Bot.preopen_listing_cells(pair)[-5:] == [0.0, 9.0, 12.0, 4.0, "2026-11-06 09:10:00.000"]
     await tp.PreopenTests.finish(None, ctl)
 
     # a window placed from the backlog (not at its listing): nothing read; a read that fails: its reason kept

@@ -318,7 +318,7 @@ async def the_preopen_files() -> None:
                      "档位价": "0.47", "每边份数": "100.0", "第几次挂": "1", "状态": "已结算", "挂出涨": "1", "挂出跌": "1", "成交涨": "100.0", "成交跌": "0.0", "成交份数": "100.0",
                      "成交额": "47.0", "结果": "涨", "盈亏": "53.0", "涨边盈亏": "53.0", "跌边盈亏": "", "按五五开预期": "3.0", "挂出时距开场（分钟）": "1433.3",
                      "首次成交距开场（分钟）": "10.0", "撤单用时（秒）": "0.6",
-                     **{c: "" for c in m.Bot.PREOPEN_RECORD_COLUMNS[-11:]}}, first  # (1.154.90: not placed at its listing — none of 发布就挂's)
+                     **{c: "" for c in m.Bot.PREOPEN_RECORD_COLUMNS[-m.Bot.PREOPEN_LISTING_CELLS:]}}, first  # (1.154.90: not placed at its listing — none of 发布就挂's)
     assert [col(r)["开场时间"] for r in recs[1:]] == sorted(col(r)["开场时间"] for r in recs[1:]), "the earliest window first"
     by = {(col(r)["开场时间"][-8:], col(r)["档位价"]): col(r) for r in recs[2:]}
     assert (by[("00:55:00", "0.47")]["结果"], by[("00:55:00", "0.47")]["盈亏"]) == ("跌", "-14.1")                       # 30 shares of the losing side at 47¢

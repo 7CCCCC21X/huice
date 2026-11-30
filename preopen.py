@@ -1152,6 +1152,7 @@ def book_bids(answer: Any, priced: bool) -> list[tuple[D, D]]:
 
 
 QUEUE_RESTING = ("open", "placing", "unknown")  # an order's states in which it may stand on the book (queue_figures: our own there)
+QUEUE_UNSIDED = "涨跌两边的结果编号认不出，盘口分不清哪边"  # (queue_figures had no figures: the record's queue says so)
 
 
 def queue_figures(answer: Any, pairs: list[dict]) -> dict[str, dict]:
@@ -1247,6 +1248,94 @@ def cadence_text(wins: list[list[dict]]) -> str:
     return "；".join(parts) or "还没有"
 
 
+# 1.154.91 (the owner, with a brief on pre-open queues — FIFO's tail fills only when a one-way rush sweeps the whole price, so on
+# the losing side): /preopen 排队's groups by the shares ahead of an order — 0, 1–99, 100–499, 500–1999, 2000–9999, 10,000 and more
+QUEUE_BOUNDS = (100, 500, 2_000, 10_000)
+QUEUE_GROUP_NAMES = ("0 份", "1–99 份", "100–499 份", "500–1999 份", "2000–9999 份", "1 万份以上")
+QUEUE_GROUP_LOOKS = (("queue", "按挂上时排在前面的份数（同价位 + 更高价）分组"), ("queue_open", "按撮合开启时前面最多还剩的份数（同价位 + 更高价）分组"))
+
+
+def queue_group(ahead: float) -> int:
+    """The group of a number of shares ahead (QUEUE_GROUP_NAMES' index): 0 for none, then one a bound passed."""
+    return 0 if ahead <= 1e-9 else 1 + sum(1 for bound in QUEUE_BOUNDS if ahead >= bound)
+
+
+def queue_groups(rows: Iterable[dict], which: str = "queue") -> list[dict]:
+    """1.154.91: the fresh records' first levels that are over (accounted), a side an order, grouped by the shares ahead of it in the
+    record's ``which`` look — "queue", as it came on: the same price's and the higher ones'; "queue_open", as matching came on:
+    what at most is left of the former (``left``) and the higher prices' then. Per group: the orders, those filled, those filled
+    with the other side too, those filled alone and how many of those won, the shares filled with a result and what they made. The
+    first level alone: a deeper one's price is lower, and a fill there is one-sided more often whatever its place in the queue."""
+    groups: dict[int, dict] = {}
+    for p in rows:
+        if not p.get("fresh") or int(p.get("level") or 0) or not p.get("accounted") or not isinstance(p.get(which), dict):
+            continue
+        orders = p.get("orders") or {}
+        filled = {side: float((orders.get(side) or {}).get("filled") or 0) for side in ("up", "down")}
+        payout, price = RESULT_PAY.get(str(p.get("result") or "")), pair_quote(p)[0]
+        for side in ("up", "down"):
+            fig = p[which].get(side)
+            if not isinstance(fig, dict):
+                continue
+            base = fig.get("left", fig.get("same")) if which == "queue_open" else fig.get("same")
+            ahead = float(base or 0) + float(fig.get("better") or 0)
+            g = groups.setdefault(queue_group(ahead), {"orders": 0, "filled": 0, "both": 0, "alone": 0, "alone_won": 0, "shares": 0.0, "pnl": 0.0})
+            g["orders"] += 1
+            if filled[side] <= 0:
+                continue
+            g["filled"] += 1
+            pays = None if payout is None else payout if side == "up" else 1 - payout
+            if filled["down" if side == "up" else "up"] > 0:
+                g["both"] += 1
+            else:
+                g["alone"] += 1
+                g["alone_won"] += int(pays is not None and pays > price)
+            if pays is not None:
+                g["shares"] += filled[side]
+                g["pnl"] += (pays - price) * filled[side]
+    return [{"group": n, "name": QUEUE_GROUP_NAMES[n], **groups[n]} for n in sorted(groups)]
+
+
+def queue_left(pair: dict, now: dict) -> dict:
+    """1.154.91 (look_open): queue_figures' figures for ``pair`` as matching came on, each side with ``left`` — at most this many of
+    the shares at its price are still before it: no more than stood there as it came on (its ``queue``: orders placed after it
+    join behind it), nor than stand there now besides it; 0 once it has a fill (all before it at that price went first). A side
+    whose first look has no figure: what stands there now."""
+    ack = pair.get("queue") if isinstance(pair.get("queue"), dict) else {}
+    for side, fig in now.items():
+        before = ack[side].get("same") if isinstance(ack.get(side), dict) else None
+        filled = float(((pair.get("orders") or {}).get(side) or {}).get("filled") or 0)
+        fig["left"] = 0.0 if filled > 0 else min(float(before), fig["same"]) if isinstance(before, (int, float)) else fig["same"]
+    return now
+
+
+def signed_usd(value: float) -> str:
+    """+$12.40 / −$3.20 (rounded first: never −$0.00)."""
+    value = round(value, 2)
+    return f"{'+' if value >= 0 else '−'}${abs(value):,.2f}"
+
+
+def signed_cents(value: float) -> str:
+    """+3.1¢ / −47.0¢ (rounded first: never −0.0¢)."""
+    value = round(value, 1)
+    return f"{'+' if value >= 0 else '−'}{abs(value):.1f}¢"
+
+
+def queue_group_lines(rows: Iterable[dict], which: str) -> list[str]:
+    """queue_groups' groups a line each (/preopen 排队)."""
+    out = []
+    for g in queue_groups(rows, which):
+        text = f"· 前面 {g['name']}：{g['orders']} 单，有成交 {g['filled']}（{g['filled'] / g['orders']:.0%}）"
+        if g["filled"]:
+            text += f"，其中两边都成交 {g['both']}"
+            if g["alone"]:
+                text += f"；只成交这一边 {g['alone']} 单、赢 {g['alone_won']}（{g['alone_won'] / g['alone']:.0%}）"
+            if g["shares"] > 0:
+                text += f"；每份盈亏 {signed_cents(g['pnl'] / g['shares'] * 100)}（合计 {signed_usd(g['pnl'])}）"
+        out.append(text)
+    return out
+
+
 def queue_side_words(figures: dict) -> str:
     """前面 30 份（更高价 0）, the book read before our order showed on it said."""
     return (f"前面 {figures['same']:g} 份（更高价 {figures['better']:g}）"
@@ -1257,6 +1346,7 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
     """1.154.90: /preopen 排队 — the latest fresh windows (found at their listing and placed): the listing rhythm by card, how soon
     after the listing the orders rested, and what stood ahead of them on the book as they did (look_queue), a window a line."""
     head = "新发布的场次：一出就挂了没有、挂上时前面排了多少（北京时间）"
+    rows = list(rows)  # (read more than once: the windows, the groups)
     wins = fresh_windows(rows)
     if not wins:
         return (head + "\n还没有数据：从 1.154.90 起，每发布一个新场次、两边挂上后读一次盘口记下来"
@@ -1285,6 +1375,19 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
         deeper = [p for ps in recent for p in ps[1:] if isinstance(p.get("queue"), dict) and "up" in p["queue"]]
         if deeper:
             lines.append(f"更深的档（{len(deeper)} 条，和第 1 档一起挂上的）：同价位中位 涨 {mid(deeper, 'up', 'same'):g}、跌 {mid(deeper, 'down', 'same'):g} 份")
+    opened = [p for p in firsts if isinstance(p.get("queue_open"), dict) and "up" in p["queue_open"]]
+    if opened:  # 1.154.91
+        left = lambda side, field: upper_mid([float(p["queue_open"][side].get(field, p["queue_open"][side]["same"])) for p in opened])
+        lines.append(f"撮合开启时还排在前面的（第 1 档，{len(opened)} 场）：涨 同价位最多还剩中位 {left('up', 'left'):g} 份、更高价中位 {left('up', 'better'):g} 份；"
+                     f"跌 同价位最多还剩中位 {left('down', 'left'):g} 份、更高价中位 {left('down', 'better'):g} 份")
+    grouped = False
+    for which, title in QUEUE_GROUP_LOOKS:  # 1.154.91: every fresh record kept, not the latest windows alone
+        if groups := queue_group_lines(rows, which):
+            lines += [f"{title}（已结束的第 1 档，涨跌两边各算一单）："] + groups
+            grouped = True
+    if grouped:
+        lines.append("怎么看：排得靠后的那几组如果只成交一边的多、赢得少、每份亏，就是排在后面的单只有行情单边冲过来时才成交；"
+                     "攒一两周再定要不要设“前面超过多少份就不挂 / 提前撤”")
     failed = [p for p in firsts if isinstance(p.get("queue"), dict) and p["queue"].get("error")]
     if failed:
         lines.append(f"{len(failed)} 场盘口没读成，如：{failed[0]['queue']['error']}")
@@ -1304,6 +1407,9 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
             bits.append("盘口没读成：" + str(q["error"]))
         else:
             bits.append("盘口还没读")
+        if isinstance(o := p.get("queue_open"), dict) and "up" in o:  # 1.154.91
+            bits.append(f"撮合开启时 涨 前面最多还剩 {o['up'].get('left', o['up']['same']):g} 份（更高价 {o['up']['better']:g}）、"
+                        f"跌 最多还剩 {o['down'].get('left', o['down']['same']):g} 份（更高价 {o['down']['better']:g}）")
         lines.append(f"· {card_words(str(p.get('key') or ''))} {when(int(p['start_ms']), now_ms)} 开场的：" + "，".join(bits))
     return "\n".join(lines)
 
@@ -3188,6 +3294,7 @@ class Controller:
         self.listing_lags: collections.deque = collections.deque(maxlen=LISTING_LAGS)  # ms from a window's entry into the range to its listing seen (sprint_lead_ms)
         self.listing_miss: dict[str, int] = {}  # 1.154.90: window -> when the last probe that found it not listed yet went out (miss_ms), the latest last
         self.queue_looks: dict[str, asyncio.Task] = {}  # 1.154.90: window -> its book read right after its fresh placement (look_queue)
+        self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
         self.account_started_ms = 0  # when the snapshot read under way began (1.154.8: the hold says how far the first has come)
@@ -3506,12 +3613,31 @@ class Controller:
         """1.154.90: a window found at its listing (fresh) now resting on both sides: its book read once (look_queue), asked for
         by the first of its records to rest — its other levels resting by then are counted with it."""
         window = str(pair.get("window") or window_of(pair))
-        if window in self.queue_looks or not pair.get("market_id"):
+        if pair.get("market_id"):
+            self.look_once(self.queue_looks, window, lambda: self.look_queue(window, str(pair["market_id"])))
+
+    def look_once(self, looks: dict, window: str, make: Any) -> None:
+        """A window's book read started once (queue_looks, open_looks: window -> its task); past QUEUE_LOOKS_KEPT the finished ones
+        are let go, the oldest first."""
+        if window in looks:
             return
-        if len(self.queue_looks) >= QUEUE_LOOKS_KEPT:  # (one a window: the finished ones let go, the oldest first)
-            for key in [k for k, task in self.queue_looks.items() if task.done()][:QUEUE_LOOKS_KEPT // 4]:
-                del self.queue_looks[key]
-        self.queue_looks[window] = asyncio.create_task(self.look_queue(window, str(pair["market_id"])), name="preopen-queue-look")
+        if len(looks) >= QUEUE_LOOKS_KEPT:
+            for key in [k for k, task in looks.items() if task.done()][:QUEUE_LOOKS_KEPT // 4]:
+                del looks[key]
+        looks[window] = asyncio.create_task(make(), name="preopen-queue-look")
+
+    async def read_book(self, market_id: str) -> tuple[Any, str]:
+        """A market's order book on the mode's low traffic (never ahead of an order): (the answer, "") or (None, why not)."""
+        try:
+            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.urllib.parse.quote(market_id)}/orderbook"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as failure:
+            return None, core.clean_error(failure) or type(failure).__name__
+        data = answer.get("data", answer) if isinstance(answer, dict) else None
+        if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
+            return None, "订单簿格式异常"
+        return answer, ""
 
     def window_rows(self, window: str) -> list[dict]:
         """A window's records, every level and attempt (the ledger's index: Ledger.tries)."""
@@ -3530,16 +3656,7 @@ class Controller:
         the read went out (``at``) and how long its answer took (``ms``); a read that fails leaves its reason (``error``). On
         the mode's low traffic: never ahead of an order. One read a window, a minute's worth at the most of the listings."""
         asked = self.now()
-        answer, error = None, ""
-        try:
-            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.urllib.parse.quote(market_id)}/orderbook"))
-            data = answer.get("data", answer) if isinstance(answer, dict) else None
-            if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
-                error = "订单簿格式异常"
-        except asyncio.CancelledError:
-            raise
-        except Exception as failure:
-            error = core.clean_error(failure) or type(failure).__name__
+        answer, error = await self.read_book(market_id)
         took = self.now() - asked
         rows = [p for p in self.window_rows(window) if p.get("fresh") and str(p.get("market_id") or "") == market_id
                 and 0 < int(p.get("placed_ms") or 0) <= asked and not p.get("queue")]
@@ -3547,7 +3664,26 @@ class Controller:
             return
         figures = {} if error else queue_figures(answer, rows)
         for p in rows:
-            p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or "涨跌两边的结果编号认不出，盘口分不清哪边"})}
+            p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or QUEUE_UNSIDED})}
+        self.ledger.save_many(rows)
+
+    async def look_open(self, window: str, market_id: str) -> None:
+        """1.154.91 (the owner, with a brief on pre-open queues: "开盘剩多少"): the book of a fresh window read once more as its
+        matching is first seen on (note_open) — what stands ahead of each of its fresh records still resting then goes on the
+        record as ``queue_open``: queue_figures' figures, and by side ``left`` — at most this many of the shares at our price
+        are still before ours: no more than stood there as ours came on (the queue's figure; orders after ours join behind it)
+        nor than stand there now besides ours; 0 once ours has a fill (all before it at that price went first)."""
+        asked = self.now()
+        answer, error = await self.read_book(market_id)
+        took = self.now() - asked
+        rows = [p for p in self.window_rows(window) if p.get("fresh") and str(p.get("market_id") or "") == market_id
+                and p["phase"] == "active" and not p.get("queue_open")]
+        if not rows:
+            return
+        figures = {} if error else queue_figures(answer, rows)
+        for p in rows:
+            got = figures.get(p["slug"])
+            p["queue_open"] = {"at": asked, "ms": took, **(queue_left(p, got) if got else {"error": error or QUEUE_UNSIDED})}
         self.ledger.save_many(rows)
 
     def queue_report(self) -> str:
@@ -5097,6 +5233,8 @@ class Controller:
         for pair in seen:
             pair["open_seen_ms"] = self.now()
         self.ledger.save_many(seen)
+        if fresh := next((pair for pair in seen if pair.get("fresh") and pair.get("market_id")), None):  # 1.154.91: what is still ahead now
+            self.look_once(self.open_looks, slug, lambda: self.look_open(slug, str(fresh["market_id"])))
 
     def in_sprint(self, pair: dict) -> bool:
         """The last stretch: past the cancel time, before the signed expiry, with an order that may still be on the book —
@@ -6594,7 +6732,7 @@ class Controller:
                         raise job.exception()
             finally:
                 bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
-                                          *self.queue_looks.values())
+                                          *self.queue_looks.values(), *self.open_looks.values())
                         if task is not None]  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
                 for job in [*stops, *jobs, *bulk]:
                     job.cancel()
