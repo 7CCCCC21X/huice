@@ -3294,6 +3294,7 @@ class Controller:
         self.listing_lags: collections.deque = collections.deque(maxlen=LISTING_LAGS)  # ms from a window's entry into the range to its listing seen (sprint_lead_ms)
         self.listing_miss: dict[str, int] = {}  # 1.154.90: window -> when the last probe that found it not listed yet went out (miss_ms), the latest last
         self.queue_looks: dict[str, asyncio.Task] = {}  # 1.154.90: window -> its book read right after its fresh placement (look_queue)
+        self.queue_wait: dict[str, set[str]] = {}  # 1.154.92: window -> its fresh records resting whose book read is still to come
         self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
@@ -3610,11 +3611,18 @@ class Controller:
             self.refusal_table["before"] += 1
 
     def queue_soon(self, pair: dict) -> None:
-        """1.154.90: a window found at its listing (fresh) now resting on both sides: its book read once (look_queue), asked for
-        by the first of its records to rest — its other levels resting by then are counted with it."""
+        """1.154.90: a record of a window found at its listing (fresh) now resting on both sides: its window's book read (look_queue),
+        the levels resting together counted on one read. 1.154.92: each record waits by its own key (queue_wait) until a read
+        counts it — the one read a window, asked for by the first record to rest, counted only those resting by then: the deeper
+        levels go out beside the first, and a first level whose orders were still on their way was never read (11-30: 9 windows
+        of 20 盘口还没读). A record resting while a read is out is read in the next round, at once after it."""
         window = str(pair.get("window") or window_of(pair))
-        if pair.get("market_id"):
-            self.look_once(self.queue_looks, window, lambda: self.look_queue(window, str(pair["market_id"])))
+        if not pair.get("market_id"):
+            return
+        self.queue_wait.setdefault(window, set()).add(str(pair["slug"]))
+        if (task := self.queue_looks.get(window)) is not None and task.done():
+            del self.queue_looks[window]  # (a round that has ended: another for this record)
+        self.look_once(self.queue_looks, window, lambda: self.look_queue(window, str(pair["market_id"])))
 
     def look_once(self, looks: dict, window: str, make: Any) -> None:
         """A window's book read started once (queue_looks, open_looks: window -> its task); past QUEUE_LOOKS_KEPT the finished ones
@@ -3650,22 +3658,44 @@ class Controller:
                     out.append(p)
         return out
 
+    def queue_waiting(self, window: str, market_id: str) -> set[str]:
+        """The window's records still waiting for their book read (queue_wait), those no longer to be counted let go first: gone or
+        renamed (a re-quote), counted already, not fresh, of another market."""
+        waiting = self.queue_wait.get(window)
+        if not waiting:
+            return set()
+        present = {str(p["slug"]): p for p in self.window_rows(window)}
+        for slug in list(waiting):
+            p = present.get(slug)
+            if p is None or p.get("queue") or not p.get("fresh") or str(p.get("market_id") or "") != market_id:
+                waiting.discard(slug)
+        return waiting
+
     async def look_queue(self, window: str, market_id: str) -> None:
         """1.154.90 (the owner: "挂最新的场次 前面有多少人提前挂好了"): the book of a window just listed and placed, read once —
         what stood ahead of each of its fresh records resting by then (queue_figures) goes on the record as ``queue``, with when
         the read went out (``at``) and how long its answer took (``ms``); a read that fails leaves its reason (``error``). On
         the mode's low traffic: never ahead of an order. One read a window, a minute's worth at the most of the listings."""
-        asked = self.now()
-        answer, error = await self.read_book(market_id)
-        took = self.now() - asked
-        rows = [p for p in self.window_rows(window) if p.get("fresh") and str(p.get("market_id") or "") == market_id
-                and 0 < int(p.get("placed_ms") or 0) <= asked and not p.get("queue")]
-        if not rows:
-            return
-        figures = {} if error else queue_figures(answer, rows)
-        for p in rows:
-            p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or QUEUE_UNSIDED})}
-        self.ledger.save_many(rows)
+        try:
+            while self.queue_waiting(window, market_id):  # 1.154.92: a round a read, until every record waiting is counted
+                asked = self.now()
+                answer, error = await self.read_book(market_id)
+                took = self.now() - asked
+                waiting = self.queue_waiting(window, market_id)
+                present = {str(p["slug"]): p for p in self.window_rows(window)}
+                rows = [present[s] for s in sorted(waiting) if 0 < int(present[s].get("placed_ms") or 0) <= asked]
+                if rows:  # (the rest rested while this read was out: the next round's)
+                    # every record of the window on the book by then — one counted in an earlier round too: our own shares there, not
+                    # somebody's ahead (queue_figures' ours_above); figures go on the waiting ones alone
+                    resting = [p for p in present.values() if str(p.get("market_id") or "") == market_id and 0 < int(p.get("placed_ms") or 0) <= asked]
+                    figures = {} if error else queue_figures(answer, resting)
+                    for p in rows:
+                        p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or QUEUE_UNSIDED})}
+                        waiting.discard(str(p["slug"]))
+                    self.ledger.save_many(rows)
+        finally:
+            if not self.queue_wait.get(window):
+                self.queue_wait.pop(window, None)
 
     async def look_open(self, window: str, market_id: str) -> None:
         """1.154.91 (the owner, with a brief on pre-open queues: "开盘剩多少"): the book of a fresh window read once more as its

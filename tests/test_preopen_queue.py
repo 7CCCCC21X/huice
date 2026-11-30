@@ -284,6 +284,50 @@ async def controller_flow() -> None:
 asyncio.run(controller_flow())
 
 
+# --- 1.154.92: a deeper level rests first — the first level, resting while that read is out, is read in a round of its own ------------
+async def levels_race() -> None:
+    start = NOW + 900_000
+    slug = f"btc-updown-15m-{start // 1000}"
+    ctl, api, clock = tp.controller([tp.market(at=start)], PREOPEN_MARKETS="btc", PREOPEN_LEVELS="48x20", PREOPEN_DEEP_AHEAD_MINUTES="0")
+    gate, real_call = asyncio.Event(), api.call
+    api.book = {"data": {"bids": [[0.49, 50 + 10], [0.48, 20 + 5]], "asks": [[0.51, 50], [0.52, 20]]}}  # 跌 (index 1, priced): 10 and 5 besides ours
+
+    async def call(method, path, **kwargs):
+        if path.endswith("/orderbook"):
+            api.calls.append(path)
+            await gate.wait()
+            return copy.deepcopy(api.book)
+        return await real_call(method, path, **kwargs)
+    api.call = call
+    api.unlisted = {slug}
+    await ctl.discover()
+    clock.ms += 500
+    api.unlisted = set()
+    await ctl.discover()
+    items = sorted((ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())), key=lambda c: c["level"])
+    assert [(c["slug"], c["fresh"], c["miss_ms"]) for c in items] == [(slug, True, NOW), (slug + "#1", True, NOW)], items
+    await ctl.place_pair(items[1])  # the deeper level rests first: its read goes out, and waits
+    await asyncio.sleep(0)
+    assert list(ctl.queue_looks) == [slug] and ctl.queue_wait[slug] == {slug + "#1"}
+    clock.ms += 100
+    await ctl.place_pair(items[0])  # the first level rests while that read is out
+    assert ctl.queue_wait[slug] == {slug, slug + "#1"} and not ctl.queue_looks[slug].done(), "waiting for the read out, not another beside it"
+    gate.set()
+    await asyncio.gather(*ctl.queue_looks.values())
+    first, deep = ctl.ledger.rows[slug], ctl.ledger.rows[slug + "#1"]
+    assert deep["queue"] == {"at": NOW + 500, "ms": 100, "down": {"same": 5.0, "better": 60.0, "best": 0.49}, "up": {"same": 0.0, "better": 50.0, "best": 0.49}}, deep["queue"]
+    assert first["queue"] == {"at": NOW + 600, "ms": 0, "down": {"same": 10.0, "better": 0.0, "best": 0.49}, "up": {"same": 0.0, "better": 0.0, "best": 0.49}}, \
+        ("read in a round of its own", first["queue"])
+    assert sum(1 for x in api.calls if x.endswith("/orderbook")) == 2 and slug not in ctl.queue_wait, (api.calls, ctl.queue_wait)
+    ctl.queue_soon(first)  # counted already: nothing read
+    await asyncio.gather(*ctl.queue_looks.values())
+    assert sum(1 for x in api.calls if x.endswith("/orderbook")) == 2 and slug not in ctl.queue_wait
+    await tp.PreopenTests.finish(None, ctl)
+
+
+asyncio.run(levels_race())
+
+
 # --- /preopen 排队 ------------------------------------------------------------------------------------------------------------
 async def command() -> None:
     told = []
