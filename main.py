@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.97"
+VERSION = "1.154.98"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1126,6 +1126,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "/preopen 的“速度”行也会写出 Predict 应答里自己报的数和建议填多少（1.154.61）。"
      "0 = 不填——1.154.64 起不填就照 Predict 应答里报的这把 Key 的限额自动跑（见下面“按 Predict 报的限额自动定速”），一般不用填；填了以填的为准——1.154.67 起填的比 Predict 应答里报的大时按报的（多填没用，只会被拒）；"
      "1.154.97：但这把 Key 一分钟里被 Predict 放行过的下单比报的数还多、近 1 小时又没被拒时，说明报的不是每分钟的上限，按填的跑（一被拒就退回按报的）。"
+     "1.154.98：Predict 应答里下单撤单报的若是每秒的突发上限（比如每秒 320 次），那不是每分钟的数，不拿它压填的 Trading。"
      "和下面的 General 两项都填了才生效（各自点保存，先填哪项都行）。填了之后（1.154.60）：预挂的下单撤单和读取各按各的额度跑——Predict 本来就是分开算的——"
      "机器人只用到限额的八成，并先扣掉主 Key、规则吃单 Key 可能用的份额（/preopen 会写出实际用的两个数）；挂单、撤后核对、重读的并发跟着放大。"
      "原来按“每把 Key 每分钟 240 次”自己限速，一天的场次全撤后挂回要约 3 小时；$50K 档（5000 / 5000）填上后模拟约 8 分钟。"
@@ -2090,7 +2091,31 @@ PREDICT_SENT: dict[tuple[str, str], "SendCount"] = {}   # (key, "trade" / "read"
 PREDICT_BUCKETS_SAID: dict[str, dict[str, dict]] = {}   # key -> group -> the latest answer's figures (predict_bucket_sample)
 BUCKET_SAMPLE_S = 1.0     # a group's figures are taken at most this often (the counts beside them are sums over a minute)
 BUCKET_FRESH_S = 1800.0   # ...and said for half an hour after (a group not asked since: its last figures are not today's word)
-_RATELIMIT_FIELD = re.compile(r"(?:^|[;,\s])([qrtw])=(\d+)")  # the IETF draft's fields: q (limit), w (window), r (remaining), t (reset)
+BURST_RESETS = 5  # 1.154.98: answers saying no window, each one's count to end within the second, before their limit is taken for a second's
+
+
+def _ratelimit_items(text: str) -> list[dict]:
+    """The items of an IETF draft rate-limit header (1.154.98), split at its commas: `"rpm";q=2000;w=60` (a quoted name, then its
+    fields) or `240;w=60` (draft 3: the quota bare) — each {"name": …} with the fields it has of q (quota), w (window, seconds),
+    r (remaining), t (reset). (Before 1.154.98 the first q and the first w were taken, whichever policies they were of.)"""
+    items = []
+    for part in str(text).split(","):
+        tokens = [token.strip() for token in part.split(";")]
+        if not any(tokens):
+            continue
+        item: dict = {"name": ""}
+        for at, token in enumerate(tokens):
+            field, equals, value = token.partition("=")
+            field, value = field.strip().lower(), value.strip().strip('"')
+            if equals and field in ("q", "w", "r", "t") and value.isdigit():
+                item[field] = int(value)
+            elif not equals and at == 0:
+                if token.isdigit():
+                    item["q"] = int(token)
+                else:
+                    item["name"] = token.strip('"')[:24]
+        items.append(item)
+    return items
 
 
 class SendCount:
@@ -2170,34 +2195,67 @@ def predict_bucket_sample(key: str, group: str, raw: Mapping[str, str], status: 
     "x-" before them too), or the draft's "ratelimit-policy: q=…;w=…" and "ratelimit: r=…;t=…" — kept by key and group,
     with what the bot had sent of that kind (an order or a read) since the window would have begun: on this key and on all
     of them, over the last window and since the clock's window began (a limiter counting by the clock's minutes). At most
-    one a group every BUCKET_SAMPLE_S."""
-    numbers: dict[str, int] = {}
+    one a group every BUCKET_SAMPLE_S.
+
+    1.154.98: the window each limit is said for. 12-01 the orders' answers (下单撤单) said 320 — the console's Trading 2,000
+    a minute, and the owner, from Predict's page: a second's limit, the "trade burst" Predict put on orders and cancels —
+    and 1.154.67 on held the Trading given to it as a minute's (256 a minute). "minute": the limit a minute where one is
+    said for a minute or longer (bucket_minute), else 0; "burst": (limit, seconds) where one is said for a shorter window.
+    Where no window is said, the answers' resets tell it: BURST_RESETS of them in a row, each count ending within the
+    second, the same limit — a second's."""
+    plain: dict[str, int] = {}
+    policies: list[dict] = []  # (1.154.98: every policy the answer says — "ratelimit-policy", or draft 3's after the quota)
+    current: dict = {}  # (...and the one its count is of: the draft's "ratelimit", by its name)
     for name, value in raw.items():
-        text = str(value)
-        if name.endswith("ratelimit-limit") and text.strip().isdigit():
-            numbers.setdefault("limit", int(text))
-        elif name.endswith("ratelimit-remaining") and text.strip().isdigit():
-            numbers.setdefault("remaining", int(text))
-        elif name.endswith("ratelimit-reset") and text.strip().isdigit():
-            numbers.setdefault("reset", int(text))
-        elif name.endswith("ratelimit-policy") or name.endswith("ratelimit"):
-            for field, digits in _RATELIMIT_FIELD.findall(text):
-                numbers.setdefault({"q": "limit", "w": "window", "r": "remaining", "t": "reset"}[field], int(digits))
-    if "limit" not in numbers or "remaining" not in numbers:
+        text = str(value).strip()
+        if name.endswith("ratelimit-limit"):
+            if text.isdigit():
+                plain.setdefault("limit", int(text))
+            elif items := _ratelimit_items(text):  # (draft 3: "10, 10;w=1, 50;w=60" — the quota now, then the policies)
+                if "q" in items[0]:
+                    plain.setdefault("limit", items[0]["q"])
+                policies += [item for item in items[1:] if "q" in item]
+        elif name.endswith("ratelimit-remaining") and text.isdigit():
+            plain.setdefault("remaining", int(text))
+        elif name.endswith("ratelimit-reset") and text.isdigit():
+            plain.setdefault("reset", int(text))
+        elif name.endswith("ratelimit-policy"):
+            policies += [item for item in _ratelimit_items(text) if "q" in item]
+        elif name.endswith("ratelimit") and not current:
+            current = next(iter(_ratelimit_items(text)), {})
+    # the policy the count is of: by its name, else the one of the limit said — or, no limit said apart, the first
+    pick = (next((p for p in policies if current.get("name") and p["name"] == current["name"]), None)
+            or next((p for p in policies if "limit" in plain and p["q"] == plain["limit"]), None)
+            or (policies[0] if policies and "limit" not in plain else None)) or {}
+    numbers = {"limit": plain.get("limit", pick.get("q")), "remaining": plain.get("remaining", current.get("r")),
+               "reset": plain.get("reset", current.get("t")), "window": pick.get("w")}
+    if numbers["limit"] is None or numbers["remaining"] is None:
         return
     now = time.time()
-    if numbers.get("reset", 0) > 10 ** 6:  # (an epoch second, as some APIs give it: the seconds left)
+    if (numbers["reset"] or 0) > 10 ** 6:  # (an epoch second, as some APIs give it: the seconds left)
         numbers["reset"] = max(0, int(numbers["reset"] - now))
     groups = PREDICT_BUCKETS_SAID.setdefault(key, {})
     last = groups.get(group)
     if last is not None and now - last["at"] < BUCKET_SAMPLE_S and status != 429:
         return
     kind = "trade" if group in ("下单撤单", "订单") else "read"  # (1.154.63: the order reads are the Trading bucket's)
-    window = float(numbers.get("window") or 60)
+    # 1.154.98: a minute's limit (a longer window's: a minute's share of it), and one said for a shorter window
+    spans = [(int(p["q"]), int(p.get("w") or 60)) for p in policies] or [(int(numbers["limit"]), int(numbers["window"] or 60))]
+    minute = min((q * 60 // w for q, w in spans if w >= 60), default=0)
+    burst = min(((q, w) for q, w in spans if w < 60), key=lambda qw: qw[0] / qw[1], default=None)
+    resets = top = 0
+    if not policies and numbers["reset"] is not None:  # no window said: the resets tell it
+        if last is not None and last.get("limit") == numbers["limit"] and not last.get("policies"):
+            resets, top = int(last.get("resets", 0)), int(last.get("reset_top", 0))
+        resets, top = resets + 1, max(top, int(numbers["reset"]))
+        if resets >= BURST_RESETS and top <= 1:
+            minute, burst, numbers["window"] = 0, (int(numbers["limit"]), 1), 1
+    window = float(numbers["window"] or 60)
     began = now - now % window
     mine_clock, all_clock = predict_sent_since(began, kind, key), predict_sent_since(began, kind)
     groups[group] = {"at": now, "status": status, "limit": numbers["limit"], "remaining": numbers["remaining"],
-                     "reset": numbers.get("reset"), "window": window, "kind": kind, "elapsed": now - began,
+                     "reset": numbers["reset"], "window": window, "kind": kind, "elapsed": now - began,
+                     "minute": minute, "burst": burst, "policies": bool(policies), "resets": resets, "reset_top": top,
                      "mine": predict_sent_since(now - window, kind, key), "mine_clock": mine_clock,
                      "all": predict_sent_since(now - window, kind), "all_clock": all_clock,
                      # 1.154.66: the clock's window before this one — a limiter by "sliding window counter" (this window's count, and the
@@ -2229,6 +2287,34 @@ def predict_bucket_whose(sample: Mapping) -> str:
     return ""
 
 
+def bucket_minute(sample: Mapping) -> int:
+    """A sample's limit a minute (1.154.98): as said for a minute or longer; 0 where it was said for a shorter window alone —
+    Predict's trade burst, orders and cancels a second (predict_bucket_sample)."""
+    return int(sample["minute"]) if "minute" in sample else int(sample["limit"])
+
+
+def burst_span(seconds: int) -> str:
+    """每秒 / 每 10 秒 — a shorter window's words (1.154.98)."""
+    return "每秒" if int(seconds) <= 1 else f"每 {int(seconds)} 秒"
+
+
+def bucket_words(sample: Mapping) -> str:
+    """A sample's limit in words (1.154.98): 每分钟 N 次 — and a shorter window's beside it, or alone: 每秒 N 次（突发上限）."""
+    minute, burst = bucket_minute(sample), sample.get("burst")
+    if burst and not minute:
+        return f"{burst_span(burst[1])} {burst[0]} 次（突发上限，不是每分钟的）"
+    return f"每分钟 {minute} 次" + (f"（另有突发上限：{burst_span(burst[1])} {burst[0]} 次）" if burst else "")
+
+
+def predict_burst_said(key: str, group: str = "下单撤单") -> tuple[int, int] | None:
+    """(limit, seconds) of the shorter window the answers on ``key`` said of ``group`` within BUCKET_FRESH_S — Predict's trade
+    burst on orders and cancels (1.154.98: 12-01, 320 a second) — or None."""
+    sample = (PREDICT_BUCKETS_SAID.get(key) or {}).get(group)
+    if not sample or time.time() - sample["at"] > BUCKET_FRESH_S or not sample.get("burst"):
+        return None
+    return int(sample["burst"][0]), int(sample["burst"][1])
+
+
 def predict_buckets_short(key: str) -> str:
     """predict_buckets_line in a few words, for /diag's line on each key: the latest limit and what was left, by kind."""
     now = time.time()
@@ -2237,7 +2323,7 @@ def predict_buckets_short(key: str) -> str:
     for kind, title in (("read", "General"), ("trade", "Trading（含读订单）")):
         seen = sorted((s for s in groups if s["kind"] == kind), key=lambda s: s["at"])
         if seen:
-            words.append(f"{title} 每分钟 {seen[-1]['limit']} 次（剩 {seen[-1]['remaining']}）")
+            words.append(f"{title} {bucket_words(seen[-1])}（剩 {seen[-1]['remaining']}）")
     return ("Predict 报：" + "、".join(words)) if words else ""
 
 
@@ -2258,13 +2344,13 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
         seen = sorted(((g, s) for g, s in groups.items() if s["kind"] == kind), key=lambda gs: gs[1]["at"])
         if not seen:
             continue
-        limits = sorted({int(s["limit"]) for _, s in seen})
+        labels = list(dict.fromkeys(bucket_words(s) for _, s in seen))  # (1.154.98: a second's limit said as one)
         group, last = seen[-1]
         used = int(last["limit"]) - int(last["remaining"])
-        if len(limits) == 1:
-            head = f"{title}（{'、'.join(g for g, _ in seen)}）每分钟 {limits[0]} 次"
+        if len(labels) == 1:
+            head = f"{title}（{'、'.join(g for g, _ in seen)}）{labels[0]}"
         else:
-            head = f"{title}：" + "、".join(f"{g} 每分钟 {s['limit']} 次" for g, s in seen)
+            head = f"{title}：" + "、".join(f"{g} {bucket_words(s)}" for g, s in seen)
         title = count
         whose = predict_bucket_whose(last)
         if apart and whose in ("机器人几把 Key 合在一起算（同一个 App）", ""):
@@ -2276,26 +2362,34 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
                      + f"；同期这把 Key 发了 {mine_n} 次{title}、机器人所有 Key {all_n} 次" + (f"→{whose}" if whose else ""))
     text = "Predict 应答里报的限额：" + "；".join(parts)
     if app is not None:
-        trade = [int(s["limit"]) for s in groups.values() if s["kind"] == "trade"]
-        read = [int(s["limit"]) for s in groups.values() if s["kind"] == "read"]
-        said_trade, said_read = (min(trade) if trade else 0), (min(read) if read else 0)
+        # (1.154.98: a minute's figures alone — the orders' a second's burst is none, and with it alone the orders' minute is unsaid)
+        said_trade, said_read = predict_said_limits(key)
+        burst = predict_burst_said(key)
+        burst_said = f"Predict 应答里下单撤单只报了{burst_span(burst[1])} {burst[0]} 次的突发上限，不是每分钟的" if burst else ""
         if not any(app):
             if said_trade and said_read:
                 text += f"。→ 控制台“开盘前预挂”里的“Predict 限额”两项可以照这个填：Trading {said_trade}、General {said_read}"
+            elif said_read and burst:
+                text += f"。→ “Predict 限额”的 General 可以填 {said_read}；Trading 照 Predict 开发者后台 Rate limits 页上每分钟的数填（{burst_said}）"
             elif said_read:
                 text += f"。→ “Predict 限额”的 General 可以填 {said_read}；Trading 等下单的应答带回来再看（下一次挂单后）"
         else:
             loose = PREDICT_WRITES_TAKEN.get(key, (0, 0))[0] if said_trade and PREDICT_WRITES_TAKEN.get(key, (0, 0))[0] > said_trade \
                 and not predict_refused_lately(PREDICT_TRADE_PACERS, key) else 0
-            notes = [(f"还没填 {name}（两项都填了才生效）" + (f"，Predict 报的是 {said}" if said else "") if not mine
-                      # 1.154.97: Predict took more orders in a minute than it said, refusing none — the given Trading goes on
-                      else f"填的 {name} {mine} 比 Predict 报的 {said} 大——按填的 {mine} 跑：这把 Key 一分钟里被 Predict 放行过 {loose} 张下单、"
-                           f"近 1 小时没被拒（429），报的 {said} 不是每分钟的上限；一旦被拒就自动退回按 {said}" if name == "Trading" and loose and mine > said
-                      # 1.154.67: one given above what the key said is not what the mode goes by (preopen_app_capped)
-                      else f"填的 {name} {mine} 比 Predict 报的 {said} "
-                      + ((f"大——按 Predict 报的 {said} 跑（两项都清成 0 就全照 Predict 报的自动跑）" if said >= PREOPEN_APP_MIN else "大——会被拒")
-                         if mine > said else "小，可以改大"))
-                     for name, mine, said in (("Trading", app[0], said_trade), ("General", app[1], said_read)) if not mine or (said and mine != said)]
+            notes = []
+            for name, mine, said in (("Trading", app[0], said_trade), ("General", app[1], said_read)):
+                if name == "Trading" and burst and not said:
+                    # 1.154.98: no minute's figure said for the orders — nothing to hold the given one to
+                    notes.append(f"填的 Trading {mine} 照跑：{burst_said}" if mine else f"还没填 Trading（两项都填了才生效）：照 Predict 开发者后台 Rate limits 页上每分钟的数填（{burst_said}）")
+                elif not mine or (said and mine != said):
+                    notes.append(f"还没填 {name}（两项都填了才生效）" + (f"，Predict 报的是 {said}" if said else "") if not mine
+                                 # 1.154.97: Predict took more orders in a minute than it said, refusing none — the given Trading goes on
+                                 else f"填的 {name} {mine} 比 Predict 报的 {said} 大——按填的 {mine} 跑：这把 Key 一分钟里被 Predict 放行过 {loose} 张下单、"
+                                      f"近 1 小时没被拒（429），报的 {said} 不是每分钟的上限；一旦被拒就自动退回按 {said}" if name == "Trading" and loose and mine > said
+                                 # 1.154.67: one given above what the key said is not what the mode goes by (preopen_app_capped)
+                                 else f"填的 {name} {mine} 比 Predict 报的 {said} "
+                                 + ((f"大——按 Predict 报的 {said} 跑（两项都清成 0 就全照 Predict 报的自动跑）" if said >= PREOPEN_APP_MIN else "大——会被拒")
+                                    if mine > said else "小，可以改大"))
             if notes:
                 text += "。→ " + "；".join(notes)
     return text
@@ -6934,11 +7028,15 @@ PREOPEN_AUTO_LIMITS: dict[str, tuple[int, int]] = {}  # key -> (Trading, General
 
 def predict_said_limits(key: str) -> tuple[int, int]:
     """(Trading, General) a minute as the answers on ``key`` said them within BUCKET_FRESH_S: the lowest limit of the order kind's
-    groups (orders and cancels, order reads), of the rest's (markets, categories, the sign-in, …); 0 for a kind none said."""
+    groups (orders and cancels, order reads), of the rest's (markets, categories, the sign-in, …); 0 for a kind none said.
+    1.154.98: a minute's figures alone (bucket_minute) — a limit said for a shorter window is no minute's — and where the
+    orders' own answers (下单撤单) said such a one alone, the orders' minute is unsaid: 0. 12-01 they said 320 a second (the
+    trade burst) and the order reads (订单) 4,000 a minute — theirs, not the orders' (the console's Trading: 2,000)."""
     now = time.time()
-    groups = [s for s in (PREDICT_BUCKETS_SAID.get(key) or {}).values() if now - s["at"] <= BUCKET_FRESH_S]
-    lowest = lambda kind: min((int(s["limit"]) for s in groups if s["kind"] == kind), default=0)
-    return lowest("trade"), lowest("read")
+    groups = {g: s for g, s in (PREDICT_BUCKETS_SAID.get(key) or {}).items() if now - s["at"] <= BUCKET_FRESH_S}
+    lowest = lambda kind: min((bucket_minute(s) for s in groups.values() if s["kind"] == kind and bucket_minute(s)), default=0)
+    orders = groups.get("下单撤单")
+    return (0 if orders is not None and not bucket_minute(orders) else lowest("trade")), lowest("read")
 
 
 KEYS_APART: set[frozenset] = set()  # pairs of keys their answers showed to be two apps' (predict_may_share): a key never changes its app
@@ -7031,6 +7129,8 @@ def preopen_paces(config: Any, whole: bool = False) -> tuple[float, float]:
     sharing = [key for key in sorted(others) if predict_may_share(home, key)]
     further = (len(own) - 1) * mine
     trade = max(mine, math.floor(PREOPEN_APP_SHARE * trading - sum(min(predict_rate(key) or every, PREOPEN_OTHERS_TRADE) for key in sharing) - further))
+    if burst := predict_burst_said(home):  # 1.154.98: never above the orders' burst as a steady pace (12-01: 320 a second — far above)
+        trade = max(mine, min(trade, math.floor(PREOPEN_APP_SHARE * burst[0] * 60 / burst[1])))
     read = max(mine, math.floor(PREOPEN_APP_SHARE * general - sum(predict_rate(key) or every for key in sharing) - further))
     cut = {} if whole else PREOPEN_CUTS.get(preopen_cut_key(config)) or {}
     # (+1e-6: a pace cut to 960 of 3,760 is 3,760 × 960 / 3,760 — 959.999… in floating point, not 960)
@@ -7115,9 +7215,10 @@ def predict_pacer_for(key: str, method: str, path: str) -> PredictPacer:
 
 
 def predict_group_said(key: str, group: str) -> int:
-    """The limit a minute the answers on ``key`` said of one group of requests (订单, 下单撤单, 市场, …) within BUCKET_FRESH_S; 0 unsaid."""
+    """The limit a minute the answers on ``key`` said of one group of requests (订单, 下单撤单, 市场, …) within BUCKET_FRESH_S; 0 unsaid
+    (1.154.98: a limit said for a shorter window alone too — bucket_minute)."""
     sample = (PREDICT_BUCKETS_SAID.get(key) or {}).get(group)
-    return int(sample["limit"]) if sample and time.time() - sample["at"] <= BUCKET_FRESH_S else 0
+    return bucket_minute(sample) if sample and time.time() - sample["at"] <= BUCKET_FRESH_S else 0
 
 
 def predict_refused_lately(pacers: Mapping[str, "PredictPacer"], key: str, seconds: float = 3600.0) -> bool:

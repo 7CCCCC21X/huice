@@ -6354,6 +6354,9 @@ class Controller:
                     + f"其他请求（市场、分类、登录）最多 {self.read_pace:g} 次——各用到限额的 {core.PREOPEN_APP_SHARE:.0%}，再扣掉机器人别的 Key 可能用的份额；"
                     + ("" if not (loose := core.preopen_writes_uncapped(self.owner.config)) else
                        f"Predict 报的下单撤单 {loose[1]} 不是每分钟的上限（这把 Key 一分钟里被放行过 {loose[0]} 张下单、近 1 小时没被拒），按填的 Trading 跑，一被拒就退回；")
+                    # 1.154.98: the orders' answers said a second's limit — Predict's trade burst — not held to as a minute's (core.predict_said_limits)
+                    + ("" if not (burst := core.predict_burst_said(str(getattr(self.owner.config, "preopen_api_key", "") or ""))) else
+                       f"Predict 应答里下单撤单报的 {burst[0]} 是{core.burst_span(burst[1])}的突发上限、不是每分钟的，不拿它压填的 Trading；")
                     + f"同时挂 {self.place_workers()} 对、同时核对 {self.fast_verify()} 对；" + self.cut_line() + self.borrow_line())
         trading, general = int(self.settings.app_trading), int(self.settings.app_general)
         waiting = self.auto_task is not None and not self.auto_task.done()  # (auto_limits under way: run started it)
