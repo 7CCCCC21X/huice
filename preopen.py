@@ -129,6 +129,7 @@ FRESH_GAP_MS = 60_000   # ...and a window found listed no later than this after 
 # window (9 minutes for an hourly one) — /preopen 排队, 12-01. Is the market readable — and on sale, and bid on by others — by its id
 # before that? While a card's next window is awaited (awaiting, entered the range at most SNIFF_WINDOW_MS ago), the ids above the
 # highest known are read (sniff_round); a market found is kept (sniffed) with its book as then, and a fresh record of it carries that
+WRITES_KEEP_MS = 10_000  # 1.154.97: the most orders taken in a minute written to the ledger at most this often while it climbs (note_speed)
 SNIFF_S = 1.0            # a round this often (when it found nothing)
 SNIFF_SPAN = 3           # ...reading this many ids above the highest known, side by side
 SNIFF_BURST = 60         # ...and the ids after those found at once, up to this many a round (a catch-up after a start)
@@ -689,6 +690,15 @@ class Ledger:
     def close(self) -> None:
         self.conn.close()
 
+    def kept(self, name: str, value: Any = None) -> Any:
+        """1.154.97: a value kept across starts in the settings table (as pause keeps its own): written when ``value`` is given; the
+        one kept, None for none."""
+        if value is not None:
+            with self.conn:
+                self.conn.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body", (name, json.dumps(value)))
+        row = self.conn.execute("SELECT body FROM settings WHERE key=?", (name,)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def pause(self, value: bool | None = None) -> bool:
         if value is not None:
             with self.conn:
@@ -1135,6 +1145,11 @@ async def category_market(api: Any, slug: str) -> dict | None:
         return {**node, "categorySlug": slug, "id": str(node["id"]), "_from": "category"}
     market = await api.market(found[0]["id"])
     return {**market, "categorySlug": slug, "id": market.get("id") or found[0]["id"], "_from": "details"}
+
+
+def key_digest(key: str) -> str:
+    """An API key's name in what is kept on disk (the ledger's writes_taken, 1.154.97): never the key itself."""
+    return hashlib.sha256(key.encode()).hexdigest()[:16] if key else ""
 
 
 def created_ms(market: Any) -> int:
@@ -3362,6 +3377,12 @@ class Controller:
         self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
         self.placed_at: collections.deque = collections.deque(maxlen=SPEED_KEPT)  # (ms, window) of each order Predict accepted (place_pair): the status's 速度 (1.154.57)
         self.fastest = (0, 0)  # ...and the most of them in any one minute since the start, with when (note_speed)
+        self.taken_kept_ms = 0  # 1.154.97: when the most orders taken in a minute was last written to the ledger (note_speed)
+        with contextlib.suppress(Exception):  # ...and the one kept by a start before, for this key (core.preopen_writes_uncapped)
+            taken = self.ledger.kept("writes_taken")
+            mine = str(getattr(owner.config, "preopen_api_key", "") or "")
+            if isinstance(taken, dict) and mine and taken.get("key") == key_digest(mine):
+                core.note_writes_taken(mine, int(taken.get("count") or 0), int(taken.get("at") or 0))
         self.speed_task: asyncio.Task | None = None  # /preopen 测速 under way (speed_run, 1.154.58)
         self.speed_state: dict = {}  # ...what it has done so far: its steps' outcomes, what it does now (speed_progress)
         self.speed_api: Any = None  # ...and the client its reads go out on (speed_client: made at the first test; the tests put their own in)
@@ -6138,15 +6159,24 @@ class Controller:
         first key (core.preopen_paces — PREOPEN_APP_TRADING_PER_MIN and PREOPEN_APP_GENERAL_PER_MIN given, the key its own)."""
         return bool(getattr(self, "trade_pace", 0) and getattr(self, "read_pace", 0))
 
+    def orders_pace(self) -> float:
+        """1.154.97: the pace of this mode's order reads — their own where Predict says them apart from the orders and cancels
+        (core.PREDICT_ORDERS_OF), else the orders' (trade_pace): the account snapshot's pages and the withdrawn orders' final reads."""
+        return core.PREDICT_ORDERS_OF.get(str(getattr(self.owner.config, "preopen_api_key", "") or ""), 0.0) or self.trade_pace
+
+    def trade_words(self) -> str:
+        """What the orders' bucket holds, said: the order reads too unless they have a pace of their own (1.154.97)."""
+        return "下单和撤单" if self.orders_pace() != self.trade_pace else "下单、撤单和读订单"
+
     def fast_reads(self) -> int:
         """Reads in flight at once on the mode's low client and the fresh listings' (PredictApi.READ_PARALLEL where not fast) — by
         the larger of the two paces (1.154.63: the order reads among them go by the Trading one)."""
-        return min(FAST_READS_MAX, max(3, math.ceil(max(self.read_pace, self.trade_pace) / FAST_READS_PER))) if self.fast() else 3
+        return min(FAST_READS_MAX, max(3, math.ceil(max(self.read_pace, self.orders_pace()) / FAST_READS_PER))) if self.fast() else 3
 
     def fast_verify(self) -> int:
         """Withdrawn pairs whose final fills are read side by side (reconcile_gate): two, or what the pace of those reads carries
         — the Trading bucket's (1.154.63: an order read is Predict's Trading, core.predict_trading)."""
-        return min(FAST_VERIFY_MAX, max(2, math.ceil(self.trade_pace / FAST_VERIFY_PER))) if self.fast() else 2
+        return min(FAST_VERIFY_MAX, max(2, math.ceil(self.orders_pace() / FAST_VERIFY_PER))) if self.fast() else 2  # (1.154.97: their own pace)
 
     def reread_batch(self) -> int:
         """Known windows re-read in a discovery pass (reread_known): DISCOVER_READS, or FAST_REREAD_SHARE of what the reads'
@@ -6162,7 +6192,8 @@ class Controller:
         """The account snapshot's pace a page: ACCOUNT_PAGE_S — less where its pages' pace is a thousand and more (FAST_PAGE_S at
         the least): the fills the snapshot shows, and what the placements are held against, are that much fresher. Its pages
         are order reads: the Trading bucket's pace (1.154.63)."""
-        return max(FAST_PAGE_S, ACCOUNT_PAGE_S * 220.0 / self.trade_pace) if self.fast() and self.trade_pace > 220.0 else ACCOUNT_PAGE_S
+        pace = self.orders_pace()  # (1.154.97: the order reads' own, where Predict says them apart)
+        return max(FAST_PAGE_S, ACCOUNT_PAGE_S * 220.0 / pace) if self.fast() and pace > 220.0 else ACCOUNT_PAGE_S
 
     def refusal_last(self, bucket: str) -> tuple[float, int]:
         """(when, what the bucket had let through in the minute before) of the latest 429 on the mode's first key in ``bucket``
@@ -6180,7 +6211,7 @@ class Controller:
         if not self.fast():
             return
         try:  # (never the cancellation loop's problem — that loop withdraws the orders at their time: a failure here is logged, no more)
-            for bucket, name in (("read", "读市场、分类等其他请求"), ("trade", "下单、撤单和读订单")):
+            for bucket, name in (("read", "读市场、分类等其他请求"), ("trade", self.trade_words())):
                 at, sent = self.refusal_last(bucket)
                 if at <= self.refusals_seen.get(bucket, 0.0):
                     continue
@@ -6200,6 +6231,12 @@ class Controller:
                     LOG.warning("开盘前预挂：Predict 拒绝了请求（429），%s的节拍已经是最低的每分钟 %g 次", name, after)
                     self.notify(f"⚠️ 开盘前预挂：{name}已经降到最低的每分钟 {after:g} 次，仍被 Predict 拒绝（429）——填的限额（{limits}）对这把 Key 不成立。"
                                 f"把“Predict 限额”那两项改成 0（不填），预挂就回到原来的方式", key=f"preopen:cut:{bucket}:floor")
+            key = str(getattr(self.owner.config, "preopen_api_key", "") or "")
+            if core.preopen_orders_pace(self.owner.config) != core.PREDICT_ORDERS_OF.get(key, 0.0):
+                # 1.154.97: the order reads' own pace came (Predict's answers said their group apart), moved, or went (a 429 on them)
+                core.set_predict_rates(self.owner.config)
+                self.go_fast()
+                LOG.info("开盘前预挂：读订单的节拍改为每分钟 %g 次（下单撤单 %g 次）", self.orders_pace(), self.trade_pace)
             paces = core.preopen_paces(self.owner.config)
             if all(paces) and paces != (self.trade_pace, self.read_pace):
                 # 1.154.66: the paces moved without a refusal — the bot's other keys' answers came in (a fresh process: seconds after
@@ -6216,7 +6253,7 @@ class Controller:
         if not self.fast():
             return ""
         whole = core.preopen_paces(self.owner.config, whole=True)
-        cut = [f"{name}从每分钟 {full:g} 次降到 {now:g} 次" for name, full, now in (("下单、撤单和读订单", whole[0], self.trade_pace), ("其他请求", whole[1], self.read_pace)) if now < full]
+        cut = [f"{name}从每分钟 {full:g} 次降到 {now:g} 次" for name, full, now in ((self.trade_words(), whole[0], self.trade_pace), ("其他请求", whole[1], self.read_pace)) if now < full]
         return ("⚠️ 被 Predict 拒绝过（429），已自动降速：" + "、".join(cut) + "——填的限额可能不是这把 Key 所在 App 的，或档位变了；核对后改那两项，或重启后恢复；") if cut else ""
 
     async def placement_worker(self) -> None:
@@ -6311,8 +6348,13 @@ class Controller:
                        # 1.154.67: a figure given above what the key's answers say goes by theirs (core.preopen_app_capped)
                        + "".join(f"；填的 {name} {mine} 比 Predict 报的大，按报的 {said}" for name, mine, said in core.preopen_app_capped(self.owner.config))
                        + "）：")
-                    + f"下单、撤单和读订单每分钟最多 {self.trade_pace:g} 次，其他请求（市场、分类、登录）最多 {self.read_pace:g} 次——各用到限额的 {core.PREOPEN_APP_SHARE:.0%}，再扣掉机器人别的 Key 可能用的份额；"
-                    f"同时挂 {self.place_workers()} 对、同时核对 {self.fast_verify()} 对；" + self.cut_line() + self.borrow_line())
+                    + (f"下单和撤单每分钟最多 {self.trade_pace:g} 次、读订单另算最多 {self.orders_pace():g} 次（Predict 报的读订单限额 "
+                       f"{core.predict_group_said(str(getattr(self.owner.config, 'preopen_api_key', '') or ''), '订单')} 用到 {core.PREOPEN_APP_SHARE:.0%}、扣掉下单撤单的），"
+                       if self.orders_pace() != self.trade_pace else f"下单、撤单和读订单每分钟最多 {self.trade_pace:g} 次，")
+                    + f"其他请求（市场、分类、登录）最多 {self.read_pace:g} 次——各用到限额的 {core.PREOPEN_APP_SHARE:.0%}，再扣掉机器人别的 Key 可能用的份额；"
+                    + ("" if not (loose := core.preopen_writes_uncapped(self.owner.config)) else
+                       f"Predict 报的下单撤单 {loose[1]} 不是每分钟的上限（这把 Key 一分钟里被放行过 {loose[0]} 张下单、近 1 小时没被拒），按填的 Trading 跑，一被拒就退回；")
+                    + f"同时挂 {self.place_workers()} 对、同时核对 {self.fast_verify()} 对；" + self.cut_line() + self.borrow_line())
         trading, general = int(self.settings.app_trading), int(self.settings.app_general)
         waiting = self.auto_task is not None and not self.auto_task.done()  # (auto_limits under way: run started it)
         limits = ((("——Predict 的应答没有报出这把 Key 的限额，照原来的速度" if self.auto_missed
@@ -6345,6 +6387,14 @@ class Controller:
         count = len(self.placed_since(now - 60_000))
         if count > self.fastest[0]:
             self.fastest = (count, now)
+            # 1.154.97: the most orders Predict took on the mode's key in a minute, for its paces (core.preopen_writes_uncapped) — the key's
+            # alone (no further key of the mode's to place on: their orders would be among these), kept for the next start too, at most
+            # every WRITES_KEEP_MS while it climbs
+            key = str(getattr(self.owner.config, "preopen_api_key", "") or "")
+            if not self.more and core.note_writes_taken(key, count, now) and now - self.taken_kept_ms >= WRITES_KEEP_MS:
+                self.taken_kept_ms = now
+                with contextlib.suppress(Exception):
+                    self.ledger.kept("writes_taken", {"key": key_digest(key), "count": count, "at": now})
 
     def speed_line(self, pairs_left: int = 0) -> str:
         """The status's line on how fast the mode quotes (1.154.57 — "怎么测试速度，看看最多可以挂多少"): the orders Predict
@@ -6375,8 +6425,10 @@ class Controller:
             if self.fast() and pace > 0:  # 1.154.60: Predict's two buckets, each against its own pace
                 sent = trade.last_minute() if trade is not None else 0
                 full = lambda n, most: "，跑满了" if n >= SPEED_FULL * most else ""
-                usage = (f"{name}最近 1 分钟：下单、撤单和读订单 {sent} 次（节拍每分钟 {self.trade_pace:g}{full(sent, self.trade_pace)}）、"
-                         f"其他请求 {used} 次（节拍 {pace:g}{full(used, pace)}）")
+                reads = core.PREDICT_ORDERS_PACERS.get(key) if self.orders_pace() != self.trade_pace else None  # (1.154.97: apart)
+                usage = (f"{name}最近 1 分钟：{self.trade_words()} {sent} 次（节拍每分钟 {self.trade_pace:g}{full(sent, self.trade_pace)}）、"
+                         + (f"读订单 {reads.last_minute()} 次（节拍 {self.orders_pace():g}{full(reads.last_minute(), self.orders_pace())}）、" if reads is not None else "")
+                         + f"其他请求 {used} 次（节拍 {pace:g}{full(used, pace)}）")
             elif pace <= 0:
                 usage = f"{name}最近 1 分钟发出 {used} 次请求（不节流）"
             elif used >= SPEED_FULL * pace:

@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.96"
+VERSION = "1.154.97"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1122,8 +1122,10 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "1.154.56 起用“开盘前预挂 · BTC 5 分钟”那一组里的“第一档价格”“第一档每边份数”“更深的价格档位”分开填就行——那三项填了的，盖在这里的整串之上"),
     ("PREOPEN_APP_TRADING_PER_MIN", "Predict 限额：Trading（每分钟）", "照抄 Predict 开发者后台 → 预挂那把 Key 所在的 App → Rate limits 页上 “Trading … requests per minute” 的数（比如 5000、2000）；"
      "这一类是下单、撤单，以及读订单（账户快照、撤单后核对成交）——1.154.63 按 Predict 应答里报的改过来的；"
+     "1.154.97 起 Predict 应答里把读订单单独报了个数（比如下单撤单 320、读订单 4000）时，读订单另按那个数跑，不再挤占下单撤单；"
      "/preopen 的“速度”行也会写出 Predict 应答里自己报的数和建议填多少（1.154.61）。"
-     "0 = 不填——1.154.64 起不填就照 Predict 应答里报的这把 Key 的限额自动跑（见下面“按 Predict 报的限额自动定速”），一般不用填；填了以填的为准——1.154.67 起填的比 Predict 应答里报的大时按报的（多填没用，只会被拒）。"
+     "0 = 不填——1.154.64 起不填就照 Predict 应答里报的这把 Key 的限额自动跑（见下面“按 Predict 报的限额自动定速”），一般不用填；填了以填的为准——1.154.67 起填的比 Predict 应答里报的大时按报的（多填没用，只会被拒）；"
+     "1.154.97：但这把 Key 一分钟里被 Predict 放行过的下单比报的数还多、近 1 小时又没被拒时，说明报的不是每分钟的上限，按填的跑（一被拒就退回按报的）。"
      "和下面的 General 两项都填了才生效（各自点保存，先填哪项都行）。填了之后（1.154.60）：预挂的下单撤单和读取各按各的额度跑——Predict 本来就是分开算的——"
      "机器人只用到限额的八成，并先扣掉主 Key、规则吃单 Key 可能用的份额（/preopen 会写出实际用的两个数）；挂单、撤后核对、重读的并发跟着放大。"
      "原来按“每把 Key 每分钟 240 次”自己限速，一天的场次全撤后挂回要约 3 小时；$50K 档（5000 / 5000）填上后模拟约 8 分钟。"
@@ -2283,7 +2285,12 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
             elif said_read:
                 text += f"。→ “Predict 限额”的 General 可以填 {said_read}；Trading 等下单的应答带回来再看（下一次挂单后）"
         else:
+            loose = PREDICT_WRITES_TAKEN.get(key, (0, 0))[0] if said_trade and PREDICT_WRITES_TAKEN.get(key, (0, 0))[0] > said_trade \
+                and not predict_refused_lately(PREDICT_TRADE_PACERS, key) else 0
             notes = [(f"还没填 {name}（两项都填了才生效）" + (f"，Predict 报的是 {said}" if said else "") if not mine
+                      # 1.154.97: Predict took more orders in a minute than it said, refusing none — the given Trading goes on
+                      else f"填的 {name} {mine} 比 Predict 报的 {said} 大——按填的 {mine} 跑：这把 Key 一分钟里被 Predict 放行过 {loose} 张下单、"
+                           f"近 1 小时没被拒（429），报的 {said} 不是每分钟的上限；一旦被拒就自动退回按 {said}" if name == "Trading" and loose and mine > said
                       # 1.154.67: one given above what the key said is not what the mode goes by (preopen_app_capped)
                       else f"填的 {name} {mine} 比 Predict 报的 {said} "
                       + ((f"大——按 Predict 报的 {said} 跑（两项都清成 0 就全照 Predict 报的自动跑）" if said >= PREOPEN_APP_MIN else "大——会被拒")
@@ -6859,6 +6866,16 @@ PREDICT_RATE_TEST: dict[str, float] = {}
 # apart from every other request (General) — key -> their pace, and the pacers of it (predict_pacer(key, trade=True))
 PREDICT_TRADE_OF: dict[str, float] = {}
 PREDICT_TRADE_PACERS: dict[str, "PredictPacer"] = {}
+# 1.154.97 (the owner chose it, 12-01): ...and a key whose order reads (GET /orders — the account snapshot's pages, a withdrawn order's
+# final read) are paced apart from its orders and cancels: Predict's answers said them apart that day — 下单撤单 320 a minute, 订单
+# 4,000 — and in one bucket the reads took every token: 257 in a minute "跑满了", not one order placed. key -> their pace (set_predict_rates,
+# preopen_orders_pace), and the pacers of it (predict_pacer_for)
+PREDICT_ORDERS_OF: dict[str, float] = {}
+PREDICT_ORDERS_PACERS: dict[str, "PredictPacer"] = {}
+# ...and the most orders Predict took on a key in one minute, as the pre-open mode saw them go through (note_writes_taken): key ->
+# (count, wall ms). 12-01 the answers said 下单撤单 320 a minute and the mode, capped to it (preopen_app_capped), went at 256 — after a
+# minute of 1,116 orders taken, and not one 429 that day: the figure is no minute's ceiling. A Trading given above it is then gone by
+PREDICT_WRITES_TAKEN: dict[str, tuple[int, int]] = {}
 # ...and what Predict's refusals have taken off those paces since the start (preopen_refused): (the key, the two limits as
 # given) -> {"trade" / "read": the share of the pace left, "trade_at" / "read_at": when it was last cut (monotonic)}. Kept
 # here, not on the controller: a setting saved — any of them builds a new one — must not bring back a pace Predict refused.
@@ -6966,8 +6983,9 @@ def preopen_app_capped(config: Any) -> list[tuple[str, int, int]]:
     settings = getattr(config, "preopen", None)
     given = (int(getattr(settings, "app_trading", 0) or 0), int(getattr(settings, "app_general", 0) or 0))
     said = predict_said_limits(str(getattr(config, "preopen_api_key", "") or ""))
+    loose = preopen_writes_uncapped(config) is not None  # (1.154.97: Predict took more orders in a minute than it said, refusing none)
     return [(name, mine, theirs) for name, mine, theirs in zip(("Trading", "General"), given, said)
-            if mine and theirs >= PREOPEN_APP_MIN and mine > theirs]
+            if mine and theirs >= PREOPEN_APP_MIN and mine > theirs and not (name == "Trading" and loose)]
 
 
 def preopen_app_limits(config: Any) -> tuple[int, int, str]:
@@ -7066,6 +7084,9 @@ def set_predict_rates(config: Any) -> None:
     trade, read = preopen_paces(config)
     if trade and read:
         PREDICT_RATE_OF[str(config.preopen_api_key)], PREDICT_TRADE_OF[str(config.preopen_api_key)] = read, trade
+    PREDICT_ORDERS_OF.clear()
+    if orders := preopen_orders_pace(config):  # 1.154.97: the order reads apart, where Predict says them apart
+        PREDICT_ORDERS_OF[str(config.preopen_api_key)] = orders
 
 
 def predict_trading(method: str, path: str) -> bool:
@@ -7078,6 +7099,67 @@ def predict_trading(method: str, path: str) -> bool:
     without the API's version (/v1)."""
     tail = path.split("?", 1)[0].rstrip("/")
     return tail == "/orders" or tail.startswith("/orders/")
+
+
+def predict_pacer_for(key: str, method: str, path: str) -> PredictPacer:
+    """The pacer a request on ``key`` takes its token from (1.154.97): an order read (GET /orders…) its own where the key's order
+    reads have a pace of theirs (PREDICT_ORDERS_OF); else predict_pacer by whether Predict counts it among the orders."""
+    trade = predict_trading(str(method or "").upper(), path)
+    if trade and str(method or "").upper() == "GET" and (rate := PREDICT_ORDERS_OF.get(key)):
+        pacer = PREDICT_ORDERS_PACERS.get(key)
+        if pacer is None:
+            pacer = PREDICT_ORDERS_PACERS[key] = PredictPacer(rate)
+        pacer.per_min = rate
+        return pacer
+    return predict_pacer(key, trade)
+
+
+def predict_group_said(key: str, group: str) -> int:
+    """The limit a minute the answers on ``key`` said of one group of requests (订单, 下单撤单, 市场, …) within BUCKET_FRESH_S; 0 unsaid."""
+    sample = (PREDICT_BUCKETS_SAID.get(key) or {}).get(group)
+    return int(sample["limit"]) if sample and time.time() - sample["at"] <= BUCKET_FRESH_S else 0
+
+
+def predict_refused_lately(pacers: Mapping[str, "PredictPacer"], key: str, seconds: float = 3600.0) -> bool:
+    """Whether a 429 met ``key``'s requests of those pacers (PREDICT_TRADE_PACERS, PREDICT_ORDERS_PACERS) in the last ``seconds``."""
+    pacer = pacers.get(key)
+    return pacer is not None and any(at >= time.monotonic() - seconds for at, _ in pacer.limits)
+
+
+def note_writes_taken(key: str, count: int, at_ms: int) -> bool:
+    """A minute of ``count`` orders taken on ``key`` (1.154.97): kept when the most yet — whether it was."""
+    best = PREDICT_WRITES_TAKEN.get(key)
+    if not key or (best is not None and count <= best[0]):
+        return False
+    PREDICT_WRITES_TAKEN[key] = (int(count), int(at_ms))
+    return True
+
+
+def preopen_writes_uncapped(config: Any) -> tuple[int, int] | None:
+    """1.154.97: (taken, said) where the pre-open key's Trading as given is not to be capped by what its answers said (preopen_app_capped):
+    Predict took more of its orders in one minute than that figure (PREDICT_WRITES_TAKEN), and none of its orders or cancels met a 429
+    in the last hour — the figure is no minute's ceiling (12-01: 下单撤单 320 said, 1,116 taken in a minute, no 429 that day). None
+    else: a 429 since puts the cap back, and the cut of preopen_refused goes on as ever."""
+    key = str(getattr(config, "preopen_api_key", "") or "")
+    said = predict_said_limits(key)[0]
+    taken = PREDICT_WRITES_TAKEN.get(key, (0, 0))[0]
+    if not key or not said or taken <= said or predict_refused_lately(PREDICT_TRADE_PACERS, key):
+        return None
+    return taken, said
+
+
+def preopen_orders_pace(config: Any) -> float:
+    """1.154.97: the pre-open key's order reads a minute where Predict's answers say their group (订单) apart, above its orders' and
+    cancels' (the Trading pace): PREOPEN_APP_SHARE of that limit, less the orders' pace (every /orders request of the app may count
+    in it), never under the orders' pace — 0 where it is not said, comes under them, or a read of it met a 429 in the last hour (the
+    reads then go by the orders' bucket again, as before)."""
+    trade, read = preopen_paces(config)
+    key = str(getattr(config, "preopen_api_key", "") or "")
+    said = predict_group_said(key, "订单")
+    if not (trade and read) or said < PREOPEN_APP_MIN or predict_refused_lately(PREDICT_ORDERS_PACERS, key):
+        return 0.0
+    pace = math.floor(PREOPEN_APP_SHARE * said) - trade
+    return float(pace) if pace >= trade else 0.0
 
 
 def predict_pacer(key: str, trade: bool = False) -> PredictPacer:

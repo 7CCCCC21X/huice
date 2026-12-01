@@ -851,12 +851,13 @@ class PredictApi:
         wait = TOKEN_WAIT.get() if method == "GET" and not write and not path.startswith("/auth") else None
         if wait is None:
             # 1.154.60: an order or a cancel from the bucket Predict counts them in, where the key has one of its own for them (core.predict_pacer)
-            await core.predict_pacer(self.api_key, core.predict_trading(method, path)).take(write, low=self.low and not write, leave=0.0 if write else self.leave)
+            # (1.154.97: an order read from its own, where the key's order reads have a pace of theirs: core.predict_pacer_for)
+            await core.predict_pacer_for(self.api_key, method, path).take(write, low=self.low and not write, leave=0.0 if write else self.leave)
         else:
             # 1.154.45: a read that has another key to go to (relieved) waits for this one's token only so long — given up
             # before anything is sent, never once it is on its way
             try:
-                await asyncio.wait_for(core.predict_pacer(self.api_key, core.predict_trading(method, path)).take(False, low=self.low, leave=self.leave), wait)
+                await asyncio.wait_for(core.predict_pacer_for(self.api_key, method, path).take(False, low=self.low, leave=self.leave), wait)
             except asyncio.TimeoutError:
                 raise NoToken(f"这把 Key {wait:g} 秒内没有轮到这次读取（额度被下单撤单占着）") from None
         self.calls += 1
@@ -897,7 +898,7 @@ class PredictApi:
                 self.__dict__[kind] = max(float(self.__dict__.get(kind, 0.0) or 0.0), until)
                 if http_status(error) == 429:
                     self.limited.append(time.monotonic())
-                    core.predict_pacer(self.api_key, core.predict_trading(method, path)).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
+                    core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
             raise
 
     async def authed(self, method: str, path: str, payload: dict | None = None, timeout: int = API_TIMEOUT, priority: bool = False) -> Any:
