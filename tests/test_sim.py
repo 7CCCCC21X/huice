@@ -2060,7 +2060,9 @@ async def after_hours_markets():
     # SIM_TAKER_SESSION on without the mode: nothing is taken after hours, chosen or not
     sbot = m.Bot(m.Config.from_env({**env, "SIM_TAKER_SESSION": "on"}), m.Store(":memory:"), FM(NOW), None)
     assert sbot.sim_taker_closed(index(NOW)) == "标的未开盘，不吃单" and sbot.sim_taker_closed(shein(NOW)) == closed_text
-    assert sbot.sim_taker_closed(m.dataclasses.replace(shein(NOW), lunch=True)) == "标的午休，盘后吃单未选这个市场，不吃单"
+    # 1.154.99 (the owner chose it, 12-01): the lunch break takes nothing, whatever the market or SIM_TAKER_SESSION
+    assert sbot.sim_taker_closed(m.dataclasses.replace(shein(NOW), lunch=True)) == "标的午休，不吃单"
+    assert tbot.sim_taker_closed(m.dataclasses.replace(index(NOW), lunch=True)) == "标的午休，不吃单"
     # empty = every market, as before
     abot = m.Bot(m.Config.from_env({**env, "SIM_TAKER_AFTER_HOURS_MARKETS": ""}), m.Store(":memory:"), FM(NOW), None)
     assert abot.sim_taker_closed(shein(NOW)) == "" and abot.control_value("SIM_TAKER_AFTER_HOURS_MARKETS") == "" and "sim_taker_after_hours_markets" not in abot.sim_version()
