@@ -2055,6 +2055,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.levels_for("BTC-5M"), s.levels_for("BTC-15M"), s.levels_for("ETH-5M")),
                          (((D("0.47"), D("5")), (D("0.43"), D("40"))), ((D("0.49"), D("10")), (D("0.48"), D("20"))), s.levels))
         await ctl.discover()
+        clock.ms += p.FRESH_DEEP_WAIT_MS  # (1.154.94: the listing's deeper levels on the side a moment)
+        ctl.unpark()
         queued = sorted((c["slug"].split("-")[2], c["level"], c["price"], c["shares"]) for c in (ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())))
         self.assertEqual(queued, [("15m", 0, "0.49", "10"), ("15m", 1, "0.48", "20"), ("5m", 0, "0.47", "5"), ("5m", 1, "0.43", "40")])
         bare = p.candidate(rows[0], NOW, ctl.owner.config, s)  # a candidate with no level's figures: its card's first level
@@ -2172,6 +2174,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         env = {"PREOPEN_MARKETS": "btc5,btc", "PREOPEN_AHEAD_MINUTES": "120", "PREOPEN_PRICE_CENTS": "47", "PREOPEN_SHARES": "30", "PREOPEN_LEVELS": "43x160"}
         ctl, api, clock = controller(rows, **env, PREOPEN_BTC5_SHARES="60")
         await ctl.discover()
+        clock.ms += p.FRESH_DEEP_WAIT_MS  # (1.154.94: the listing's deeper levels on the side a moment)
+        ctl.unpark()
         queued = sorted((c["slug"].split("-")[2], c["level"], c["price"], c["shares"]) for c in (ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())))
         self.assertEqual(queued, [("15m", 0, "0.47", "30"), ("15m", 1, "0.43", "160"), ("5m", 0, "0.47", "60"), ("5m", 1, "0.43", "160")])
         self.assertIn("BTC 5 分钟自己的档位：两边各 47.0¢×60 份、43.0¢×160 份", ctl.status())
@@ -3153,6 +3157,11 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             rows = [market(at=NOW + 15 * 60_000, mid=1), market(at=NOW + 45 * 60_000, mid=2)]
             ctl, api, clock = controller(rows, PREOPEN_LEVELS="48x20,47x40", PREOPEN_DEEP_AHEAD_MINUTES="30", PREOPEN_MARKETS="btc", PREOPEN_SHARES="10", **db)
             await ctl.discover()
+            # 1.154.94: the listing's deeper levels wait on the side a moment, the first levels going out alone meanwhile
+            self.assertEqual({k for k, (_, c) in ctl.parked.items() if c.get("deep_wait")}, {rows[0]["categorySlug"] + "#1", rows[0]["categorySlug"] + "#2"})
+            self.assertEqual(ctl.queue.qsize(), 2)
+            clock.ms += p.FRESH_DEEP_WAIT_MS
+            ctl.unpark()
             keys = [ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())]
             near, far = rows[0]["categorySlug"], rows[1]["categorySlug"]
             self.assertEqual([(c["slug"], c["level"], c["price"], c["shares"]) for c in keys],

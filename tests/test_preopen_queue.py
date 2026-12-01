@@ -304,7 +304,9 @@ async def levels_race() -> None:
     clock.ms += 500
     api.unlisted = set()
     await ctl.discover()
-    items = sorted((ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())), key=lambda c: c["level"])
+    # (1.154.94: the deeper level waits on the side a moment — taken here at once, to place it first)
+    items = sorted([*(ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())), *(c for _, c in ctl.parked.values())], key=lambda c: c["level"])
+    ctl.parked.clear()
     assert [(c["slug"], c["fresh"], c["miss_ms"]) for c in items] == [(slug, True, NOW), (slug + "#1", True, NOW)], items
     await ctl.place_pair(items[1])  # the deeper level rests first: its read goes out, and waits
     await asyncio.sleep(0)
