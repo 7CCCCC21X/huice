@@ -243,6 +243,10 @@ async def _quote_all(ctl):
     """One discovery pass (a full scan), each queued level placed as the placement workers would: the keys placed."""
     ctl.full_scan_ms = 0
     await ctl.discover()
+    for slug, (_, c) in list(ctl.parked.items()):  # (1.154.94: a listing's deeper levels, their wait over — as unpark puts them back after it)
+        if c.pop("deep_wait", None):
+            del ctl.parked[slug]
+            ctl.queue.put_nowait((_p.queue_rank(c), slug, c))
     keys = []
     while not ctl.queue.empty():
         _, _, c = ctl.queue.get_nowait()

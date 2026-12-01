@@ -3358,6 +3358,7 @@ class Controller:
         self.parked: dict[str, tuple[int, dict]] = {}  # slug -> (retry_ms, candidate): held by hold() or the budget, placed again HOLD_RETRY_MS on, still queued
         self.full_scan_ms = 0  # discover: when the last full scan ran (FULL_SCAN_MS)
         self.keep_on_stop = False  # the owner's stop for a settings change: the orders stay on the book, the next controller takes them over
+        self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
         self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
         self.placed_at: collections.deque = collections.deque(maxlen=SPEED_KEPT)  # (ms, window) of each order Predict accepted (place_pair): the status's 速度 (1.154.57)
         self.fastest = (0, 0)  # ...and the most of them in any one minute since the start, with when (note_speed)
@@ -4698,6 +4699,7 @@ class Controller:
         # still (a changed setting on the control page is such a start). The records, and what the file holds once this has
         # returned, are the same; one saved here twice (an old one given its price, then its cancel time) is written once.
         changed: dict[str, dict] = {}
+        self.relevel()  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
         try:
             for pair in list(self.ledger.rows.values()):
                 if not pair.get("price") or not pair.get("shares"):  # a record from before 1.128.0: its size and price, read off its orders, kept on it
@@ -4725,6 +4727,66 @@ class Controller:
             rows = list(changed.values())
             for at in range(0, len(rows), ADOPT_CHUNK):
                 self.ledger.save_many(rows[at:at + ADOPT_CHUNK])
+
+    def relevel(self) -> None:
+        """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
+        a resting deeper level is judged by its place in the ladder (window#<index>: resumable) — a level put in above it, or one
+        taken out, moved every level after it, and adopt withdrew them all to quote each again: their queue positions lost, every
+        order's final read to wait for, the book empty meanwhile. Here, before adopt judges them, a resting deeper level whose price
+        and size stand in its card's ladder now at another deeper place, and that is resumable there, moves to it: its record to
+        the key of that place (Ledger.rename_many, one transaction), its level, and its attempt to the one after that key's last
+        (its next supersession's name is a new one); a record standing on that key and not moving steps aside first, as a window
+        quoted again does (key@attempt — one not as the settings say is withdrawn by adopt under that name). Moves up go the
+        highest first, moves down the lowest first: a level's order is the ladder's, before and after, so each lands on a key
+        left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says."""
+        moves: list[tuple[dict, str, int]] = []  # (the pair, its key now, its place now)
+        for pair in list(self.ledger.rows.values()):
+            index = int(pair.get("level") or 0)
+            if not index or pair["phase"] != "active" or pair.get("accounted") or "@" in str(pair.get("slug") or ""):
+                continue
+            ladder = self.settings.levels_for(str(pair.get("key") or ""))
+            price, shares = pair_quote(pair)
+            if index < len(ladder) and float(ladder[index][0]) == price and float(ladder[index][1]) == shares:
+                continue  # where it was: adopt judges it as ever
+            at = next((i for i, (p, q) in enumerate(ladder) if i and float(p) == price and float(q) == shares), None)
+            if at is None:
+                continue  # not in the ladder now: adopt withdraws it
+            pair["level"] = at
+            try:
+                ok = self.resumable(pair)
+            finally:
+                pair["level"] = index
+            if ok:
+                moves.append((pair, f"{window_of(pair)}#{at}", at))
+        targets: dict[str, int] = {}
+        for _, key, _ in moves:
+            targets[key] = targets.get(key, 0) + 1
+        moves = [m for m in moves if targets[m[1]] == 1]  # (two records for one place — never this code's doing: neither moves)
+        moving = {str(pair["slug"]) for pair, _, _ in moves}
+        # (a pair resting on the place as the settings say — the same price twice in one window, never this code's doing: no move there)
+        moves = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
+                                          and held["phase"] == "active" and self.resumable(held))]
+        if not moves:
+            return
+        moving = {str(pair["slug"]) for pair, _, _ in moves}
+        aside: list[tuple[str, str]] = []
+        for _, key, _ in moves:
+            held = self.ledger.rows.get(key)
+            if held is not None and key not in moving:
+                name = f"{key}@{int(held.get('attempt') or 0)}"
+                if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
+                    held["attempt"] = self.ledger.attempt_after(key)
+                    name = f"{key}@{held['attempt']}"
+                aside.append((key, name))
+        ups = sorted((m for m in moves if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
+        downs = sorted((m for m in moves if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
+        renames = []
+        for pair, key, at in [*ups, *downs]:
+            renames.append((str(pair["slug"]), key))
+            pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
+        self.ledger.rename_many([*aside, *renames])
+        self.relevelled += len(renames)
+        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
 
     def supersedable(self, pair: dict, strikes: int | None = None) -> bool:
         """A pair withdrawn before its window — a stop, a pause, a settings change, an external cancel — with the start
@@ -7113,7 +7175,9 @@ class Controller:
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计）" if self.ledger.archived_count else "") + "，"
                 f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
                 + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"
-                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "") + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
+                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "")
+                + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
+                + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
                 + self.room_line()
