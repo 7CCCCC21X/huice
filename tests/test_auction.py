@@ -40,7 +40,9 @@ async def run():
                        "上交所现货 455（腾讯·盘中直接用现货）", "σ", "CNY")
     hynix = m.close_odds("SK 海力士", D("1768000"), D("1769000"), 0.02, 0.4, dt.date(2026, 9, 29), D("1000"), "09-28 收盘", "x", "σ", "KRW")
     bot.odds_items = lambda ms: [("上证指数", sse), ("宇树 UNITREE｜UNITREEUSDT", uni), ("SK 海力士｜SKHYNIXUSDT", hynix)]
-    bot.predict.books["SSE"] = m.PredictBook("SSE", "s", "1", "t", ((D("0.60"), D("10")),), ((D("0.64"), D("10")),), now["ms"])
+    # (1.154.99: the book of the card's own target day — another day's is no book for it: Bot.daily_book)
+    bot.predict.books["SSE"] = m.PredictBook("SSE", m.predict_slug(cfg.predict_slugs["SSE"], dt.date(2026, 9, 29)), "1", "t",
+                                             ((D("0.60"), D("10")),), ((D("0.64"), D("10")),), now["ms"])
 
     # 14:57:20: the A-share auction has started -> one reminder to each active subscriber, with the A-share cards only
     await bot.auction_reminders(now["ms"]); await bot.drain_deliveries()

@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.98"
+VERSION = "1.154.99"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1030,7 +1030,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "把原策略在做的价格阶梯档位挤去靠轮询读，它们的读取也占主 Key 的额度。不跟的卡照常算模型价、记定时样本（样本里“盘口中间价”一栏是空的）、攒 σ 校准；"
      "预挂和规则吃单不受影响（它们自己读自己的）。日涨跌卡照旧都跟、都显示。随时可以改，改了下一轮就生效"),
     ("SIM_GROUP_USD", "每组最坏单一事件亏损上限（$）", "容不下想买的份数时只买到刚好不超过的份数，一份都容不下才不买；0 = 不限"),
-    ("SIM_TAKER_SESSION", "只在标的开盘时段吃单", "开 = 指数/个股日涨跌的吃单只在标的开盘时段（卡片按现货定价时）进行，盘后只挂单；挂单不受影响"),
+    ("SIM_TAKER_SESSION", "只在标的开盘时段吃单", "开 = 指数/个股日涨跌的吃单只在标的开盘时段（卡片按现货定价时）进行，盘后只挂单；挂单不受影响。"
+     "1.154.99 起标的午休（沪市 11:30–13:00、港股 12:00–13:00）不论这项开关都不吃单：午休时现货停着，A50、永续和 Predict 盘口还在动"),
     ("SOURCES_OFF", "关闭的行情源", "海外机房常被东方财富拒绝（502 / 直接断开）：关掉后每一轮、每个锚点查找和 /diag 都不再问它，由腾讯、新浪、Yahoo、Naver 顶上（A50 的 15:00 锚点只能用新浪 5 分钟 K 的近似值）"),
     ("SIM_TAKER_AFTER_HOURS_CENTS", "盘后吃单模式（¢/份）", "0～50：开盘前、收盘后也吃指数/个股日涨跌的单，但只吃净优势不低于这个数的（不低于触发门槛）；0 = 关（按上一项）"),
     ("SIM_TAKER_AFTER_HOURS_MARKETS", "盘后吃单只做这些市场（详细选项）", "逗号分隔的市场代码；在“盘后吃单模式”卡片展开详细选项点选，空 = 所有指数/个股日涨跌市场；没选的市场开盘前、收盘后一律不吃单（“只在标的开盘时段吃单”开不开都一样），开盘时段照常"),
@@ -4781,6 +4782,17 @@ def a50_next_open(now_ms: int) -> int | None:
     return int(dt.datetime.combine(day, A50_DAY_START, BEIJING).timestamp() * 1000)
 
 
+def a50_break_end(now_ms: int) -> int | None:
+    """The day session's end (16:30, ms) while A50 is in the 16:30-16:45 break before a night session; None otherwise (1.154.99)."""
+    if a50_session(now_ms) != "休市":
+        return None
+    local = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
+    day, clock = local.date(), local.time()
+    if a50_trading_day(day) and a50_night(day) and A50_DAY_END < clock < A50_NIGHT_START:
+        return int(dt.datetime.combine(day, A50_DAY_END, BEIJING).timestamp() * 1000)
+    return None
+
+
 def a50_last_session_end(now_ms: int) -> int:
     """Most recent SGX A50 session end at or before now_ms, including Friday night's Saturday morning close
     (a holiday or a half day has no night session, so the end before it is the one that counts)."""
@@ -5147,7 +5159,12 @@ class CnIndex:
         return quote_problem(q.quoted_ms, now_ms, live, last_end, self.LUNCH, index_stale_ms("sh", now_ms))
 
     def a50_problem(self, q: IndexQuote, now_ms: int) -> str:
-        """Why q cannot stand for A50 now ("" when it can): a print from the session running, or from the last one."""
+        """Why q cannot stand for A50 now ("" when it can): a print from the session running, or from the last one.
+        1.154.99 (an outside audit, verified here): in the 16:30-16:45 break the day session's last print stands only if it
+        was fresh when that session ended — judged as at its end. "From the last session" alone let a print from 15:31 through
+        at 16:40, where at 16:29 it was 58 minutes old and held: unflagged for the break, and 300 bought on it."""
+        if (ended := a50_break_end(now_ms)) is not None:
+            return quote_problem(q.quoted_ms, ended, True, ended)
         return quote_problem(q.quoted_ms, now_ms, a50_session(now_ms) != "休市", a50_last_session_end(now_ms))
 
     def cadence(self, now_ms: int) -> int:
@@ -5886,6 +5903,10 @@ SHADOW_FLOOR = 0.02            # ...a side is kept when buying its ask then woul
 SHADOW_KEEP_DAYS = 60          # ...for this long
 SHADOW_BARS = (0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20)  # the entry bars /calib scores them at
 CALIB_MIN_DAYS = 10           # walk-forward: target days used only for training before the first test day
+# 1.154.99 (an outside audit, verified here): the share of its Brier the scaled σ must take off the plain one's before a stock
+# card's factor is applied (calib_walk_passes). With none, a σ already right was "improved" by chance in about 45% of
+# simulated 23-day walks, factors of 0.8–1.2 applied; at 1% about 15% — while a σ 30% too wide still passes in most
+CALIB_WALK_MARGIN = 0.01
 
 
 def wilson(hits: float, n: float, z: float = 1.96) -> tuple[float, float]:
@@ -5997,7 +6018,9 @@ def calibration_report(preds: list[dict], outcomes: dict[str, float]) -> list[st
         if walk:
             b0, b1, scored = walk
             lines.append(f"  逐日向前检验（σ 校准，{scored} 条，同一公式）：不校准 Brier {b0[0]:.3f} / 对数损失 {b0[1]:.3f}，"
-                         f"σ×校准 {b1[0]:.3f} / {b1[1]:.3f}" + ("（校准更准）" if b1[0] < b0[0] - 1e-9 else "（校准没有更准）" if b1[0] > b0[0] + 1e-9 else ""))
+                         f"σ×校准 {b1[0]:.3f} / {b1[1]:.3f}" + ("（校准更准）" if calib_walk_passes(walk)
+                                                                  else f"（校准只好一点，没到 {CALIB_WALK_MARGIN:.0%} 的门槛）" if b1[0] < b0[0] - 1e-9
+                                                                  else "（校准没有更准）" if b1[0] > b0[0] + 1e-9 else ""))
         if mode != "盘后" or len(days) < 3:
             continue
         fit = fit_proxy(done)
@@ -6084,7 +6107,7 @@ def calib_walk_scores(done: list[dict]) -> tuple[tuple[float, float], tuple[floa
     days = sorted({r["target"] for r in done})
     if len(days) < CALIB_MIN_DAYS + 5:
         return None
-    base, scaled, hits = [], [], []
+    base, scaled, hits, of_day = [], [], [], []
     for day in days[CALIB_MIN_DAYS:]:
         f_day, _ = residual_factor([r for r in done if r["target"] < day])
         for r in (r for r in done if r["target"] == day and r.get("R") and float(r["R"]) > 0):
@@ -6098,9 +6121,21 @@ def calib_walk_scores(done: list[dict]) -> tuple[tuple[float, float], tuple[floa
             base.append(norm_cdf(gap / sigma))
             scaled.append(norm_cdf(gap / (sigma * f_day)))
             hits.append(r["hit"])
+            of_day.append(day)
     if not hits:
         return None
-    return brier_scores(base, hits), brier_scores(scaled, hits), len(hits)
+    # 1.154.99 (an outside audit, verified here): each target day one unit of weight, as the factor itself is fitted
+    # (residual_factor) — its snapshots share one outcome. By snapshot, a 盘后 day over a weekend (a stock card's proxy is
+    # read every 30 minutes through it: some 130 snapshots against 37) outweighed three ordinary ones, and one such day
+    # turned a factor that helped on every other day into "no" (or the other way about)
+    count = collections.Counter(of_day)
+    weights = [1.0 / count[day] for day in of_day]
+    return brier_scores(base, hits, weights), brier_scores(scaled, hits, weights), len(hits)
+
+
+def calib_walk_passes(walk: tuple | None) -> bool:
+    """Whether calib_walk_scores' result says the factor helps: the scaled σ's Brier under the plain one's by CALIB_WALK_MARGIN of it."""
+    return bool(walk) and walk[1][0] < walk[0][0] * (1 - CALIB_WALK_MARGIN)
 
 
 def residual_lines(done: list[dict]) -> list[str]:
@@ -7369,13 +7404,19 @@ def json_start_price(data: Any, market_id: str) -> D | None:
     """The start price a JSON answer (a REST category, 1.112.0) carries for market ``market_id``: a PRICE_FIELDS value in a
     record naming that market (marketId, or the id of a market record it sits in), else the one such value when the
     answer holds a single one; None otherwise (none, or several markets' figures without a name)."""
-    found: list[tuple[str, D]] = []
+    found: list[tuple[str, bool, D]] = []  # (the record it sits in, whether that record is a market's, the price)
 
-    def walk(node: Any, depth: int, owner: str) -> None:
+    def walk(node: Any, depth: int, owner: str, market: bool, in_markets: bool = False) -> None:
         if depth > 8:
             return
         if isinstance(node, dict):
-            mine = str(node.get("marketId") or node.get("market_id") or node.get("id") or owner or "")
+            named = node.get("marketId") or node.get("market_id")
+            if named:
+                mine, mkt = str(named), True
+            elif node.get("id"):
+                mine, mkt = str(node["id"]), in_markets  # (a record of a "markets" list is a market's; the category's own is not)
+            else:
+                mine, mkt = owner, market
             for key in PRICE_FIELDS:
                 value = node.get(key)
                 if value in (None, "", 0, False):
@@ -7383,17 +7424,21 @@ def json_start_price(data: Any, market_id: str) -> D | None:
                 with contextlib.suppress(decimal.InvalidOperation, ValueError, TypeError):
                     price = D(str(value))
                     if price.is_finite() and price > 0:
-                        found.append((mine, price))
-            for value in node.values():
-                walk(value, depth + 1, mine)
+                        found.append((mine, mkt, price))
+            for key, value in node.items():
+                walk(value, depth + 1, mine, mkt, key == "markets")
         elif isinstance(node, list):
             for value in node:
-                walk(value, depth + 1, owner)
-    walk(data, 0, "")
-    for owner, price in found:
+                walk(value, depth + 1, owner, market, in_markets)
+    walk(data, 0, "", False)
+    for owner, _, price in found:
         if owner == str(market_id):
             return price
-    return found[0][1] if len({price for _, price in found}) == 1 else None
+    # 1.154.99 (an outside audit, verified here): never a figure a record names another market for. "The one value the answer
+    # holds" took market B's start price for market A of the same category (A without one of its own) — and the card was
+    # measured against it (settle_on_strike) whenever it lay within 5% of our reference
+    loose = {price for _, mkt, price in found if not mkt}
+    return next(iter(loose)) if len(loose) == 1 and not any(mkt for _, mkt, _ in found) else None
 
 
 def json_price_fields(data: Any, limit: int = 20) -> list[str]:
@@ -7637,8 +7682,10 @@ def edge_level_norm(text: str) -> str:
 
 def best_edge(edges: list[BookEdge], need: float = 0.0005) -> BookEdge | None:
     """The direction with the largest net edge above ``need`` (the minimum that covers the model's own error); a maker
-    wins ties (it also collects the spread). None when no direction clears it."""
-    good = [e for e in edges if e.edge > need]
+    wins ties (it also collects the spread). None when no direction clears it. 1.154.99 (an outside audit, verified here):
+    never a taker the book cannot fill for the trade size (short) — one share at 49¢ under an 85¢ fair was the card's best
+    "吃涨 +35.02¢" for a $100 trade that could spend $0.49; it is still shown, marked 深度不足 (the page's bookView alike)."""
+    good = [e for e in edges if e.edge > need and (e.maker or not e.short)]
     return max(good, key=lambda e: (round(e.edge, 4), e.maker)) if good else None
 
 
@@ -8177,7 +8224,9 @@ class PredictFeed:
                                           "{ marketData { marketId startPrice } } } }", {"id": slug})
                 rows = ((data or {}).get("category") or {}).get("marketData") or []
                 rows = [r for r in rows if isinstance(r, dict) and r.get("startPrice") not in (None, "", 0)]
-                row = next((r for r in rows if str(r.get("marketId")) == market_id), rows[0] if len(rows) == 1 else None)
+                # (1.154.99: a lone row named for another market is that market's figure, not this one's)
+                row = next((r for r in rows if str(r.get("marketId")) == market_id),
+                           rows[0] if len(rows) == 1 and not rows[0].get("marketId") else None)
                 if row:
                     value = D(str(row["startPrice"]))
                     value = value if value > 0 else None
@@ -17339,7 +17388,7 @@ function bestOf(edges,need){  // the largest net edge above the bar; a maker win
 function bookView(p){  // a book block's edges for the chosen size, its suggestion, and every direction that may be suggested
   if(!p||p.fair==null||p.need==null)return{edges:[],pool:[],best:null,ok:[]};  // priced blocks carry need; the chips are computed here from the depth (data.json carries no edges)
   const edges=edgesFor(p,p.fair),pool=(p.makers===false?edges.filter(e=>!e.maker):edges).filter(e=>!e.cut),blocked=!!(p.stale||p.hold),need=p.need||0;
-  return{edges,pool,best:blocked?null:bestOf(pool,need),ok:blocked?[]:pool.filter(e=>e.edge>need)}}  // pool: the directions that may be suggested (a cut buy never: BE-02)
+  return{edges,pool,best:blocked?null:bestOf(pool.filter(e=>e.maker||!e.short),need),ok:blocked?[]:pool.filter(e=>e.edge>need)}}  // pool: the directions that may be suggested (a cut buy never: BE-02); the best never a buy the book cannot fill (1.154.99)
 function view(it){  // a card's suggestions (a ladder: every level's) and its best one, for highlights, filters and sorting
   if(it.kind==="ladder"){const ok=[];let best=null;
     (it.ladder.rows||[]).filter(r=>!r.touched).forEach(r=>{const v=bookView(r);ok.push(...v.ok);if(v.best&&(!best||v.best.edge>best.edge))best=v.best});
@@ -17588,7 +17637,7 @@ function priceLadderBook(c,it,L,live){
   if(it.predict&&it.predict.error)h.append($("span","warn qe",it.predict.error));
   w.append(h);const views=new Map(live.map(r=>[r,bookView(r)]));let hot=null,hotTk=null,hotMk=null;
   // Compute opportunities from every level, including those folded out of the compact table: the best maker and the best taker.
-  for(const r of live){const v=views.get(r),bar=hotFor(it,r.label);for(const e of v.ok){if(e.edge>=bar){if(!hot||e.edge>hot.edge)hot={...e,row:r.label};
+  for(const r of live){const v=views.get(r),bar=hotFor(it,r.label);for(const e of v.ok){if(e.edge>=bar&&(e.maker||!e.short)){if(!hot||e.edge>hot.edge)hot={...e,row:r.label};
     if(e.maker){if(!hotMk||e.edge>hotMk.edge)hotMk={...e,row:r.label,points:r.points_ok===true}}else if(!hotTk||e.edge>hotTk.edge)hotTk={...e,row:r.label}}}}
   if(live.length){
     // the compact view: every level whose quote earns points now or that has a suggestion, the two around the price, then the nearest up to five
@@ -22238,9 +22287,13 @@ class Bot:
         that very market, or with one the names say is not 涨's: close_book — /calib would score the model against the
         other outcome's price)."""
         book, _ = self.close_book(key, slug)
-        if book is None or book.stale(now_ms):
+        if book is None or book.stale(now_ms) or book_crossed(book):
             return None
-        return side_mid(book, "up")
+        # 1.154.99 (an outside audit, verified here): both sides, not crossed (book_mark's rule). side_mid took a lone quote
+        # for the market's price — a 2¢ bid alone stored 0.02, a 97¢ ask alone 0.97 — and /calib's "model against the
+        # market" and blend_line scored the model against it: one such row of 21 turned "the model did not beat the
+        # market" (0.210 each) into a model 0.204 against a market 0.246
+        return book_mark(book, "up")
 
     async def record_marks(self, now_ms: int) -> "Refreshed | bool":
         """Every two hours, what every priced Predict market showed (the ladders' levels included): the model's fair
@@ -23926,7 +23979,7 @@ class Bot:
                             dict(p, close=close, y=math.log(close / raw), hit=1.0 if close > ref else 0.5 if close == ref else 0.0))
             for mode, rows in groups.items():
                 walk = calib_walk_scores(rows)
-                if walk and walk[1][0] < walk[0][0] - 1e-9:
+                if calib_walk_passes(walk):  # (1.154.99: each target day one unit of weight, and by a margin: CALIB_WALK_MARGIN)
                     factor, days = residual_factor(rows)
                     if days:
                         out[(symbol, mode)] = (factor, days)
@@ -24469,7 +24522,13 @@ class Bot:
         saved = self.store.get(f"anchor:{hsi_anchor_key(q)}")
         with contextlib.suppress(ValueError, TypeError, IndexError, decimal.InvalidOperation):
             if int(saved[0]) == close_ms and (not saved[3] or not q.contract or saved[3] == q.contract) and D(str(saved[1])) > 0:
-                return D(str(saved[1])), str(saved[2]), "近似" in str(saved[2])
+                # 1.154.99 (an outside audit, verified here): a contract month unknown on either side — Eastmoney's 恒指主连, the
+                # fallback when etnet fails, names none — may be the other contract: on a roll day the calendar spread read as
+                # the market's move (a November anchor against a December print 1% up: 77.80¢ for about 50¢, bought). It is
+                # approximate now: nothing is suggested from it (an exact anchor of another family goes first: hsi_proxy)
+                unsure = q.exchange_contract and not (saved[3] and q.contract)  # (the CFD names no month, anchor and print alike)
+                label = str(saved[2]) + ("（合约月份未知，近似）" if unsure and "近似" not in str(saved[2]) else "")
+                return D(str(saved[1])), label, unsure or "近似" in str(saved[2])
         holidays = self.hsi.holidays
         session, quoted = q.session_name(holidays), dt.datetime.fromtimestamp(q.quoted_ms / 1000, BEIJING)
         approx = "日市 16:30 收市（近似：缺 16:10 现货收市时的期货价，未含 16:10–16:30 期货变动）"
@@ -24583,6 +24642,11 @@ class Bot:
             # session has not printed anything): the market it prices is still today's close against that last close
             quoted_day = expected
         remaining, target = session_remaining("kr", now_ms, quoted_day, holidays)
+        if target == local.date() and quoted_day < target and now_ms >= self.kospi_day_close_ms(target):
+            # 1.154.99 (an outside audit, verified here): today's session is over and the quote is still the day before's
+            # (the feed stuck on it): from the session's end (15:33) to the day's roll (15:45) the card priced today's finished
+            # close from that and the KR200's move, with next to no time left — 涨 100.0¢, shown, and sent as a "新机会" alert
+            return f"KOSPI {target:%m-%d} 已收盘，收盘价还没读到（报价停在 {stamp(k.quoted_ms, seconds=False)}）；暂不输出概率"
         if quoted_day < expected or (quoted_day == local.date() and local.time() < CALENDAR.kr_time(KRX_SETTLED, local.date())):
             return f"KOSPI 基准停在 {stamp(k.quoted_ms, seconds=False)}，应为 {expected.strftime('%m-%d')} 收盘；暂不输出概率"
         if self.kospi.daily.get(quoted_day) is None and k.quoted_ms < self.kospi_day_close_ms(quoted_day):
@@ -24644,7 +24708,13 @@ class Bot:
         if strike is None or strike == odds.ref:
             return odds
         if abs(percent(strike, odds.ref)) >= 5:  # another unit or another underlying: do not mix them
-            return dataclasses.replace(odds, ref_note=odds.ref_note + f"｜Predict 目标价 {fmt(strike)} 与参考相差过大，未采用")
+            # 1.154.99 (an outside audit, verified here): which of the two is the line the market settles on is not known —
+            # left as it was, the card went on at our reference, unflagged: Predict's 105 against our 100 (spot 102) priced at
+            # 83.89¢ where 105 says 7.36¢, and the trader bought 300 on it. Nothing is suggested from it now, and an order
+            # resting on it is withdrawn (stale → SimMarket.price_problem)
+            why = f"Predict 目标价 {fmt(strike)} 与本地参考 {fmt(odds.ref)} 相差 5% 以上，不知道哪个是结算线，暂不给建议"
+            return dataclasses.replace(odds, ref_note=odds.ref_note + f"｜Predict 目标价 {fmt(strike)} 与参考相差过大，未采用",
+                                       warn=odds.warn or why, stale=odds.stale or why)
         ticker = self.config.tickers.get(title.split("｜")[-1])
         tick = price_tick(ticker.market, strike) if ticker and "｜" in title else D("0.01")
         # A proxy-mapped estimate is "our close × proxy move": move it onto the settlement close too.
@@ -24880,6 +24950,21 @@ class Bot:
         if second_outcome_up(names):
             return None, f"盘口方向未确认（结果名称：{'、'.join(map(str, names))}，按名称第一个结果不是涨），暂不比较"
         return book, ""
+
+    def daily_book(self, key: str, odds: Any) -> tuple[PredictBook | None, str]:
+        """close_book as a card's figures are set against it (1.154.99): with odds for a target day, that day's market only —
+        the trader's rule (sim_markets) for the page, /book, /prob and the auction reminder too. After the close the card's
+        target moves to the next session while the finished day's book stays cached until the next Predict refresh (10 s; a
+        429's whole cooldown; again each time the feed flaps back within 15 minutes of the close): the next day's 50¢ set
+        against the finished day's 1¢ ask showed 吃涨 +48.98¢ as the best (an outside audit, verified here). Odds without a
+        target (none, or a reason): the book as it is, compared with nothing."""
+        stem = self.config.predict_slugs.get(key)
+        if isinstance(odds, CloseOdds) and stem and odds.target:
+            book, why = self.close_book(key, predict_slug(stem, odds.target))
+            if book is None and not why and self.predict.books.get(key) is not None:
+                return None, f"盘口还是上一场的（{odds.target:%m-%d} 的场次还没读到），暂不比较"
+            return book, why
+        return self.close_book(key)
 
     def updown_book(self, spec: UpDownSpec) -> tuple[PredictBook | None, str]:
         """The book priced as "Up" (the card's 涨 side), whatever the market's outcome order — this market's: a daily
@@ -26692,6 +26777,12 @@ class Bot:
         c = self.config
         if mk.in_session is not False:
             return ""
+        if mk.lunch:
+            # 1.154.99 (the owner chose it, 12-01, after an outside audit verified it): the lunch break is no after-hours window.
+            # The card is priced from the morning's last print, no proxy moving it — while the A50 and the perps trade on, and
+            # Predict's book moves with them — yet with SIM_TAKER_SESSION off it was taken there on the after-hours
+            # rules (60¢ and under, 300 a side), every trading day: 11:30–13:00 for the Shanghai cards, 12:00–13:00 for Hong Kong
+            return f"{self.sim_closed(mk)}，不吃单"
         if not self.sim_mode_market(mk, c.sim_taker_after_hours_markets):
             return f"{self.sim_closed(mk)}，盘后吃单未选这个市场，不吃单"
         if c.sim_taker_session and not self.sim_taker_after_hours(mk):
@@ -29948,7 +30039,7 @@ class Bot:
             unit = f" {odds.unit}" if odds.unit else ""
             rows = [f"昨收 {fmt(odds.ref)}{unit} → 现 {fmt(odds.effective)}{unit}（{percent(odds.effective, odds.ref):+.2f}%）",
                     f"模型 涨 {bold(cents(odds.fair_up))}｜跌 {bold(cents(odds.fair_down))}"]
-            book, _ = self.close_book(self.predict_key(title))  # none for a market whose names say the book is not 涨's
+            book, _ = self.daily_book(self.predict_key(title), odds)  # none for a market whose names say the book is not 涨's, or another day's
             if book is not None and not book.stale(now_ms):
                 need = self.edge_need(model_swing(odds))
                 best = None if odds.warn else best_edge(book_edges(odds.fair_up, book, self.edge_costs()), need)
@@ -30277,7 +30368,7 @@ class Bot:
         slug = self.predict.slugs.get(key)
         if not self.config.predict or not slug:
             return None
-        book, why = self.close_book(key)  # held (why) when the market's names say the book is not 涨's: no depth, no edges
+        book, why = self.daily_book(key, odds)  # held (why) when the names say the book is not 涨's, or it is another day's: no depth, no edges
         out: dict[str, Any] = {"url": predict_url(slug, self.config.predict_ref), "error": why or self.predict.errors.get(key, "")}
         if book is None:
             return out
@@ -30305,7 +30396,7 @@ class Bot:
                 continue
             shown += 1
             item = odds.get(title)
-            book, why = self.close_book(key)
+            book, why = self.daily_book(key, item)
             error = why or self.predict.errors.get(key, "")
             lines.append("\n" + bold(f"📍 {title}"))
             url = predict_url(slug, self.config.predict_ref)
@@ -30751,7 +30842,7 @@ class Bot:
             rows = odds.detail() if isinstance(odds, CloseOdds) else [f"概率暂缺：{odds}"]
             key = self.predict_key(title)
             if key in self.predict.slugs:
-                book, why = self.close_book(key)
+                book, why = self.daily_book(key, odds)
                 rows += book_lines(book, why or self.predict.errors.get(key, ""), odds, now_ms, "",
                                    self.edge_costs(), self.config.predict_min_edge)
             lines.extend(tree(rows))

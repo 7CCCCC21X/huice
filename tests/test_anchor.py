@@ -113,7 +113,7 @@ async def run():
     o = restart.hsi_odds(bj(9, 30, 21, 0))
     assert isinstance(o, m.CloseOdds) and o.warn and "近似" in o.proxy_note, o
     restart.predict.slugs["HSI"] = "hang-seng-index-up-or-down-on-october-2-2026"
-    restart.predict.books["HSI"] = m.PredictBook("HSI", "s", "1", "t", ((D("0.10"), D("50")),), ((D("0.12"), D("50")),), bj(9, 30, 21, 0))
+    restart.predict.books["HSI"] = m.PredictBook("HSI", restart.predict.slugs["HSI"], "1", "t", ((D("0.10"), D("50")),), ((D("0.12"), D("50")),), bj(9, 30, 21, 0))
     payload = restart.predict_payload("恒生指数", o, bj(9, 30, 21, 0))
     assert payload["edges"] and not any(e["best"] for e in payload["edges"]), payload
     print("ANCHOR_OK")
