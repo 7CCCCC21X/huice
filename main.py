@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.95"
+VERSION = "1.154.96"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -570,7 +570,9 @@ BASELINE_MODES = {
 # saved as the variable's text (control:env), re-read through Config.from_env on top of the environment (the same
 # validation and wording as at start-up), and applied at once; it survives restarts until cleared.
 PREOPEN_MIN_SIDE_USD = 1.0  # Predict refuses an order worth under about a dollar (live.MIN_ORDER_USD): a pre-open side must reach it
-PREOPEN_MAX_LEVELS = 8  # PREOPEN_LEVELS: the first level and up to seven deeper ones a side (1.139.1: 5 — 49/48/47/46 and 43, 40 did not fit)
+PREOPEN_MAX_LEVELS = 16  # PREOPEN_LEVELS: the first level and up to fifteen deeper ones a side (1.139.1: 5 — 49/48/47/46 and 43, 40 did not fit;
+#                          1.154.96, the owner: "然后最高8档，为什么会有这个限制" — 8 was this code's own room, not Predict's: 16 now. A level more is two
+#                          orders more on every window it is quoted on, and its money in the market's bids, which PREOPEN_BALANCE_CAP keeps under the balance)
 PREOPEN_NO_DEEP = frozenset({"none", "无", "不挂"})  # PREOPEN_BTC5_DEEP_LEVELS: no deeper level at all — BTC 5-minute quotes its first alone (1.154.56)
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
@@ -1093,7 +1095,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
     ("PREOPEN_PRICE_CENTS", "预挂价格（¢）", "1～50：涨跌两边都按这个价挂买单（默认 49）"),
-    ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 7 档，如 48x20,47x40：每场每边在第一档之下再挂这些买单，每档一条记录；空 = 只挂第一档"),
+    ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 15 档，如 48x20,47x40：每场每边在第一档之下再挂这些买单，每档一条记录；空 = 只挂第一档"),
     ("PREOPEN_DEEP_AHEAD_MINUTES", "第 2 档起只挂几分钟内开始的场次", "3～提前范围：第一档按“只挂几分钟内开始的场次”挂（排队靠前），更深的档位离开场这么近才挂，少占资金；0 = 和第一档一样"),
     ("PREOPEN_OPEN_QUIET_MINUTES", "开盘后几分钟内开始的场次不挂", "15～120：海力士、宇树、智谱每个交易时段（开盘、午后）开始后，黄金、原油休市后重新开盘（纽约时间 18:00，周末和节假日之后也算）后，美股卡 09:30 开盘后，这么多分钟内开始的场次不挂。集合竞价的参考价（韩交所 08:30 起、港交所 09:00 起、上交所 09:15 起）、午休和休市期间的消息在指数动之前就已公开，这几场的方向不是五五开，49¢ 的买单正好给知道方向的人接。1.151.1 起开盘后第一场（15 分钟）固定不挂，这里只能再加长，填 0 也按 15 算；默认 15"),
     ("PREOPEN_LIMIT_GAP_PCT", "股票卡距涨跌停不足几 % 时不挂", "0～20：海力士、宇树（智谱在港交所没有涨跌停，只看临停）的交易所现价离当日涨停或跌停（按前收盘价算：科创板 ±20%、韩交所 ±30%）不到这么多时不新挂、撤掉已挂的；交易时段里成交时间 3 分钟没动（临停、VI）同样处理；0 = 不管（默认 2）"),

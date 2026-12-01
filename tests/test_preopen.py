@@ -2091,7 +2091,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             await self.finish(third)
         # checked as the general ladder is; empty = the general one; the control page carries it
         base = {"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_15M": "on", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64}
-        for bad in ("47", "47x10,47x5", "40x10,43x10", "51x10", "47x501", "1x50", ",".join(f"{49 - i}x10" for i in range(9))):
+        for bad in ("47", "47x10,47x5", "40x10,43x10", "51x10", "47x501", "1x50", ",".join(f"{49 - i}x10" for i in range(17))):  # (1.154.96: 17, past 16)
             with self.assertRaises(ValueError, msg=bad):
                 m.Config.from_env({**base, "PREOPEN_BTC5_LEVELS": bad})
         self.assertEqual(m.Config.from_env({**base, "PREOPEN_BTC5_LEVELS": " 47×10，43x40 "}).preopen.btc5_levels, ((D("0.47"), D("10")), (D("0.43"), D("40"))))
@@ -2136,7 +2136,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # minimum, a price or a size out of range, too many levels
         for bad in ({"PREOPEN_BTC5_PRICE_CENTS": "43"}, {"PREOPEN_BTC5_PRICE_CENTS": "40"}, {"PREOPEN_BTC5_PRICE_CENTS": "51"}, {"PREOPEN_BTC5_PRICE_CENTS": "-1"},
                     {"PREOPEN_BTC5_SHARES": "501"}, {"PREOPEN_BTC5_SHARES": "2"}, {"PREOPEN_BTC5_DEEP_LEVELS": "47x10"}, {"PREOPEN_BTC5_DEEP_LEVELS": "43"},
-                    {"PREOPEN_BTC5_DEEP_LEVELS": ",".join(f"{46 - i}x10" for i in range(8))}):
+                    {"PREOPEN_BTC5_DEEP_LEVELS": ",".join(f"{46 - i}x10" for i in range(16))}):  # (1.154.96: 17 with the first, past 16)
             with self.assertRaises(ValueError, msg=str(bad)) as caught:
                 m.Config.from_env({**base, **bad})
             if "PREOPEN_BTC5_DEEP_LEVELS" not in bad or bad["PREOPEN_BTC5_DEEP_LEVELS"] != "43":
@@ -3145,7 +3145,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.levels, s.deep_ahead_minutes, s.price, s.shares), (((m.D("0.49"), m.D("10")), (m.D("0.48"), m.D("20")), (m.D("0.47"), m.D("40"))), 120, m.D("0.49"), m.D("10")))
         self.assertEqual((on().levels, on().deep_ahead_minutes, on(PREOPEN_LEVELS="48x20").deep_ahead_minutes), (((m.D("0.49"), m.D("10")),), 1440, 1440))
         self.assertEqual(len(on(PREOPEN_LEVELS="48x10,47x20,46x40,43x40,40x40").levels), 6, "1.139.1: up to eight levels")
-        for bad in ("49x10", "48x20,48x10", "abc", "48x20,47x20,46x20,45x20,44x20,43x20,42x20,41x20", "48x1", "60x5"):
+        sixteen = ",".join(f"{48 - i}x20" for i in range(15))  # 1.154.96: up to sixteen, the first level among them
+        self.assertEqual(len(on(PREOPEN_LEVELS=sixteen).levels), 16)
+        for bad in ("49x10", "48x20,48x10", "abc", sixteen + ",33x20", "48x1", "60x5"):
             with self.assertRaises(ValueError, msg=bad):
                 on(PREOPEN_LEVELS=bad)
         with self.assertRaises(ValueError):
