@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.1"
+VERSION = "1.155.2"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -16395,7 +16395,13 @@ def journal_span(frm: str, to: str, rng: str, since: str, now_ms: int, max_days:
         named = next((str(v.get("version")) for v in versions if int(v.get("at") or 0) == since_ms), "")
         return d0, today, since_ms, (f"{named} 起（{at:%m-%d %H:%M} 至今）" if named else f"{at:%m-%d %H:%M} 至今")
     d0, d1 = journal_days(frm, to, rng, today, max_days)
-    return d0, d1, 0, journal_days_label(d0, d1, today) if rng != "all" else f"全部（{d0:%m-%d} 起）"
+    return d0, d1, 0, journal_days_label(d0, d1, today) if rng != "all" else all_label("全部", max_days)
+
+
+def all_label(name: str, max_days: int) -> str:
+    """全部（最近一年） — a span of every day kept (1.155.2, a check of the review page: "全部（11-29 起）" on 11-29 was 2025-11-29, its
+    year left out, and read as if it began today)."""
+    return f"{name}（最近一年）" if max_days >= 365 else f"{name}（最近 {max_days} 天）"
 
 
 JOURNAL_WEEKS = {"weekend": "仅周末", "weekday": "仅工作日"}  # 1.154.80: 按市场 / 模型 EV over the weekend's or the weekdays' alone
@@ -16439,7 +16445,7 @@ def weekend_span(span: str, frm: str, to: str, since: str, now_ms: int, versions
     n = WEEKEND_SPANS[span]
     if not n:
         first = today - dt.timedelta(days=CARDS_MAX_DAYS - 1)
-        return first, today, 0, f"全部周末（{first:%m-%d} 起）"
+        return first, today, 0, all_label("全部周末", CARDS_MAX_DAYS)
     first = sat - dt.timedelta(days=7 * (n - 1) + 5)
     if n == 1:
         last = min(today, sat + dt.timedelta(days=1))
@@ -18178,7 +18184,7 @@ a{color:var(--best)}.mut{color:var(--muted)}.small{font-size:12.5px}.warn{color:
 .box p{margin:4px 0}
 .tbl{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
 table{border-collapse:collapse;font-size:12.5px;width:100%;font-variant-numeric:tabular-nums}
-.tbl tr.sub td{color:var(--muted)}.tbl tr.sub td:first-child{padding-left:22px}.tbl tr.all td{font-weight:700;border-top:2px solid var(--line)}.tbl tr.dayrow td{cursor:pointer}.tbl tr.dayrow td:first-child{font-weight:600}.tbl tr.dayrow.open td{background:var(--chip)}#s-detail,#d-detail{margin-top:10px}#s-detail .day,#d-detail .day{margin:6px 2px}.tbl tr.grp td{font-weight:650;border-top:2px solid var(--line);background:var(--chip)}.tbl tr.rec td{cursor:pointer}.tbl tr.rec.open td{background:var(--chip)}.tbl tr.det>td{white-space:normal;padding:0;background:var(--chip)}.tbl tr.det:hover td{background:var(--chip)}#scat{font-weight:400;margin-left:4px}
+.tbl tr.sub td{color:var(--muted)}.tbl tr.sub td:first-child{padding-left:22px}.tbl tr.sub.way td{font-size:11.5px}.tbl tr.sub.way td:first-child{padding-left:38px}.tbl tr.all td{font-weight:700;border-top:2px solid var(--line)}.tbl tr.dayrow td{cursor:pointer}.tbl tr.dayrow td:first-child{font-weight:600}.tbl tr.dayrow.open td{background:var(--chip)}#s-detail,#d-detail{margin-top:10px}#s-detail .day,#d-detail .day{margin:6px 2px}.tbl tr.grp td{font-weight:650;border-top:2px solid var(--line);background:var(--chip)}.tbl tr.rec td{cursor:pointer}.tbl tr.rec.open td{background:var(--chip)}.tbl tr.det>td{white-space:normal;padding:0;background:var(--chip)}.tbl tr.det:hover td{background:var(--chip)}#scat{font-weight:400;margin-left:4px}
 td,th{border-bottom:1px solid var(--line2);padding:6px 10px;text-align:left;vertical-align:top;white-space:nowrap}
 th{color:var(--faint);font-weight:600;font-size:11.5px;letter-spacing:.03em;background:var(--chip)}tr:last-child td{border-bottom:0}tr:hover td{background:var(--chip)}td.wrap{white-space:normal;min-width:160px}
 .filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px}
@@ -18208,7 +18214,7 @@ dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
 .note{font-size:12.5px;background:var(--chip);border-radius:10px;padding:8px 10px;border-left:3px solid var(--warn)}.note.bad{border-left-color:var(--hot)}
 footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px}
 .evchart{width:100%;height:auto;display:block;margin:6px 0 2px;background:var(--chip);border-radius:10px}.evchart .grid{stroke:var(--grid)}.evchart .zero{stroke:var(--muted);stroke-dasharray:3 3}.evchart text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}.evchart .band{fill:var(--evband)}.evchart .ev{fill:none;stroke:var(--evm);stroke-width:2}.evchart .pnl{fill:none;stroke:var(--best);stroke-width:2}.evchart circle.pnl{fill:var(--best)}.evchart circle.ev{fill:var(--evm)}.evchart text.end{font-size:12.5px;font-weight:700;stroke:none}.evchart text.end.ev{fill:var(--evm)}.evchart text.end.pnl{fill:var(--best)}
-.evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}th.srt{cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}th.srt::after{content:" ↕";color:var(--faint);font-weight:400}th.srt[data-sort=desc]::after{content:" ▼";color:var(--best)}th.srt[data-sort=asc]::after{content:" ▲";color:var(--best)}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}#a-ev tr.tot td{font-weight:700;background:var(--chip)}#a-ev tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
+.evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}th.srt{cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}th.srt::after{content:" ↕";color:var(--faint);font-weight:400}th.srt[data-sort=desc]::after{content:" ▼";color:var(--best)}th.srt[data-sort=asc]::after{content:" ▲";color:var(--best)}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}.tbl tr.tot td{font-weight:700;background:var(--chip)}.tbl tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
 .ulist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px 12px}.ulist .urow{padding:8px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.5}.ulist .urow:last-child{border-bottom:0}.ulist .urow>a,.ulist .urow>span{overflow-wrap:anywhere}.ulist .urow .small{margin-top:2px}
 details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tdays tr.on td{background:var(--best-bg)}
 .kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
@@ -18338,7 +18344,8 @@ function val(k,v){if(v==null||v==="")return"—";if(typeof v==="boolean")return 
 function dl(obj,skip){const d=$("dl");Object.entries(obj||{}).forEach(([k,v])=>{if(skip&&skip.includes(k))return;d.append($("dt","",LABELS[k]||k),$("dd","",val(k,v)))});return d}
 const WRAP=new Set(["说明","事件","原因","依据"]);
 function table(head,rows,opts){const w=$("div","tbl"),t=$("table"),h=$("tr");head.forEach(x=>h.append($("th","",x)));t.append(h);
-  rows.forEach((r,k)=>{const tr=$("tr",opts&&opts.total&&k===rows.length-1?"tot":"");r.forEach((x,i)=>{const td=$("td",i===r.length-1&&WRAP.has(head[i])?"wrap":"");td.append(x instanceof Node?x:String(x??"—"));tr.append(td)});t.append(tr)});w.append(t);
+  const tots=opts&&opts.total?(opts.total===true?1:+opts.total):0;  // (1.155.2: a number — that many last rows, 预挂按前面连涨 / 连跌's two totals)
+  rows.forEach((r,k)=>{const tr=$("tr",k>=rows.length-tots?"tot":"");r.forEach((x,i)=>{const td=$("td",i===r.length-1&&WRAP.has(head[i])?"wrap":"");td.append(x instanceof Node?x:String(x??"—"));tr.append(td)});t.append(tr)});w.append(t);
   if(!(opts&&opts.sort===false))sortable(t,head.join("|"));return w}
 // 1.155.1 (the owner: "这些可以升降序 方便查看"): a click on a column's head sorts the rows by it — the larger first for figures (money, counts,
 // σ, %), A→Z for words; a second click the other way, a third as they came. A 合计 row (tr.tot) stays last; "—" goes last either way.
@@ -18498,12 +18505,14 @@ function summary(){  // per day the records were opened on: records, markets, wh
   rows.forEach(r=>{if(!r.day){t.append(line(r,r.label,"all"));return}  // 累计: one line
     const open=r.day===dayOpen,tr=line(r,(open?"▾ ":"▸ ")+r.label,"dayrow"+(open?" open":""));tr.title=open?"收起这一天的明细":"点开看这一天按类型和挂单 / 吃单的明细，和这一天的每一笔";
     rowBtn(tr.firstChild,open,"sum:"+r.day);tr.addEventListener("click",()=>{dayOpen=open?"":r.day;summary()});t.append(tr);
-    if(open)(r.parts||[]).forEach(p=>t.append(line(p,p.name,"sub")))});
+    if(open)(r.parts||[]).forEach(p=>{const way=p.name==="挂单"||p.name==="吃单";  // 1.155.2: 挂单 / 吃单 split 原策略's kinds above them (not a part beside them)
+      t.append(line(p,way?"└ "+p.name+"（原策略）":p.name,"sub"+(way?" way":"")))})});
   el.append(t);if(sx)el.scrollLeft=sx;
-  if(data.live&&data.real&&data.paper&&data.paper.total.trades)el.append($("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片"));  // 1.154.82: the live mode's days, not split
+  const RV=realView();if(RV&&RV.paper&&RV.paper.total&&RV.paper.total.trades)el.append($("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片"));  // 1.154.82: the live mode's days, not split
   dayDetail(rows);
-  const d=rows[0];head.replaceChildren((S.label?S.label+"｜":"")+d.label+"：记录 "+d.records+" · 成交 "+usd(d.volume)+(d.settled?" · 盈亏 ":""));
-  if(d.settled){const b=$("b","",money(d.pnl));b.className=d.pnl>=0?"ok":"bad";head.append(b)}
+  const d=rows[0];head.replaceChildren((S.label?S.label+"｜":"")+d.label+"："+(d.settled?"盈亏 ":""));  // 1.155.2: the P&L first (a phone cut the line before it)
+  if(d.settled){const b=$("b","",money(d.pnl));b.className=d.pnl>=0?"ok":"bad";head.append(b," · ")}
+  head.append("成交 "+usd(d.volume)+" · 记录 "+d.records);
   cardsView(S);
   document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开"}
 function pn(x){const b=$("b","",money(x));b.className=x>=0?"ok":"bad";return b}
@@ -18697,10 +18706,10 @@ function recTable(ts,g){  // one compact table of records (1.114.1): in groups b
       wins:done.filter(t=>t.payout===1).length,losses:done.filter(t=>t.payout===0).length,marked,unr:marked.reduce((a,t)=>a+t.unrealized,0)}};
   const sumRow=(label,s,cls)=>{const tr=$("tr",cls);tr.append(cell(label),cell(s.n+" 笔"),cell(""),cell(""),cell(s.shares?num(s.shares):"—"),cell(s.cost?usd(s.cost):"—"),
     cell(s.done.length?"赢 "+s.wins+" 输 "+s.losses:"—"),cell(s.done.length?pn(s.pnl):"—"),cell(s.marked.length?["浮动 ",pn(s.unr)]:""),cell(""));return tr};
-  const several=groups.length>1;
+  const several=groups.length>1,days=new Set(ts.map(t=>dayKey(t.opened))).size>1;  // 1.155.2: over several days the time says its day (11-28 10:12)
   groups.forEach(k=>{const rows=by.get(k),label=g.label(k,rows[0]);if(several)tb.append(sumRow(label,stat(rows),"grp"));
     rows.forEach(t=>{const open=openId===t.id,tr=$("tr","rec"+(open?" open":"")),m=g.sub(t);tr.title=[t.text,t.wait].filter(Boolean).join("；");
-      tr.append(cell(several&&m===label?"":m),cell(hm(t.opened)),cell(t.label+(t.deep?" · 低价挂单":"")+(data.live&&!t.real?" · 模拟":"")),cell(cent(t.price)),
+      tr.append(cell(several&&m===label?"":m),cell(days?mdhm(t.opened):hm(t.opened)),cell(t.label+(t.deep?" · 低价挂单":"")+(data.live&&!t.real?" · 模拟":"")),cell(cent(t.price)),
         cell(num(t.shares)+(t.maker&&t.shares<t.order?"/"+num(t.order):"")),cell(t.shares>0?usd(t.shares*t.price):"—"),cell(res(t)),cell(pl(t)),cell(st(t)),cell(t.order_id?oidCell(t.order_id):"—"));
       tr.addEventListener("click",()=>toggleTrade(t.id,open));tb.append(tr);
       // 1.154.89 (J12): the record in a row across the table, as wide as the table's visible part (.dwrap) — not widening the first column
@@ -18833,6 +18842,11 @@ function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0; 1.155.0 af
       :"，在运气能解释的范围内（±"+ev.flag_z+"σ）：还看不出比"+ref+"好或差")),
     $("p","small mut","已结算，按"+(own?"下单":fifty?"开场":"开场（原策略按下单）")+"时间累计 · "+g.bets+" 笔"+(g.events!=null&&g.events<g.bets?"、"+g.events+" 场":"")
       +" · 实际 "+money(g.pnl)+"，模型 EV "+money(g.ev)+(ev.pending?" · 另有 "+ev.pending+" 场有成交还没结算，没算在内":"")));
+  // 1.155.2 (a check of the review page): each strategy / market past −2σ on its own, named — the total of all read +4.5σ 比模型的预期好
+  // over 预挂 at −4.7σ and one market at −8.4σ. (A lone strategy or market is the total itself: the sentence above says it.)
+  const subs=[...(names.length>1?ev.strategies:[]),...((ev.cards||[]).length>1?ev.cards:[])],worst=subs.filter(low).sort((a,b)=>a.z-b.z);
+  if(worst.length)el.append($("p","small bad evworst","单独看跌出运气范围（低于 −"+ev.flag_z+"σ）的："+worst.slice(0,6).map(x=>x.name+" "+evZ(x)+"（实际 "+money(x.pnl)+"，模型 "+money(x.ev)+"）").join("、")
+    +(worst.length>6?" 等 "+worst.length+" 个":"")+(low(g)?"":"；合计里被别的抵消了，只看合计会漏掉")));
   const r=ev.recent;  // the last week's own verdict, where the span is longer (what the hourly check goes by)
   if(r&&r.bets&&ev.days_span>ev.window_days)el.append($("p","small "+(low(r)?"bad":"mut"),"其中最后 "+ev.window_days+" 天："+r.bets+" 笔，实际 "+money(r.pnl)+"，模型 EV "+money(r.ev)+"，偏离 "+evZ(r)+"（"+r.verdict+"）"));
   const leg=$("div","evleg"),key=(c,t)=>{const s=$("span","");s.append($("i",c),t);return s};
@@ -18917,21 +18931,42 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
     if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","结果","若买入的盈亏","原因"],bl.rows.map(r=>[when(r.at),r.item,r.label,cent(r.price),r.payout===1?"赢":r.payout===0?"输":"平",money(r.pnl),r.why])))}
   hd.replaceChildren((S.label?S.label+"｜":"")+"标的 "+(a.items||[]).length+" 个"+((a.versions||[]).length?" · 改过的设置 "+a.versions.length+" 个":"")+(mk.fill_rate!=null?" · 挂单成交率 "+(mk.fill_rate*100).toFixed(0)+"%":"")+(pos?" · 预挂 "+po.total.windows+" 场"+(po.total.settled?"，已结算 ":""):""));
   if(pos&&po.total.settled)hd.append(poPn(po.total.pnl));
-  if(evs)hd.append(" · EV 对实际 "+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
+  if(evs)hd.append(" · EV 对实际（近 "+(ev.window_days||7)+" 天）"+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
   if(bl.settled)hd.append(" · 被拦下的若买入 ",pn(bl.pnl));
   document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开"}
-function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs — 1.154.82: in the live mode with real orders, theirs alone (data.real), the paper records' apart (data.paper: 模拟另计)
-  const R=data.live&&data.real?data.real:null,P=R?data.paper:null,u=R||data,tag=R?" · 真实":"";
-  const s=R?R.total:data.total,el=document.getElementById("tiles"),rc={},pc={};((R?R.recent:data.recent)||[]).forEach(r=>{rc[r.name]=r});((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
-  const tile=(k,v,sub,cls,more)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);if(sub)x.append(typeof sub==="string"?$("div","s",sub):sub);if(more)x.append($("div","s",more));return x};
+function realView(){  // 1.155.2 (a check of the review page, 12-02): the live mode's real money in all — 原策略's real orders (data.real), 预挂's quotes and
+  // 规则吃单's real windows (data.real_more) — each a part with its today, last 7 days, lifetime and what it holds open; the model trader's paper records
+  // apart (模拟另计). null outside the live mode or with no real money at all: the tiles are then the records', as before
+  if(!data||!data.live)return null;const mt=data.real||null,more=(data.real_more||[]).filter(Boolean);if(!mt&&!more.length)return null;
+  const none={settled:0,wins:0,losses:0,ties:0,pnl:0},rec=n=>(mt.recent||[]).find(r=>r.name===n)||none;
+  const parts=(mt?[{name:"原策略",today:rec("今天"),week:rec("近 7 天"),total:mt.total,open:mt.total.open,open_cost:mt.total.open_cost,resting:mt.total.resting}]:[]).concat(more);
+  return {mt,parts,paper:mt?data.paper:data}}
+function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs — 1.154.82: in the live mode the real orders', the paper
+  // records' apart (模拟另计); 1.155.2: the real money in all — 原策略, 预挂, 规则吃单 (realView) — each strategy's own in a line under it ("今天 · 真实" read
+  // "没有结算的交易" on a day of real pre-open losses, and the rule taker's money was in no total)
+  const V=realView(),el=document.getElementById("tiles"),tag=V?" · 真实":"";
+  const tile=(k,v,cls,...lines)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);
+    lines.forEach(l=>{if(l)x.append(typeof l==="string"?$("div","s",l):l)});return x};
   const wl=r=>"赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"");
   const paper=r=>r&&r.settled?"模拟另计 "+money(r.pnl)+"（已结算 "+r.settled+" 笔）":"";
-  const recent=name=>{const r=rc[name],more=paper(pc[name]);return r&&r.settled?tile(name+tag,money(r.pnl),"已结算 "+r.settled+" 笔 · "+wl(r),r.pnl>=0?"ok":"bad",more):tile(name+tag,"—","没有结算的交易","",more)};
-  const sub=$("div","s");sub.append("已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.roi>=0?"+":"")+(s.roi*100).toFixed(1)+"%":""));
-  if(s.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+s.mismatch));if(s.local)sub.append(" · ",$("span","warn","待确认 "+s.local));
-  const po=P&&P.total,held=po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
-  el.replaceChildren(recent("今天"),recent("近 7 天"),tile("累计"+tag,money(s.pnl),sub,s.pnl>=0?"ok":"bad",P?paper(po):""),
-    tile("进行中"+tag,"持仓 "+s.open,"成本 "+usd(s.open_cost)+(u.marked?" · 浮动 "+money(u.unrealized)+"（"+u.marked+" 笔有报价）":"")+" · 挂单中 "+s.resting+(s.partial?" · 部分成交 "+s.partial:"")+(s.expired?" · 未成交 "+s.expired:"")+(s.cancelled?" · 撤单 "+s.cancelled:""),"",held))}
+  const add=rows=>rows.reduce((a,r)=>{["settled","wins","losses","ties","pnl","cost"].forEach(k=>{a[k]+=Number(r&&r[k])||0});return a},{settled:0,wins:0,losses:0,ties:0,pnl:0,cost:0});
+  const rc=n=>(data.recent||[]).find(r=>r.name===n);
+  const parts=V?V.parts:[{name:"",today:rc("今天"),week:rc("近 7 天"),total:data.total,open:data.total.open,open_cost:data.total.open_cost,resting:data.total.resting}];
+  const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
+  const several=!!V&&(V.parts.length>1||V.parts[0].name!=="原策略");  // (the model trader's real orders alone: no line of parts, as before)
+  const split=pick=>{if(!several)return "";const xs=V.parts.filter(p=>pick(p)&&pick(p).settled);if(!xs.length)return "";
+    const s=$("div","s");xs.forEach((p,i)=>{if(i)s.append(" · ");s.append(p.name+" ",pn(pick(p).pnl))});return s};
+  const recent=(name,pick)=>{const r=add(parts.map(pick)),more=paper(pc[name]);
+    return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),more):tile(name+tag,"—","","没有结算的交易",more)};
+  const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
+  const sub=$("div","s");sub.append("已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
+  if(t0&&t0.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn","待确认 "+t0.local));
+  const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
+  const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
+  el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
+    tile("累计"+tag,money(s.pnl),s.pnl>=0?"ok":"bad",sub,split(p=>p.total),V?paper(po):""),
+    tile("进行中"+tag,"持仓 "+sum("open"),"","成本 "+usd(sum("open_cost"))+(mt&&mt.marked?" · 浮动 "+money(mt.unrealized)+"（"+(several?"原策略 ":"")+mt.marked+" 笔有报价）":"")
+      +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held))}
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -18951,7 +18986,7 @@ function stats(){  // the model's expectation, how results were confirmed, the m
 function groups(){
   const rows=[...data.kinds,...(data.modes.length>1?data.modes:[])],g=document.getElementById("groups"),h=document.getElementById("h-groups");
   g.hidden=h.hidden=rows.length<2;if(rows.length<2)return;
-  g.replaceChildren(table(["分组","已结算","盈亏","下单时预期","成交时预期","不一致"],rows.map(r=>[r.name,r.settled+" 笔",money(r.pnl),money(r.expected),money(r.expected_fill),r.mismatch])).firstChild)}
+  g.replaceChildren(table(["分组","已结算","盈亏","下单时预期","成交时预期","不一致"],rows.map(r=>[r.name,r.settled+" 笔",money(r.pnl),money(r.expected),money(r.expected_fill),r.mismatch]),{sort:false}).firstChild)}  // (1.155.2: by kind, then by way — two breakdowns: not sorted together)
 function risk(){  // the open positions by the event that settles them (ten markets can be one risk), the sources they rest on, the buys the cap refused
   const el=document.getElementById("risk"),h=document.getElementById("h-risk"),gs=(data.groups||[]),src=data.sources||[],bl=data.blocks||[];
   el.hidden=h.hidden=!gs.length&&!bl.length;if(el.hidden)return;
@@ -19047,7 +19082,8 @@ function unrecorded(){  // the positions the account holds beyond the records (1
   document.getElementById("unrectbl").replaceChildren(rows.length?list:$("p","small mut","持仓和记录一致"))}
 let okAt=0,dead=false;
 function two(n){return String(n).padStart(2,"0")}
-function clock(ms){const d=new Date(ms);return two(d.getHours())+":"+two(d.getMinutes())+":"+two(d.getSeconds())}
+function clock(ms){clock.f=clock.f||new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});  // 1.155.2: Beijing time (it was the device's)
+  return clock.f.format(new Date(ms))}
 function ctlKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
@@ -19181,7 +19217,7 @@ function tallyFills(j){  // 预挂成交的那一边 (1.144.0): how often the si
   const o=f.one,q=Math.round(f.p*100);
   out.push(table(["成交","场次","那边赢","赢占比","随机该赢"],[["只成交涨",f.up.decided,f.up.won,tallyPc(f.up.won,f.up.decided),q+"%"],
     ["只成交跌",f.down.decided,f.down.won,tallyPc(f.down.won,f.down.decided),(100-q)+"%"],["只一边合计",o.decided,o.won,tallyPc(o.won,o.decided),tallyPc(o.expected,o.decided)],
-    ["两边都成交",f.both.n,"—","—","—"]]));
+    ["两边都成交",f.both.n,"—","—","—"]],{sort:false}));  // (1.155.2: a fixed four, the third the first two's total)
   out.push($("p","small",(o.decided?"只成交一边、分出结果的 "+o.decided+" 场里，成交那边赢 "+o.won+" 场；随机成交该赢 "+o.expected+" 场"+(o.z!=null?"，实际偏离 "+tallyZ(o.z):"")+" → ":"")+o.verdict));
   if(f.price!=null){const c=(f.price*100).toFixed(1);out.push($("p","small mut","这些成交均价 "+c+"¢：成交那边赢的占比要高过 "+c+"% 才赚钱"))}
   const notes=[];if(f.kline)notes.push(f.kline+" 场还没有官方结果，按 K 线算");
@@ -19200,7 +19236,7 @@ function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38)
     sh?cell(pn(g.pnl-g.ev),g.z!=null?"（"+tallyZ(g.z)+"）":""):"—",o.n?win(o)+(o.price!=null?" 保本"+Math.round(o.price*100)+"%":""):"—",win(g.with),win(g.against),
     g.both.n?cell(g.both.n+" 场 ",pn(g.both.pnl)):"—"]};
   out.push(table(["前面","有成交","成交份数","每份：预期→实际","实际−预期（偏离）","只成交一边赢","顺着方向赢","逆着方向赢","两边都成交"],
-    [...t.groups.filter(g=>g.windows).map(row),row(t.double),row(t.rest)]));
+    [...t.groups.filter(g=>g.windows).map(row),row(t.double),row(t.rest)],{total:2}));  // (1.155.2: the two totals stay last when sorted)
   out.push($("p","small",(t.rate_double!=null&&t.rate_rest!=null?"连 "+t.at+" 场以上每份 "+per(t.rate_double)+"，其余每份 "+per(t.rate_rest)+(t.z!=null?"，相差 "+tallyZ(t.z):"")+" → ":"")+t.verdict));
   out.push($("p","small mut","“前面没有连续”= 下单时最近结束的那一场平、没数据或不相连；“连 "+t.at+" 场以上合计”就是翻倍规则会翻倍的那些场。“顺着方向”= 前面连涨时成交在涨那边、连跌时成交在跌那边，“逆着”反过来；保本 = 这组成交的均价。"
     +"预挂在开场前就下好了单，紧挨着的上一场那时还没结束，所以只按下单那一刻已经出了结果的场次算——这样分出来的才是真能照着翻倍的。"
@@ -19248,9 +19284,9 @@ async function tallyLoad(tries){const my=++tallySeq,el=document.getElementById("
   catch(e){if(my===tallySeq)el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}
 // 1.154.80 (周末数据): the weekend's windows on their own — against the weekdays of the same weeks, weekend by weekend, by level, by card
 // (where the money went: poDiag), by stretch of hours and by the hour, by how long before the start they filled; the model trader's beside them
-let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
+let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkModeSet=false,wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
 try{wkOpen=localStorage.getItem("jrnwk")==="1";const m=localStorage.getItem("jrnwkmode"),c=localStorage.getItem("jrnwkscope");
-  if(m==="preopen"||m==="sim"||m==="both")wkMode=m;if(c==="crypto"||c==="all")wkScope=c}catch(e){}
+  if(m==="preopen"||m==="sim"||m==="both"){wkMode=m;wkModeSet=true}if(c==="crypto"||c==="all")wkScope=c}catch(e){}
 function wkQuery(){return ["weekend=1",...(wkSince?["since="+wkSince]:wkSpan?["span="+wkSpan]:["from="+wkFrom,"to="+(wkTo||wkFrom)]),"scope="+wkScope].join("&")}
 async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);
   try{const k=ctlKey();const r=await fetch(base+"/journal.json?"+q,{cache:"no-store",headers:k?{"X-Control-Key":k}:{}});if(!r.ok)throw await oops(r);wkCache[q]={at,data:await r.json()}}
@@ -19313,18 +19349,19 @@ function wkView(){if(!wkOpen)return;const el=document.getElementById("wk"),q=wkQ
   fillVersions(document.getElementById("wkver"),wkSince);
   document.querySelectorAll("#wkbar .tq").forEach(b=>b.classList.toggle("on",!wkSince&&!!wkSpan&&b.dataset.s===wkSpan));
   document.querySelectorAll("#wkbar2 .tq[data-c]").forEach(b=>b.classList.toggle("on",b.dataset.c===wkScope));
-  document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.classList.toggle("on",b.dataset.m===wkMode));
+  const markMode=mode=>document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.classList.toggle("on",b.dataset.m===mode));markMode(wkMode);
   if(!c||!c.data){el.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));return}
   const j=c.data,fi=document.getElementById("wkfrom"),ti=document.getElementById("wkto");
+  const mode=!wkModeSet&&wkMode==="preopen"&&!j.preopen?"sim":wkMode;markMode(mode);  // 1.155.2: no pre-open mode and nothing picked — the model trader's
   if(document.activeElement!==fi&&document.activeElement!==ti){fi.value=j.from;ti.value=j.to}fi.max=ti.max=j.today;
   const kids=[$("p","small mut",j.label+" · "+j.from+" 至 "+j.to+(j.scope==="all"?" · 全部卡":" · 仅加密（BTC、ETH、BNB）"))];
   if(c.error)kids.push($("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"));
-  if(wkMode!=="sim")kids.push(...wkPreopen(j.preopen,j.label));
-  if(wkMode!=="preopen")kids.push(...wkSim(j.sim,j.label));
+  if(mode!=="sim")kids.push(...wkPreopen(j.preopen,j.label));
+  if(mode!=="preopen")kids.push(...wkSim(j.sim,j.label));
   el.replaceChildren(...kids);
   const w=j.preopen&&(j.preopen.compare||[])[0],s=j.sim&&(j.sim.compare||[])[0];  // the header's line: the weekend's settled P&L (the pre-open's against a coin toss)
-  document.getElementById("wksum").textContent=j.label+(wkMode!=="sim"&&w&&w.settled?" · 预挂 "+w.settled+" 条已结算 "+money(w.pnl)+(w.z!=null?"（"+(w.z>=0?"+":"−")+Math.abs(w.z).toFixed(1)+"σ）":""):"")
-    +(wkMode!=="preopen"&&s&&s.settled?" · 原策略 "+s.settled+" 笔 "+money(s.pnl):"")}
+  document.getElementById("wksum").textContent=j.label+(mode!=="sim"&&w&&w.settled?" · 预挂 "+w.settled+" 条已结算 "+money(w.pnl)+(w.z!=null?"（"+(w.z>=0?"+":"−")+Math.abs(w.z).toFixed(1)+"σ）":""):"")
+    +(mode!=="preopen"&&s&&s.settled?" · 原策略 "+s.settled+" 笔 "+money(s.pnl):"")}
 function wkFold(open){wkOpen=open;try{localStorage.setItem("jrnwk",open?"1":"0")}catch(e){}
   document.getElementById("wkbody").hidden=!open;document.getElementById("foldwk").textContent=open?"收起":"展开";if(open)wkView()}
 function wkPick(span,from,to,since){wkSpan=span||"";wkFrom=from||"";wkTo=to||"";wkSince=since||"";wkPickSat="";wkCardOpen="";wkView()}
@@ -19333,7 +19370,7 @@ document.querySelectorAll("#wkbar .tq").forEach(b=>b.addEventListener("click",()
 document.getElementById("wkver").addEventListener("change",e=>{const v=e.target.value;if(v)wkPick("","","",v);else wkPick("4w")});
 document.getElementById("wkgo").addEventListener("click",()=>{const f=document.getElementById("wkfrom").value,t=document.getElementById("wkto").value;if(f)wkPick("",f,t||f)});
 document.querySelectorAll("#wkbar2 .tq[data-c]").forEach(b=>b.addEventListener("click",()=>{wkScope=b.dataset.c;wkPickSat="";wkCardOpen="";try{localStorage.setItem("jrnwkscope",wkScope)}catch(e){}wkView()}));
-document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.addEventListener("click",()=>{wkMode=b.dataset.m;try{localStorage.setItem("jrnwkmode",wkMode)}catch(e){}wkView()}));
+document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.addEventListener("click",()=>{wkMode=b.dataset.m;wkModeSet=true;try{localStorage.setItem("jrnwkmode",wkMode)}catch(e){}wkView()}));
 document.getElementById("wkbody").hidden=!wkOpen;document.getElementById("foldwk").textContent=wkOpen?"收起":"展开";
 document.getElementById("tcard").addEventListener("change",e=>{tallyKey=e.target.value;try{localStorage.setItem("jrntallykey",tallyKey)}catch(err){}tallyLoad(0)});
 document.querySelectorAll("#tallybody .tq").forEach(b=>b.addEventListener("click",()=>{tallyRng=b.dataset.r;tallyLoad(0)}));
@@ -28778,6 +28815,41 @@ class Bot:
                 "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
                 "unrealized": held["unrealized"], "marked": held["marked"]}
 
+    def real_more(self, now_ms: int) -> list[dict]:
+        """The real money beside the model trader's real orders, for the review page's tiles (1.155.2 — a check of the page, 12-02:
+        "今天 · 真实" and "累计 · 真实" were the model trader's real orders alone; a day of real pre-open losses read "没有结算的
+        交易" there, and the rule taker's money was in no total at all): the pre-open mode's quotes (every one a real order) and the
+        rule taker's real windows, each a part — its ``today``, ``week`` (the last 7 days) and ``total`` (settled, wins, losses,
+        ties, pnl; the total with the settled ones' cost) and what it holds open (``open`` positions and their ``open_cost``,
+        orders ``resting``). The pre-open's days are its windows' (preopen.review's daily: the daily summary's); the rule taker's
+        the day each window was settled on (rules.tile_money), as the model trader's tiles. None of either: []."""
+        out: list[dict] = []
+        today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()
+        week = {(today - dt.timedelta(days=k)).isoformat() for k in range(7)}
+
+        def line(rows: list[Mapping]) -> dict:
+            return {"settled": sum(int(r.get("settled") or 0) for r in rows), "wins": sum(int(r.get("wins") or 0) for r in rows),
+                    "losses": sum(int(r.get("losses") or 0) for r in rows), "ties": sum(int(r.get("ties") or 0) for r in rows),
+                    "pnl": round(sum(float(r.get("pnl") or 0) for r in rows), 4)}
+        pre = self.preopen_review() or {}
+        total = pre.get("total") or {}
+        if total.get("records"):
+            days = (pre.get("daily") or {}).get("days") or {}
+            pending_cost = float(total.get("pending_cost") or 0)
+            out.append({"name": "预挂", "today": line([v for d, v in days.items() if d == today.isoformat()]),
+                        "week": line([v for d, v in days.items() if d in week]),
+                        "total": {**line([total]), "cost": round(float(total.get("volume") or 0) - pending_cost, 4)},  # (a fill is settled or pending)
+                        "open": int(total.get("pending") or 0), "open_cost": round(pending_cost, 4), "resting": int(total.get("resting") or 0)})
+        rules = self.rules_money(now_ms)
+        if rules:
+            out.append({"name": "规则吃单", **rules})
+        return out
+
+    def rules_money(self, now_ms: int) -> dict | None:
+        """The rule taker's real windows for the review page's tiles (LiveBot: rules.tile_money, 1.155.2); None here, where there is no
+        real trading module."""
+        return None
+
     JOURNAL_HISTORY = 300  # finished trades the review page lists at first; the older ones come on request (journal.json?all=1)
     JOURNAL_LIGHT = ("id", "market", "slug", "item", "kind", "key", "card", "side", "label", "maker", "deep", "sweep", "floor", "price", "shares", "order",
                      "unfilled", "opened", "filled", "settled", "status", "confirm", "payout", "edge", "fair", "note", "driver_name",
@@ -28864,6 +28936,7 @@ class Bot:
                     "paper": self.journal_part([t for t in values if not isinstance(t.get("live"), dict)], marks,
                                                [c for c, t in zip(figs, values) if not isinstance(t.get("live"), dict)])}
                    if real else {}),  # 1.154.82: the tiles' real orders apart from the paper records
+                "real_more": self.real_more(now_ms),  # 1.155.2: the tiles' real money beside the model trader's (预挂, 规则吃单's real windows)
                 "group_cap": self.config.sim_group_usd, "history": limit, "more": len(trades) - len(shown), "trades": shown}
 
     @staticmethod

@@ -178,7 +178,7 @@ pbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREE
 sim(pstore, "paper|up|吃", NOW - 3 * 3_600_000, 1.0)
 pdata = pbot.journal_payload()
 assert "real" not in pdata and "paper" not in pdata, "paper alone: as it was"
-assert "模拟另计 " in page and 'tag=R?" · 真实":""' in page and "每日汇总里真实订单和模拟（只记账）的记录合在一起算" in page
+assert "模拟另计 " in page and 'tag=V?" · 真实":""' in page and "每日汇总里真实订单和模拟（只记账）的记录合在一起算" in page
 
 # --- 5. an unequal window: its pairs hedged, its excess a one-sided bet ---------------------------------------------------------------
 W = rec(S0 + 1_200_000, 30, 5, "down", up_s=100, down_s=100, key="BTC-5M", stem="btc")  # Up 30, Down 5 at 47¢, Down won: −$11.45

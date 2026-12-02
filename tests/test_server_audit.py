@@ -167,6 +167,7 @@ def reference_payload(self, full: bool = False, history: int | None = None) -> d
             "analysis": self.sim_analysis(values, marks),
             "unrealized": totals["unrealized"], "marked": totals["marked"],
             **({"real": part(real, marks), "paper": part([t for t in values if not isinstance(t.get("live"), dict)], marks)} if real else {}),
+            "real_more": self.real_more(now_ms),  # (1.155.2 — the tiles' real money beside the model trader's: the one more new key, where journal_payload has it)
             "group_cap": self.config.sim_group_usd, "history": limit, "more": len(rows) - len(shown), "trades": shown}
 
 

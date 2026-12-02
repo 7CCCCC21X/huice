@@ -9045,6 +9045,11 @@ class LiveBot(core.Bot):
         import rules
         return rules.review(self.rules_records(), self.config.rules, self.market.now_ms())
 
+    def rules_money(self, now_ms: int) -> dict | None:
+        """The rule taker's real windows for the review page's tiles (core.Bot.real_more, 1.155.2): rules.tile_money."""
+        import rules
+        return rules.tile_money(self.rules_records(), now_ms)
+
     def cmd_rules(self, req: core.Request) -> str:
         if getattr(self, "rules", None) is None:
             return "规则吃单没有运行（真实交易模块启动后自动运行）"

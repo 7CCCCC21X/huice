@@ -567,6 +567,31 @@ def day_pnl(recs: dict[str, dict], day: str) -> float:
     return sum(float(r.get("pnl") or 0) for r in recs.values() if r.get("mode") == "on" and r.get("settled_day") == day)
 
 
+def tile_money(recs: dict[str, dict], now_ms: int) -> dict | None:
+    """The real windows (mode on) for the review page's tiles (core.Bot.real_more, 1.155.2): ``today`` and ``week`` (the last 7 days)
+    by the Beijing day each was settled on (settled_day — the loss stop's day_pnl; the model trader's tiles count by the day
+    settled too) and ``total`` (with the settled ones' cost) — settled, wins, losses, ties, pnl — and the windows bought and not
+    settled yet (``open``, their ``open_cost``; a taker leaves nothing ``resting``). None without a real window bought."""
+    mine = [r for r in recs.values() if r.get("mode") == "on" and filled(r) > DUST]
+    if not mine:
+        return None
+    today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date()
+    week = {(today - dt.timedelta(days=k)).isoformat() for k in range(7)}
+    done = [r for r in mine if r.get("pnl") is not None]
+    held = [r for r in mine if r.get("pnl") is None]
+
+    def day(r: dict) -> str:
+        return str(r.get("settled_day") or day_of(int(r.get("settled_ms") or r.get("start_ms") or 0)))
+
+    def line(rs: list[dict]) -> dict:
+        pnls = [float(r["pnl"]) for r in rs]
+        return {"settled": len(rs), "wins": sum(1 for x in pnls if x > DUST), "losses": sum(1 for x in pnls if x < -DUST),
+                "ties": sum(1 for x in pnls if abs(x) <= DUST), "pnl": round(sum(pnls), 4)}
+    return {"today": line([r for r in done if day(r) == today.isoformat()]), "week": line([r for r in done if day(r) in week]),
+            "total": {**line(done), "cost": round(sum(cost(r) for r in done), 4)},
+            "open": len(held), "open_cost": round(sum(cost(r) for r in held), 4), "resting": 0}
+
+
 def watch_stats(recs: dict[str, dict], rule: str, mode: str, since_ms: int) -> dict:
     """What the watches of a rule's windows saw since ``since_ms`` (RuleTaker.watch, 1.153.2): the windows watched, those that
     offered the rule's side at its price, the shares offered at once on average there, the median lowest offer of the side, the
