@@ -114,18 +114,19 @@ except KeyError as error:  # the fixture's record lacks a field quote_of reads: 
     raise AssertionError(f"pre-open fixture: {error}") from error
 assert p.since_day(0) == "" and p.since_day(bj(11, 26, 23, 30)) == "2026-11-26"
 
-# --- the page: the version picks in 按市场's bar and in 模型 EV's own, wired to the queries ---------------------------------------------
+# --- the page: the version pick in the one date bar (1.155.3: 按市场's, 模型 EV's too — it had a bar of its own), wired to the queries ---
 page = m.JOURNAL_PAGE
-for want in ('id="cver"', 'id="evbar"', 'id="evver"', 'id="evrng"', 'id="evfrom"', 'id="evto"', 'id="evgo"', "function fillVersions(", "function evView(",
-             '"since="+cardSince', '"since="+evSince', '["ev=1",...evRange()]', "版本更新起…"):
+for want in ('id="cver"', 'id="evrng"', "function fillVersions(", "function evView(", '"since="+cardSince', '["ev=1",...cardsRange()]', "版本更新起…"):
     assert want in page, want
+for gone in ('id="evbar"', 'id="evver"', 'id="evfrom"', 'id="evgo"', "evSince", "evRange("):
+    assert gone not in page, gone
 if shutil.which("node"):  # the script parses
     with tempfile.TemporaryDirectory() as tmp:
         js = pathlib.Path(tmp, "page.js")
         js.write_text("\n;\n".join(__import__("re").findall(r"<script>(.*?)</script>", page, __import__("re").S)), encoding="utf-8")
         assert subprocess.run(["node", "--check", str(js)], capture_output=True).returncode == 0, "the review page's script does not parse"
 
-# --- in a browser, where Node and its Playwright are installed: pick a version in both, no page error -------------------------------
+# --- in a browser, where Node and its Playwright are installed: pick a version — 按市场 and 模型 EV both from it, no page error ---------
 CHECK = r"""
 const { chromium } = require('playwright');
 (async () => {
@@ -139,10 +140,9 @@ const { chromium } = require('playwright');
   if (!(await page.$$eval('#cver option', (os, v) => os.some(o => o.value === v), v))) throw new Error('no option ' + v);
   await page.selectOption('#cver', v);
   await page.waitForFunction(() => /起（/.test(document.getElementById('scrng').textContent), null, { timeout: 10000 });
-  await page.evaluate(v => { const s = document.getElementById('evver'); s.value = v; s.dispatchEvent(new Event('change')); }, v);
-  await page.waitForFunction(() => /起（/.test(document.getElementById('evrng').textContent), null, { timeout: 10000 });
+  await page.waitForFunction(() => /起（/.test(document.getElementById('evrng').textContent), null, { timeout: 10000 });  // the same bar's pick
   const out = { cards: await page.textContent('#scrng'), ev: await page.textContent('#evrng'), body: (await page.textContent('#a-ev')).slice(0, 80) };
-  await page.evaluate(() => document.querySelector('#evbar .tq[data-r="30d"]').click());
+  await page.evaluate(() => document.querySelector('#cbar .tq[data-r="30d"]').click());
   await page.waitForFunction(() => document.getElementById('evrng').textContent === '近 30 天');
   console.log(JSON.stringify({ ...out, errors }));
   await browser.close();

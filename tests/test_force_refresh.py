@@ -400,14 +400,15 @@ const { chromium } = require('playwright');
   // the button: the list is read with force=1 and built now
   await page.click('#forcebtn');
   await page.waitForFunction(() => /^数据 /.test(document.querySelector('#meta span').textContent), null, { timeout: 15000 });
-  await page.waitForSelector('#forcebtn:not([disabled])');
-  const after = await page.textContent('#meta');
+  const after = await page.textContent('#meta');  // (1.155.3: fresh data — no 强制刷新 beside it; the one 刷新 at the top)
   // ...and within the minute an export is made, not refused
   await page.evaluate(() => { document.getElementById('exports').open = true; });
   const [download] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), page.click('#csv')]);
   const saved = download.suggestedFilename();
   // the taker's own seconds: even forced, said how long they last
   await tell('quiet');
+  await page.click('#scref');  // a plain re-read refused: the button offered again with the words
+  await page.waitForSelector('#forcebtn:not([disabled])');
   await page.click('#forcebtn');
   await page.waitForFunction(() => /还剩约/.test(document.getElementById('meta').textContent), null, { timeout: 15000 });
   const quiet = await page.textContent('#meta');
@@ -459,7 +460,7 @@ async def browser_check() -> None:
     assert "failed" not in result and not result["errors"], result
     assert "规则吃单正在优先时段" in result["busy"] and "强制刷新" in result["busy"], result
     assert len(result["firstAlert"]) == 1 and result["firstAlert"][0].startswith("导出失败：规则吃单正在优先时段") and "最上面的“强制刷新”" in result["firstAlert"][0], result
-    assert result["after"].startswith("数据 ") and result["after"].endswith("强制刷新"), result
+    assert result["after"].startswith("数据 ") and "强制刷新" not in result["after"], result  # 1.155.3: fresh, so not offered
     assert result["saved"] == "交易日记.csv" and "csv" in built, (result, built)
     assert "还剩约 9 秒" in result["quiet"] and "强制刷新" in result["quiet"], result
     assert "journal.json" in asked and "journal.json?force=1" in asked and "journal.csv" in asked and "journal.csv?force=1" in asked, asked

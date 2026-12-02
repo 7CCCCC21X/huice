@@ -120,7 +120,7 @@ assert PAGE.count('addEventListener("visibilitychange"') == 1, "UI-P0-09: one vi
 assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});' in PAGE
 assert 'load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);' in PAGE
 assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){input,select,textarea{font-size:16px!important}}" in PAGE
-assert "每 60 秒" not in PAGE and PAGE.count("页面每 5 分钟也会自动刷新") == 2, "UI-P1-09: the refresh buttons' words"
+assert "每 60 秒" not in PAGE and PAGE.count("页面每 5 分钟也会自动刷新") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
 assert "innerHTML" not in PAGE and "(function(){" not in PAGE.split("<script>", 2)[2][:200]
 assert PAGE.count("if(!r.ok)throw await oops(r)") == 8, "every read's 503 in the server's words (the count test_journal keeps)"
@@ -192,7 +192,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await page.goto(url);
   await ready(page);
   out.first = await page.evaluate(() => ({ color: document.documentElement.dataset.color || '', intro: document.getElementById('intro').textContent,
-    titles: [document.getElementById('scref').title, document.getElementById('anaref').title], rows: document.querySelectorAll('#list .tr').length,
+    titles: [document.getElementById('scref').title], rows: document.querySelectorAll('#list .tr').length,
     hidden: (() => { const d = document.createElement('div'); d.className = 'morebar'; d.hidden = true; document.body.append(d); const v = getComputedStyle(d).display; d.remove(); return v })(),
     tbar: (() => { const d = document.createElement('div'); d.className = 'tbar'; d.hidden = true; document.body.append(d); const v = getComputedStyle(d).display; d.remove(); return v })(),
     qFont: getComputedStyle(document.getElementById('q')).fontSize, coarse: matchMedia('(pointer:coarse)').matches }));
@@ -236,8 +236,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await page.evaluate(() => { okAt = Date.now() - 120000; document.dispatchEvent(new Event('visibilitychange')) });
   await ready(page); await sleep(600);
   out.visible = { soon: n1 - n0, later: loads() - n1 };
-  // J04 / J06 / UI-P0-07: the EV chart on a phone
+  // J04 / J06 / UI-P0-07: the EV chart on a phone (1.155.3: 模型 EV a section of its own, on the one date bar's days — 今天 at first;
+  // the 30 days these figures are of picked there)
   await page.click('#anahd');
+  await page.click('#cbar .tq[data-r="30d"]');
   await page.waitForFunction(() => { const s = document.querySelector('#a-ev svg.evchart'); return s && Math.abs(s.viewBox.baseVal.width - s.getBoundingClientRect().width) < 2 }, null, { timeout: 10000 });
   const chart = () => page.evaluate(() => {
     const lum = c => { const v = c.match(/[\d.]+/g).slice(0, 3).map(x => +x / 255).map(x => x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2] };
@@ -259,24 +261,25 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       const texts = [...s.querySelectorAll('text')]; res[k] = { ylab: texts.filter(t => t.getAttribute('text-anchor') === 'end' && +t.getAttribute('x') < 165).map(t => t.textContent), left: Math.min(...texts.map(t => t.getBBox().x)) }; s.remove() }
     return res });
   // J02: a span's failed re-read said by the chart it kept, until a read of that span works
-  const evq = async (r, rx) => { await page.click('#evbar .tq[data-r="' + r + '"]'); await page.waitForFunction(rx => new RegExp(rx).test(document.getElementById('evrng').textContent) && !/读取中/.test(document.getElementById('a-ev').textContent), rx, { timeout: 10000 }) };
+  const evq = async (r, rx) => { await page.click('#cbar .tq[data-r="' + r + '"]');  // (1.155.3: the one date bar)
+    await page.waitForFunction(rx => new RegExp(rx).test(document.getElementById('evrng').textContent) && !/读取中/.test(document.getElementById('a-ev').textContent), rx, { timeout: 10000 }) };
   await evq('7d', '7 天'); await evq('all', '全部');
   await page.route(/journal\.json\?ev=1/, route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, busy: true, message: '规则吃单优先，复盘数据这会儿不重算' }) }));
-  await page.click('#anaref');
+  await page.click('#scref');
   await page.waitForFunction(() => /这个区间这次没读到/.test(document.getElementById('a-ev').textContent), null, { timeout: 10000 });
   out.evAll = await page.evaluate(() => ({ note: document.querySelector('#a-ev .evnote').textContent, chart: !!document.querySelector('#a-ev svg.evchart'), at: document.getElementById('anaat').textContent }));
-  await page.click('#evbar .tq[data-r="7d"]');
+  await page.click('#cbar .tq[data-r="7d"]');
   await page.waitForFunction(() => /7 天/.test(document.getElementById('evrng').textContent) && /这个区间这次没读到/.test(document.getElementById('a-ev').textContent), null, { timeout: 10000 });
   await page.unroute(/journal\.json\?ev=1/);
   await page.click('#a-ev .evnote button');
   await page.waitForFunction(() => !document.querySelector('#a-ev .evnote') && document.querySelector('#a-ev svg.evchart'), null, { timeout: 10000 });
   out.ev7 = await page.evaluate(() => ({ note: !!document.querySelector('#a-ev .evnote'), label: document.getElementById('evrng').textContent }));
-  await page.click('#evbar .tq[data-r="all"]'); await sleep(300);
+  await page.click('#cbar .tq[data-r="all"]'); await sleep(300);
   out.evAllAfter = await page.evaluate(() => ({ note: !!document.querySelector('#a-ev .evnote'), label: document.getElementById('evrng').textContent }));
-  await page.click('#evbar .tq[data-r="30d"]'); await sleep(200);
+  await page.click('#cbar .tq[data-r="30d"]'); await sleep(200);
   // J05: an empty 近 30 天 keeps the fold, the span bar and the way to 全部
   out.empty = await page.evaluate(() => { const keep = data.analysis.ev; data.analysis.ev = { ...keep, days: [], total: { ...keep.total, bets: 0 }, recent: { ...keep.recent, bets: 0 } }; analysis();
-    const r = { fold: !document.getElementById('h-ev').hidden, bar: getComputedStyle(document.getElementById('evbar')).display !== 'none', all: !!document.querySelector('#evbar .tq[data-r="all"]'),
+    const r = { fold: !document.getElementById('h-ev').hidden, bar: getComputedStyle(document.getElementById('cbar')).display !== 'none', all: !!document.querySelector('#cbar .tq[data-r="all"]'),
       text: document.getElementById('a-ev').textContent }; data.analysis.ev = keep; analysis(); return r });
   // 市场涨跌统计 (J01, J10, A01, D02, UI-P0-10): the server's figures drawn
   await page.evaluate(fx => { document.getElementById('tallybody').hidden = false; tallyLast = null; tallyOnly = false; tallyRender(fx.tally) }, fx);

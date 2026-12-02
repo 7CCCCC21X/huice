@@ -240,9 +240,10 @@ assert "周末" in bot.export_menu() and "美股卡周五美东 11:00" in m.CONT
 
 # --- the page --------------------------------------------------------------------------------------------------------------------------
 page = m.JOURNAL_PAGE
-for want in ('id="wkbox"', 'id="wkbar"', 'id="wkbar2"', 'id="cweek"', 'id="evweek"', "function wkView(", "function wkTable(", '"week="+cardWeek', '"week="+evWeek',
-             '#cbar .tq[data-r]', '#evbar .tq[data-r]', "看完整的周末数据 ↑"):
+for want in ('id="wkbox"', 'id="wkbar"', 'id="wkbar2"', 'id="cweek"', "function wkView(", "function wkTable(", '"week="+cardWeek', '#cbar .tq[data-r]',
+             '["ev=1",...cardsRange()]', "看完整的周末数据 ↑"):  # (1.155.3: 模型 EV on the one date bar's days and week — its own bar and week gone)
     assert want in page, want
+assert 'id="evweek"' not in page and "evWeek" not in page
 assert page.index('id="sumbox"') < page.index('id="wkbox"') < page.index('id="tallybox"'), "between the daily summary and 市场涨跌统计"
 node = shutil.which("node") or ("/opt/node22/bin/node" if os.path.exists("/opt/node22/bin/node") else "")
 if node:
@@ -277,10 +278,10 @@ const { chromium } = require('playwright');
   await page.waitForFunction(() => /全部卡/.test(document.getElementById('wk').textContent), null, { timeout: 10000 });
   const all = await page.textContent('#wk');
   // 按市场: 仅周末
-  await page.evaluate(() => { document.getElementById('sumbody').hidden = false; });
   await page.click('#cbar .tq[data-r="7d"]');
   await page.click('#cweek .tq[data-w="weekend"]');
   await page.waitForFunction(() => /仅周末/.test(document.getElementById('scrng').textContent), null, { timeout: 10000 });
+  await page.waitForFunction(() => /仅周末/.test(document.getElementById('evrng').textContent), null, { timeout: 10000 });  // 1.155.3: 模型 EV with it
   const cards = await page.textContent('#scrng');
   console.log(JSON.stringify({ head, wk: wk.slice(0, 4000), all: all.slice(0, 200), cards, errors }));
   await browser.close();

@@ -118,7 +118,7 @@ async def run():
     assert m.sim_summary([]) == [] and 'id="summary"' in web.route("GET", f"/p/{TOKEN}/journal")[2].decode() and "jrnsum" in m.JOURNAL_PAGE
     # 1.113.0: a day is one line until it is clicked (sumDays); 今日按市场 has a refresh button and the time of the data
     assert "dayOpen" in m.JOURNAL_PAGE and 'id="scref"' in m.JOURNAL_PAGE and 'id="scat"' in m.JOURNAL_PAGE and "function clock(" in m.JOURNAL_PAGE
-    assert 'id="anaref"' in m.JOURNAL_PAGE and 'id="anaat"' in m.JOURNAL_PAGE  # 1.113.1: the 复盘分析 header's refresh button and the time of its data
+    assert 'id="anaref"' not in m.JOURNAL_PAGE and 'id="anaat"' in m.JOURNAL_PAGE  # 1.155.3: one 刷新 at the top (scref); 复盘分析 keeps the time of its data
     assert 'id="s-detail"' in m.JOURNAL_PAGE and "rows=1" in m.JOURNAL_PAGE and "function cardDetail(" in m.JOURNAL_PAGE  # 1.114.0: a card's records under the table
     assert 'id="q"' in m.JOURNAL_PAGE and "function matches(" in m.JOURNAL_PAGE  # 1.118.1: the search box over the list
     assert "function recTable(" in m.JOURNAL_PAGE  # 1.114.1: as one compact table (by market, a subtotal each, a total), a row opening the record
@@ -714,7 +714,7 @@ async def browser_check(bot, data):
         assert {x for x in await page.locator("#d-detail tr.grp td:first-child").all_inner_texts()} == {"恒生指数", "KOSPI", "HYPE"}
         assert await page.locator("#d-detail tr.rec").count() == 4 and "另有 1 笔未成交 / 撤单的没有列出" in await page.inner_text("#d-detail p.small")
         day_total = await page.locator("#d-detail tr.all td").all_inner_texts()
-        assert day_total[0] == "合计" and day_total[1] == "4 笔" and day_total[6] == "赢 3 输 0" and day_total[7] == "+$178.77", day_total
+        assert day_total[0] == "合计" and day_total[1] == "4 笔" and day_total[3] == "赢 3 输 0" and day_total[2] == "+$178.77", day_total  # (1.155.3: 盈亏, 结果 third and fourth)
         await days.first.click()
         assert await page.locator("#summary tr.sub").count() == 0 and await page.is_hidden("#d-detail")
         assert (await page.inner_text("#scat")).startswith("已刷新 ") and await page.inner_text("#scref") == "刷新"
@@ -722,12 +722,8 @@ async def browser_check(bot, data):
         await page.click("#scref")  # disabled and "刷新中…" while the page re-reads, then back
         await page.wait_for_selector("#scref:not([disabled])")
         assert await page.inner_text("#scref") == "刷新" and await page.evaluate("okAt") > read_at and await page.locator("#list .tr").count() == 3
-        # 1.113.1: the 复盘分析 header has one too; it re-reads without unfolding the section (the header's click folds / unfolds)
-        assert await page.is_hidden("#anabody")
-        read_at = await page.evaluate("okAt")
-        await page.click("#anaref")
-        await page.wait_for_selector("#anaref:not([disabled])")
-        assert await page.is_hidden("#anabody") and await page.inner_text("#anaref") == "刷新" and await page.evaluate("okAt") > read_at
+        # 1.155.3: that 刷新 is the page's one (at the top; 复盘分析's header had its own): the analysis stays folded while it re-reads
+        assert await page.is_hidden("#anabody") and await page.locator("#anaref").count() == 0
         await page.click("#anahd")
         assert await page.is_visible("#anabody") and (await page.inner_text("#anaat")).startswith("已刷新 ")
         # 1.152.1: each part of 复盘分析 folds on its own (按标的 folded the first time, remembered once opened), the
@@ -806,12 +802,12 @@ async def browser_check(bot, data):
         # 1.114.1: one compact table — the record's market (the day), time, side, price, shares, cost, result, P&L, state, order id;
         # one market today, so no subtotal; the total line adds the two up to the card's line; a row opens the whole record
         heads = await page.locator("#s-detail table th").all_inner_texts()
-        assert heads == ["市场", "时间", "方向", "价格", "份数", "成本", "结果", "盈亏", "状态", "订单号"], heads
+        assert heads == ["市场", "时间", "盈亏", "结果", "方向", "价格", "份数", "成本", "状态", "订单号"], heads  # (1.155.3: the P&L third)
         recs = [await r.locator("td").all_inner_texts() for r in await page.locator("#s-detail tr.rec").all()]
-        assert [r[0] for r in recs] == ["恒生指数"] * 2 and {r[2] for r in recs} == {"挂涨", "吃涨"} and all(r[6] == "赢" and r[8] == "已确认" for r in recs), recs  # the item is the card's name here
+        assert [r[0] for r in recs] == ["恒生指数"] * 2 and {r[4] for r in recs} == {"挂涨", "吃涨"} and all(r[3] == "赢" and r[8] == "已确认" for r in recs), recs  # the item is the card's name here
         assert await page.locator("#s-detail tr.grp").count() == 0 and await page.locator("#s-detail tr.all").count() == 1
         total = await page.locator("#s-detail tr.all td").all_inner_texts()
-        assert total[0] == "合计" and total[1] == "2 笔" and total[4] == "400" and total[5] == "$231.52" and total[6] == "赢 2 输 0" and total[7] == "+$168.48", total
+        assert total[0] == "合计" and total[1] == "2 笔" and total[6] == "400" and total[7] == "$231.52" and total[3] == "赢 2 输 0" and total[2] == "+$168.48", total
         await page.locator("#s-detail tr.rec").first.locator("td").first.click()
         det = page.locator("#s-detail tr.det .det")
         await det.locator("h3").first.wait_for()
@@ -823,7 +819,7 @@ async def browser_check(bot, data):
         # 1.151.0: 按市场 over other days — a preset or from..to read from the server (journal.json?cards=1&…), the 偏离 column, a
         # line's records over those days; the pre-open mode's lines of those days come with their breakdown
         assert await page.inner_text("#scrng") == "今天" and await page.get_attribute("#cbar .tq[data-r].on", "data-r") == "today"
-        assert (await page.locator("#s-cards table th").all_inner_texts())[-1] == "偏离"
+        assert (await page.locator("#s-cards table th").all_inner_texts())[1:3] == ["盈亏", "偏离"]  # 1.155.3: right after the name (it was the last)
         await page.click("#cbar [data-r=yesterday]")
         await page.wait_for_selector("#scrng:text-is('昨天')")
         assert [x[2:] for x in await page.locator("#s-cards tr.dayrow td:first-child").all_inner_texts()] == ["上证指数"]
@@ -857,11 +853,12 @@ async def browser_check(bot, data):
         await page.wait_for_selector("#s-cards tr.dayrow:has-text('黄金 15分涨跌')")
         await page.wait_for_selector("#plbox:not([hidden])")
         ltxt = await page.inner_text("#plbox")
-        for want in ("预挂按价格档位 · 09-06 至 10-05（30 天）", "日期跟着上面“按市场”选的", "按五五开预期 +$9.20，实际 −$30.80，差 −$40.00（偏离 −1.4σ）",
+        assert "都按这里选的日子" in await page.inner_text("#rangebar")  # 1.155.3: one date bar at the top, for 按市场, 模型 EV and these
+        for want in ("预挂按价格档位 · 09-06 至 10-05（30 天）", "按五五开预期 +$9.20，实际 −$30.80，差 −$40.00（偏离 −1.4σ）",
                      "47¢×30", "+3.0¢ → +3.0¢", "+$3.60", "1/2（50%，保本 47%）", "43¢×80", "+7.0¢ → −43.0¢", "+$5.60", "−$34.40", "−$40.00（−1.0σ）", "0/1（0%，保本 43%）"):
             assert want in ltxt, (want, ltxt)
         heads = await page.locator("#plbox .tbl th").all_inner_texts()
-        assert heads == ["档位", "有成交 / 场次", "已结算", "已结算份数", "每份：预期 → 实际", "预期", "实际", "实际 − 预期（偏离）", "两边都成交", "只成交一边：那边赢"], heads
+        assert heads == ["档位", "实际", "实际 − 预期（偏离）", "预期", "每份：预期 → 实际", "已结算", "已结算份数", "有成交 / 场次", "两边都成交", "只成交一边：那边赢"], heads  # (1.155.3)
         assert await page.evaluate("!!(document.getElementById('s-cards').compareDocumentPosition(document.getElementById('plbox'))&Node.DOCUMENT_POSITION_FOLLOWING)")
         assert await page.evaluate("!!(document.getElementById('plbox').compareDocumentPosition(document.getElementById('anabody'))&Node.DOCUMENT_POSITION_FOLLOWING)"), "above 复盘分析"
         gold = page.locator("#s-cards tr.dayrow", has_text="黄金 15分涨跌")
