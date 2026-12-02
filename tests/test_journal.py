@@ -477,8 +477,13 @@ async def run():
     assert few["total"]["verdict"] == "样本不足" and not few["total"]["flag"] and few["recent"]["z"] < -2  # the figure stands, the verdict waits for 30 bets
     lucky = m.sim_ev_timeline(m.sim_ev_bets([bet(i, 1.0) for i in range(40)]), NOW)
     assert lucky["total"]["verdict"] == "保守" and not lucky["total"]["flag"]
-    assert m.sim_ev_timeline([], NOW) == {"days": [], "total": m.ev_group("全部", []), "recent": m.ev_group("近 7 天", []), "strategies": [], "cards": [],
-                                          "days_span": 30, "window_days": 7, "min_bets": 30, "flag_z": 2.0, "label": ""}  # (1.154.70: a span's name, none for the default)
+    empty = m.sim_ev_timeline([], NOW)
+    today = m.dt.datetime.fromtimestamp(NOW / 1000, m.BEIJING).date()
+    assert empty == {"days": [], "total": m.ev_group("全部", []), "recent": m.ev_group("近 7 天", []), "strategies": [], "cards": [],
+                     "days_span": 30, "window_days": 7, "min_bets": 30, "flag_z": 2.0, "label": "",  # (1.154.70: a span's name, none for the default)
+                     # 1.155.0: the curve by moment, its cap, what has a fill and no result yet, the span's days
+                     "points": [], "points_max": m.EV_POINTS_MAX, "pending": 0,
+                     "first": (today - m.dt.timedelta(days=29)).isoformat(), "last": today.isoformat()}, empty
     assert m.ev_bet(NOW, "预挂", "BTC 15分涨跌", 0.49, 10, 0.5, 0.1, 5.1)["var"] == 25.0 and m.ev_bet(NOW, "x", "y", 0.99, 10, 1.2, 0, 0)["fair"] == 0.99
     # the hourly check: 30+ settled bets in the last 7 days falling 2σ short of the model's claim → one notice a day, to the subscribed chats
     cfg2 = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off"})

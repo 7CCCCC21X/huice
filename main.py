@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.99"
+VERSION = "1.155.0"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -15820,6 +15820,7 @@ EV_MIN_BETS = 30               # fewer settled bets than this say nothing (样�
 EV_FLAG_Z = 2.0                # cumulative P&L this many σ (the model's own) away from the cumulative EV is a verdict; nearer it is luck
 EV_NOTICE_SECONDS = 24 * 3600  # the red flag (激进 on enough bets) is announced at most this often
 EV_STRATEGIES = ("原策略挂单", "原策略吃单", "预挂")  # the strategies' order in the table
+EV_POINTS_MAX = 360           # 1.155.0: the curve's points at the most (ev_points: the running sums at each bet's moment, thinned)
 
 
 def signed_usd(x: float) -> str:
@@ -16002,8 +16003,43 @@ def ev_group(name: str, bets: list[dict]) -> dict:
     z = (pnl - ev) / sigma if sigma > 0 else 0.0
     enough = spread.samples >= EV_MIN_BETS  # 1.154.73: independent samples — the events (EvSpread), not the bets
     verdict = "样本不足" if not enough else "激进" if z <= -EV_FLAG_Z else "保守" if z >= EV_FLAG_Z else "相符"
+    # 1.155.0 (the owner's screenshot of another review, "复盘可以参考这种 优化下"): the shares bought and what they cost, beside
+    # the windows (events) they were bought in — the table's 成交场次 / 份数 / 成本
+    shares = sum(float(b.get("shares") or 0) for b in bets)
+    cost = sum(float(b.get("shares") or 0) * float(b.get("price") or 0) for b in bets)
     return {"name": name, "bets": len(bets), "events": spread.samples, "ev": ev, "pnl": pnl, "sigma": sigma, "z": z, "verdict": verdict,
-            "flag": enough and z <= -EV_FLAG_Z}
+            "flag": enough and z <= -EV_FLAG_Z, "shares": round(shares, 4), "cost": round(cost, 4)}
+
+
+def ev_points(bets: list[dict], limit: int = EV_POINTS_MAX) -> list[dict]:
+    """The 模型 EV 对实际盈亏 curve (1.155.0): the running EV, P&L and σ (EvSpread's, kept as it goes — its var is a sum over
+    every event, read once a moment it would be quadratic in the bets) at each moment a bet belongs to (a window's start, a
+    record's order) — the bets of one moment one point — thinned to ``limit`` points evenly, the first and the last always kept. ``bets``
+    sorted by their moment. Before, the page drew a point a day: a day's windows (today's, the owner's question) were one dot."""
+    out: list[dict] = []
+    alone, events, total, cum_ev, cum_pnl, n = 0.0, {}, 0.0, 0.0, 0.0, 0
+    for at, group in itertools.groupby(bets, key=lambda b: int(b["at"])):
+        for b in group:
+            cum_ev, cum_pnl, n = cum_ev + b["ev"], cum_pnl + b["pnl"], n + 1
+            key = b.get("event")
+            if not key:
+                alone += b["var"]
+                continue
+            spread = (-1.0 if b.get("dir", 1) < 0 else 1.0) * math.sqrt(max(float(b["var"]), 0.0))
+            held = events.get(key)
+            if held is None:
+                events[key] = [spread, 1, float(b["var"])]
+                total += float(b["var"])
+            else:
+                before = held[2] if held[1] == 1 else held[0] * held[0]
+                held[0] += spread
+                held[1] += 1
+                total += held[0] * held[0] - before
+        var = alone + total
+        out.append({"t": at, "ev": round(cum_ev, 4), "pnl": round(cum_pnl, 4), "sigma": round(math.sqrt(var), 4) if var > 0 else 0.0, "bets": n})
+    if len(out) > limit > 1:  # (evenly by count, the first and the last kept)
+        out = [out[round(i * (len(out) - 1) / (limit - 1))] for i in range(limit)]
+    return out
 
 
 def luck_of(bets: list[dict]) -> dict:
@@ -16015,7 +16051,7 @@ def luck_of(bets: list[dict]) -> dict:
 
 
 def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: str = "", last: str = "", since_ms: int = 0,
-                    label: str = "") -> dict:
+                    label: str = "", pending: list[dict] | None = None) -> dict:
     """The review page's 模型 EV 对实际盈亏 (journal.json analysis.ev): over the bets of the last ``days`` Beijing days — day by
     day their EV and P&L and the running sums with the σ of the model's own probabilities (the ±2σ band the page draws),
     the groups by strategy and by card, the last EV_WINDOW_DAYS days' verdict (recent) and the whole span's (total).
@@ -16044,9 +16080,12 @@ def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: s
     since = (dt.date.fromisoformat(last) - dt.timedelta(days=EV_WINDOW_DAYS - 1)).isoformat()
     names = lambda key, order: [n for n in order if n in {b[key] for b in kept}] + sorted({b[key] for b in kept} - set(order))
     groups = lambda key, order=(): [ev_group(name, [b for b in kept if b[key] == name]) for name in names(key, order)]
+    # 1.155.0: the windows / records of the span with a fill the result has not priced yet — not in the figures, said beside them
+    waiting = {str(p.get("event") or p.get("at")) for p in pending or () if first <= p["day"] <= last and int(p["at"]) >= since_ms}
     return {"days": rows, "total": ev_group("全部", kept), "recent": ev_group(f"近 {EV_WINDOW_DAYS} 天", [b for b in kept if b["day"] >= since]),
             "strategies": groups("strategy", EV_STRATEGIES), "cards": sorted(groups("card"), key=lambda g: (-g["bets"], g["name"])),
-            "days_span": days, "window_days": EV_WINDOW_DAYS, "min_bets": EV_MIN_BETS, "flag_z": EV_FLAG_Z, "label": label}
+            "days_span": days, "window_days": EV_WINDOW_DAYS, "min_bets": EV_MIN_BETS, "flag_z": EV_FLAG_Z, "label": label,
+            "points": ev_points(kept), "points_max": EV_POINTS_MAX, "pending": len(waiting), "first": first, "last": last}
 
 
 # --- the review page's 按设置版本 (1.107.0): the records split by every setting that changed among them -------------------------
@@ -18106,9 +18145,9 @@ try{if(localStorage.getItem("jrncolor")==="us")document.documentElement.dataset.
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--shadow:0 1px 2px rgba(0,0,0,.35),0 2px 8px rgba(0,0,0,.25);--shadow2:0 8px 24px rgba(0,0,0,.45)}
 /* 1.154.89 (an outside audit, 11-29: UI-P0-07): the EV chart's grid and ±2σ band as tokens of each theme — var(--line2) on var(--chip) was
    1.01:1, the band 1.07:1 (light) / 1.15:1 (dark); D02: --rise / --fall follow COLOR_STYLE (journal_payload's color_style: us = green up) */
-:root{--grid:#c3cad4;--band:rgba(42,102,224,.2);--rise:var(--up);--fall:var(--down)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--grid:#404853;--band:rgba(121,167,247,.24)}}
-:root[data-theme=dark]{--grid:#404853;--band:rgba(121,167,247,.24)}
+:root{--grid:#c3cad4;--band:rgba(42,102,224,.2);--rise:var(--up);--fall:var(--down);--evm:#e5732a;--evband:rgba(229,115,42,.27)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--grid:#404853;--band:rgba(121,167,247,.24);--evm:#f0904f;--evband:rgba(240,144,79,.18)}}
+:root[data-theme=dark]{--grid:#404853;--band:rgba(121,167,247,.24);--evm:#f0904f;--evband:rgba(240,144,79,.18)}
 :root[data-color=us]{--rise:var(--down);--fall:var(--up)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 [hidden]{display:none!important}  /* 1.154.89 (UI-P1-13): an element's own display (.morebar's flex, .tbar's) kept a hidden one on the page */
@@ -18168,7 +18207,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:0;font-size:1
 dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
 .note{font-size:12.5px;background:var(--chip);border-radius:10px;padding:8px 10px;border-left:3px solid var(--warn)}.note.bad{border-left-color:var(--hot)}
 footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px}
-.evchart{width:100%;height:auto;display:block;margin:6px 0 2px;background:var(--chip);border-radius:10px}.evchart .grid{stroke:var(--grid)}.evchart .zero{stroke:var(--muted);stroke-dasharray:3 3}.evchart text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}.evchart .band{fill:var(--band)}.evchart .ev{fill:none;stroke:var(--muted);stroke-width:1.5;stroke-dasharray:5 4}.evchart .pnl{fill:none;stroke:var(--best);stroke-width:2}.evchart circle.pnl{fill:var(--best)}.evchart circle.ev{fill:var(--muted)}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
+.evchart{width:100%;height:auto;display:block;margin:6px 0 2px;background:var(--chip);border-radius:10px}.evchart .grid{stroke:var(--grid)}.evchart .zero{stroke:var(--muted);stroke-dasharray:3 3}.evchart text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}.evchart .band{fill:var(--evband)}.evchart .ev{fill:none;stroke:var(--evm);stroke-width:2}.evchart .pnl{fill:none;stroke:var(--best);stroke-width:2}.evchart circle.pnl{fill:var(--best)}.evchart circle.ev{fill:var(--evm)}.evchart text.end{font-size:12.5px;font-weight:700;stroke:none}.evchart text.end.ev{fill:var(--evm)}.evchart text.end.pnl{fill:var(--best)}
+.evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}#a-ev tr.tot td{font-weight:700;background:var(--chip)}#a-ev tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
 .ulist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px 12px}.ulist .urow{padding:8px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.5}.ulist .urow:last-child{border-bottom:0}.ulist .urow>a,.ulist .urow>span{overflow-wrap:anywhere}.ulist .urow .small{margin-top:2px}
 details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tdays tr.on td{background:var(--best-bg)}
 .kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
@@ -18197,7 +18237,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <section class="box" id="anabox"><div class="hd" id="anahd"><h2>复盘分析</h2><span class="sum" id="anasum"></span><button type="button" class="lnk" id="anaref" title="立即重读（列表、每日汇总、复盘分析一起）；页面每 5 分钟也会自动刷新，切回这个页面时离上次读取超过 1 分钟也会重读">刷新</button><button type="button" class="lnk" id="foldana">展开</button></div>
 <div class="body" id="anabody" hidden>
 <div class="note fline" id="anafilt" hidden></div><div class="small mut" id="anaat"></div>
-<details class="fold" data-k="ev" id="h-ev" hidden><summary><h3>模型 EV 对实际盈亏 · <span id="evrng">近 30 天</span></h3></summary><div class="tbar" id="evbar" hidden><button type="button" class="tq on" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="evver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="evcust"><summary>自定义</summary><span class="tcust"><input type="date" id="evfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="evto" aria-label="结束日期"><button type="button" id="evgo">查看</button></span></details><span class="tcust" id="evweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><div id="a-ev" hidden></div><details class="hint" id="p-ev" hidden><summary>说明</summary><p>把每一笔已结算的单当成一次下注：模型预期 = 下单时净优势 × 份数（预挂按五五开：每边 (50¢ − 挂价) × 成交份数），实际 = 结算盈亏。按模型自己给的概率，这些注的累计盈亏有一个 ±2σ 的正常范围：实际落在带子里是运气，跌出下沿就是模型把优势看高了（激进）——这是比停机线更早的信号；冲出上沿是看低了（保守）。少于 30 笔不下结论。近 7 天跌出下沿时 Telegram 每天最多提醒一次。原策略按下单日、预挂按场次开始日（北京时间），默认最近 30 天；上面可以换成近 7 天、全部、自定义日期，或“版本更新起”——从某个版本第一次运行的那一刻到现在（1.154.70，看改了以后怎么样）；筛选条选了市场、类型、挂/吃时只算原策略的记录。</p></details></details>
+<details class="fold" data-k="ev" id="h-ev" hidden><summary><h3>模型 EV 对实际盈亏 · <span id="evrng">近 30 天</span></h3></summary><div class="tbar" id="evbar" hidden><button type="button" class="tq" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq on" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="evver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="evcust"><summary>自定义</summary><span class="tcust"><input type="date" id="evfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="evto" aria-label="结束日期"><button type="button" id="evgo">查看</button></span></details><span class="tcust" id="evweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><div id="a-ev" hidden></div><details class="hint" id="p-ev" hidden><summary>说明</summary><p>模型：预挂在开场前挂单，那时这一场的价格基准还没定，每一边按 50% 胜率——47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 × 成交份数 − 成本；原策略按下单时的公平价：模型 EV = (公平价 − 买价) × 份数（吃单扣手续费）。实际 = 已结算的盈亏。</p><p>阴影是运气能解释的范围（模型 ±2σ）：一场只买到一边，要么全赢要么全输；同一场两边都成交，两边互相对冲，只算多出来的那部分；同一个市场的几笔由同一个结果结算、一起赢一起输，算一场。实际曲线在阴影里：和模型分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比模型说的少——预挂就是被知道方向的人吃了单，原策略就是模型把优势看高了（激进）；冲到阴影上面：比模型好（保守）。少于 30 场不下结论。近 7 天跌出下沿时 Telegram 每天最多提醒一次。</p><p>曲线按每场开场的时间（原策略按下单时间）一场一场累计，同一时刻开场的几个市场合成一个点，点太多时按时间均匀抽取（最后一个点总在）；右边写的是最后的累计数。原策略按下单日、预挂按场次开始日（北京时间），默认最近 30 天；上面可以换成今天、昨天、近 7 天、全部、自定义日期，或“版本更新起”——从某个版本第一次运行的那一刻到现在（看改了以后怎么样）；筛选条选了市场、类型、挂/吃时只算原策略的记录。</p></details></details>
 <details class="fold" data-k="versions"><summary><h3>按设置版本</h3></summary><div id="a-versions"></div><details class="hint"><summary>说明</summary><p>每笔记录都存了下单时的设置。这里把每个改过的设置单独拿出来：每种取值一行，带用它的时间段（中间换过别的值又换回来的写“N 段”），比已结算盈亏对“下单时预期”、胜率对平均公平价——改了以后这两组差距变小，就是改对了。同一时间改了几个设置时，这几张表是同一种切分，分不出是哪个起的作用；时间段不同，行情也不同，样本少时差别多半是运气。代码版本按大版本合并（1.106.x 算一个）。</p></details></details>
 <details class="fold" data-k="items"><summary><h3>按标的</h3></summary><div id="a-items"></div></details>
 <details class="fold" data-k="edges"><summary><h3>按下单时净优势</h3></summary><div id="a-edges"></div><details class="hint"><summary>说明</summary><p>每桶的已结算盈亏对比“下单时预期”（净优势 × 份数），胜率（平局算半）对比平均公平价：胜率低于公平价的桶，模型把优势看高了。</p></details></details>
@@ -18728,24 +18768,65 @@ function evChart(days,width){  // cumulative model EV (dashed) against cumulativ
   if(span===0)marks.push(d0);else{for(let o=d0;o<=d1;o+=step)marks.push(o);if(marks[marks.length-1]!==d1){if((d1-marks[marks.length-1])*per<gap&&marks.length>1)marks.pop();marks.push(d1)}}
   marks.forEach((o,k)=>{const t=el("text",{x:xd(o).toFixed(1),y:H-8,"text-anchor":span===0?"middle":k===0?"start":k===marks.length-1?"end":"middle"});t.textContent=evDayIso(o).slice(5);svg.append(t)});
   return svg}
-let evDays=null,evW=0;  // the chart drawn last and the width it was drawn at: drawn again at its box's width as that changes (a phone turned, the fold opened)
-function evFit(){const box=document.querySelector("#a-ev .evbox");if(!box||!evDays)return;const w=Math.round(box.clientWidth);
-  if(w&&Math.abs(w-evW)>=2){evW=w;box.replaceChildren(evChart(evDays,w))}else if(!box.firstChild)box.append(evChart(evDays,640))}
+let evDays=null,evPts=null,evW=0;  // the chart drawn last (1.155.0: its points by time, else its days) and the width it was drawn at: drawn again at its box's width as that changes (a phone turned, the fold opened)
+function evFit(){const box=document.querySelector("#a-ev .evbox");if(!box||!(evPts||evDays))return;const w=Math.round(box.clientWidth),draw=w=>evPts?evCurve(evPts,w):evChart(evDays,w);
+  if(w&&Math.abs(w-evW)>=2){evW=w;box.replaceChildren(draw(w))}else if(!box.firstChild)box.append(draw(640))}
+function evWhen(ms){const d=new Date(ms+8*3600e3),p=x=>String(x).padStart(2,"0");return p(d.getUTCMonth()+1)+"-"+p(d.getUTCDate())+" "+p(d.getUTCHours())+":"+p(d.getUTCMinutes())}  // Beijing MM-DD HH:MM
+function evCurve(pts,width){  // 1.155.0 (the owner's screenshot of another review): the running model EV (orange) and P&L (blue) at each moment a bet belongs to — a window's start, a record's order — inside the model's ±2σ band, the last sums written at the right
+  const W=Math.max(280,Math.round(width||640)),H=220,T=14,B=26,ns="http://www.w3.org/2000/svg",el=(t,a)=>{const e=document.createElementNS(ns,t);for(const k in a)e.setAttribute(k,a[k]);return e};
+  const n=pts.length,last=pts[n-1],ys=[0];pts.forEach(p=>{ys.push(p.ev,p.pnl,p.ev+2*p.sigma,p.ev-2*p.sigma)});
+  let lo=Math.min(...ys),hi=Math.max(...ys);
+  const tk=evTicks(lo,hi,4);lo=Math.min(lo,tk.vals[0]);hi=Math.max(hi,tk.vals[tk.vals.length-1]);
+  const labels=tk.vals.map(tk.fmt),L=Math.ceil(Math.max(...labels.map(evTextW)))+14,ends=[money(last.ev),money(last.pnl)];
+  const R=Math.ceil(Math.max(...ends.map(evTextW))*1.15)+18,pw=W-L-R,t0=pts[0].t,span=last.t-t0;
+  const x=t=>span>0?L+pw*(t-t0)/span:L+pw/2,y=v=>T+(H-T-B)*(hi-v)/(hi-lo),pt=(p,v)=>x(p.t).toFixed(1)+","+y(v).toFixed(1);
+  const svg=el("svg",{viewBox:"0 0 "+W+" "+H,class:"evchart",role:"img","aria-label":"模型 EV 累计 "+ends[0]+"，实际累计 "+ends[1]+"（"+evWhen(t0)+" 到 "+evWhen(last.t)+"）"});
+  tk.vals.forEach((v,k)=>{const yy=y(v).toFixed(1);svg.append(el("line",{x1:L,x2:W-R,y1:yy,y2:yy,class:"grid"}));
+    const t=el("text",{x:L-8,y:(+yy+4).toFixed(1),"text-anchor":"end"});t.textContent=labels[k];svg.append(t)});
+  if(lo<0&&hi>0)svg.append(el("line",{x1:L,x2:W-R,y1:y(0).toFixed(1),y2:y(0).toFixed(1),class:"zero"}));
+  // a whole Beijing day without a settled bet between two points breaks the lines there (as the day chart's gaps: not a day of no P&L)
+  const day=t=>Math.floor((t+8*3600e3)/864e5),runs=[];pts.forEach((p,k)=>{if(k&&day(p.t)-day(pts[k-1].t)<2)runs[runs.length-1].push(p);else runs.push([p])});
+  runs.forEach(r=>{if(r.length>1)svg.append(el("polygon",{points:r.map(p=>pt(p,p.ev+2*p.sigma)).concat(r.slice().reverse().map(p=>pt(p,p.ev-2*p.sigma))).join(" "),class:"band"}),
+      el("polyline",{points:r.map(p=>pt(p,p.ev)).join(" "),class:"ev"}),el("polyline",{points:r.map(p=>pt(p,p.pnl)).join(" "),class:"pnl"}));
+    else{const p=r[0];svg.append(el("rect",{x:(x(p.t)-3).toFixed(1),width:6,y:y(p.ev+2*p.sigma).toFixed(1),height:Math.max(0,y(p.ev-2*p.sigma)-y(p.ev+2*p.sigma)).toFixed(1),class:"band"}))}});
+  let ye=y(last.ev),yp=y(last.pnl);if(Math.abs(ye-yp)<15){const mid=(ye+yp)/2,s=last.ev>=last.pnl?1:-1;ye=mid-7.5*s;yp=mid+7.5*s}  // (the two sums apart where they would overlap)
+  [[last.ev,ye,"ev",ends[0]],[last.pnl,yp,"pnl",ends[1]]].forEach(([v,yy,c,txt])=>{svg.append(el("circle",{cx:x(last.t).toFixed(1),cy:y(v).toFixed(1),r:3.5,class:c}));
+    const t=el("text",{x:(x(last.t)+8).toFixed(1),y:(yy+4).toFixed(1),class:"end "+c});t.textContent=txt;svg.append(t)});
+  // the times under it (Beijing): the first, the middle, the last — the date once where they are of one day, the middle left out where they would not fit
+  const one=evWhen(t0).slice(0,5)===evWhen(last.t).slice(0,5),tx=(m,k)=>one&&k>0?evWhen(m).slice(6):evWhen(m);
+  let marks=span>0?[t0,t0+span/2,last.t]:[t0];
+  if(marks.length===3&&evTextW(tx(t0,0))+evTextW(tx(marks[1],1))+evTextW(tx(last.t,2))+40>pw)marks=[t0,last.t];
+  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,"text-anchor":marks.length===1?"middle":k===0?"start":k===marks.length-1?"end":"middle"});t.textContent=tx(m,k===marks.length-1&&marks.length===2?2:k);svg.append(t)});
+  return svg}
 if(typeof ResizeObserver==="function")new ResizeObserver(()=>evFit()).observe(document.getElementById("a-ev"));
-function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0): the poker tracker's all-in EV view — what the model claimed at each order against what the market paid, day by day, with the model's own ±2σ band
+function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0; 1.155.0 after the owner's screenshot of another review: the conclusion first, a legend, the curve by each window's start with its last sums, by market its windows, shares and cost with a 合计, the curve's numbers)
   const el=document.getElementById("a-ev");el.replaceChildren(...(stale?[stale]:[]));
-  const vb=g=>{const b=$("b","",g.verdict);b.className=g.flag?"bad":g.verdict==="相符"||g.verdict==="保守"?"ok":"";return b};
-  const line=g=>g.bets?[g.bets+" 笔"+(g.events!=null&&g.events<g.bets?"（"+g.events+" 场）":"")+" · 模型预期 ",pn(g.ev)," · 实际 ",pn(g.pnl)," · 偏离 "+evZ(g)+" · ",vb(g)]:"还没有结算的记录";
-  const d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};
-  if(ev.label){p(ev.label,line(ev.total));if(ev.days_span>ev.window_days)p("其中最后 "+ev.window_days+" 天",line(ev.recent))}  // 1.154.70: a span picked
-  else{p("近 "+ev.window_days+" 天",line(ev.recent));p("近 "+ev.days_span+" 天",line(ev.total))}el.append(d);
-  if((ev.days||[]).length){const box=$("div","evbox");el.append(box);evDays=ev.days;evW=0;evFit();
-    el.append(hint("虚线 = 模型预期累计（净优势 × 份数），实线 = 实际累计盈亏，浅色带 = 按模型自己给的概率算的 ±2σ 范围：实线跌出下沿 = 模型把优势看高了（激进），冲出上沿 = 看低了（保守）。同一个市场的几笔由同一个结果结算、一起赢一起输，算一场：σ 和“样本不足”（不到 "+ev.min_bets+" 场）按场数算。"
-      +"横轴按北京时间的日期：没有已结算记录的日子不画，线在那里断开（不是那几天盈亏为零）。"),
-    ...bigTable("按日期（新的在前）",table(["日期","笔数","当日预期","当日实际","累计预期","累计实际","偏离"],ev.days.slice().reverse().map(x=>[x.label,evN(x),money(x.ev),pn(x.pnl),money(x.cum_ev),pn(x.cum_pnl),evZ(x)])),ev.days.length,7))}
-  const gt=rows=>table(["分组","笔数","模型预期","实际","实际 − 预期","偏离","判断"],rows.map(g=>[g.name,evN(g),money(g.ev),pn(g.pnl),pn(g.pnl-g.ev),evZ(g),vb(g)]));
-  if((ev.strategies||[]).length)el.append($("div","sub","按策略"),gt(ev.strategies));
-  if((ev.cards||[]).length)el.append($("div","sub","按市场"),gt(ev.cards))}
+  const g=ev.total,names=(ev.strategies||[]).map(x=>x.name),fifty=names.length>0&&names.every(x=>x==="预挂"),own=names.length>0&&names.every(x=>x!=="预挂"),ref=fifty?"五五开":"模型的预期";
+  const count=x=>x.events!=null?x.events:x.bets,enough=x=>count(x)>=ev.min_bets,low=x=>enough(x)&&x.z<=-ev.flag_z,high=x=>enough(x)&&x.z>=ev.flag_z;
+  const diff=g.pnl-g.ev;  // the conclusion, in one sentence (the screenshot's)
+  el.append($("p","evcon"+(low(g)?" bad":high(g)?" ok":""),"结论：实际比模型"+(diff<0?"少 ":"多 ")+Math.abs(diff).toFixed(2)+" 美元（"+evZ(g)+"）"
+    +(!enough(g)?"，样本还少（"+count(g)+" 场，至少 "+ev.min_bets+" 场才下结论）"
+      :low(g)?"，跌出了运气能解释的范围（低于 −"+ev.flag_z+"σ）：买到的那一边赢得比"+ref+"少"+(fifty?"，像是被知道方向的人吃了单":"，模型把优势看高了")
+      :high(g)?"，高出运气能解释的范围（高于 +"+ev.flag_z+"σ）：比"+ref+"好"
+      :"，在运气能解释的范围内（±"+ev.flag_z+"σ）：还看不出比"+ref+"好或差")),
+    $("p","small mut","已结算，按"+(own?"下单":fifty?"开场":"开场（原策略按下单）")+"时间累计 · "+g.bets+" 笔"+(g.events!=null&&g.events<g.bets?"、"+g.events+" 场":"")
+      +" · 实际 "+money(g.pnl)+"，模型 EV "+money(g.ev)+(ev.pending?" · 另有 "+ev.pending+" 场有成交还没结算，没算在内":"")));
+  const r=ev.recent;  // the last week's own verdict, where the span is longer (what the hourly check goes by)
+  if(r&&r.bets&&ev.days_span>ev.window_days)el.append($("p","small "+(low(r)?"bad":"mut"),"其中最后 "+ev.window_days+" 天："+r.bets+" 笔，实际 "+money(r.pnl)+"，模型 EV "+money(r.ev)+"，偏离 "+evZ(r)+"（"+r.verdict+"）"));
+  const leg=$("div","evleg"),key=(c,t)=>{const s=$("span","");s.append($("i",c),t);return s};
+  leg.append(key("pnl","实际盈亏"),key("ev","模型 EV（"+(fifty?"每边按 50% 胜率":own?"按下单时的公平价":"原策略按下单时的公平价，预挂每边按 50% 胜率")+"）"),key("band","运气范围（模型 ±2σ）"));
+  const pts=ev.points||[];
+  if(pts.length||(ev.days||[]).length){const box=$("div","evbox");el.append(leg,box);evPts=pts.length?pts:null;evDays=pts.length?null:ev.days;evW=0;evFit()}
+  const zc=x=>$("b",low(x)?"bad":high(x)?"ok":"",evZ(x));
+  const tbl=(head,rows)=>{const w=table([head,"实际盈亏","模型 EV","实际 − 模型","z 值","成交场次","份数","成本"],rows.concat([g]).map((x,k,all)=>[k===all.length-1?$("b","","合计"):x.name,
+    pn(x.pnl),money(x.ev),pn(x.pnl-x.ev),zc(x),num(count(x)),num(Math.round((x.shares||0)*100)/100),usd(x.cost||0)]));const tr=w.querySelectorAll("tr");tr[tr.length-1].classList.add("tot");return w};
+  if((ev.cards||[]).length)el.append($("div","sub","按市场"),tbl("市场",ev.cards));
+  if(names.length>1)el.append($("div","sub","按策略"),tbl("策略",ev.strategies));
+  if(pts.length){const d=$("details","evpts");  // 曲线每个点的数字 (the screenshot's): the newest first
+    d.append($("summary","","曲线每个点的数字（"+pts.length+" 个"+(ev.points_max&&pts.length>=ev.points_max?"，点太多已按时间均匀抽取":"")+"）"),
+      table(["时间（北京）","模型 EV 累计","实际累计","实际 − 模型","运气范围（±2σ）","笔数"],pts.slice().reverse().map(p=>[evWhen(p.t),money(p.ev),pn(p.pnl),pn(p.pnl-p.ev),money(p.ev-2*p.sigma)+" ～ "+money(p.ev+2*p.sigma),num(p.bets)])));
+    el.append(d)}
+  if((ev.days||[]).length>1)el.append(...bigTable("按日期（新的在前）",table(["日期","笔数","当日预期","当日实际","累计预期","累计实际","偏离"],ev.days.slice().reverse().map(x=>[x.label,evN(x),money(x.ev),pn(x.pnl),money(x.cum_ev),pn(x.cum_pnl),evZ(x)])),ev.days.length,7))}
 function rulesSection(ru){  // 规则吃单 (1.153.0): each rule's totals, the real and the paper apart, and the last windows bought
   const MODE={on:"真实",paper:"只记录"},RES={up:"涨",down:"跌",split:"平"},side=s=>s==="up"?"涨":"跌",kids=[];
   const mk=Object.values(ru.markets||{}).map(x=>x.name+(x.on?" 开（每场最多 "+num(x.shares)+" 份）":" 关")).join("、");
@@ -28952,13 +29033,21 @@ class Bot:
         """模型 EV 对实际盈亏 (sim_ev_timeline, 1.140.0) over ``trades`` (every record when None) and, when ``preopen``, the
         pre-open mode's settled fills (preopen.ev_bets: each window one coin-flip bet at its price, 1.150.x) — the last EV_DAYS
         days, or the span given (1.154.70: journal_ev)."""
-        bets = sim_ev_bets(list(self.sim_trades().values()) if trades is None else trades)
+        trades = list(self.sim_trades().values()) if trades is None else trades
+        bets = sim_ev_bets(trades)
+        # 1.155.0: and what has a fill the result has not priced yet — said beside the figures, not in them
+        day_of = lambda at: dt.datetime.fromtimestamp(at / 1000, BEIJING).date().isoformat()
+        pending = [{"at": at, "day": day_of(at), "event": ev_event(t.get("market_id"), t.get("market")) or f"trade:{id(t)}"}
+                   for t in trades if float(t.get("shares") or 0) > 0 and t.get("status") != "settled" and t.get("payout") is None
+                   and (at := int(t.get("opened") or 0)) > 0]
         if preopen and (rows := self.preopen_rows()):
-            from preopen import ev_bets
+            from preopen import ev_bets, ev_pending
             bets += ev_bets(rows)
+            pending += ev_pending(rows)
         if week:  # 1.154.80: the weekend's bets alone, or the weekdays'
             bets = [b for b in bets if at_week(int(b["at"]), week)]
-        return sim_ev_timeline(bets, self.market.now_ms(), first=first, last=last, since_ms=since_ms, label=label)
+            pending = [b for b in pending if at_week(int(b["at"]), week)]
+        return sim_ev_timeline(bets, self.market.now_ms(), first=first, last=last, since_ms=since_ms, label=label, pending=pending)
 
     SIM_EV_CHECK_SECONDS = 3600  # the EV check's cadence (sim_step)
 

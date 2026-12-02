@@ -2447,6 +2447,20 @@ def ev_bets(rows: list[dict]) -> list[dict]:
     return out
 
 
+def ev_pending(rows: list[dict]) -> list[dict]:
+    """The windows with a fill the official result has not priced yet (quote_of: pending), one entry a window — what the review
+    page's 模型 EV 对实际盈亏 says it left out (1.155.0, after the owner's screenshot: "另有 1 场有成交还没结算，没算在内")."""
+    out: dict[str, dict] = {}
+    for pair in rows:
+        if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
+            continue
+        q = quote_of(pair)
+        if q["pending"] and q["window"] not in out and q.get("start_ms"):
+            day = dt.datetime.fromtimestamp(int(q["start_ms"]) / 1000, core.BEIJING).date().isoformat()
+            out[q["window"]] = {"at": int(q["start_ms"]), "day": day, "event": "window:" + q["window"]}
+    return list(out.values())
+
+
 def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -> dict:
     """The review page's 开盘前预挂 section (journal.json analysis.preopen): what this mode's quotes made — the totals, by the
     window's day, card, start hour (Beijing) and side, and the windows that filled, newest first. A record is a pair

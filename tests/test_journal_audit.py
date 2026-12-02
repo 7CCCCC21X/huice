@@ -432,10 +432,13 @@ async def browser_check() -> None:
     assert abs(c["scale"] - 1) < 0.02 and c["font"] >= 10 and 300 < c["vbw"] < 380, c
     assert len(c["ylab"]) == len(set(c["ylab"])) >= 3 and all(re.fullmatch(r"−?\$\d+(\.\d+)?k?", x) for x in c["ylab"]), c["ylab"]
     assert c["left"] >= 0 and c["right"] <= c["vbw"], c
-    assert c["polylines"] == 1 and len(c["pts"]) == 2 and len(set(round(x, 1) for x in c["dots"])) == 1, c  # 11-01, 11-02 in a row; 11-28 alone
-    x0, x1, x28 = c["pts"][0], c["pts"][1], c["dots"][0]
-    assert abs((x1 - x0) * 27 - (x28 - x0)) < 3, (x0, x1, x28)  # one day one day's width, not 26 days' (54, 341, 628)
-    assert c["dates"][0] == "11-01" and c["dates"][-1] == "11-28", c["dates"]
+    # 1.155.0: the curve by each bet's moment (11-01 13:20 to 20:00, 11-02 10:00 to 20:00, 11-28 10:00 to 20:00): 11-01 and 11-02 in a
+    # row, one line; the days without a settled bet before 11-28 break it, 11-28 its own; the last sums' dots at the right
+    assert c["polylines"] == 2 and len(c["dots"]) == 1, c
+    x0, x1 = c["pts"][0], c["pts"][-1]
+    t0, t1, t28 = BJ(11, 1, 13) + 20 * 60_000, BJ(11, 2, 20), BJ(11, 28, 20)
+    assert x0 < x1 < c["dots"][0] and abs((x1 - x0) / (c["dots"][0] - x0) - (t1 - t0) / (t28 - t0)) < 0.02, (x0, x1, c["dots"])  # by the clock
+    assert c["dates"][0].startswith("11-01") and c["dates"][-1].startswith("11-28"), c["dates"]
     for cc in (c, r["chartDark"]):
         assert cc["grid"] >= 1.35 and cc["band"] >= 1.25, (cc["grid"], cc["band"])  # (they were 1.01 and 1.07 / 1.15)
     s = r["synth"]
