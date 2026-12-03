@@ -2149,8 +2149,11 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys, ["PREOPEN_BTC5_PRICE_CENTS", "PREOPEN_BTC5_SHARES", "PREOPEN_BTC5_DEEP_LEVELS", "PREOPEN_BTC5_CANCEL_SECONDS",
                                 "PREOPEN_BTC5_EXPIRY_SECONDS", "PREOPEN_BTC5_ENTRY_SECONDS", "PREOPEN_BTC5_AHEAD_MINUTES"])
         self.assertIn('["预挂","开盘前预挂（15 分钟市场）"],["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],'
+                      '["预挂15","开盘前预挂 · BTC 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],'
                       '["预挂E5","开盘前预挂 · ETH 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],'
-                      '["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则",', m.CONTROL_PAGE)  # (1.154.75: ETH's after it)
+                      '["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],'
+                      '["预挂B5","开盘前预挂 · BNB 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],'
+                      '["预挂B15","开盘前预挂 · BNB 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则",', m.CONTROL_PAGE)  # (1.154.75: ETH's after it; 1.155.5: BTC 15-minute's, BNB's two)
         self.assertEqual((m.CONTROL_FORMS["PREOPEN_BTC5_PRICE_CENTS"]["zero"], m.CONTROL_FORMS["PREOPEN_BTC5_SHARES"]["zero"], m.CONTROL_FORMS["PREOPEN_BTC5_DEEP_LEVELS"]["empty"],
                           m.CONTROL_FORMS["PREOPEN_BTC5_DEEP_LEVELS"]["captions"]), ("跟所有卡一样",) * 3 + ({"none": "只挂第一档"},))
         clock = types.SimpleNamespace(now_ms=lambda: NOW, config=None)
