@@ -308,7 +308,8 @@ async def run():
     pconns[0].push({"result": None, "id": 1}); pconns[0].push({"e": "aggTrade", "s": "BTCUSDT", "p": "110234.5", "T": NOW})
     out = await asyncio.wait_for(task, 1)
     assert out["answer"] == "已登记" and out["frames"] == 2 and out["symbol"] == "BTCUSDT" and out["price"] == "110234.5" and 0 <= out["first"] < 1 and pconns[0].closed, out
-    assert m.stream_probe_detail(out) == "0.0 秒收到首帧（BTCUSDT 110234.5），订阅已登记"
+    # (the line as it reads; the wait itself is this machine's — 0.02 s asked for, "0.1 秒" once on a busy one, 12-03)
+    assert m.stream_probe_detail({**out, "first": 0.04}) == "0.0 秒收到首帧（BTCUSDT 110234.5），订阅已登记"
     # the wrapped payload of a combined endpoint counts too; a refusal is kept
     task = asyncio.create_task(m.probe_stream("wss://x/ws", "btcusdt@aggTrade", 1.0, connect=pconnect))
     await asyncio.sleep(0.02)

@@ -3389,6 +3389,11 @@ class Controller:
         self.keep_on_stop = False  # the owner's stop for a settings change: the orders stay on the book, the next controller takes them over
         self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
         self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
+        # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
+        # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
+        # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
+        self.kept: dict[str, tuple[str, int]] = {}
+        self.frozen: dict[str, set[str]] = {}
         self.placed_at: collections.deque = collections.deque(maxlen=SPEED_KEPT)  # (ms, window) of each order Predict accepted (place_pair): the status's 速度 (1.154.57)
         self.fastest = (0, 0)  # ...and the most of them in any one minute since the start, with when (note_speed)
         self.taken_kept_ms = 0  # 1.154.97: when the most orders taken in a minute was last written to the ledger (note_speed)
@@ -4693,39 +4698,92 @@ class Controller:
         again). An order signed to leave the book EARLIER than the settings now say is the more careful one: it rests on,
         withdrawn at the new cancel time or at its own signed expiry, whichever is first (adopt), and the windows quoted
         from now on are signed as the settings say. One signed to stay LONGER than they say is withdrawn as before: the
-        expiry moved away from the start is the operator asking for an earlier backstop."""
+        expiry moved away from the start is the operator asking for an earlier backstop.
+
+        1.155.4: the judgement itself is differs' — this is its "nothing differs". What differs in a signed thing alone (a later
+        expiry, another price or size, a level gone) is withdrawn as said here, unless PREOPEN_KEEP_PLACED keeps it (adopt)."""
+        return self.differs(pair) == ""
+
+    def differs(self, pair: dict) -> str | None:
+        """What an active pair found at the start differs from the settings in — resumable's judgement, said in three (1.155.4):
+
+        - None: it is not to rest at all — its card off, its start passed, a window the rules keep out (the first after an open,
+          a shut, a known lean, the weekend), an order not open or without an id, or not signed for the amounts its record says.
+          Withdrawn, whatever PREOPEN_KEEP_PLACED says.
+        - "": nothing — as the settings say (resumable).
+        - "expiry": at its level's price and size, signed to expire later than the settings say now.
+        - "ladder": another price or size than its level's now, or its level no longer in the ladder (its expiry later or not).
+
+        The last two are what is signed into its orders and nothing else. They are withdrawn to be quoted again as the settings
+        say — or, PREOPEN_KEEP_PLACED on, left resting as placed (adopt).
+
+        1.155.4 — the owner, with BTC 5-minute's cancel time, signed expiry and entry cut-off on the control page: "比如改完这个设置
+        可以选择新的市场才生效，旧的保持原样的 这样就不用全部重新挂了". A changed level or an expiry moved away from the start withdrew every
+        resting pair it touched — a day's windows, each first in its queue — to sign them again: hours of final reads and
+        placements, the book empty meanwhile (1.154.54 spared the expiry moved towards the start, 1.154.95 a level that only
+        changed its place). With the switch on they rest on: the settings hold for what is placed from now on."""
         import live
         if pair.get("key") not in self.settings.markets or self.now() >= pair["start_ms"]:
-            return False
+            return None
         rolling = next((r for r in core.preopen_cards() if r.key == pair["key"]), None)
         if rolling is None or session_opening(rolling, int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()),
                                               open_quiet_ms(self.settings)):
-            return False  # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
+            return None  # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
         if market_shut(rolling, int(pair["start_ms"])):
-            return False  # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn
+            return None  # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn
         if leaning_window(rolling, int(pair["start_ms"])):
-            return False  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
+            return None  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
         if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
-            return False  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
+            return None  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
         expires = int(pair.get("expires") or 0)
-        if not expires or expires > pair["start_ms"] // 1000 - self.settings.timing(str(pair.get("key") or "")).expiry_seconds:
-            return False  # signed to stay on the book longer than the card's expiry says now (1.152.0: BTC 5-minute's own); 1.154.54: an earlier one rests on
+        if not expires:
+            return None
+        # signed to stay on the book longer than the card's expiry says now (1.152.0: BTC 5-minute's own); 1.154.54: an earlier one rests on
+        late = expires > pair["start_ms"] // 1000 - self.settings.timing(str(pair.get("key") or "")).expiry_seconds
         price, shares = pair_quote(pair)
         index = int(pair.get("level") or 0)
         ladder = self.settings.levels_for(str(pair.get("key") or ""))  # (1.154.37: BTC 5-minute's own, where set)
         level = ladder[index] if index < len(ladder) else None
-        if level is None or float(level[0]) != price or float(level[1]) != shares:
-            return False  # not what the settings say at this level (a price or size changed, a level dropped): withdrawn, quoted again as they say
-        amounts = live.limit_amounts(True, live.to_wei(level[0]), live.to_wei(level[1]))
+        # not what the settings say at this level (a price or size changed, a level dropped): its own price and size then
+        same = level is not None and float(level[0]) == price and float(level[1]) == shares
+        if not same and (price <= 0 or shares <= 0):
+            return None
+        try:
+            amounts = live.limit_amounts(True, live.to_wei(level[0] if same else price), live.to_wei(level[1] if same else shares))
+        except (ValueError, ArithmeticError):
+            return None  # (a record whose own price or size is no order's: nothing to keep it by)
         for order in pair["orders"].values():
             signed = (order.get("body") or {}).get("data", {}).get("order", {})
             if (order["state"] != "open" or not order.get("id")
                     or str(signed.get("makerAmount")) != str(amounts["maker"]) or str(signed.get("takerAmount")) != str(amounts["taker"])):
-                return False
-        return True
+                return None
+        return "ladder" if not same else "expiry" if late else ""
+
+    def kept_how(self, pair: dict) -> str:
+        """Why a pair rests as placed since this start (adopt, PREOPEN_KEEP_PLACED): "ladder" / "expiry" (differs); "" for a pair as
+        the settings say — and for another record that has taken a kept one's key since (a level quoted again)."""
+        entry = self.kept.get(str(pair.get("slug") or ""))
+        return entry[0] if entry is not None and entry[1] == int(pair.get("created_ms") or 0) else ""
+
+    def frozen_window(self, slug: str) -> bool:
+        """1.155.4 (PREOPEN_KEEP_PLACED): whether a window still holds a pair kept as placed at another price, size or level than
+        the ladder says now. Nothing is added to such a window (wanted_levels; unplaced does not count it): its levels are the
+        old ladder's, and the new ladder's on top of them would be neither — 43¢ × 320 kept and 43¢ × 160 beside it, or a level
+        twice where the ladder moved. It is quoted as the settings say once those pairs are gone (withdrawn and verified); the
+        windows listed from now on are the new ladder's from the first."""
+        held = self.frozen.get(slug)
+        if not held:
+            return False
+        for key in held:
+            pair = self.ledger.rows.get(key)
+            if pair is not None and self.kept_how(pair) == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")):
+                return True
+        self.frozen.pop(slug, None)
+        return False
 
     def adopt(self) -> None:
-        """The records found at the start: an active pair as the settings say is taken over (resumable); any other pair not
+        """The records found at the start: an active pair as the settings say is taken over (resumable) — and, PREOPEN_KEEP_PLACED
+        on, one that differs from them in what is signed into its orders alone (differs: kept, 1.155.4); any other pair not
         at its end is withdrawn and reconciled (interrupted attempts included — a recovered record never gets a new salt)."""
         # 1.154.42: what the start changes is saved a transaction a thousand records (save_many), not a commit a record. 1.154.20
         # spared the restart with the settings as they were; a start with another cancel time, or another price or size at a
@@ -4742,9 +4800,13 @@ class Controller:
                     if price and shares:
                         pair.update(price=str(price), shares=str(int(shares) if shares == int(shares) else shares))
                         changed[pair["slug"]] = pair
-                if pair["phase"] == "active" and self.resumable(pair):
+                # 1.155.4 (PREOPEN_KEEP_PLACED): a pair that differs in what is signed into its orders alone rests on as placed
+                how = self.differs(pair) if pair["phase"] == "active" else None
+                if how == "" or (how and getattr(self.settings, "keep_placed", False)):
                     # (1.154.54: ...or at its own signed expiry, for a pair signed to leave the book before the cancel time the
-                    # settings say now — resumable: nothing rests past its signature, and nothing is asked of it after)
+                    # settings say now — resumable: nothing rests past its signature, and nothing is asked of it after. A pair
+                    # kept as placed is withdrawn at the cancel time the settings say now as well: the cancel time is this
+                    # code's own, in no order, and a change of it never withdrew anything to be signed again)
                     cancel_ms = min(pair["start_ms"] - self.settings.timing(str(pair.get("key") or "")).cancel_seconds * 1000, int(pair["expires"]) * 1000)
                     if pair.get("cancel_ms") != cancel_ms:
                         # 1.154.20: saved only when its cancel time changes (the setting did). A restart with the same settings took
@@ -4753,6 +4815,10 @@ class Controller:
                         pair["cancel_ms"] = cancel_ms
                         changed[pair["slug"]] = pair
                     self.resumed += 1
+                    if how:
+                        self.kept[str(pair["slug"])] = (how, int(pair.get("created_ms") or 0))
+                        if how == "ladder":
+                            self.frozen.setdefault(window_of(pair), set()).add(str(pair["slug"]))
                     if pair.get("key"):  # the listing horizon as the records know it: the status's 发布到, and the discovery's "beyond the listing", from the start
                         self.listed_by_card[pair["key"]] = max(self.listed_by_card.get(pair["key"], 0), int(pair["start_ms"]))
                 elif pair["phase"] != "closed" and not pair.get("accounted"):
@@ -4773,7 +4839,10 @@ class Controller:
         (its next supersession's name is a new one); a record standing on that key and not moving steps aside first, as a window
         quoted again does (key@attempt — one not as the settings say is withdrawn by adopt under that name). Moves up go the
         highest first, moves down the lowest first: a level's order is the ladder's, before and after, so each lands on a key
-        left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says."""
+        left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says.
+
+        1.155.4 (PREOPEN_KEEP_PLACED): a record standing on the place that adopt will keep there as placed does not step aside —
+        the level stays where it is, kept as well; a move to a place left free is made as ever."""
         moves: list[tuple[dict, str, int]] = []  # (the pair, its key now, its place now)
         for pair in list(self.ledger.rows.values()):
             index = int(pair.get("level") or 0)
@@ -4801,6 +4870,16 @@ class Controller:
         # (a pair resting on the place as the settings say — the same price twice in one window, never this code's doing: no move there)
         moves = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
                                           and held["phase"] == "active" and self.resumable(held))]
+        while moves and getattr(self.settings, "keep_placed", False):
+            # 1.155.4: a record standing on the place, staying, and to be kept there as placed (differs) does not step aside — it
+            # would rest on under a superseded record's name. The level that would have taken its place stays where it is (kept
+            # too, adopt), and so does one that would have taken that level's: until none is left
+            moving = {str(pair["slug"]) for pair, _, _ in moves}
+            free = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
+                                             and held["phase"] == "active" and self.differs(held))]
+            if len(free) == len(moves):
+                break
+            moves = free
         if not moves:
             return
         moving = {str(pair["slug"]) for pair, _, _ in moves}
@@ -4943,6 +5022,8 @@ class Controller:
         failures cap, not waiting on a withdrawal's reconciliation (counted as pending), the deeper ones only near the start.
         ``card``: the window's card, whose ladder it is (levels_for — BTC 5-minute's own, 1.154.37)."""
         wanted = []
+        if self.frozen and self.frozen_window(slug):
+            return wanted  # 1.155.4: a window holding pairs kept as placed under another ladder (PREOPEN_KEEP_PLACED) — as it is until they are gone
         for level, (price, shares) in enumerate(self.settings.levels_for(card)):
             if level and start - self.now() > self.settings.deep_ahead_minutes * 60_000:
                 break  # the deeper levels wait for the window to come near (PREOPEN_DEEP_AHEAD_MINUTES); the first keeps its queue position
@@ -7171,6 +7252,8 @@ class Controller:
             if start > self.listed_by_card.get(rolling.key, 0):
                 continue
             slug = window_slug(rolling, start)
+            if self.frozen and self.frozen_window(slug):
+                continue  # 1.155.4: kept as placed under another ladder (PREOPEN_KEEP_PLACED) — nothing more is to be placed in it
             for level, (price, shares) in enumerate(self.settings.levels_for(rolling.key)):
                 if level and start - now > self.settings.deep_ahead_minutes * 60_000:
                     break
@@ -7194,6 +7277,10 @@ class Controller:
         quoted_to: dict[str, int] = {}  # card -> the latest window with a quote resting (the first level's, the deeper ones wait for the start)
         early = 0  # ...and those signed, before a setting changed, to leave the book earlier than the settings say now (resumable, 1.154.54)
         expiry_of = {key: self.settings.timing(key).expiry_seconds for key, *_ in core.PREOPEN_OWN}  # (1.154.75: every card with its own)
+        # 1.155.4: ...and those resting as placed though the settings say otherwise now (PREOPEN_KEEP_PLACED, kept_how): at another
+        # price, size or level than the ladder's (and the windows they hold as they are), or signed to expire later; the last of their starts
+        kept_ladder = kept_expiry = kept_until = 0
+        kept_windows: set[str] = set()
         for p in self.ledger.rows.values():  # (one pass for the resting ones: their count, and each card's latest)
             if p["phase"] == "active":
                 resting += 1
@@ -7201,6 +7288,13 @@ class Controller:
                     quoted_to[p["key"]] = max(quoted_to.get(p["key"], 0), int(p.get("start_ms") or 0))
                 if 0 < int(p.get("expires") or 0) < int(p.get("start_ms") or 0) // 1000 - expiry_of.get(p.get("key"), self.settings.expiry_seconds):
                     early += 1
+                if self.kept and (how := self.kept_how(p)):
+                    kept_until = max(kept_until, int(p.get("start_ms") or 0))
+                    if how == "ladder":
+                        kept_ladder += 1
+                        kept_windows.add(window_of(p))
+                    else:
+                        kept_expiry += 1
         windows_left, pairs_left, usd_left = self.unplaced()
         shut_cards = {h: "、".join(r.coin for r in core.preopen_cards() if getattr(r, "hours", "") == h and r.key in self.settings.markets) for h in SHUT_TEXT}  # 1.150.1: the cards a shut keeps back
         quiet = open_quiet_ms(self.settings) // 60_000  # 1.151.1: the minutes in force (the first window after an open always)
@@ -7241,6 +7335,11 @@ class Controller:
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
+                + (f"；挂着的里面 {kept_ladder + kept_expiry} 条跟现在的设置不一样、按挂出去时的样子留着（“改设置只对新挂的生效”开着）："
+                   + "，".join(x for x in (f"{kept_ladder} 条是价格、份数或档位不同（它们所在的 {len(kept_windows)} 场保持原样、不补新档）" if kept_ladder else "",
+                                           f"{kept_expiry} 条是到期时间签得比现在的设置晚" if kept_expiry else "") if x)
+                   + f"；都按现在的撤单时间撤，最晚的一场 {when(kept_until, self.now())} 开场，之后挂着的就都是现在的设置；想让它们马上按现在的设置重挂，把那一项关掉"
+                   if kept_ladder + kept_expiry else "")
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计）" if self.ledger.archived_count else "") + "，"
                 f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
                 + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"

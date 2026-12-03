@@ -167,9 +167,18 @@ const contrastFn = `(sel, hover) => {
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(String(e)));
   await page.addInitScript(() => { if (!localStorage.getItem('levelsDefault')) { localStorage.setItem('hideSec', '["sim"]'); localStorage.setItem('levelsDefault', '1'); localStorage.setItem('simDefault', '1') } });
+  // The page reads data.json by itself every five seconds from its start. A step that looks at the page twice with one of those
+  // reads in between looks at two pages, and a load() called while one is in flight is handed that one. ui11timeout's eight
+  // seconds put the steps after it ten seconds in, on the second read (measured, 12-03: ui08 began 100–230 ms before it, f01
+  // within 80 ms of it — one run in four failed in one of the two). So each step on this page waits for a calm stretch first:
+  // the last read 300 ms gone and none in flight, the next one at least `need` ms off.
+  await page.addInitScript(() => { const si = window.setInterval; window.setInterval = (f, ms, ...a) => ms === 5000
+    ? (window.__read = Date.now(), si(() => { window.__read = Date.now(); f() }, ms, ...a)) : si(f, ms, ...a) });
+  const calm = (need = 2500) => page.waitForFunction(n => { const ago = Date.now() - window.__read; return ago > 300 && ago < 5000 - n && !loading }, need, { timeout: 9000 });
+  const quiet = (name, fn, need) => step(name, async () => { await calm(need); return fn() });
   await page.goto(url); await ready(page);
 
-  await step('be02', async () => {  // the page prices 甲's fifteen levels as the server does; 乙's cut side is no suggestion past what came
+  await quiet('be02', async () => {  // the page prices 甲's fifteen levels as the server does; 乙's cut side is no suggestion past what came
     const jia = await page.evaluate(() => { const it = last.items.find(i => i.name === '甲'); return edgesFor(it.predict, it.predict.fair).find(e => e.label === '吃涨') });
     const hotDefault = await page.evaluate(() => [...document.querySelectorAll('#g-index .card')].find(c => c.dataset.key === '乙').classList.contains('hot'));
     await page.fill('#amtin', '5000'); await page.press('#amtin', 'Enter');
@@ -182,7 +191,7 @@ const contrastFn = `(sel, hover) => {
     return { jia: [jia.edge, jia.size, jia.short], hotDefault, hot5000, chip, det };
   });
 
-  await step('contrast', async () => {  // A05 / UI-P0-11, in both themes (the body's own colours as they were)
+  await quiet('contrast', async () => {  // A05 / UI-P0-11, in both themes (the body's own colours as they were)
     const res = {};
     for (const theme of ['light', 'dark']) {
       await page.evaluate(t => { document.documentElement.dataset.theme = t }, theme);
@@ -197,12 +206,12 @@ const contrastFn = `(sel, hover) => {
     return res;
   });
 
-  await step('b01', async () => {  // 离下一档 近→远 in 价格阶梯: −1% / +30% before +5%; no distance last
+  await quiet('b01', async () => {  // 离下一档 近→远 in 价格阶梯: −1% / +30% before +5%; no distance last
     await page.selectOption('#h-levels select', 'near');
     return await page.$$eval('#g-levels .card .name', els => els.map(e => e.textContent));
   });
 
-  await step('f02', async () => {
+  await quiet('f02', async () => {
     const t = await page.evaluate(() => {
       const box = card({ name: '模拟交易', symbol: 'SIM', group: 'sim', kind: 'sim', sim: { edge: 0.1, shares: 10, ways: '', scope: '', kinds: [], modes: [],
         total: { trades: 3, pnl: null, cost: 5, roi: Infinity, settled: 1, wins: 0, losses: 1, ties: 0, payout: Infinity, confirmed: 0, local: 1, mismatch: 0,
@@ -214,7 +223,7 @@ const contrastFn = `(sel, hover) => {
     return t;
   });
 
-  await step('ui11', async () => {  // the stream's fair price reaches the book block; a market gone leaves the open set; no why read for it
+  await quiet('ui11', async () => {  // the stream's fair price reaches the book block; a market gone leaves the open set; no why read for it
     const fair = await page.evaluate(() => { const it = last.items[0]; patchLive({ items: [{ name: it.name, symbol: it.symbol || '', fair_up: 0.31, fair_down: 0.69 }] });
       return [last.items[0].fair_up, last.items[0].predict.fair] });
     await page.click('#g-index .card .whyh');
@@ -227,7 +236,7 @@ const contrastFn = `(sel, hover) => {
     return { fair, opened, after, whys };
   });
 
-  await step('ui11key', async () => {  // a refused key: the row's own button asks again; the title still folds the row
+  await quiet('ui11key', async () => {  // a refused key: the row's own button asks again; the title still folds the row
     await page.route('**/why.json', route => route.fulfill({ status: 403, json: { ok: false, locked: true, message: '需要控制口令' } }));
     await page.evaluate(() => { open.add('why#901'); whyKeyBad = false; loadWhy(true) });
     await page.waitForSelector('.kdlg'); await page.click('.kdlg button:has-text("取消")');
@@ -251,7 +260,7 @@ const contrastFn = `(sel, hover) => {
     const r = await page.evaluate(() => whyErr); await page.evaluate(() => { open.delete('why#901'); render(last) }); return r;
   });
 
-  await step('ui08', async () => {  // a quote's time alone: moved in place; a figure: the card rebuilt; a sort list open: no redraw under it
+  await quiet('ui08', async () => {  // a quote's time alone: moved in place; a figure: the card rebuilt; a sort list open: no redraw under it
     const before = await page.evaluate(() => { window.__c = document.querySelector('#g-index .card'); return last.items[0].quote_ms });
     await page.evaluate(q => patchLive({ items: [{ name: last.items[0].name, symbol: last.items[0].symbol || '', quote_ms: q + 4000 }] }), before);
     const kept = await page.evaluate(() => [window.__c.isConnected, window.__c.querySelector('.age[data-k="quote"]').dataset.ms]);
@@ -265,7 +274,7 @@ const contrastFn = `(sel, hover) => {
     return { kept, want: String(before + 4000), rebuilt, held, let_go };
   });
 
-  await step('f01', async () => {  // cards that cannot be drawn: the last view, time and version stand, the failure said — twice over
+  await quiet('f01', async () => {  // cards that cannot be drawn: the last view, time and version stand, the failure said — twice over
     const okBefore = await page.evaluate(() => [okAt, document.getElementById('meta').textContent]);
     await page.route('**/data.json', async route => { const r = await route.fetch(), j = await r.json(); j.version = '9.9.9'; delete j.items[0].move; await route.fulfill({ json: j }) });
     await page.evaluate(() => load()); await page.waitForTimeout(100); await page.evaluate(() => load()); await page.waitForTimeout(100);
@@ -276,7 +285,7 @@ const contrastFn = `(sel, hover) => {
     return { okBefore: okBefore[0], bad, good };
   });
 
-  await step('b03', async () => {  // no market / every card hidden / a filter nothing passes
+  await quiet('b03', async () => {  // no market / every card hidden / a filter nothing passes
     await page.route('**/data.json', async route => { const r = await route.fetch(), j = await r.json(); j.items = []; await route.fulfill({ json: j }) });
     await page.evaluate(() => load()); await page.waitForTimeout(150);
     const wait = await page.evaluate(() => [document.getElementById('empty').hidden, document.getElementById('empty').dataset.kind, document.getElementById('empty').textContent]);
@@ -291,7 +300,7 @@ const contrastFn = `(sel, hover) => {
     return { wait, layout, shown, filter, back };
   });
 
-  await step('b02', async () => {  // 机会条 → a card of a hidden section: shown for now, in view; nothing stored
+  await quiet('b02', async () => {  // 机会条 → a card of a hidden section: shown for now, in view; nothing stored
     await page.evaluate(() => { hideSec = flip('hideSec', [], 'index', true); oppOff = []; render(last) });
     const stored = await page.evaluate(() => [localStorage.getItem('hideSec'), localStorage.getItem('favs')]);
     const strip = await page.$$eval('#opps .opp', els => els.map(e => e.textContent));
@@ -306,7 +315,7 @@ const contrastFn = `(sel, hover) => {
     return { stored, strip, shown, after, again };
   });
 
-  await step('b04', async () => {  // two tabs: both stars kept, each tab following the other
+  await quiet('b04', async () => {  // two tabs: both stars kept, each tab following the other
     const p2 = await ctx.newPage(); p2.on('pageerror', e => errors.push(String(e))); await p2.goto(url); await ready(p2);
     await page.evaluate(() => toggleFav('甲'));
     await p2.evaluate(() => { favs = [] });  // (a tab whose copy is stale: the event not yet in)
@@ -317,7 +326,7 @@ const contrastFn = `(sel, hover) => {
     await page.evaluate(() => { toggleFav('甲'); toggleFav('乙') }); await p2.close(); return r;
   });
 
-  await step('p04', async () => {  // hidden: no read for a stream patch; back: one
+  await quiet('p04', async () => {  // hidden: no read for a stream patch; back: one
     let reads = 0; const count = r => { if (r.url().endsWith('/data.json')) reads++ }; page.on('request', count);
     await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }) });
     await page.evaluate(() => { const it = last.items[0]; patchLive({ items: [{ name: it.name, symbol: it.symbol || '', fair_up: it.fair_up + 0.05 }] }) });
