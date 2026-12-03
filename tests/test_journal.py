@@ -737,11 +737,14 @@ async def browser_check(bot, data):
                 break
             await asyncio.sleep(0.02)
         assert await page.evaluate("localStorage.getItem('jrnfold:items')") == "1"
-        hints = page.locator("#sumbody details.hint")
-        assert await hints.count() == 1 and await hints.first.get_attribute("open") is None and await hints.first.locator("p").first.is_hidden()
-        await hints.first.locator("summary").click()
-        assert "选的日子（北京时间）里下单的记录按卡片汇总" in await hints.first.inner_text()
-        await hints.first.locator("summary").click()
+        # (1.155.3 gave 按市场 a box of its own, and its explanation went there with it; 每日汇总 keeps the one about its days. This part
+        # of the test still looked for the first under 每日汇总 — it runs with Python's Playwright alone, and was not run then: 1.155.7)
+        for box, said in (("#mktbody", "选的日子（北京时间）里下单的记录按卡片汇总"), ("#sumbody", "按下单日期（北京时间）统计")):
+            hints = page.locator(f"{box} details.hint")
+            assert await hints.count() == 1 and await hints.first.get_attribute("open") is None and await hints.first.locator("p").first.is_hidden(), box
+            await hints.first.locator("summary").click()
+            assert said in await hints.first.inner_text(), (box, await hints.first.inner_text())
+            await hints.first.locator("summary").click()
         assert await page.is_hidden("#csv") and await page.get_attribute("#csv", "href") == f"/p/{TOKEN}/journal.csv"
         await page.click("#exports summary")
         assert await page.is_visible("#csv") and await page.is_visible("#json")
