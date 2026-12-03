@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.5"
+VERSION = "1.155.6"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1004,6 +1004,32 @@ def preopen_own_values(settings: "PreopenSettings", plain: Callable[[float], str
                     f"PREOPEN_{stem}_ENTRY_SECONDS": str(o.entry_seconds), f"PREOPEN_{stem}_AHEAD_MINUTES": str(o.ahead_minutes),
                     f"PREOPEN_{stem}_PRICE_CENTS": f"{float(o.price) * 100:g}", f"PREOPEN_{stem}_SHARES": plain(float(o.shares)),
                     f"PREOPEN_{stem}_DEEP_LEVELS": ("" if o.deep is None else "none" if not o.deep else ",".join(f"{float(p) * 100:g}x{float(n):g}" for p, n in o.deep))})
+    return out
+
+
+PREOPEN_AS_ALL, PREOPEN_AS_WHOLE = "跟所有卡一样", "按“整串价格档位”"  # preopen_own_in_force: whose a value in force is
+
+
+def preopen_own_in_force(settings: "PreopenSettings", plain: Callable[[float], str]) -> dict[str, dict]:
+    """1.155.6 (the owner, at BTC 15-minute's group on the control page — 当前 0¢, 当前 0 份, 当前 and nothing after it: "当前的值
+    也要显示出来"): for each of a card's own settings left at 0 / empty (PREOPEN_OWN, BTC 5-minute's too), what that card is
+    quoted and timed by instead — written as the setting itself is (none = its first level alone) — and whose it is: every
+    card's, or, of BTC 5-minute's ladder, its whole ladder's of 1.154.37 where one is still set (the three settings stand over
+    it: parse). {setting: {"value", "of"}}; a setting with a value of its own is not in it — the page shows that value."""
+    out: dict[str, dict] = {}
+    for key, stem, _, _ in PREOPEN_OWN:
+        o, timed, levels = settings.own_of(key), settings.timing(key), settings.levels_for(key)
+        for part, mine, now in (("CANCEL_SECONDS", o.cancel_seconds, timed.cancel_seconds), ("EXPIRY_SECONDS", o.expiry_seconds, timed.expiry_seconds),
+                                ("ENTRY_SECONDS", o.entry_seconds, timed.entry_seconds), ("AHEAD_MINUTES", o.ahead_minutes, timed.ahead_minutes)):
+            if not mine:
+                out[f"PREOPEN_{stem}_{part}"] = {"value": str(now), "of": PREOPEN_AS_ALL}
+        of = PREOPEN_AS_WHOLE if o.whole else PREOPEN_AS_ALL
+        if not o.price:
+            out[f"PREOPEN_{stem}_PRICE_CENTS"] = {"value": f"{float(levels[0][0]) * 100:g}", "of": of}
+        if not o.shares:
+            out[f"PREOPEN_{stem}_SHARES"] = {"value": plain(float(levels[0][1])), "of": of}
+        if o.deep is None:
+            out[f"PREOPEN_{stem}_DEEP_LEVELS"] = {"value": ",".join(f"{float(p) * 100:g}x{float(n):g}" for p, n in levels[1:]) or "none", "of": of}
     return out
 
 
@@ -19516,7 +19542,7 @@ pre{white-space:pre-wrap;word-break:break-all;font:13px/1.5 ui-monospace,Menlo,C
 .hd{display:flex;align-items:center;justify-content:space-between;gap:8px}.hd h2{margin:0}
 .grp{margin:12px 0 4px;font-size:13px;color:var(--muted);font-weight:600}
 .set{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:8px 0;background:var(--bg)}
-.set .ttl{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 10px}.set .ttl b{font-weight:600;font-size:14px}.set .now{font-size:12px;color:var(--muted)}
+.set .ttl{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 10px}.set .ttl b{font-weight:600;font-size:14px}.set .now{font-size:12px;color:var(--muted);min-width:0;overflow-wrap:anywhere}/* (1.155.6: a ladder of sixteen levels after 当前 breaks, not the page 869px wide on a phone) */
 .set .hint{color:var(--muted);font-size:12px;margin:2px 0 8px}
 .opts{display:flex;flex-wrap:wrap;gap:6px}.opt{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:10px;padding:6px 11px;font-size:14px}
 .opt.sel{background:var(--best);color:var(--on-accent);border-color:var(--best)}.opt.off{color:var(--muted);text-decoration:line-through}.detail{margin-top:8px}
@@ -19888,7 +19914,13 @@ function card(s){
   if(s.kind==="detail")return null;  // drawn inside another card as its market chips (DETAIL)
   const c=el("div","set"+(s.saved||s.overridden?" changed":""));c.dataset.key=s.key;
   const t=el("div","ttl");t.append(el("b","",s.label));
-  const now=el("span","now");now.append("当前 ",el("b","",s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value)," ");
+  // 1.155.6 (the owner: "当前的值 也要显示出来"): a card's own pre-open setting left at 0 / empty (s.inforce) — 当前 says what that
+  // card is quoted and timed by instead, and whose it is: 当前 49¢（跟所有卡一样）, not 当前 0¢ (the button below still says 0 = 跟所有卡一样)
+  const inf=s.inforce,cur=inf?(s.kind==="number"?fmt(s,inf.value):inf.value==="none"?((s.captions||{}).none||"none"):inf.value)
+    :s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value;
+  // (...and a ladder too long for its line breaks after a comma — <wbr>, the text as it was — before it breaks anywhere)
+  const shown=el("b","");String(cur).split(",").forEach((part,i,all)=>{shown.append(part+(i<all.length-1?",":""));if(i<all.length-1)shown.append(document.createElement("wbr"))});
+  const now=el("span","now");now.append("当前 ",shown,inf?"（"+inf.of+"） ":" ");
   now.append(s.saved||s.overridden?el("span","badge saved","已保存"):el("span","badge",s.env?"环境变量 "+s.env:"默认值"));
   if(MAKER_MODES.has(s.key)&&s.value!=="0"&&(data.settings.find(x=>x.key==="SIM_WAYS")||{}).value==="taker")now.append(" ",el("span","badge warn","挂单没开，不生效"));
   t.append(now);c.append(t);
@@ -30908,12 +30940,14 @@ class Bot:
         now_ms = self.market.now_ms()
         saved = self.store.get("control:env") or {}
         totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
+        in_force = preopen_own_in_force(self.config.preopen, lambda value: f"{value:.10g}")  # 1.155.6: a card's own left at 0 / empty — what holds for it
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
                 "enabled": bool(self.config.web_control_key), "mode": "paper", "live": None,
                 "settings": [{"key": key, "label": label, "hint": hint, "value": self.control_value(key),
                               "saved": str(saved.get(key, "")) if isinstance(saved, dict) else "", "env": self.config.env.get(key, ""),
                               "overridden": isinstance(saved, dict) and key in saved,  # saved, if only as "" (CONTROL_CLEARABLE)
-                              **CONTROL_FORMS.get(key, {"kind": "number", "group": "高级", "presets": [], "unit": ""})}
+                              **CONTROL_FORMS.get(key, {"kind": "number", "group": "高级", "presets": [], "unit": ""}),
+                              **({"inforce": in_force[key]} if key in in_force else {})}
                              for key, label, hint in CONTROL_KEYS],
                 "scope": sim_scope(self.config), "checks": self.sim_checks(now_ms), "catalog": self.sim_catalog(now_ms),
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
