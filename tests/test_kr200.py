@@ -48,7 +48,7 @@ async def run():
     cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "SYMBOLS": "SKHYNIXUSDT,HK0625USDT", "BASELINE_MODE": "manual",
                              "MIN_ALERT_GAP_SECONDS": "0", "HSI_FUTURES": "off", "FX_RATES": "KRW=1390,HKD=7.8"})
     store = m.Store(":memory:"); tg = FakeTelegram(); bot = m.Bot(cfg, store, FakeMarket(cfg), tg)
-    assert set(bot.hl.tickers) == {"SKHYNIXUSDT", "HK0625USDT", "KR200"}
+    assert set(bot.hl.tickers) == {"SKHYNIXUSDT", "HK0625USDT", "KR200", "KOSPI/EWY", "KOSPI/SKHX"}  # 1.155.8: the two contracts the KOSPI card reads beside KR200
     today = m.beijing_day()
     for s in cfg.symbols: store.put(f"manual:{s}:{today}", {"value": "98", "valid_date": today})
     store.put("subscriptions", {"1:0": {"chat": 1, "thread": 0, "active": True}})

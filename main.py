@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.7"
+VERSION = "1.155.8"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -459,6 +459,15 @@ TICKER_RE = re.compile(r"(sh|sz|hk|kr):([0-9A-Za-z]{1,12})(:same)?", re.IGNORECA
 DEFAULT_HL_TICKERS = "UNITREEUSDT=xyz:UNITREE,HK0625USDT=xyz:SHEIN,CXMTUSDT=xyz:CXMT,SKHYNIXUSDT=xyz:SKHX"
 # Index perps on Hyperliquid compared with the cash index (KR200 = KOSPI 200); "off" disables.
 DEFAULT_HL_INDEX = "KR200=xyz:KR200"
+# 1.155.8: the Hyperliquid contracts the KOSPI card's after-hours price is taken from beside KR200 — "dex:COIN*scale", two of them;
+# "off" = KR200 alone, as before. A contract's move since the 15:30 close times its scale is what KR200's would be (the slope of
+# KR200's move on the contract's own: hourly, 141 closes 05-11 → 12-04, 0.95 / 0.64 on the months since August alone); the card
+# prices from the median of the three (Bot.kospi_parts). KR200 trades $1m a day (EWY $29m, SK Hynix $500m): on a violent night it
+# has stood whole percents from the others — 07-30 05:00 KST −6.65% against EWY's −0.95%, the open the next morning +0.33%.
+DEFAULT_KOSPI_PROXIES = "xyz:EWY*0.96,xyz:SKHX*0.64"
+KOSPI_PART_NAMES = {"SKHX": "海力士", "SMSN": "三星电子"}  # what the card calls a contract (its coin otherwise)
+KOSPI_PARTS_APART = 0.01  # KR200's own move this far (a log move) from the median: said on the card's face. Hourly since August
+#                           (84 nights): past it on 2 of them, never past 1.5%; May–July, 39 nights (the median is what the card follows)
 HL_TICKER_RE = re.compile(r"(?:([A-Za-z0-9_]{1,16}):)?([A-Za-z0-9_.-]{1,24})")
 
 
@@ -538,6 +547,48 @@ def parse_hl_tickers(spec: str, symbols: tuple[str, ...]) -> dict[str, tuple[str
         if symbol in symbols:
             tickers[symbol] = ((match.group(1) or "").lower(), match.group(2).upper())
     return tickers
+
+
+def parse_kospi_proxies(spec: str) -> dict[str, tuple[str, str, float]]:
+    """KOSPI_PROXIES="dex:COIN*scale,dex:COIN*scale" -> {COIN: (dex, COIN, scale)}; "off" = {} (KR200 alone). Two contracts
+    or none: the card takes the median of KR200 and these, and a median of two is their mean — one contract off the mark
+    would carry half its error in."""
+    wrong = ValueError("KOSPI_PROXIES 格式：dex:币种*折算系数，正好两个，如 xyz:EWY*0.96,xyz:SKHX*0.64；off = 只用 KR200")
+    out: dict[str, tuple[str, str, float]] = {}
+    if spec.strip().lower() in {"", "off", "none"}:
+        return out
+    for item in spec.split(","):
+        if not item.strip():
+            continue
+        ticker, star, scale = item.partition("*")
+        match = HL_TICKER_RE.fullmatch(ticker.strip())
+        try:
+            factor = float(scale) if star else 1.0
+        except ValueError:
+            raise wrong from None
+        if not match or not (math.isfinite(factor) and 0.05 <= factor <= 5):
+            raise wrong
+        coin = match.group(2).upper()
+        if coin == "KR200" or coin in out:
+            raise wrong
+        out[coin] = ((match.group(1) or "").lower(), coin, factor)
+    if len(out) != 2:
+        raise wrong
+    return out
+
+
+def kospi_part_key(coin: str) -> str:
+    """Where a KOSPI_PROXIES contract's quote (Hyperliquid.tickers / quotes), its anchor (Bot.anchors) and the saved anchor
+    (anchor:<key>) are kept. No contract symbol or index name has a slash."""
+    return f"KOSPI/{coin}"
+
+
+def hl_markets(config: "Config") -> dict[str, tuple[str, str]]:
+    """Every Hyperliquid market a quote is read of, key -> (dex, coin): HL_TICKERS, HL_INDEX and — the KOSPI card on, with
+    its KR200 — KOSPI_PROXIES' contracts under keys of their own (kospi_part_key: the card's price does not hang on a
+    contract being in SYMBOLS). One request per dex carries them all (Hyperliquid.refresh)."""
+    parts = config.kospi_proxies if config.kospi_index and "KR200" in config.hl_index else {}
+    return {**config.hl_tickers, **config.hl_index, **{kospi_part_key(name): (dex, coin) for name, (dex, coin, _) in parts.items()}}
 
 
 def parse_tickers(spec: str, symbols: tuple[str, ...]) -> dict[str, StockTicker]:
@@ -1298,6 +1349,7 @@ class Config:
     a50_beta: float = 0.8   # Composite move per unit of A50 move when mapping the proxy.
     kospi_beta: float = 1.0  # KOSPI move per unit of HL KR200 (KOSPI 200 perp) move.
     kospi_beta_dynamic: bool = True  # fit the KR200 → KOSPI coefficient from the bot's own after-hours record (KOSPI_BETA is the prior; 1.117.0)
+    kospi_proxies: dict[str, tuple[str, str, float]] = field(default_factory=dict)  # KOSPI_PROXIES (1.155.8): coin -> (dex, coin, scale) beside KR200; {} = KR200 alone
     holidays: dict[str, frozenset] = field(default_factory=dict)  # market -> non-trading weekdays
     hk_half_days: frozenset = frozenset()  # HKEX half days (close 12:10, futures 12:30, no night session)
     kr_late_days: frozenset = frozenset()  # KRX days that run one hour late (CSAT day: 10:00–16:30)
@@ -1660,6 +1712,7 @@ class Config:
             a50_beta_dynamic=e.get("A50_BETA_DYNAMIC", "on").strip().lower() not in {"off", "0", "false", "no"},
             kospi_beta=parse_beta(e.get("KOSPI_BETA", "1"), "KOSPI_BETA"),
             kospi_beta_dynamic=e.get("KOSPI_BETA_DYNAMIC", "on").strip().lower() not in {"off", "0", "false", "no"},
+            kospi_proxies=parse_kospi_proxies(e.get("KOSPI_PROXIES", DEFAULT_KOSPI_PROXIES)),
             holidays=holidays,
             hk_half_days=parse_dates(e.get("HK_HALF_DAYS", DEFAULT_SPECIAL_DAYS["HK_HALF"]), "HK_HALF_DAYS"),
             kr_late_days=parse_dates(e.get("KR_LATE_DAYS", DEFAULT_SPECIAL_DAYS["KR_LATE"]), "KR_LATE_DAYS"),
@@ -4561,6 +4614,34 @@ def kr200_price(hl: HlQuote) -> tuple[D, str]:
     return (hl.mid, "中间价") if hl.mid else (hl.mark, "标记价")
 
 
+@dataclass(frozen=True)
+class KospiPart:
+    """One Hyperliquid contract beside KR200 behind the KOSPI card's after-hours price (KOSPI_PROXIES, 1.155.8): its
+    price now (kr200_price's rule) against its own price at the 15:30 close."""
+    name: str    # the coin ("EWY")
+    coin: str    # the market's full name ("xyz:EWY")
+    price: D
+    kind: str    # 中间价 / 标记价
+    base: D      # its own candle close at 15:30 KST: never another contract's
+    scale: float  # its move times this is KR200's
+    fetched_ms: int
+    note: str = ""  # which candle the anchor is ("15:30 一分钟K")
+
+    @property
+    def label(self) -> str:
+        return KOSPI_PART_NAMES.get(self.name, self.name)
+
+    @property
+    def move(self) -> float:
+        """Its log move since the close, in KR200's size."""
+        return self.scale * math.log(float(self.price / self.base))
+
+    def text(self) -> str:
+        """'EWY 152.3 / 153.8 → -0.975% × 0.96 = -0.936%'"""
+        return (f"{self.label} {fmt(self.price)} / {fmt(self.base)} → {percent(self.price, self.base):+.3f}% × {self.scale:g}"
+                f" = {(math.exp(self.move) - 1) * 100:+.3f}%")
+
+
 class Hyperliquid:
     """Reference quotes from Hyperliquid's public info endpoint (no key), one request per perp dex.
 
@@ -5833,6 +5914,10 @@ class CloseOdds:
     stale: str = ""        # 1.150.0 (XR-STALE-HOLD-FREEZE): why the proxy price is too old to trade on (HSI: futures_stale) —
     #                        ``warn`` holds the suggestions for it, and a resting order is withdrawn (SimMarket.price_problem);
     #                        settle_on_strike, which rebuilds the odds on Predict's own target price, carries both
+    remark: str = ""       # 1.155.8: something the reader should know about the price, shown on the card's face — it holds
+    #                        nothing back (``warn`` does). KOSPI after hours: KR200 far from the median the card priced from
+    parts: tuple[tuple[str, float], ...] = ()  # 1.155.8: the proxies the move is the median of — (contract, its log move since its own
+    #                        anchor, in the first one's size), KOSPI after hours: KR200, EWY, SKHX; () = one proxy, or none
 
     @property
     def direct(self) -> bool:
@@ -5874,7 +5959,7 @@ class CloseOdds:
             f"σ 日 {self.sigma_daily * 100:.2f}%（{self.sigma_note}）× √{self.remaining:.3f}"
             + (f" × {self.widen:.2f}" if self.widen > 1 + 1e-9 else "") + f" = {self.sigma * 100:.2f}%｜z {self.z:+.3f}",
             f"涨 {self.up * 100:.2f}%·平 {self.flat * 100:.2f}%·跌 {self.down * 100:.2f}% → 公平价 涨 {bold(f'{self.fair_up * 100:.1f}¢')} / 跌 {bold(f'{self.fair_down * 100:.1f}¢')}",
-        ] + ([f"⚠️ {self.warn}"] if self.warn else [])
+        ] + ([f"ℹ️ {self.remark}"] if self.remark else []) + ([f"⚠️ {self.warn}"] if self.warn else [])
 
 
 BIG_MOVE_WIDEN_MAX = 2.0  # the most the day's own move widens the σ ahead (big_move_widen)
@@ -17900,6 +17985,7 @@ function card(it,g){
   row("σ","日 "+(it.sigma_daily*100).toFixed(2)+"% × √"+it.remaining.toFixed(3)+(it.widen>1.000001?" × "+it.widen.toFixed(2):"")+" = "+(it.sigma*100).toFixed(2)+"%");
   row("σ 来源",it.sigma_note);row("涨/平/跌",(it.up*100).toFixed(2)+"% / "+(it.flat*100).toFixed(2)+"% / "+(it.down*100).toFixed(2)+"%");row("z",it.z.toFixed(3));
   det.append(dl);c.append(det);if(it.warn){const w=$("div","warn small","⚠️ "+it.warn);c.append(w)}
+  if(it.remark){const w=$("div","warn small","ℹ️ "+it.remark);w.title="只是提示：不影响下单";c.append(w)}  // 1.155.8: KOSPI — KR200 far from the median the card priced from
   tail(c,it);return c}
 function tail(c,it){const ag=ages(it);if(ag)c.append(ag);if(it.predict)c.append(book(it.predict,favKey(it)))}
 function tick(){
@@ -18115,7 +18201,7 @@ function drawMeta(d){const ago=$("span","","");ago.id="ago";
 // The event stream (/events): the index and contract cards' numbers arrive within a second of a change and are patched into the
 // last full answer; data.json still brings the books, the crypto cards and the texts every 10 seconds, and is the fallback.
 let es=null,live=false,pushReload=0,esBeat=0,esTries=0,esTimer=0;  // pushReload: a fair price moved by the stream — the books' suggestions are re-read soon after
-const LIVE_KEYS=["quote_ms","effective","move","ref","up","flat","down","z","fair_up","fair_down","sigma","remaining","warn","proxy_note","source","eff_label","missing"];
+const LIVE_KEYS=["quote_ms","effective","move","ref","up","flat","down","z","fair_up","fair_down","sigma","remaining","warn","remark","proxy_note","source","eff_label","missing"];
 function patchLive(d){
   if(!last||!d||!Array.isArray(d.items))return;if(fin(d.server_ms))skew=d.server_ms-Date.now();
   let changed=false,looks=false,fairMoved=false;const timed=[];
@@ -18377,7 +18463,7 @@ const LABELS={fair_up:"模型 涨/Yes 公平价",ref:"参考线",ref_note:"参�
   line:"起点",line_source:"起点来源",settled:"已结算",start:"起点 K 线",end:"终点 K 线",index:"币安指数价",lead_price:"交易所现价",lead_source:"交易所行情来源",lead_quoted:"交易所报价时间",lead_start:"交易所起点价",lead_gap:"先行幅度（对指数）",lead_used:"按交易所现价定价",lead_note:"先行说明",a:"A 价格",b:"B 价格",ratio:"A/B",window:"窗口",cap:"市值",
   supply:"供应量",sigma_kind:"σ 类型",window_high:"窗口最高",high_at:"最高时间",coverage:"历史覆盖",
   proxy:"代理",family:"合约来源",contract:"合约",quoted_ms:"报价时间",fetched_ms:"抓取时间",anchor:"锚点价格",anchor_ms:"锚点时间",
-  anchor_note:"锚点说明",anchor_family:"锚点合约来源",approx:"锚点是近似值",expiry_day:"A50 到期换月日",exchange_contract:"交易所合约",
+  anchor_note:"锚点说明",anchor_family:"锚点合约来源",approx:"锚点是近似值",parts:"另两个合约",remark:"备注",expiry_day:"A50 到期换月日",exchange_contract:"交易所合约",
   session:"时段",maps:"映射",code:"代码版本",sim_edge:"买入门槛",sim_shares:"每笔份数",sim_ways:"方式",sim_markets:"范围",sim_group_usd:"组上限（$，最坏单一事件）",sim_quiet_minutes:"结束前不交易（分钟）",sim_crypto_day_shares:"加密日涨跌每笔份数",sim_crypto_day_max_shares:"加密日涨跌每边上限",sim_crypto_day_edge:"加密日涨跌买入门槛",sim_crypto_day_quiet:"加密日涨跌结束前不买（分钟）",sim_maker_min_bid:"买1 最少份数",sim_maker_floor_shares:"托底单份数",sim_maker_floor:"托底单价格",sim_maker_floor_markets:"托底单只做",sim_maker_follow_settle:"买1 变了多久才改跟（秒）",sim_maker_sweep_settle:"击穿单多久才往上改挂（秒）",sigma_calib:"σ 自动校准",lead_quote:"交易所现价先行",sigma_raw:"σ（校准前）",sigma_factor:"σ 校准系数",sim_maker_exit:"挂单撤单线",sim_maker_session:"只在开盘时段挂单",sim_maker_deeper:"买1 不够跟买2",sim_taker_session:"只在开盘时段吃单",sim_maker_after_hours:"盘后挂单门槛",sim_taker_after_hours:"盘后吃单门槛",sim_after_hours_max_price:"盘后最高买价",sim_taker_after_hours_markets:"盘后吃单只做",sim_maker_after_hours_markets:"盘后挂单只做",sim_maker_spread:"挂单价差上限",sim_maker_deep:"低价挂单门槛",sim_maker_deep_only:"只挂低价挂单",sim_maker_deep_only_markets:"只挂低价只在",sim_maker_deep_markets:"低价挂单只做",deep:"低价挂单",sim_maker_points:"只挂积分已激活的",sim_shares_net:"份数上限按净头寸",sim_skip:"详细选项排除的市场",
   sim_against_move_sigmas:"逆势不买（今日已动几个日 σ）",sim_against_move_index:"逆势不买也管指数",sim_taker_shares:"盘中吃单份数",sim_taker_after_hours_shares:"盘后吃单份数",sim_taker_max_shares:"每边吃单份数上限",sim_taker_sweep:"一次吃光份数上限",sim_taker_hold:"吃单前优势保持（秒）",sim_taker_hold_range:"价格阶梯吃单前优势保持（秒）",sim_max_fair:"公平价最多按多少计",sim_after_hours_max_shares:"盘后每边持仓上限",sim_open_quiet_minutes:"开盘后不开新单（分钟）",sim_no_odds_withdraw:"概率暂缺撤单（分钟）",live:"真实交易",live_account:"交易账户",live_max_order_usd:"单笔上限（$）",live_max_open_usd:"持仓加挂单上限（$）",
   min_edge:"最低净优势",fee_bps:"默认费率（基点）",trade_usd:"卡片吃单金额",a50_beta:"A50 β",kospi_beta:"KOSPI β",sigma_error:"σ 误差系数",beta_error:"β 误差",big_move:"大波动日放宽 σ（倍日 σ）",sse_sigma_extra:"上证盘中 σ 额外放大（倍）",rule:"规则",close:"收盘",
@@ -21639,7 +21725,7 @@ class Bot:
         self.stocks = StockMarket(config, store)
         self.fx = FxRates(config.fx_manual)
         self.hsi = IndexFutures(config.hsi_futures, config.holidays.get("hk", frozenset()))
-        self.hl = Hyperliquid({**config.hl_tickers, **config.hl_index}, config.hl_refresh)
+        self.hl = Hyperliquid(hl_markets(config), config.hl_refresh)
         self.kospi = KospiIndex(config.kospi_index, config.holidays.get("kr", frozenset()))
         self.cn = CnIndex(config.sse_index, config.holidays.get("sh", frozenset()))
         self.web_token = config.web_token or self.store.get("web_token") or ""
@@ -21767,6 +21853,9 @@ class Bot:
         self.anchor_marks: dict[str, tuple[int, D]] = {}
         self.close_print_why: dict[str, str] = {}  # symbol -> why today's closing print could not be noted (note_live_close)
         self.kospi_anchor_note, self.kospi_anchor_error = "", ""
+        self.kospi_part_notes: dict[str, str] = {}   # KOSPI_PROXIES: which candle each contract's anchor is (kospi_part_anchors) ...
+        self.kospi_part_errors: dict[str, str] = {}  # ... and why one could not be read
+        self.kospi_part_seen: dict[str, D] = {}      # ... and the price of each the KOSPI card was last looked at for (hl_pushed)
         self.pred_last: dict[str, int] = {}  # index -> ms of the last saved prediction snapshot
         self.pred_prev: dict[str, tuple[int, str, str, float]] = {}  # key -> (ms, target, mode, effective) of that snapshot: the next one's trend (1.120.2)
         self.a50_anchor_note = "15:00"
@@ -22410,6 +22499,7 @@ class Bot:
         kospi, hl = self.kospi.quote, self.hl.quotes.get("KR200")
         if kospi and hl:
             await self.kospi_anchor(kospi, hl)
+            await self.kospi_part_anchors(kospi)
         for q in {id(q): q for q in (self.hsi.quote, *self.hsi.families.values()) if q is not None}.values():
             self.note_hsi_close_print(q)  # each family keeps its own print at the 16:10 close
         await self.recover_hsi_cfd_anchor(now_ms)
@@ -22532,7 +22622,9 @@ class Bot:
                 self.vols.failed(key, "；".join(failures))
         self.record_predictions(now_ms)
         return refreshed([f"A50 锚点：{self.a50_anchor_error}" if self.config.sse_index and self.a50_anchor_error else "",
-                          f"KR200 锚点：{self.kospi_anchor_error}" if self.config.kospi_index and self.kospi_anchor_error else ""], 1)
+                          f"KR200 锚点：{self.kospi_anchor_error}" if self.config.kospi_index and self.kospi_anchor_error else "",
+                          *(f"KOSPI 同看·{KOSPI_PART_NAMES.get(name, name)} 锚点：{why}" for name, why in self.kospi_part_errors.items()
+                            if why and self.config.kospi_index)], 1)
 
     def predict_mid(self, key: str, slug: str, now_ms: int) -> float | None:
         """The 涨 / Yes middle of the Predict book a card is compared with right now (None without a fresh book for
@@ -24133,6 +24225,9 @@ class Bot:
                 "extra": (extra := self.sse_sigma_extra(raw.mode) if key == "SSE" else 1.0),
                 "sigma_raw": raw.sigma_daily * raw.widen / (self.vols.factor(key, raw.mode) * extra),
                 "slug": slug, "url": predict_url(slug, self.config.predict_ref) if slug else "",
+                # 1.155.8: each contract's own move where the proxy's is their median (KOSPI after hours) — "move" above is the
+                # median, the first of these KR200's alone: what the card priced from before, to score the two against the closes
+                **({"parts": {name: move for name, move in raw.parts}} if raw.parts else {}),
                 **(self.sse_alt(raw, shown) if key == "SSE" else {})})
         if time.time() - self.pred_pruned > 86400:  # the snapshots are kept PRED_KEEP_DAYS, not forever
             self.pred_pruned = time.time()
@@ -24258,7 +24353,7 @@ class Bot:
 
     CALIB_COLUMNS = ("卡片", "代码", "快照时间", "目标日", "模式", "参考收盘", "原始参考", "目标价", "有效价", "模型涨", "原始模型涨", "盘口涨",
                      "代理涨跌（对数）", "β", "σ", "σ（未校准）", "校准系数", "放大", "剩余方差占比", "前半小时走向（对数）", "备选σ", "备选模型涨",
-                     "收盘", "结果", "收盘对原始参考（对数）", "代理", "提醒", "市场")
+                     "收盘", "结果", "收盘对原始参考（对数）", "代理", "提醒", "市场", "各合约涨跌（对数，已折算）")
 
     def calib_csv(self) -> tuple[bytes, int, int]:
         """/calib all's second file (1.154.68): every saved snapshot of the daily 涨跌 cards (pred:, kept PRED_KEEP_DAYS) a row, the
@@ -24294,7 +24389,8 @@ class Bot:
                          num(p.get("strike"), 4), num(p.get("eff"), 4), num(p.get("up"), 4), num(p.get("up_raw"), 4), num(p.get("mkt"), 4),
                          num(p.get("move")), num(p.get("beta"), 4), num(p.get("sigma")), num(p.get("sigma_raw")), num(p.get("calib"), 4),
                          num(p.get("widen"), 4), num(p.get("R"), 4), num(p.get("trend")), num(p.get("sigma_alt")), num(p.get("up_alt"), 4),
-                         "" if close is None else close, result, moved, p.get("proxy", ""), p.get("warn", ""), p.get("slug", "")])
+                         "" if close is None else close, result, moved, p.get("proxy", ""), p.get("warn", ""), p.get("slug", ""),
+                         "；".join(f"{name}={num(move)}" for name, move in p["parts"].items()) if isinstance(p.get("parts"), dict) else ""])
         return self.export_csv(self.CALIB_COLUMNS, rows), len(rows), scored
 
     async def calib_files(self) -> list:
@@ -24346,6 +24442,66 @@ class Bot:
             self.anchors["KOSPI"] = (close_ms, price)
             self.kospi_anchor_note = note
             self.store.put("anchor:KOSPI", [close_ms, str(price), note])
+
+    async def kospi_part_anchors(self, kospi: IndexQuote) -> None:
+        """1.155.8: each KOSPI_PROXIES contract at the same 15:30 close as KR200's anchor (kospi_anchor), from its own
+        candles, kept across restarts: saved record → 1-minute candle → 5-minute candle (Hyperliquid has a candle for every
+        minute, traded or not). No live print stands in for a missing one, as KR200's may: a contract without its anchor is
+        left out and the card, on KR200 alone meanwhile, says so (kospi_parts) — an approximate anchor would be read as a
+        move of that contract's. One attempt a minute for each (retry_ok)."""
+        close_ms = self.kospi_close_ms(kospi)
+        for name in self.config.kospi_proxies:
+            key = kospi_part_key(name)
+            hl = self.hl.quotes.get(key)
+            if hl is None or hl.fetched_ms < close_ms or self.anchors.get(key, (0,))[0] == close_ms:
+                continue  # not quoted (said by kospi_parts) / today's 15:30 has not happened yet / in hand
+            saved = self.store.get(f"anchor:{key}", ())
+            with contextlib.suppress(ValueError, TypeError, IndexError, decimal.InvalidOperation):
+                if int(saved[0]) == close_ms and D(str(saved[1])) > 0 and str(saved[3]) == hl.coin:  # the same market's (KOSPI_PROXIES changed: read again)
+                    self.anchors[key], self.kospi_part_notes[name] = (close_ms, D(str(saved[1]))), str(saved[2])
+                    self.kospi_part_errors.pop(name, None)
+                    continue
+            if not self.retry_ok(key):
+                continue
+            price, note, failures = None, "", []
+            for interval, label in (("1m", "15:30 一分钟K"), ("5m", "15:30 五分钟K")):
+                try:
+                    price, note = await self.hl.price_at(hl.coin, close_ms, interval), label
+                    break
+                except Exception as error:
+                    failures.append(clean_error(error) or type(error).__name__)
+            if price is None:
+                self.kospi_part_errors[name] = "；".join(failures)
+                continue
+            self.anchors[key], self.kospi_part_notes[name] = (close_ms, price), note
+            self.kospi_part_errors.pop(name, None)
+            self.store.put(f"anchor:{key}", [close_ms, str(price), note, hl.coin])
+
+    def kospi_parts(self, close_ms: int, now_ms: int) -> tuple[list[KospiPart], str]:
+        """KOSPI_PROXIES' contracts as the KOSPI card can use them now — every one quoted within HL_STALE_MS and holding
+        its own anchor at ``close_ms`` — or ([], why): with one missing KR200 stands alone, as it did before 1.155.8 (never
+        a pause the card did not have; a median of two would be their mean). ([], "") = KOSPI_PROXIES off, or the KOSPI
+        card's KR200 not quoted at all (hl_markets)."""
+        parts, missing = [], []
+        for name, (_, _, scale) in self.config.kospi_proxies.items():
+            key = kospi_part_key(name)
+            if key not in self.hl.tickers:
+                return [], ""
+            hl, anchor, label = self.hl.quotes.get(key), self.anchors.get(key), KOSPI_PART_NAMES.get(name, name)
+            if hl is None:
+                why = self.hl.notes.get(key, "").replace("，可用 HL_TICKERS 指定", "")
+                missing.append(f"{label} 没有报价" + (f"（{brief_error(why, 50)}）" if why else ""))
+            elif now_ms - hl.fetched_ms > self.HL_STALE_MS:
+                missing.append(f"{label} 报价停在 {stamp(hl.fetched_ms, seconds=False)}")
+            elif not (anchor and anchor[0] == close_ms):
+                why = self.kospi_part_errors.get(name, "")
+                missing.append(f"{label} 缺 15:30 锚点" + (f"（{brief_error(why, 50)}）" if why else ""))
+            else:
+                price, kind = kr200_price(hl)
+                parts.append(KospiPart(name, hl.coin, price, kind, anchor[1], scale, hl.fetched_ms, self.kospi_part_notes.get(name, "")))
+        if missing:
+            return [], "；".join(missing) + "：暂只按 KR200"
+        return parts, ""
 
     def retry_ok(self, key: str, every: float = 60) -> bool:
         """Throttle failing anchor lookups to one attempt per minute per key."""
@@ -24920,10 +25076,29 @@ class Bot:
         else:
             beta, beta_note = self.config.kospi_beta, f"β {self.config.kospi_beta:g}（KOSPI_BETA 固定）"
         ref, ref_note = self.kospi_ref(quoted_day, k.last)
-        effective = ref * D(str(math.exp(beta * math.log(float(price / base)))))
-        return close_odds("KOSPI", ref, effective, sigma, remaining, target, D("0.01"), ref_note,
-                          f"HL KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}% × {beta_note}（KOSPI200 代理）",
+        own = math.log(float(price / base))
+        # 1.155.8: the median of KR200's move and KOSPI_PROXIES' two (EWY, SK Hynix — each against its own 15:30, in KR200's
+        # size), not KR200's alone: the thin contract of the three, whole percents off the others on a violent night
+        # (DEFAULT_KOSPI_PROXIES). 141 closes, hourly: the same error on an ordinary night (3.45% → 3.39% over all), 4.02% →
+        # 3.82% on the hours KR200 and EWY stood over 1% apart. With a contract missing (kospi_parts): KR200 alone, said.
+        parts, alone = self.kospi_parts(self.kospi_day_close_ms(quoted_day), now_ms)
+        move = median([own, *(p.move for p in parts)]) if parts else own
+        effective = ref * D(str(math.exp(beta * move)))
+        kr200 = f"KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}%"
+        if parts:
+            pct = lambda x: (math.exp(x) - 1) * 100
+            proxy_note = (f"HL 三合约中间值 {pct(move):+.3f}%（{kr200}｜{'｜'.join(p.text() for p in parts)}）"
+                          f" × {beta_note}（KOSPI200 代理）")
+            remark = ""
+            if abs(own - move) >= KOSPI_PARTS_APART:  # KR200 is not the middle one, and far from it: the card says what it priced from
+                remark = (f"KR200 {pct(own):+.2f}% 离另两个合约远（" + "·".join(f"{p.label} {pct(p.move):+.2f}%" for p in parts)
+                          + f"，已折算）：按中间值 {pct(move):+.2f}% 定价")
+        else:
+            proxy_note = f"HL {kr200} × {beta_note}（KOSPI200 代理）" + (f"｜{alone}" if alone else "")
+            remark = ""
+        odds = close_odds("KOSPI", ref, effective, sigma, remaining, target, D("0.01"), ref_note, proxy_note,
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
+        return dataclasses.replace(odds, remark=remark, parts=(("KR200", own), *((p.name, p.move) for p in parts))) if parts else odds
 
     @staticmethod
     def odds_row(odds: CloseOdds | str | None, label: str = "") -> str:
@@ -24985,7 +25160,8 @@ class Bot:
         return dataclasses.replace(
             close_odds(odds.name, strike, effective, odds.sigma_daily, odds.remaining, odds.target, tick,
                        f"Predict 目标价（本地参考 {fmt(odds.ref)}·{odds.ref_note}）", odds.proxy_note, odds.sigma_note,
-                       odds.unit, odds.beta, odds.mode, sigma_day=odds.sigma_day, widen=odds.widen), warn=odds.warn, stale=odds.stale)
+                       odds.unit, odds.beta, odds.mode, sigma_day=odds.sigma_day, widen=odds.widen),
+            warn=odds.warn, stale=odds.stale, remark=odds.remark, parts=odds.parts)
 
     def odds_payload(self) -> dict:
         """JSON for the web page: one entry per item, numbers raw, text already plain."""
@@ -25073,7 +25249,7 @@ class Bot:
             "quote_ms": self.odds_quote_ms(title, odds),
             "source": "现货" if odds.direct else "代理估算·近似锚点" if "近似" in odds.warn else "代理估算",
             "ref": fmt(odds.ref), "effective": fmt(odds.effective.quantize(D("0.0001"))),
-            "move": float(percent(odds.effective, odds.ref)), "proxy_note": odds.proxy_note, "warn": odds.warn,
+            "move": float(percent(odds.effective, odds.ref)), "proxy_note": odds.proxy_note, "warn": odds.warn, "remark": odds.remark,
             "sigma": odds.sigma, "remaining": odds.remaining, "widen": odds.widen, "z": odds.z, "up": odds.up, "flat": odds.flat, "down": odds.down,
             "fair_up": odds.fair_up, "fair_down": odds.fair_down,
         }
@@ -25515,7 +25691,7 @@ class Bot:
                  "sigma_daily": odds.sigma_daily, "sigma_note": odds.sigma_note, "remaining": odds.remaining, "widen": odds.widen,
                  "sigma": odds.sigma, "z": odds.z, "beta": odds.beta, "mode": odds.mode, "direct": odds.direct,
                  "proxy_note": odds.proxy_note, "target": odds.target.isoformat(), "warn": odds.warn,
-                 "close_ms": self.target_close(title, odds.target)[0]}
+                 "close_ms": self.target_close(title, odds.target)[0], **({"remark": odds.remark} if odds.remark else {})}
         sources: list[dict] = []
         proxy: dict | None = None
         if odds.ref_note.startswith("Predict 目标价"):
@@ -25572,6 +25748,14 @@ class Bot:
                          "fetched_ms": hl.fetched_ms, "anchor": float(anchor[1]) if anchor else None,
                          "anchor_ms": anchor[0] if anchor else 0, "anchor_note": self.kospi_anchor_note, "beta": odds.beta,
                          "approx": "近似" in self.kospi_anchor_note}
+                # 1.155.8: the contracts the median was taken with, each with its price and its own anchor (kospi_odds says
+                # in the note which it priced from: "三合约中间值", or KR200 alone and why)
+                parts = self.kospi_parts(anchor[0], now_ms)[0] if anchor and odds.parts else []
+                for part in parts:
+                    sources.append(price_evidence(f"HL {part.label} 永续", "Hyperliquid", part.coin, part.kind, part.price, 0, part.fetched_ms))
+                if parts:
+                    proxy["proxy"] = f"Hyperliquid KR200、{'、'.join(p.label for p in parts)} 三个永续涨跌的中间值（KR200 跟踪 KOSPI200）"
+                    proxy["parts"] = "；".join(f"{p.text()}（锚点 {p.note or '15:30'}）" for p in parts)
         else:
             symbol = title.split("｜")[-1]
             ticker = self.config.tickers.get(symbol)
@@ -30648,6 +30832,9 @@ class Bot:
             quote = self.hsi_used or q
         elif title == "KOSPI":
             quote = self.kospi.quote if odds.direct else self.hl.quotes.get("KR200")
+            if not odds.direct and quote is not None and odds.parts:  # 1.155.8: the oldest of the three it priced from
+                read = [q.fetched_ms for name in self.config.kospi_proxies if (q := self.hl.quotes.get(kospi_part_key(name))) is not None]
+                return min([quote.fetched_ms, *read])
         elif title == "上证指数":
             quote = self.cn.quote if odds.direct else self.cn.a50
         elif odds.direct:
@@ -31585,7 +31772,7 @@ class Bot:
                     probes.append((group, name, get(url, extra), check_kospi))
 
         for dex in sorted({dex for dex, _ in self.hl.tickers.values()}):
-            coins = sorted(coin for d, coin in self.hl.tickers.values() if d == dex)
+            coins = sorted({coin for d, coin in self.hl.tickers.values() if d == dex})  # (a set: SK Hynix is both a contract's quote and the KOSPI card's)
             payload: dict[str, Any] = {"type": "metaAndAssetCtxs", **({"dex": dex} if dex else {})}
             def check_hl(data: Any, coins=coins) -> str:
                 found = Hyperliquid.parse_dex(data)
@@ -31790,13 +31977,26 @@ class Bot:
             lines.append(f"  KR200 代理：{f'{fmt(kr200_price(hl)[0])}（HL {hl.coin} {kr200_price(hl)[1]}；标记价 {fmt(hl.mark)}）｜{int((now_ms - hl.fetched_ms) / 1000)} 秒前' if hl else '无'}")
             lines.append(f"  KR200 锚点：{f'{fmt(anchor[1])} @ {stamp(anchor[0], seconds=False)}（{self.kospi_anchor_note}·HL）' if anchor else '无'}"
                          + (f"｜最近查找失败：{brief_error(self.kospi_anchor_error, 120)}" if self.kospi_anchor_error else ""))
+            for name, (_, _, scale) in self.config.kospi_proxies.items():  # 1.155.8: the two contracts the median is taken with
+                key = kospi_part_key(name)
+                if key not in self.hl.tickers:
+                    continue
+                part, at, label = self.hl.quotes.get(key), self.anchors.get(key), KOSPI_PART_NAMES.get(name, name)
+                quoted = (f"{fmt(kr200_price(part)[0])}（HL {part.coin} {kr200_price(part)[1]}）｜{int((now_ms - part.fetched_ms) / 1000)} 秒前"
+                          if part else f"无{'（' + brief_error(self.hl.notes[key], 80) + '）' if self.hl.notes.get(key) else ''}")
+                anchored = (f"{fmt(at[1])} @ {stamp(at[0], seconds=False)}（{self.kospi_part_notes.get(name) or '15:30'}）" if at else "无")
+                moved = (f"｜{percent(kr200_price(part)[0], at[1]):+.3f}% × {scale:g}" if part and at else "")
+                lines.append(f"  KOSPI 同看·{label}：{quoted}｜锚点 {anchored}{moved}"
+                             + (f"｜最近查找失败：{brief_error(self.kospi_part_errors[name], 120)}" if self.kospi_part_errors.get(name) else ""))
             sigma, note = self.vols.get("KOSPI", "KOSPI")
             share = self.vols.shares.get("KOSPI")
             lines.append(f"  KOSPI 波动率：{sigma * 100:.2f}%（{note}）"
                          + (f"｜盘中 {sigma * math.sqrt(share[0]) * 100:.2f}%（开盘→收盘占 {share[0] * 100:.0f}%）" if share else "｜暂无开盘价，盘中不扣跳空"))
             odds = self.kospi_odds(now_ms)
             if isinstance(odds, CloseOdds):
-                lines.append(f"  KOSPI 概率：涨 {odds.fair_up * 100:.1f}¢（有效 {fmt(odds.effective.quantize(D('0.01')))}）")
+                via = ("｜按三合约中间值" if odds.parts else "｜" + odds.proxy_note.rsplit("｜", 1)[-1] if "暂只按 KR200" in odds.proxy_note else "")
+                lines.append(f"  KOSPI 概率：涨 {odds.fair_up * 100:.1f}¢（有效 {fmt(odds.effective.quantize(D('0.01')))}）{via}"
+                             + (f"｜ℹ️ {odds.remark}" if odds.remark else ""))
             elif odds is not None:
                 lines.append(f"  KOSPI 概率：暂缺——{odds}")
         if self.config.hsi_futures and (self.hsi.quote or self.hsi.error):
@@ -32210,6 +32410,8 @@ class Bot:
         if keys:
             self.priced(keys)
 
+    HL_PART_LOOK = D("0.0001")  # a KOSPI_PROXIES contract's pushed price this far (a fraction) from the last one the KOSPI card was looked at for: looked at again
+
     def hl_pushed(self, coin: str, quote: HlQuote) -> None:
         """A Hyperliquid context pushed in (HyperliquidStream): the reference quote (HL_TICKERS / HL_INDEX; KR200's is the
         KOSPI card's after-hours price), a flip card's mid; the keys that hang on it are looked at (priced)."""
@@ -32220,6 +32422,15 @@ class Bot:
                 self.hl.notes.pop(key, None)
                 if key == "KR200":
                     keys.append("KOSPI")
+                elif key.startswith("KOSPI/"):
+                    # 1.155.8: a KOSPI_PROXIES contract moves the KOSPI card's after-hours price too (kospi_odds: the median of
+                    # the three). SK Hynix's context is pushed several times a second, mostly for nothing the card reads: looked
+                    # at once its price is HL_PART_LOOK away from the one last looked at (0.64 of a basis point of the card's
+                    # proxy at the most, under a tenth of a cent of fair price), and by every cycle whatever came
+                    price, seen = kr200_price(quote)[0], self.kospi_part_seen.get(key)
+                    if seen is None or abs(price / seen - 1) >= self.HL_PART_LOOK:
+                        self.kospi_part_seen[key] = price
+                        keys.append("KOSPI")
             elif quote.mid is not None and (fm := self.flips.get(key)) is not None:
                 fm.push_mid(coin, quote.mid, self.market.now_ms())
                 if fm.priced_ms:
@@ -33002,7 +33213,7 @@ async def check_market(config: Config) -> int:
     kospi = KospiIndex(config.kospi_index)
     await kospi.refresh(market.now_ms(), force=True)
     print(kospi.line(market.now_ms(), config.color_style).replace(B0, "").replace(B1, ""))
-    hl = Hyperliquid({**config.hl_tickers, **config.hl_index})
+    hl = Hyperliquid(hl_markets(config))
     await hl.refresh(force=True)
     for symbol in config.hl_tickers:
         print(hl.line(symbol, None, config.color_style).replace(B0, "").replace(B1, ""))
