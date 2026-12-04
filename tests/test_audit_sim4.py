@@ -287,15 +287,19 @@ async def fee_in_shares() -> None:
     price = t3["price"]
     bot3.sim_settle(t3, 1.0, "收盘 涨", TNOW + 400_000, "本地预结算")
     assert (t3["shares"], t3["fee_shares"], t3["price"]) == (98.0, 2.0, price) and abs(L.LiveBot.live_settled_pnl(t3) - 48.0) < 1e-3
-    # left alone: a maker (no fee), one booked from the holding (net already), a paper record, an old record settled untrimmed
+    # left alone: a maker (no fee), one booked from the holding (net already), an old record settled untrimmed
     _, _, t4 = await filled_taker()
     for rec in ({**t4, "maker": True, "price": 0.55, "live": {**t4["live"], "events": []}},
                 {**t4, "live": {**t4["live"], "adopted": {"at": TNOW, "by": "x", "shares": 100.0}, "events": []}},
-                {**t4, "live": None},
                 {**t4, "status": "settled", "payout": 0.0, "settled": TNOW, "live": {**t4["live"], "events": []}}):
         before = (rec["shares"], rec["price"])
         bot.sim_settle(rec, 1.0, "收盘 涨", TNOW + 30_000, "本地预结算")
         assert (rec["shares"], rec["price"]) == before and not rec.get("fee_shares"), rec
+    # 1.155.10 (outside audits, 12-04: b10 4a): a paper record (no live state) is no longer left alone — the base class trims
+    # it the same way at its first settlement (Bot.sim_paper_fee_trim): 98 kept, +$48
+    paper = {**t4, "live": None}
+    bot.sim_settle(paper, 1.0, "收盘 涨", TNOW + 30_000, "本地预结算")
+    assert (paper["shares"], paper["fee_shares"]) == (98.0, 2.0) and abs(paper["price"] * 98 - 50.0) < 1e-9 and m.sim_status(paper) == "赢 +$48.00", paper
 
 
 async def run() -> None:

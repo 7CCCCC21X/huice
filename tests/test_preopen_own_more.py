@@ -320,11 +320,12 @@ async def browser_check() -> None:
             assert g["labels"] == [said[f"PREOPEN_{stem}_{part}"] for part in PARTS], (name, group, g["labels"])
         # (what is in force, as the page writes it: BTC 15-minute's 5 shares, BNB 15-minute's first level alone, nothing of BNB 5-minute's own —
         # 1.155.6: where a card has none of its own, what holds for it, every card's: 49¢ × 10, no deeper level, 20 / 10 / 180 s, a day;
-        # these read 0¢, 0 份, nothing, 0 秒, 0 分钟 — tests/test_preopen_own_now.py)
-        assert r["groups"]["预挂15"]["now"] == ["49¢", "5 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟"], r["groups"]["预挂15"]["now"]
-        assert r["groups"]["预挂B15"]["now"] == ["49¢", "10 份", "none", "20 秒", "10 秒", "180 秒", "1440 分钟"], r["groups"]["预挂B15"]["now"]
+        # these read 0¢, 0 份, nothing, 0 秒, 0 分钟 — tests/test_preopen_own_now.py; 1.155.10: one wording for a card's own value and an
+        # inherited one — the preset's name on a day (1440 分钟（挂满）), the form's words for none (只挂第一档: it read "none"))
+        assert r["groups"]["预挂15"]["now"] == ["49¢", "5 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], r["groups"]["预挂15"]["now"]
+        assert r["groups"]["预挂B15"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], r["groups"]["预挂B15"]["now"]
         # (the phone's pass saves BNB 5-minute's cancel time below; the desk's, after it, reads that)
-        assert r["groups"]["预挂B5"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒" if name == "phone" else "60 秒", "10 秒", "180 秒", "1440 分钟"], (name, r["groups"]["预挂B5"]["now"])
+        assert r["groups"]["预挂B5"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒" if name == "phone" else "60 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, r["groups"]["预挂B5"]["now"])
     assert result["phone"]["saved"][0] == "60 秒" and "改 1" in result["phone"]["saved"][1] and saved == 60, (result["phone"]["saved"], saved)
     print("browser ok")
 

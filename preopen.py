@@ -184,6 +184,13 @@ FULL_SCAN_MS = 60_000  # a full scan (up to MISS_STOP unlisted per card) this of
 ARCHIVE_AFTER_MS = 2 * core.DAY_MS  # a finished quote that filled nothing leaves the working records this long after its window's end (archivable, Ledger.archive_old)
 ARCHIVE_EVERY_MS = 3_600_000        # ...looked for at a start and then this often (Controller.archive; LiveBot.preopen_tidy while the mode is off)
 ARCHIVE_CHUNK = 2_000               # ...this many a transaction: the first pass over an old ledger moves tens of thousands, and the file must not double for it
+# 1.155.10 (outside audits, 12-04: B P2-07; the owner: "以后修时归档明细保留 30 天"): an archived record whose window started this long ago is
+# deleted, its counts kept (Ledger.purge_archive) — looked for this often, PURGE_PAGE archived records read a transaction, for this long at most
+PURGE_AFTER_MS = 30 * core.DAY_MS
+PURGE_EVERY_MS = 300_000
+PURGE_PAGE = 200
+PURGE_BUDGET_S = 0.05
+PURGED_KEY, PURGED_N_KEY, PURGE_AT_KEY = "archive_purged", "archive_purged_n", "archive_purge_at"  # the ledger's settings: their counts, how many, where the last pass stopped
 ADOPT_CHUNK = 1000  # the records a start saves in one transaction (Controller.adopt, 1.154.42): a commit a thousand, not one each
 
 
@@ -282,7 +289,8 @@ class Ledger:
                 self.rows.update(zip([slug for slug, _ in part], core.parse_rows([body for _, body in part])))
             for slug, row in self.rows.items():
                 self.index(slug, row)
-        self.archived_count = self.archive_count()  # (the status says how many)
+        self.purged_count = purged_rows(self.conn)  # 1.155.10: archived records deleted, their counts kept (purge_archive)
+        self.archived_count = self.archive_count() + self.purged_count  # (the status says how many: those kept as counts alone too)
 
     def index(self, slug: str, row: dict) -> None:
         """A record's order hashes noted in by_hash (holder). A hash two records hold at once — a cloned record; never this
@@ -493,6 +501,14 @@ class Ledger:
         held = self.tries.get(key)
         return max(held.values()) if held else default
 
+    def window_rows(self, slug: str) -> list[dict]:
+        """1.155.10: a window's records — every level's key (core.PREOPEN_MAX_LEVELS of them), superseded ones included — by
+        the index the attempts are kept in, not a walk of every record (Controller.wanted_levels, a window with a level to quote)."""
+        if not self.in_step():
+            self.reindex()
+        return [self.rows[name] for level in range(core.PREOPEN_MAX_LEVELS)
+                for name in self.tries.get(slug if level == 0 else f"{slug}#{level}", ()) if name in self.rows]
+
     def strikes(self) -> dict[str, int]:
         """window_strikes of every record, from the few that counted against their window when last saved (a record is
         judged as it stands: one marked free since counts no more)."""
@@ -610,7 +626,13 @@ class Ledger:
     def rename_many(self, moves: list[tuple[str, str]]) -> None:
         """Several records stepping aside in one transaction (1.154.42): a window quoted again renames each of its levels'
         records — seven commits back to back for seven levels (rename), a disk wait each on the event loop. The records
-        end where one rename after another leaves them: each out of its place, in at the end, in the order given."""
+        end as the file holds them: every one out of its place first, then each in at the end, in the order given.
+
+        1.155.10 (outside audits, 12-04: the relevel swap): in memory the moves were made one after another, while the file
+        deletes them all and then writes them all. Two records trading places (relevel: #1 to #2 and #2 to #1 — a level kept
+        as placed, PREOPEN_KEEP_PLACED, out of the ladder's price order) lost one: the first move put its record where the
+        second's stood, and the second took that one out again. The lost pair rested on Predict with no record in memory —
+        not withdrawn at its cancel time, its fills never read, its level quoted again beside it — until the orphan sweep."""
         if not moves:
             return
         moved = [(slug, new_slug, self.rows[slug]) for slug, new_slug in moves]
@@ -618,10 +640,11 @@ class Ledger:
             self.conn.executemany("DELETE FROM pairs WHERE slug=?", [(slug,) for slug, _, _ in moved])
             self.conn.executemany("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
                                   [(new_slug, json.dumps({**row, "slug": new_slug}, ensure_ascii=False)) for _, new_slug, row in moved])
-        for slug, new_slug, row in moved:
+        for slug, _, row in moved:
             self.rows.pop(slug)
-            row["slug"] = new_slug
             self.unindex(slug, row)
+        for _, new_slug, row in moved:
+            row["slug"] = new_slug
             self.rows[new_slug] = row
             self.index(new_slug, row)
 
@@ -656,22 +679,102 @@ class Ledger:
                 self.conn.execute("CREATE TABLE IF NOT EXISTS archive (slug TEXT PRIMARY KEY, body TEXT NOT NULL)")
         for at in range(0, len(gone), ARCHIVE_CHUNK):
             part = gone[at:at + ARCHIVE_CHUNK]
-            held = self.archive_count()
             with self.conn:
-                self.conn.executemany("INSERT INTO archive VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
-                                      ((slug, json.dumps(self.rows[slug], ensure_ascii=False)) for slug in part))
-                self.conn.executemany("DELETE FROM pairs WHERE slug=?", ((slug,) for slug in part))
-                now_held = int(self.conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0])
-                if now_held - held != len(part):
-                    # 1.154.53: ...and said in the file itself, with the rows, in one transaction: the counts kept of the archive
-                    # across a restart (share_save) are the archive's only while none of its rows was replaced in place
+                # 1.155.10 (outside audits, 12-04: A §4 (c)): the records the archive did not hold counted as they go in (the insert's
+                # own count), not the archive counted whole before and after every chunk — two scans of a table of hundreds of
+                # thousands of rows, an hourly pass on the cancellation loop's turn
+                added = self.conn.executemany("INSERT INTO archive VALUES (?,?) ON CONFLICT(slug) DO NOTHING",
+                                              ((slug, json.dumps(self.rows[slug], ensure_ascii=False)) for slug in part)).rowcount
+                if added != len(part):
+                    # a record the archive held already — saved again after its move by a task that still had it — replaced there, in
+                    # place, as it always was (the insert above left it). 1.154.53: ...and said in the file itself, with the rows, in
+                    # one transaction: the counts kept of the archive across a restart (share_save) are the archive's only while none
+                    # of its rows was replaced in place
+                    self.conn.executemany("UPDATE archive SET body=? WHERE slug=?", ((json.dumps(self.rows[slug], ensure_ascii=False), slug) for slug in part))
                     share_gen_bump(self.conn)
+                self.conn.executemany("DELETE FROM pairs WHERE slug=?", ((slug,) for slug in part))
             for slug in part:  # (on disk first: a chunk that could not be written leaves its records where they were)
                 self.unindex(slug, self.rows.pop(slug))
-            self.archived_count = now_held
-            if now_held - held != len(part):  # a record the archive held already — saved again after its move by a task that still had it — was replaced there, in place
+            self.archived_count += added
+            if added != len(part):
                 Ledger.rewrites += 1
         return len(gone)
+
+    def purge_archive(self, now_ms: int, budget_s: float = PURGE_BUDGET_S) -> int:
+        """1.155.10 (outside audits, 12-04: B P2-07; the owner: "以后修时归档明细保留 30 天"): the archived records of the windows that
+        started PURGE_AFTER_MS ago and more deleted, what the review's tables count of them kept — records, windows, withdrawn,
+        orders sent, by every line (ArchiveShare's own counts, in the file's settings: purged_share), written in the transaction
+        that deletes them; ShareWork counts the archive on top of them. The archive kept every record whole for good: 14,000
+        a day, 20–60 MB of file, read by nothing but those counts.
+
+        A window at a time and whole (the review counts a window once over its records): none of a window that still has a
+        working record — a level with a fill never leaves them, and the review learns which lines that window's archived
+        records are on from the records themselves (ArchiveShare.learn) — nor of one holding a record that is no plain
+        withdrawn quote (ArchiveShare.quote): those stay as they are. The archive is gone through in its own order (its rowids:
+        the order the records were moved in, near enough their windows'), on from where the last pass stopped (PURGE_AT_KEY),
+        up to the first record not that old; PURGE_PAGE records a transaction, for ``budget_s`` at most a pass. Nothing while
+        the archive, with what was deleted before, is no more than the review reads record by record when its counts are not
+        ready (SHARE_LOOP_ROWS, LiveBot.PREOPEN_ARCHIVE_WALK: that walk could not count what is gone). How many were deleted."""
+        if self.archived_count <= SHARE_LOOP_ROWS or not self.has_archive():
+            return 0
+        if not self.in_step():
+            self.reindex()  # (the working records' windows: self.windows)
+        began, cutoff, done = time.perf_counter(), now_ms - PURGE_AFTER_MS, 0
+        saved = at = int(self.kept(PURGE_AT_KEY) or 0)
+        gone = purged_share(self.conn, self.path)
+        if gone is None:
+            if self.purged_count:
+                return 0  # (the counts kept of what was deleted cannot be read: nothing more is deleted to add to them)
+            gone = ArchiveShare(self.path)
+        upsert = "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body"
+        while True:
+            page = self.conn.execute("SELECT rowid, slug, body FROM archive WHERE rowid > ? ORDER BY rowid LIMIT ?", (at, PURGE_PAGE)).fetchall()
+            young, deleted, looked = False, [], set()
+            for rowid, slug, body in page:
+                try:
+                    pair = json.loads(body)
+                    old = int(pair.get("start_ms") or 0) < cutoff
+                except (TypeError, ValueError, AttributeError):
+                    pair, old = None, True  # (a body that is no record: left where it is, and passed by)
+                if not old:
+                    young = True  # (the first record not that old: the next pass goes on from it)
+                    break
+                at = rowid
+                window = window_of(pair) if isinstance(pair, dict) else ""
+                if not window or window in looked or self.windows.get(window):
+                    continue  # (a working record of the window: kept)
+                looked.add(window)
+                try:
+                    held = [(s, json.loads(b)) for s, b in self.conn.execute(
+                        "SELECT slug, body FROM archive WHERE slug = ? OR (slug >= ? AND slug < ?) OR (slug >= ? AND slug < ?)",
+                        (window, window + "#", window + "$", window + "@", window + "A"))]  # (the keys of a window's records: ArchiveShare.learn)
+                    held = [(s, p) for s, p in held if window_of(p) == window]
+                    probe = ArchiveShare()
+                    for s, p in held:
+                        probe.quote(s, p)
+                    if not probe.plain or any(int(p.get("start_ms") or 0) >= cutoff for _, p in held):
+                        continue  # a record of it that is no plain withdrawn quote: the window kept whole
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    continue  # (a record of it that cannot be read: kept)
+                for s, p in held:
+                    gone.add(s, p)
+                gone.count += len(held)
+                gone.known.pop(window, None)  # (nothing of it is left to read: ShareWork counts the archive on top of these)
+                deleted.extend(s for s, _ in held)
+            if deleted:
+                with self.conn:  # (the records gone and their counts kept together — or neither)
+                    self.conn.executemany("DELETE FROM archive WHERE slug=?", ((s,) for s in deleted))
+                    self.conn.execute(upsert, (PURGED_KEY, json.dumps(gone.state(0), ensure_ascii=False)))
+                    self.conn.execute(upsert, (PURGED_N_KEY, str(self.purged_count + len(deleted))))
+                    self.conn.execute(upsert, (PURGE_AT_KEY, json.dumps(at)))
+                saved = at
+                self.purged_count += len(deleted)
+                done += len(deleted)
+            if young or len(page) < PURGE_PAGE or time.perf_counter() - began >= budget_s:
+                break
+        if at != saved:
+            self.kept(PURGE_AT_KEY, at)  # (records passed by and kept: not read again)
+        return done
 
     def has_archive(self) -> bool:
         return self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive'").fetchone() is not None
@@ -2207,14 +2310,15 @@ def read_archive(path: str) -> Iterator[dict]:
 def archive_rows(path: str) -> int:
     """How many records the ledger file's archive holds, while no controller holds the file (a controller's ledger keeps
     the count: archived_count) — one count over the archive's keys, no record read; 0 without a file or before the first
-    move. 1.154.53: LiveBot.preopen_review asks before it would read the archive record by record."""
+    move. 1.154.53: LiveBot.preopen_review asks before it would read the archive record by record. 1.155.10: with those
+    deleted since, their counts kept (purged_rows — as Ledger.archived_count): the review never walks a purged archive."""
     if path == ":memory:" or not Path(path).exists():
         return 0
     conn = sqlite3.connect(path)
     try:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive'").fetchone() is None:
             return 0
-        return int(conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0])
+        return int(conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0]) + purged_rows(conn)
     finally:
         conn.close()
 
@@ -2222,12 +2326,18 @@ def archive_rows(path: str) -> int:
 def archive_file(path: str, now_ms: int) -> int:
     """Ledger.archive_old on the ledger file while no controller holds it (the mode off: LiveBot.preopen_tidy) — the
     positions check and the review page read that file's working records whole, twice a minute and six times a build;
-    how many records moved. Nothing without a file (none is made)."""
+    how many records moved. Nothing without a file (none is made). 1.155.10: and the archive's oldest deleted, their counts
+    kept (Ledger.purge_archive, a pass's time at most), as a running controller does every PURGE_EVERY_MS."""
     if path == ":memory:" or not Path(path).exists():
         return 0
     ledger = Ledger(path)
     try:
-        return ledger.archive_old(now_ms)
+        moved = ledger.archive_old(now_ms)
+        try:
+            ledger.purge_archive(now_ms)
+        except Exception as error:  # (as the move's own failure, said where it is caught; the records stay where they are)
+            LOG.warning("开盘前预挂归档明细清理失败：%s", core.clean_error(error) or type(error).__name__)
+        return moved
     finally:
         ledger.close()
 
@@ -2457,7 +2567,9 @@ def ev_pending(rows: list[dict]) -> list[dict]:
         q = quote_of(pair)
         if q["pending"] and q["window"] not in out and q.get("start_ms"):
             day = dt.datetime.fromtimestamp(int(q["start_ms"]) / 1000, core.BEIJING).date().isoformat()
-            out[q["window"]] = {"at": int(q["start_ms"]), "day": day, "event": "window:" + q["window"]}
+            # 1.155.10 (outside audits, 12-04: B P2-03(4)): keyed as ev_bets and the model trader's bets key an event (its market,
+            # core.ev_event) — "window:<slug>" against their "id:<market>" counted a market both strategies hold as two
+            out[q["window"]] = {"at": int(q["start_ms"]), "day": day, "event": core.ev_event(pair.get("market_id"), f"preopen:{q['window']}")}
     return list(out.values())
 
 
@@ -3067,20 +3179,27 @@ class ShareWork:
             self.share, self.fresh, self.stage, self.rows_left, self.windows_left, self.total = ArchiveShare(path), True, "done", 0, 0, 0  # (a file nothing was moved in yet)
             return
         count = self.total = conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0]
+        removed = purged_rows(conn)  # 1.155.10: the archived records deleted, their counts kept (Ledger.purge_archive)
         mine = [slug for slug in {p.get("slug") for p in rows} if isinstance(slug, str)]
         skip = frozenset(slug for at in range(0, len(mine), 500) for (slug,) in conn.execute(
             f"SELECT slug FROM archive WHERE slug IN ({','.join('?' * len(mine[at:at + 500]))})", mine[at:at + 500]))
         share = kept
         # still the rows it counted, and nothing but rows after them: the last of them is where it was, and they and the later ones are all there is
+        # (1.155.10: with those deleted since counted — kept counts are the records deleted then and the rows read)
         fresh = (share is None or not share.count or path == ":memory:" or share.path != path or share.rewrites != Ledger.rewrites or share.skip != skip
                  or conn.execute("SELECT slug FROM archive WHERE rowid = ?", (share.top,)).fetchone() != share.last
-                 or share.count + conn.execute("SELECT COUNT(*) FROM archive WHERE rowid > ?", (share.top,)).fetchone()[0] != count)
+                 or share.count + conn.execute("SELECT COUNT(*) FROM archive WHERE rowid > ?", (share.top,)).fetchone()[0] != count + removed)
         if fresh:
-            share = ArchiveShare(path)
+            # 1.155.10: counted from the start — the records deleted from the archive first, by their counts kept (none: an empty share;
+            # kept but unreadable: their number alone, and counts that cannot stand for the archive — fits — rather than short ones)
+            share = (purged_share(conn, path) if removed else None) or ArchiveShare(path)
+            if removed and share.count != removed:
+                share = ArchiveShare(path)
+                share.count, share.plain = removed, False
             share.skip = skip
         self.share, self.fresh, self.stage = share, fresh, "rows"
         self.reached, self.added = share.top, 0
-        self.rows_left = count - share.count  # (a fresh one's count is 0: every row)
+        self.rows_left = count + removed - share.count  # (a fresh one's count is what was deleted: every row)
         self.windows_left = 0 if fresh else len(self.windows - share.known.keys())  # (read whole, every window of the archive is held: none to look up)
 
     @property
@@ -3161,6 +3280,28 @@ def share_load(conn: sqlite3.Connection, path: str) -> ArchiveShare | None:
     try:
         row = conn.execute("SELECT body FROM settings WHERE key = ?", (SHARE_KEY,)).fetchone()
         return ArchiveShare.restored(path, json.loads(row[0]), share_gen(conn)) if row else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+
+
+def purged_rows(conn: sqlite3.Connection) -> int:
+    """How many archived records were deleted with their counts kept (Ledger.purge_archive, 1.155.10): a bare number in the
+    ledger's settings, written with them; 0 for none."""
+    try:
+        row = conn.execute("SELECT body FROM settings WHERE key = ?", (PURGED_N_KEY,)).fetchone()
+        return int(row[0]) if row else 0
+    except (sqlite3.Error, TypeError, ValueError):
+        return 0
+
+
+def purged_share(conn: sqlite3.Connection, path: str) -> ArchiveShare | None:
+    """The counts of the archived records deleted so far (Ledger.purge_archive, 1.155.10) as a share the archive's rows are
+    counted on top of (ShareWork, read from the start) — what review's tables counted of those records: records, windows,
+    withdrawn, orders sent, by every line. None when none were deleted or the counts cannot be read. Kept under SHARE_VERSION
+    and REVIEW_KINDS (ArchiveShare.restored): a change of what an archived record adds to a table carries these over too."""
+    try:
+        row = conn.execute("SELECT body FROM settings WHERE key = ?", (PURGED_KEY,)).fetchone()
+        return ArchiveShare.restored(path, json.loads(row[0]), 0) if row else None
     except (sqlite3.Error, TypeError, ValueError):
         return None
 
@@ -3338,6 +3479,7 @@ class Controller:
         self.manual_pause = self.ledger.pause()
         self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
         self.archive(self.now())
+        self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
         self.account_at = 0
         self.balance = 0.0
         self.refusals: collections.deque = collections.deque(maxlen=REFUSALS_KEPT)  # 1.154.81: refusal_context of each refusal seen since the start
@@ -3487,7 +3629,11 @@ class Controller:
         # pace on its first key — and its own concurrency by them (fast_*). Not given: (0, 0), everything as it was
         # 1.154.64: neither limit given — Predict's own, as its answers on the key said them by now (the controller before this one,
         # in this process); none yet (a fresh start): taken a few seconds on, from the first answers (auto_limits, run)
-        if own_key and core.preopen_auto_freeze(owner.config):
+        # 1.155.10 (outside audits, 12-04: B P1-07): taken afresh by each controller — the one before this one's were kept for the
+        # process's life whatever the answers said since (a settings save, a crash, the mode switched back on: a first look that
+        # read wrong stood till a restart). Not said now (no order or cancel answered in half an hour): waited for as at a start
+        forgot = bool(own_key) and core.PREOPEN_AUTO_LIMITS.pop(own_key, None) is not None
+        if own_key and (core.preopen_auto_freeze(owner.config) or forgot):
             core.set_predict_rates(owner.config)
         self.trade_pace, self.read_pace = core.preopen_paces(owner.config) if own_key else (0.0, 0.0)
         self.auto_task: asyncio.Task | None = None
@@ -3569,6 +3715,19 @@ class Controller:
             return
         if moved:
             LOG.info("开盘前预挂：%d 条早已结束、已撤且没成交的记录移入归档（复盘页照常统计），工作记录 %d 条", moved, len(self.ledger.rows))
+
+    def purge(self, now_ms: int) -> None:
+        """1.155.10 (outside audits, 12-04: B P2-07): the archive's records of windows over PURGE_AFTER_MS old deleted, their counts
+        kept (Ledger.purge_archive) — from the cancellation loop, after its due cancels, PURGE_BUDGET_S a pass at most. Never
+        raises: a ledger that cannot take it keeps every record where it was, and the next pass tries again."""
+        self.purged_ms = now_ms
+        try:
+            gone = self.ledger.purge_archive(now_ms)
+        except Exception as error:
+            LOG.warning("开盘前预挂归档明细清理失败：%s", core.clean_error(error) or type(error).__name__)
+            return
+        if gone:
+            LOG.info("开盘前预挂：归档里开场超过 %d 天的 %d 条记录删掉明细、只留计数（复盘的记录数、场次数不变）", PURGE_AFTER_MS // core.DAY_MS, gone)
 
     def note_cooldown(self) -> None:
         """A cooldown beginning (a 429 on any client sharing it) is counted and announced."""
@@ -4114,7 +4273,7 @@ class Controller:
                 and getattr(client, "blocked_until", 0.0) - now <= 0 and getattr(client, "jwt", "signed")
                 and self.more_off.get(id(client), (0.0, ""))[0] <= now]
 
-    def lane(self, home: Any, trade: bool = False) -> Any:
+    def lane(self, home: Any, trade: bool = False, orders: bool = False) -> Any:
         """The client a request goes out on: ``home`` (one of this mode's first key) when that key has a token for it this
         instant, or when there is no other key; else the first of the mode's further keys with a token to spare (1.154.59);
         else the borrowed key's client when that key has one (1.154.21). Every key short: home — it waits there, as it always
@@ -4122,7 +4281,7 @@ class Controller:
         even without a token this instant — it waits for one there."""
         cooling = getattr(home, "blocked_until", 0.0) - time.monotonic() > 0
         # (``trade``, 1.154.60: an order — the bucket its key counts orders in, where that is not the key's one bucket: core.predict_pacer)
-        if (self.lent_api is None and not self.more) or (not cooling and core.predict_pacer(str(getattr(home, "api_key", "") or ""), trade).spare(low=bool(getattr(home, "low", False)))):
+        if (self.lent_api is None and not self.more) or (not cooling and self.lane_pacer(home, trade, orders).spare(low=bool(getattr(home, "low", False)))):
             return home
         ready = self.more_ready()
         for client in ready:
@@ -4138,12 +4297,22 @@ class Controller:
         self.lent_at.append(time.monotonic())
         return lent
 
-    async def through(self, home: Any, call: Any, first: bool = False, trade: bool = False) -> Any:
+    @staticmethod
+    def lane_pacer(home: Any, trade: bool = False, orders: bool = False) -> Any:
+        """The pacer a request on ``home``'s key takes its token from: ``orders`` (an order read, GET /orders…) its own where the
+        key's order reads have a pace of theirs (core.predict_pacer_for, 1.154.97), else the orders' bucket or the key's
+        (``trade``). 1.155.10 (outside audits, 12-04: B P2-01): lane and lane_wait looked at the orders' and cancels' pacer for
+        an order read — the read, whose own pacer had tokens, was sent to a further key or held there while that bucket was busy."""
+        key = str(getattr(home, "api_key", "") or "")
+        return core.predict_pacer_for(key, "GET", "/orders") if orders else core.predict_pacer(key, trade)
+
+    async def through(self, home: Any, call: Any, first: bool = False, trade: bool = False, orders: bool = False) -> Any:
         """``call(client)`` on the lane's client. The borrowed key refusing the request before anything is done with it — a
         429 or its cooldown, a 401 / 403 — is no answer about the request: it goes out once more on this mode's own key, and
         nothing more is borrowed for LEND_OFF_S (lent_refused). Any other failure is the request's own, raised as it is — a
-        timeout, above all, is never sent again (an order may have been placed)."""
-        client = await self.lane_wait(home, first, trade) if self.more else self.lane(home, trade)
+        timeout, above all, is never sent again (an order may have been placed). ``orders``: an order read (lane_pacer)."""
+        read = {"orders": True} if orders else {}  # (by name, an order read's alone: lane and lane_wait as they were for the rest)
+        client = await self.lane_wait(home, first, trade, **read) if self.more else self.lane(home, trade, **read)
         if client is home:
             return await call(home)
         try:
@@ -4153,7 +4322,7 @@ class Controller:
                 raise
         return await call(home)
 
-    async def lane_wait(self, home: Any, first: bool = False, trade: bool = False) -> Any:
+    async def lane_wait(self, home: Any, first: bool = False, trade: bool = False, orders: bool = False) -> Any:
         """lane() — and, where none of the mode's keys has a token for the request this instant, the first of them to have one
         (1.154.59). Sent to wait on its first key's pacer, as with one key, a request sat there while the further keys' tokens
         came and went unused (only a request that asked at the right instant took one): a listing's 126 orders on four keys
@@ -4167,7 +4336,7 @@ class Controller:
         deeper levels at once and their orders took the tokens the last first levels were waiting for (nine windows on two
         keys: the first levels all resting after 2.5 s, where the tokens were there for them in under one)."""
         began = 0.0
-        own = core.predict_pacer(str(getattr(home, "api_key", "") or ""), trade)
+        own = self.lane_pacer(home, trade, orders)
         low = bool(getattr(home, "low", False))
         if first:
             self.firsts_waiting += 1
@@ -4177,7 +4346,7 @@ class Controller:
                     began = began or time.monotonic()
                     await asyncio.sleep(LANE_WAIT_MIN_S)
                     continue
-                client = self.lane(home, trade)
+                client = self.lane(home, trade, **({"orders": True} if orders else {}))
                 ready = self.more_ready()
                 if client is not home or not ready or own.spare(low=low) or self.stopped():
                     break
@@ -4420,12 +4589,12 @@ class Controller:
         """Why a stock card's windows are not quoted now (""): its exchange price within PREOPEN_LIMIT_GAP_PCT of the day's
         limit up or down (the previous close ± the exchange's limit), or trading halted (the quote's own time standing
         still HALT_MS in session) — the window's direction is then no coin toss, and the resting bids would be hit by those
-        who know. Judged on the bot's own exchange quote (the card's lead quote); without a fresh one nothing is judged."""
+        who know. Judged on the bot's own exchange quote as last fetched (exchange_quote); with no fetch in the last minute
+        nothing is judged, and a halt's hold lifts with a newer trade time."""
         limit, gap = float(getattr(rolling, "limit_pct", 0) or 0), float(self.settings.limit_gap_pct)
         if not gap or not getattr(rolling, "exchange", ""):
             return ""  # the guard off, or no exchange (the round-the-clock cards): nothing to judge
-        card = (getattr(self.owner, "updowns", None) or {}).get(rolling.key)
-        q = getattr(card, "lead", None)
+        q = self.exchange_quote(rolling)
         now = self.now()
         if q is None or not getattr(q, "last", None) or now - int(getattr(q, "fetched_ms", 0) or 0) > 60_000:
             return ""  # no exchange quote, or the feed itself is quiet: nothing to judge by
@@ -4442,6 +4611,18 @@ class Controller:
             if quiet > HALT_MS:
                 return f"{rolling.coin} 交易时段里成交时间 {quiet // 60_000} 分钟没动（临停或 VI）"
         return ""
+
+    def exchange_quote(self, rolling: Any) -> Any:
+        """The stock's exchange quote as the bot last fetched it (StockMarket.live: its newest print, with the time it was
+        fetched — fetched only in the stock's session), None for none.
+
+        1.155.10 (outside audits, 12-04: R08): card_hold judged the card's lead quote — what LEAD_QUOTE hands the card, None with
+        it off, and None once the last trade is ten minutes old (live_quote, LIVE_STALE_MS). A halt's hold lifted itself at its
+        tenth minute — the fetches still fresh, the trade time where the halt left it — and the next hour's windows were bid
+        again through the halt; with LEAD_QUOTE off it never engaged; a stock locked at its limit and not trading lifted the
+        limit's hold the same way. The quote as fetched has neither cut: held while it is fetched and its trade time stands still."""
+        live = getattr(getattr(self.owner, "stocks", None), "live", None)
+        return live.get(getattr(rolling, "symbol", "")) if isinstance(live, dict) else None
 
     def in_continuous_trading(self, rolling: Any, now_ms: int) -> bool:
         """Whether the stock trades continuously now — inside a session segment, past its first five minutes (the first
@@ -4566,6 +4747,40 @@ class Controller:
         the records that have such an order (1.154.22), not every record."""
         return unverified_outcomes(self.ledger.unsure_rows(), self.now(), days)
 
+    async def recheck_outcome(self, key: tuple[str, int], within_ms: int, reads: int = 4) -> float:
+        """1.155.10 (outside audits, 12-04: A R04): this mode's orders on the outcome ``key`` (market id, index set) that ended in
+        the last ``within_ms`` with less than their size filled, their records read once more — ``reads`` a call, each once a
+        LATE_FILL_MS at the most — and what they show applied (apply_fill: a pair accounted at 0 goes back among those to
+        settle). The read that ends a withdrawn order is made LATE_FILL_MS after it left the book (ended); a record showing a
+        fill only after that was never read again ("not covered" there), and the model trader's positions check, finding the
+        shares on the account and none in this ledger, booked them onto an order of its own on that side — matched by price,
+        not a guess: never undone. It asks here before it does (LiveBot.live_late_fills (a)). The shares found beyond the
+        ledger's."""
+        if self.stopped():
+            return 0.0
+        now, found, due = self.now(), 0.0, []
+        for pair in list(self.ledger.rows.values()):
+            if str(pair.get("market_id") or "") != key[0]:
+                continue
+            size = float(pair_quote(pair)[1] or self.settings.shares)
+            due += [(pair, o) for o in (pair.get("orders") or {}).values()
+                    if int(o.get("index_set") or 0) == key[1] and o.get("state") == "final" and o.get("hash")
+                    and float(o.get("filled") or 0) < size - 1e-9 and int(o.get("gone_ms") or 0) >= now - within_ms
+                    and now - int(o.get("rechecked_ms") or 0) >= LATE_FILL_MS]
+        for pair, order in due[:reads]:
+            order["rechecked_ms"] = now
+            before = float(order.get("filled") or 0)
+            with contextlib.suppress(Exception):
+                row = await self.cancel_api.order(order.get("id", ""), order.get("api_hash") or order["hash"])
+                if isinstance(row, dict) and row:
+                    self.apply_fill(order, row, pair)
+            if float(order.get("filled") or 0) > before + 1e-9:
+                found += float(order["filled"]) - before
+                LOG.warning("开盘前预挂 %s：结束后再读订单记录，读到成交 %.2f 份（原策略核对持仓前）", pair.get("slug"), float(order["filled"]))
+                with contextlib.suppress(Exception):
+                    self.ledger.save(pair)
+        return found
+
     def daily_pnl(self) -> float:
         day = dt.datetime.fromtimestamp(self.now() / 1000, core.BEIJING).date().isoformat()
         return self.ledger.day_pnl(day)  # 1.154.20: over the day's records with a P&L, not every record (asked a dozen times a second)
@@ -4663,7 +4878,7 @@ class Controller:
             by_hash = {digest: r for r in rows if (digest := live.order_hash_of(r))}
             filled: list[dict] = []  # 1.154.42: the pairs a fill (1.154.85: or an order's id) was read for, saved in one transaction below — a commit each before (a disk wait each, under the lock, on the event loop)
             try:
-                for pair in self.ledger.rows.values():
+                for pair in self.snapshot_pairs(by_hash):  # 1.155.10: by the rows, not every record (A §4 (b))
                     changed = False
                     for order in pair["orders"].values():
                         row = by_hash.get(order.get("api_hash") or order["hash"])
@@ -4685,6 +4900,45 @@ class Controller:
                 self.ledger.save_many(filled)
             self.account_at = fetched
 
+    def snapshot_pairs(self, by_hash: dict[str, dict]) -> list[dict]:
+        """The records the account snapshot's rows (``by_hash``: an open order's hash, lower case -> its row) can change — an
+        order of theirs a row states a fill for, or whose id its record does not know yet — in the records' own order: those
+        of account's walk of every record that its rows changed anything of, found by the rows.
+
+        1.155.10 (outside audits, 12-04: A §4 (b)): that walk went through every record at every snapshot, under the lock every
+        placement waits for — and a record with a fill never leaves them (archivable): 41 ms at 42,000 records, 110 at 84,000,
+        growing for as long as the mode runs, where the rows are what is open now. A row with nothing filled whose id a record's
+        order carries already changes nothing (apply_fill: a fill never shrinks; the id is there); the others are looked up
+        by the ledger's hash index. Where it cannot answer for certain — a hash it keys no record by although one carries it
+        (Predict's answer at the placement, api_hash, not the order's own hash; a hash two records hold), or the record found
+        carrying it otherwise than the index counts — every record, as before."""
+        ledger = self.ledger
+        ids, carried = ledger.known()  # (the indexes in step with the records: reindexed if not)
+        index, records = ledger.by_hash, ledger.rows
+        found: dict[str, dict] = {}
+        for digest, row in by_hash.items():
+            if (row.get("amountFilled") == "0" and row.get("status") == "OPEN"
+                    and ((rid := row.get("id")) in (None, "") or str(rid) in ids)):
+                amount = row.get("amount")
+                if isinstance(amount, str) and amount.isascii() and amount.isdigit() and amount.strip("0"):
+                    continue  # (nearly every row: a resting order nothing of which has filled)
+            slug = index.get(digest)
+            pair = records.get(slug) if slug else None
+            if pair is None:
+                if digest in carried:
+                    return list(records.values())
+                continue  # none of this mode's (the model trader's, the rule taker's, a manual order)
+            count, mine = 0, False
+            for order in pair["orders"].values():
+                own, answered = order.get("hash"), order.get("api_hash")
+                count += (own == digest) + (answered == digest)
+                mine = mine or (answered or own) == digest  # (the hash account looks an order up by)
+            if count != carried.get(digest, 0):
+                return list(records.values())
+            if mine:
+                found[slug] = pair
+        return [pair for _, pair in sorted(found.items(), key=lambda kv: ledger.seq[kv[0]])]
+
     def resumable(self, pair: dict) -> bool:
         """An active pair found at the start (a restart, a settings change) that keeps resting, its queue position with it:
         every order open with an id, the card still quoted, the size and price as the settings say, signed to expire no
@@ -4701,16 +4955,18 @@ class Controller:
         expiry moved away from the start is the operator asking for an earlier backstop.
 
         1.155.4: the judgement itself is differs' — this is its "nothing differs". What differs in a signed thing alone (a later
-        expiry, another price or size, a level gone) is withdrawn as said here, unless PREOPEN_KEEP_PLACED keeps it (adopt)."""
+        expiry, another price or size, a level gone) is withdrawn as said here, unless PREOPEN_KEEP_PLACED keeps it (adopt).
+        1.155.10: a pair one leg of which has ended with a fill rests on as it is, its other leg open with an id (differs)."""
         return self.differs(pair) == ""
 
     def differs(self, pair: dict) -> str | None:
         """What an active pair found at the start differs from the settings in — resumable's judgement, said in three (1.155.4):
 
         - None: it is not to rest at all — its card off, its start passed, a window the rules keep out (the first after an open,
-          a shut, a known lean, the weekend), an order not open or without an id, or not signed for the amounts its record says.
-          Withdrawn, whatever PREOPEN_KEEP_PLACED says.
-        - "": nothing — as the settings say (resumable).
+          a shut, a known lean, the weekend, a holiday), an order not open or without an id, or not signed for the amounts its
+          record says. Withdrawn, whatever PREOPEN_KEEP_PLACED says.
+        - "": nothing — as the settings say (resumable); and (1.155.10) a pair one leg of which has ended with a fill, its other
+          open with an id, whatever its price, size or expiry: the leg left is the fill's hedge, not a quote to sign again.
         - "expiry": at its level's price and size, signed to expire later than the settings say now.
         - "ladder": another price or size than its level's now, or its level no longer in the ladder (its expiry later or not).
 
@@ -4729,6 +4985,10 @@ class Controller:
         if rolling is None or session_opening(rolling, int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()),
                                               open_quiet_ms(self.settings)):
             return None  # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
+        if not rolling.exists(int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()):
+            # 1.155.10 (outside audits, 12-04: R09): a window no session holds now — a holiday put into the calendar since it was
+            # quoted (candidate_problem's 不在交易时段内): withdrawn, as PREOPEN.md says of 休市 (it rested on to its cancel time)
+            return None
         if market_shut(rolling, int(pair["start_ms"])):
             return None  # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn
         if leaning_window(rolling, int(pair["start_ms"])):
@@ -4738,6 +4998,15 @@ class Controller:
         expires = int(pair.get("expires") or 0)
         if not expires:
             return None
+        legs = list(pair["orders"].values())
+        ended = [o["state"] in {"final", "removed"} and float(o.get("filled") or 0) > 0 for o in legs]
+        if any(ended) and not all(ended) and all(gone or (o["state"] == "open" and o.get("id")) for gone, o in zip(ended, legs)):
+            # 1.155.10 (outside audits, 12-04: B P1-02): a leg ended with a fill is no reason to withdraw the pair's other one —
+            # it rests on until it fills too or its cancel time (monitor_pair, 11-17), as it would have without this start. A
+            # restart, a deploy or any setting saved withdrew it ("设置不同，撤掉后重新报价"), and a level with a fill is never
+            # quoted again (supersedable): the hedge was gone for good. Taken over as it is, whatever its price, size or expiry
+            # say against the settings now (nothing kept or frozen for it: what it holds is a position, not a quote)
+            return ""
         # signed to stay on the book longer than the card's expiry says now (1.152.0: BTC 5-minute's own); 1.154.54: an earlier one rests on
         late = expires > pair["start_ms"] // 1000 - self.settings.timing(str(pair.get("key") or "")).expiry_seconds
         price, shares = pair_quote(pair)
@@ -5024,6 +5293,7 @@ class Controller:
         wanted = []
         if self.frozen and self.frozen_window(slug):
             return wanted  # 1.155.4: a window holding pairs kept as placed under another ladder (PREOPEN_KEEP_PLACED) — as it is until they are gone
+        holders = None  # (the window's records not to be quoted over: read once, when a level is about to be wanted)
         for level, (price, shares) in enumerate(self.settings.levels_for(card)):
             if level and start - self.now() > self.settings.deep_ahead_minutes * 60_000:
                 break  # the deeper levels wait for the window to come near (PREOPEN_DEEP_AHEAD_MINUTES); the first keeps its queue position
@@ -5033,6 +5303,16 @@ class Controller:
             if key in self.ledger.rows and not self.supersedable(self.ledger.rows[key], strikes.get(key, 0)):
                 if self.ledger.rows[key]["phase"] != "active" and not self.ledger.rows[key].get("accounted"):
                     st["pending"] += 1  # withdrawn, its final reads not in yet: quoted again once they are
+                continue
+            if holders is None:
+                holders = [p for p in self.ledger.window_rows(slug) if not self.supersedable(p, strikes.get(record_key(p), 0))]
+            if others := [p for p in holders if record_key(p) != key and pair_quote(p) == (float(price), float(shares))]:
+                # 1.155.10 (outside audits, 12-04: B P1-03(1)): this price and size held in the window under another key — a level
+                # put in or taken out above it moved them to this key, and "有成交的不再报" was asked of this key's record alone: a
+                # level that filled (resting on, being withdrawn, or closed with the result to come) was bid again beside its
+                # fill, up to twice the size. Not quoted over a record that is not to be quoted again (supersedable)
+                if any(p["phase"] != "active" and not p.get("accounted") for p in others):
+                    st["pending"] += 1
                 continue
             wanted.append((key, level, price, shares))
         return wanted
@@ -5648,7 +5928,7 @@ class Controller:
         if late:
             await self.behind_placements()
         if late and self.api is getattr(self, "api_made", None):  # (the tests' own api stands for every client: read there as before)
-            row = await self.through(self.api, lambda api: api.order(order.get("id", ""), order.get("api_hash") or order["hash"]), trade=True)  # (an order read: Trading, 1.154.63)
+            row = await self.through(self.api, lambda api: api.order(order.get("id", ""), order.get("api_hash") or order["hash"]), trade=True, orders=True)  # (an order read: Trading, 1.154.63)
         else:
             row = await self.cancel_api.order(order.get("id", ""), order.get("api_hash") or order["hash"])
         if row:
@@ -5856,7 +6136,7 @@ class Controller:
                 continue
             if order.get("id") in self.listed_ids and self.now() - self.account_at <= self.account_stale_ms():
                 continue  # one paginated account snapshot covers every healthy resting order
-            row = await self.through(self.api, lambda api: api.order(order["id"], order.get("api_hash") or order["hash"]), trade=True)
+            row = await self.through(self.api, lambda api: api.order(order["id"], order.get("api_hash") or order["hash"]), trade=True, orders=True)
             if row is None:
                 continue  # replication lag is not a zero-fill rejection
             read = True
@@ -5910,6 +6190,15 @@ class Controller:
             what = (f"{k} 张下单结果未知（没有订单号，这次撤不到：可能没下成，也可能还挂着；"
                     + ("本模式按哈希接着核对，查到就撤）" if self.alive else "按哈希核对一次，查到就撤，查不到的各自到期前仍可能挂着）"))
             return f"{text}；另有 {what}" if text else (f"预挂单有 {what}" if self.alive else f"预挂模式已停止：{what}")
+
+        def unsure(result: dict) -> str:
+            # 1.155.10 (outside audits, 12-04: A R01): the ids Predict's answer left out of both its lists (unanswered: one try, the
+            # few) — neither removed nor said gone, they may rest. They were counted as neither: a stop whose answers named none of
+            # its orders came back green (its pre-open line empty), the orders still up — and on a crashed controller nothing asks
+            # again before their signed expiry. /live cancel account, the orphan sweep and the rule taker's withdrawal count them
+            k = len(result.get("unanswered") or [])
+            return "" if not k else (f"{k} 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；"
+                                     + ("本模式的撤单循环稍后接着撤）" if self.alive else "各自到期前仍可能挂着；重新打开预挂会接着撤，或再发一次）"))
         n = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
         if n <= BULK_MIN_IDS or not self.alive:
             # Audit PRE-PAUSE-STRIKES: an operator's stop is not the window's doing, so the resting pairs withdrawn here and
@@ -5938,17 +6227,24 @@ class Controller:
             # requests go out as before; only the reply changes (the stop, /preopen pause and /live cancel all print it).
             result = await self.cancel_all(reason)
             missed = len(result["failed"]) + len(result["left"])
+            silent = unsure(result)
             if not missed:
-                return named("")
+                return named(("预挂单有 " if self.alive else "预挂模式已停止：") + silent if silent else "")
             why = result["errors"][-1] if result["errors"] else "没发出"
             if not self.alive:
-                return named(f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）")
-            return named(f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤")
+                return named(f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" + (f"；{silent}" if silent else ""))
+            return named(f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤" + (f"；{silent}" if silent else ""))
         if not self.alive:  # 1.141.1: no loop to leave them to — here, for DEAD_WITHDRAW_S at most (the command waits)
-            await self.cancel_all(reason, deadline_s=DEAD_WITHDRAW_S)
-            left = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
-            return named(f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {n - left} 张，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）"
-                         if left else f"预挂模式已停止：{n} 张预挂单已撤")
+            result = await self.cancel_all(reason, deadline_s=DEAD_WITHDRAW_S)
+            # 1.155.10 (outside audits, 12-04: A R01): counted from the removals' own answer, as above — a recount of removable_ids
+            # took an order Predict answered "noop" for (gone already; the ledger says "open" until the reconcile reads it) for one
+            # not withdrawn: a stop red over orders long gone. One left out of the answers is 结果未知 (unsure)
+            left, silent = len(result["failed"]) + len(result["left"]), unsure(result)
+            gone = n - left - len(result.get("unanswered") or [])
+            if not left and not silent:
+                return named(f"预挂模式已停止：{n} 张预挂单已撤")
+            return named(f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {gone} 张"
+                         + (f"，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
         return named(f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度")
 
     async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None) -> dict:
@@ -5975,6 +6271,21 @@ class Controller:
     def bulk_client(self) -> Any:
         """The client the batch withdrawals use: their own (bulk_api), unless the cancel client was put in from outside (the tests)."""
         return self.bulk_api if self.cancel_api is self.cancel_made else self.cancel_api
+
+    def bulk_now(self) -> Any:
+        """The client a batch withdrawal goes out on now: bulk_client — or, while that key's cooldown holds a cancel back
+        (live.cancel_cooling), one of the mode's further keys' cancel clients, as a window's cancel does (cancel_now). 1.155.10
+        (outside audits, 12-04: A R05): more than BULK_MIN_IDS due at one cancel time (one level of every card at the hour: 46)
+        went patient on the first key alone and waited its cooldown out — the cancellation loop with them, the next window's
+        cancel late by as much — where a further key was ready. The tests' own cancel client: that one."""
+        import live
+        home = self.bulk_client()
+        if home is not self.bulk_api or live.cancel_cooling(home) <= 0:
+            return home
+        for client in self.more_ready():
+            if (other := self.more_cancel.get(id(client))) is not None:
+                return other
+        return home
 
     def remove_limit(self) -> Any:
         """Predict's measured removal batch (live.RemoveLimit): the owner's, kept in its store across restarts; else this controller's own."""
@@ -6027,7 +6338,7 @@ class Controller:
         try:
             if by_id:
                 result = await live.remove_in_batches(
-                    self.bulk_client() if patient else self.cancel_now(), list(by_id), limit, workers=BULK_WORKERS, patient=patient,
+                    self.bulk_now() if patient else self.cancel_now(), list(by_id), limit, workers=BULK_WORKERS, patient=patient,
                     deadline=time.monotonic() + deadline_s if deadline_s else None, stop=self.owner.stopping.is_set,
                     on_answer=answered, progress=progress, now_ms=self.now)
         finally:
@@ -6039,8 +6350,9 @@ class Controller:
             if progress is not None and self.bulk_progress is progress:
                 self.bulk_progress = {}
         if progress is not None:  # done (a withdrawal cut short by the controller's stop leaves no figures)
+            # (1.155.10, outside audits, 12-04: A R01 — an id left out of every answer is no "已不在簿上": unknown, apart from Predict's noop)
             self.bulk_last = {"at": self.now(), "orders": len(by_id), "removed": len(result["removed"]),
-                              "quiet": len(result["noop"]) + len(result["unanswered"]), "missed": len(result["failed"]) + len(result["left"]),
+                              "quiet": len(result["noop"]), "unknown": len(result["unanswered"]), "missed": len(result["failed"]) + len(result["left"]),
                               "requests": result["requests"], "limited": result["limited"], "seconds": result["seconds"]}
         if result["errors"]:
             self.error = result["errors"][-1]
@@ -6111,7 +6423,8 @@ class Controller:
         elif last:
             parts.append(f"上次分批撤 {last['orders']} 张（{when(last['at'], now)}）：撤掉 {last['removed']} 张" + (f"、{last['quiet']} 张已不在簿上" if last.get("quiet") else "")
                          + f"，{last['seconds']:.0f} 秒、{last['requests']} 个请求" + (f"、限流 {last['limited']} 次" if last.get("limited") else "")
-                         + (f"；{last['missed']} 张没撤成，稍后接着撤" if last.get("missed") else ""))
+                         + (f"；{last['missed']} 张没撤成，稍后接着撤" if last.get("missed") else "")
+                         + (f"；{last['unknown']} 张结果未知（Predict 的应答里没有它们），稍后接着撤" if last.get("unknown") else ""))
         if self.winding or not self.alive:
             # Audit PRE-CRASH-WITHDRAW: a crashed controller too — its status's "N 条挂着" counts the active records, which its
             # withdrawal marked closing in memory whether or not a removal went out ("0 条挂着" with every order still up)
@@ -6207,10 +6520,12 @@ class Controller:
                 and str(getattr(self.owner.config, "preopen_api_key", "") or "") in core.preopen_own_keys(self.owner.config))
 
     async def auto_limits(self) -> None:
-        """Waits for Predict's answers on the mode's key to say both of its limits — the account snapshot's first page (an order
-        read: Trading) and a listing's probe (General), within the first seconds — AUTO_WAIT_S at the most, then runs at
-        them (go_fast). Placements wait for the first snapshot all the while (hold), so the mode places nothing before it
-        knows its pace. Said by neither in that time: the mode stays at its usual pace (the status says so)."""
+        """Waits for Predict's answers on the mode's key to say both of its limits — an order's or a cancel's (下单撤单: Trading,
+        once their window is known: core.bucket_settled) and a listing's probe (General) — AUTO_WAIT_S at the most, then runs
+        at them (go_fast). 1.155.10 (outside audits, 12-04: B P1-07): no longer the account snapshot's first page — an order
+        read (订单), whose figure is the order reads' own (1.154.98: 4,000 a minute, the orders' Trading 2,000): the first
+        placements (after the first snapshot: hold) go at the usual pace, and their answers tell it. Said by neither in that
+        time, or the orders' a second's alone (the trade burst): the mode stays at its usual pace (the status says so)."""
         began = time.monotonic()
         while not self.stopped() and time.monotonic() - began < AUTO_WAIT_S:
             if core.preopen_auto_freeze(self.owner.config):
@@ -6542,7 +6857,10 @@ class Controller:
             if lent := self.lent_last():
                 usage += f"；另借规则吃单的 Key 走了 {lent} 次"
             parts.append(usage)
-            mono, hits = time.monotonic(), sorted([*pacer.limits, *(trade.limits if trade is not None else ())])  # (the orders' bucket's too)
+            # (the orders' bucket's too — 1.155.10, outside audits, 12-04: B P2-01 — and the order reads' own, where they had one: a 429
+            # on an order read is noted on the pacer it took its token from, and the count said 0 while the reads were refused)
+            readers = core.PREDICT_ORDERS_PACERS.get(key)
+            mono, hits = time.monotonic(), sorted([*pacer.limits, *(trade.limits if trade is not None else ()), *(readers.limits if readers is not None else ())])
             # (the list full: its first entry may be from the middle of a run whose beginning was dropped — not taken for one)
             firsts, before = [], hits[0][0] if hits and len(hits) == pacer.limits.maxlen else float("-inf")
             for at, count in hits:
@@ -7031,8 +7349,6 @@ class Controller:
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
                 self.stuck_checked_ms = now
                 self.check_stuck(now)
-            if now - self.archived_ms >= ARCHIVE_EVERY_MS and not yielding:
-                self.archive(now)  # (never raises; only accounted, closed records go: none this loop or a task of it still works on)
             due = self.due(now)
             if due:
                 active = [p for p in due if p["phase"] == "active"]
@@ -7054,6 +7370,12 @@ class Controller:
                     held = {p["slug"] for p in heavy}  # the running batch's turn ends first: these wait for the next
                     stale = [p for p in stale if p["slug"] not in held]
                 self.book_due(stale)
+            # 1.155.10 (outside audits, 12-04: A §4 (c)): the hour's move into the archive (tens of milliseconds, a disk wait each
+            # chunk) — and the archive's oldest deleted (purge) — after this turn's due cancels are out, not ahead of them
+            if now - self.archived_ms >= ARCHIVE_EVERY_MS and not yielding:
+                self.archive(now)  # (never raises; only accounted, closed records go: none this loop or a task of it still works on)
+            if now - self.purged_ms >= PURGE_EVERY_MS and not yielding:
+                self.purge(now)  # (never raises; PURGE_BUDGET_S at most)
             if self.winding and self.rest_cleared(now):
                 waiting = self.results_awaited(now)
                 if not self.wound_told:  # (said when the orders are off the book, as before — not hours later, when the last result is in)
@@ -7340,7 +7662,9 @@ class Controller:
                                            f"{kept_expiry} 条是到期时间签得比现在的设置晚" if kept_expiry else "") if x)
                    + f"；都按现在的撤单时间撤，最晚的一场 {when(kept_until, self.now())} 开场，之后挂着的就都是现在的设置；想让它们马上按现在的设置重挂，把那一项关掉"
                    if kept_ladder + kept_expiry else "")
-                + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计）" if self.ledger.archived_count else "") + "，"
+                + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计"
+                   + (f"；其中开场超过 {PURGE_AFTER_MS // core.DAY_MS} 天的 {self.ledger.purged_count} 条只留计数、明细已删" if self.ledger.purged_count else "")  # (1.155.10: purge_archive)
+                   + "）" if self.ledger.archived_count else "") + "，"
                 f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
                 + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"
                 + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "")

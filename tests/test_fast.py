@@ -602,9 +602,11 @@ class Fast(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def said(key, trade=2000, general=1000, at=None):
-        """What the key's answers said, as note_limit_headers keeps it (1.154.61): an order read's and a market read's."""
+        """What the key's answers said, as note_limit_headers keeps it (1.154.61): an order read's and a market read's — and, 1.155.10
+        (outside audits, 12-04: B P1-07), an order's, its minute said (a policy): the automatic limits take Trading from that alone."""
         at = time.time() if at is None else at
         m.PREDICT_BUCKETS_SAID[key] = {"订单": {"at": at, "limit": trade, "remaining": trade - 10, "kind": "trade"},
+                                       "下单撤单": {"at": at, "limit": trade, "remaining": trade - 10, "kind": "trade", "policies": True},
                                        "市场": {"at": at, "limit": general, "remaining": general - 5, "kind": "read"}}
 
     def test_predicts_own_limits_by_default(self):

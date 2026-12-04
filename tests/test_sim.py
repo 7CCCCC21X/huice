@@ -69,7 +69,9 @@ assert m.sim_payout("up", 1.0) == 1.0 and m.sim_payout("down", 1.0) == 0.0 and m
 q = m.taker_quote(book([], [("0.58", "30"), ("0.66", "500")]), "up", 100, 200)
 avg = (30 * 0.58 + 70 * 0.66) / 100
 assert abs(q["avg"] - avg) < 1e-12 and q["got"] == 100 and abs(q["fee"] - FEE * (1 - avg)) < 1e-12 and not q["short"]
-assert q["levels"] == [[0.58, 30.0], [0.66, 70.0]] and q["best"] == 0.58 and abs(q["cost"] - (avg + q["fee"])) < 1e-12
+# (1.155.10: the cost of a share kept — Predict takes the fee in shares: 100 × (avg − fee) / avg held for avg × 100)
+assert q["levels"] == [[0.58, 30.0], [0.66, 70.0]] and q["best"] == 0.58 and abs(q["cost"] - avg * avg / (avg - q["fee"])) < 1e-12
+assert abs(q["held"] - 100 * (avg - q["fee"]) / avg) < 1e-12
 assert m.taker_quote(book([], [("0.58", "40")]), "up", 100, 200)["short"] and m.taker_quote(book([], []), "up", 100, 200) is None
 # the cap: the dearest price that keeps the required edge after the fee (rate × min(p, 1 − p)), on Predict's three-digit tick
 assert m.taker_cap(0.70, 0.10, 200) == 0.59 and m.taker_cap(0.30, 0.10, 200) == 0.19 and m.taker_cap(0.10, 0.10, 200) == 0 and m.taker_cap(0.05, 0.10, 200) == 0
@@ -156,7 +158,9 @@ async def run():
     assert maker["queue_ahead"] == 300 and maker["filled"] is None and maker["label"] == "挂涨" and abs(maker["edge"] - 0.15) < 1e-9
     fee = FEE * 0.42
     assert taker["status"] == "filled" and taker["shares"] == 100 and abs(taker["price"] - (0.58 + fee)) < 1e-12 and taker["avg"] == 0.58
-    assert abs(taker["edge"] - (0.70 - 0.58 - fee)) < 1e-12 and taker["signal"] == taker["edge"] and taker["slip"] == 0
+    # (1.155.10: the signal is what the decision compared — the quote's edge per share kept, the fee taken in shares; the
+    # record's price and edge stay a real taker's before its trim: every share bought at the average plus the fee)
+    assert abs(taker["edge"] - (0.70 - 0.58 - fee)) < 1e-12 and abs(taker["signal"] - (0.70 - 0.58 - m.held_fee(0.58, 200))) < 1e-12 and taker["slip"] == 0
     assert taker["fills"] == [{"at": NOW, "shares": 100.0, "fair": 0.70, "how": "吃单立即成交", "levels": [[0.58, 100.0]], "short": False}]
     # what the order was decided on: the model, its sources and proxy, the book, the card's four directions, the version
     entry = maker["entry"]
@@ -179,7 +183,7 @@ async def run():
     t = bot.sim_trades()["deep|up|吃"]
     assert t["shares"] == 100 and abs(t["edge"] - (0.70 - 0.58 - fee)) < 1e-12, t
     card = next(e for e in t["entry"]["card"] if e["label"] == "吃涨")
-    assert abs(card["edge"] - (0.70 - 0.625 - FEE * 0.375)) < 1e-12 and card["size"] == 160, card
+    assert abs(card["edge"] - (0.70 - 0.625 - m.held_fee(0.625, 200))) < 1e-12 and card["size"] == 160, card  # (1.155.10: per share kept)
     # only the levels under the cap (59¢: the dearest price keeping 10¢ after the fee) are bought: 10 at 58¢, none at 69¢
     await step(bot, NOW + 80_000, same([("0.58", "10"), ("0.69", "1000")], NOW + 80_000, "shallow"))
     t = bot.sim_trades()["shallow|up|吃"]

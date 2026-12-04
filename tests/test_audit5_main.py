@@ -234,7 +234,8 @@ async def lock_for_all() -> None:
         reader = asyncio.StreamReader()
         reader.feed_data(body)
         reader.feed_eof()
-        status, _, out = await web.control(reader, f"Content-Length: {len(body)}\r\n", client)
+        # (1.155.10, B P1-12: the control page's own request — JSON — alone is taken)
+        status, _, out = await web.control(reader, f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\n", client)
         return status, json.loads(out)
     owner, stranger = "203.0.113.9", "198.51.100.77"
     assert web.key_check(head(KEY), owner) is None  # the owner's page: control.json with the key

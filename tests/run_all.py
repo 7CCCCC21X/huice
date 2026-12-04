@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Run every offline test suite (tests/test_*.py). Each suite is a script that ends by printing "..._OK".
 
-No network access is needed: all feeds are replaced by fixtures. The browser check in test_web.py
-runs only when Playwright + Chromium are installed and is skipped otherwise.
+No network access is needed: all feeds are replaced by fixtures. The browser checks (some 25 suites: Python's
+Playwright + Chromium, or Node's Playwright; a few run page code in Node alone) run only where those are installed and
+are skipped otherwise — each suite then prints a "... skipped (no ...)" line and still ends with its _OK. Those suites
+are counted and named at the end (1.155.10, outside audits, 12-04: B P1-16 — a skip passed in silence, so a run without
+the browsers read all green); with REQUIRE_BROWSER=1 each of them fails the run (a machine meant to run every check).
 Exit status is non-zero when any suite fails, so `python tests/run_all.py` can gate a Docker build.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -17,7 +21,8 @@ HERE = Path(__file__).resolve().parent
 def main() -> int:
     only = set(sys.argv[1:])
     suites = sorted(p for p in HERE.glob("test_*.py") if not only or p.stem.removeprefix("test_") in only)
-    failed = []
+    require = os.environ.get("REQUIRE_BROWSER", "").strip() == "1"
+    failed, skipped = [], []
     for path in suites:
         started = time.monotonic()
         try:
@@ -27,15 +32,36 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             stdout, output, code = "", "TIMEOUT after 300 s", -1
         lines = output.strip().splitlines()
+        skips = browser_skips(stdout)
         ok = code == 0 and result_ok(stdout)
-        print(f"{'PASS' if ok else 'FAIL'} {path.name} ({time.monotonic() - started:.1f}s)")
+        if ok and skips:
+            skipped.append(path.name)
+        if ok and skips and require:
+            ok = False
+            failed.append((path.name, f"REQUIRE_BROWSER=1 but: {skips[0][:200]}" + (f" (+{len(skips) - 1} more)" if len(skips) > 1 else "")))
+            print(f"FAIL {path.name} ({time.monotonic() - started:.1f}s)")
+            print("\n".join("    " + line for line in skips[:5]))
+            continue
+        print(f"{'PASS' if ok else 'FAIL'} {path.name} ({time.monotonic() - started:.1f}s)" + (" [browser check skipped]" if ok and skips else ""))
         if not ok:
             failed.append((path.name, cause(lines)))
             print("\n".join("    " + line for line in lines[-25:]))
     print(f"\n{len(suites) - len(failed)}/{len(suites)} suites passed")
+    if skipped:
+        print(f"{len(skipped)} suites skipped their browser checks" + ("" if require else " (REQUIRE_BROWSER=1 fails on that)") + ": " + ", ".join(skipped))
     for name, why in failed:  # repeated at the very end: a build log's tail (all a screenshot shows) names what failed
         print(f"FAILED {name}: {why}")
     return 1 if failed or not suites else 0
+
+
+# a suite's line saying its browser (or Node page-code) check did not run: "browser check skipped (no Node Playwright)",
+# "page_script: node not found, script run skipped", "unit check skipped (no node)"
+BROWSER_SKIP = re.compile(r"(?i)\bskipped\b.*\b(?:playwright|chromium|node)\b|\b(?:playwright|chromium|node)\b.*\bskipped\b")
+
+
+def browser_skips(stdout: str) -> list[str]:
+    """The lines of a suite's output that say a browser or page-code check was skipped."""
+    return [line.strip() for line in stdout.splitlines() if BROWSER_SKIP.search(line)]
 
 
 def cause(lines: list[str]) -> str:

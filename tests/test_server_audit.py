@@ -148,7 +148,16 @@ def reference_payload(self, full: bool = False, history: int | None = None) -> d
 
     def part(trades, marks):
         held = S.summary_of([t for t in trades if t.get("status") in {"filled", "resting"}], marks)
-        return {"total": S.sim_stats(trades), "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
+        # 1.155.10 (outside audits, 12-04: A §4 平 vs 赢): a part's settled records won / lost / even by their P&L's sign, as the
+        # pre-open mode's and the rule taker's parts beside it on the live tiles count theirs
+        pnls = lambda ts: [(t["payout"] - t["price"]) * t["shares"] for t in ts if t["status"] == "settled"]
+        signs = lambda ts: {"wins": sum(x > 1e-9 for x in pnls(ts)), "losses": sum(x < -1e-9 for x in pnls(ts)), "ties": sum(abs(x) <= 1e-9 for x in pnls(ts))}
+        today = dt.datetime.fromtimestamp(now_ms / 1000, S.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+        since = {"今天": int(today.timestamp() * 1000), "近 7 天": int((today - dt.timedelta(days=6)).timestamp() * 1000)}
+        done = [t for t in trades if t["status"] == "settled" and t.get("settled")]
+        return {"total": {**S.sim_stats(trades), **signs(trades)},
+                "recent": [{"name": name, **stats, **signs([t for t in done if int(t["settled"]) >= since[name]])}
+                           for name, stats in self.sim_recent_stats(trades).items()],
                 "unrealized": held["unrealized"], "marked": held["marked"]}
     return {"version": S.VERSION, "server_ms": now_ms, "generated_at": S.stamp(now_ms) + "（北京时间）",
             "enabled": self.config.sim and self.config.predict, "mode": "paper",

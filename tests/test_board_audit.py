@@ -301,7 +301,8 @@ const contrastFn = `(sel, hover) => {
   });
 
   await quiet('b02', async () => {  // 机会条 → a card of a hidden section: shown for now, in view; nothing stored
-    await page.evaluate(() => { hideSec = flip('hideSec', [], 'index', true); oppOff = []; render(last) });
+    // (1.155.10: the strip no longer lists a buy the book cannot fill — this card's 吃跌 is short — so its maker is listed, points or not)
+    await page.evaluate(() => { hideSec = flip('hideSec', [], 'index', true); oppOff = []; oppPoints = false; render(last) });
     const stored = await page.evaluate(() => [localStorage.getItem('hideSec'), localStorage.getItem('favs')]);
     const strip = await page.$$eval('#opps .opp', els => els.map(e => e.textContent));
     await page.evaluate(() => { const b = [...document.querySelectorAll('#opps .opp')].find(e => e.textContent.startsWith('上证指数')); b.removeAttribute('href'); b.click() });
@@ -311,7 +312,7 @@ const contrastFn = `(sel, hover) => {
     const after = await page.evaluate(() => [localStorage.getItem('hideSec'), localStorage.getItem('favs')]);
     await page.click('#h-index button:has-text("再隐藏")');
     const again = await page.evaluate(() => [peek, document.getElementById('h-index').hidden]);
-    await page.evaluate(() => { hideSec = flip('hideSec', [], 'index', false); render(last) });
+    await page.evaluate(() => { hideSec = flip('hideSec', [], 'index', false); oppPoints = true; render(last) });
     return { stored, strip, shown, after, again };
   });
 

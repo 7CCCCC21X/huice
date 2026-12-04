@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.9"
+VERSION = "1.155.10"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -187,7 +187,12 @@ def clean_error(error: BaseException | str) -> str:
     # Telegram tokens must never appear in logs, chat messages or diagnostics.
     text = str(error)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{15,}\b", "[TOKEN REDACTED]", text)
-    text = re.sub(r"https?://\S+", "[URL]", text)
+    # 1.155.10 (outside audits, 12-04: B P2-06): an Authorization header's value, a JWT (Predict's sign-in), a WebSocket URL and the
+    # web page's private path are kept out too — no error text carries one today, and none would reach a log or a chat if it did
+    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    text = re.sub(r"\beyJ[A-Za-z0-9_.-]{16,}", "[JWT REDACTED]", text)
+    text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
+    text = re.sub(r"/p/[A-Za-z0-9_-]{8,}", "/p/[TOKEN]", text)
     return text[:280]
 
 
@@ -367,7 +372,16 @@ DEFAULT_SPECIAL_DAYS = {"HK_HALF": "2026-12-24,2026-12-31,2027-02-05,2027-12-24,
 HOLIDAY_WARN_DAYS = 30  # warn this many days before the configured calendar runs out
 
 
+class NoHolidays(frozenset):
+    """A table set to "none" on purpose (HOLIDAYS_HK=none): no day at all, and meant so. 1.155.10 (outside audits, 12-04:
+    an empty table): an empty value (HOLIDAYS_HK=) left the table out of calendar_warning without a word — a table cleared
+    by mistake read as one that needs nothing — so an empty table is now named in the warning and "none" says it is meant."""
+    __slots__ = ()
+
+
 def parse_dates(spec: str, label: str) -> frozenset:
+    if spec.strip().lower() == "none":
+        return NoHolidays()
     days: set[dt.date] = set()
     for item in spec.split(","):
         item = item.strip()
@@ -402,15 +416,58 @@ def calendar_until(holidays: dict[str, frozenset]) -> dt.date | None:
     return min(ends) if ends else None
 
 
+US_CALENDAR_NAME = "美股假期（内置）"  # US_MARKET_HOLIDAYS and US_HALF_DAYS: no variable sets them, a release does
+
+
+def calendar_tables(holidays: dict[str, frozenset]) -> dict[str, frozenset]:
+    """Every holiday table the bot reads, by the name the operator knows it by: the exchanges' (HOLIDAYS_CN/HK/KR/SG, from
+    ``holidays``), CME's holiday schedules (CME_EARLY_DAYS, CME_CLOSED_DAYS) and the built-in US stock calendar."""
+    names = {"sh": "HOLIDAYS_CN", "sz": "HOLIDAYS_CN", "hk": "HOLIDAYS_HK", "kr": "HOLIDAYS_KR", "sg": "HOLIDAYS_SG"}
+    tables: dict[str, frozenset] = {}
+    for key, days in holidays.items():
+        tables.setdefault(names.get(key, f"HOLIDAYS_{key.upper()}"), days)
+    # 1.155.10 (outside audits, 12-04: B P2-10): the US and CME tables (gold, oil, the US stock cards' sessions) ran out
+    # without a word — their last days are 2027's — while the warning watched the exchanges' tables only
+    tables.update({"CME_EARLY_DAYS": CALENDAR.cme_early, "CME_CLOSED_DAYS": CALENDAR.cme_closed,
+                   US_CALENDAR_NAME: US_MARKET_HOLIDAYS | US_HALF_DAYS})
+    return tables
+
+
+def calendar_names(names: list[str]) -> str:
+    """HOLIDAYS_CN, HOLIDAYS_HK -> "HOLIDAYS_CN/HK"; the rest one by one."""
+    ours = [n.removeprefix("HOLIDAYS_") for n in names if n.startswith("HOLIDAYS_")]
+    return "、".join(([f"HOLIDAYS_{'/'.join(ours)}"] if ours else []) + [n for n in names if not n.startswith("HOLIDAYS_")])
+
+
 def calendar_warning(holidays: dict[str, frozenset], today: dt.date) -> str:
-    """A reminder to extend HOLIDAYS_CN/HK/KR/SG before the table runs out ("" while it reaches far enough)."""
-    until = calendar_until(holidays)
-    if until is None:
-        return "⚠️ 未配置任何交易所假期（HOLIDAYS_CN/HK/KR/SG），假期会被当成交易日"
-    if (until - today).days < HOLIDAY_WARN_DAYS:
-        return (f"⚠️ 假期表只配置到 {until.isoformat()}" + ("（已过期）" if until < today else "") +
-                "，请在 Railway 变量 HOLIDAYS_CN/HK/KR/SG 补充之后的休市日，否则假期会被当成交易日")
-    return ""
+    """A reminder to extend a holiday table before it runs out ("" while each reaches far enough): each table with its own
+    end (calendar_tables), and each one left empty — "none" (NoHolidays) says a table has no day on purpose."""
+    tables = calendar_tables(holidays)
+    parts: list[str] = []
+    exchange = [days for name, days in tables.items() if name.startswith("HOLIDAYS_")]
+    if not any(exchange) and not any(isinstance(days, NoHolidays) for days in exchange):
+        parts.append("未配置任何交易所假期（HOLIDAYS_CN/HK/KR/SG）")
+        tables = {name: days for name, days in tables.items() if not name.startswith("HOLIDAYS_")}
+    # 1.155.10 (outside audits, 12-04: an empty table): one table emptied (HOLIDAYS_HK=) was left out of the earliest end
+    # without a word, the others still far off: Hong Kong's holidays read as trading days, the card priced on them
+    empty = [name for name, days in tables.items() if not days and not isinstance(days, NoHolidays)]
+    if empty:
+        parts.append(f"{calendar_names(empty)} 为空（一个休市日也没有）")
+    ends: dict[dt.date, list[str]] = {}
+    for name, days in tables.items():
+        if days and (max(days) - today).days < HOLIDAY_WARN_DAYS:
+            ends.setdefault(max(days), []).append(name)
+    parts.extend(f"{calendar_names(names)} 只配置到 {end.isoformat()}" + ("（已过期）" if end < today else "")
+                 for end, names in sorted(ends.items()))
+    if not parts:
+        return ""
+    named = empty + [name for names in ends.values() for name in names]
+    fix = "请在 Railway 变量补充休市日（确实没有休市日的写 none）"
+    if named and all(name == US_CALENDAR_NAME for name in named):
+        fix = "内置的美股假期表要随新版本更新"
+    elif US_CALENDAR_NAME in named:
+        fix += "，内置的美股假期表要随新版本更新"
+    return "⚠️ 假期表：" + "；".join(parts) + "。" + fix + "，否则假期会被当成交易日"
 
 
 def parse_beta(value: str, name: str = "A50_BETA") -> float:
@@ -796,8 +853,19 @@ class PreopenSettings:
     def parse(cls, e: Mapping, enabled: bool) -> "PreopenSettings":
         poll = float(e.get("PREOPEN_POLL_SECONDS", "5"))
         cap = float(e.get("PREOPEN_MAX_OPEN_USD", "0"))  # 0 = no cap (1.132.3: Predict locks no USDT for a resting order; the balance check stands)
-        cents, shares, ahead = int(e.get("PREOPEN_PRICE_CENTS", "49")), int(e.get("PREOPEN_SHARES", "10")), int(e.get("PREOPEN_AHEAD_MINUTES", "1440"))
-        cancel, expiry, entry = int(e.get("PREOPEN_CANCEL_SECONDS", "20")), int(e.get("PREOPEN_EXPIRY_SECONDS", "10")), int(e.get("PREOPEN_ENTRY_SECONDS", "180"))
+
+        def int_of(name: str, default: str, blank: bool = False) -> int:
+            # 1.155.10 (outside audits, 12-04: B P3-02): a whole number, or a refusal in words — the control page answered "invalid literal
+            # for int() with base 10: '45.5'" for a price typed with a decimal point. ``blank``: an empty value is 0 (as every card's)
+            text = str(e.get(name, default)).strip()
+            if blank and not text:
+                return 0
+            try:
+                return int(text)
+            except ValueError:
+                raise ValueError(f"{name} 要填整数（不带小数点和单位），现在是“{text[:24]}”") from None
+        cents, shares, ahead = int_of("PREOPEN_PRICE_CENTS", "49"), int_of("PREOPEN_SHARES", "10"), int_of("PREOPEN_AHEAD_MINUTES", "1440")
+        cancel, expiry, entry = int_of("PREOPEN_CANCEL_SECONDS", "20"), int_of("PREOPEN_EXPIRY_SECONDS", "10"), int_of("PREOPEN_ENTRY_SECONDS", "180")
         stems = {r.short.lower(): r.key for r in preopen_cards()}  # btc, eth…; btc5 for the 5-minute card (1.137.0); btc1h / btc1d the hourly and daily (1.142.0)
         keys = frozenset(stems.values())
         wanted = [w.strip() for w in str(e.get("PREOPEN_MARKETS", "btc")).split(",") if w.strip()] or ["btc"]
@@ -821,7 +889,9 @@ class PreopenSettings:
         weekend = weekend_mode != "off" and (only is None or bool(only))  # (none picked, or btc and no BTC card picked: no card on the weekend)
         weekend_only = only if weekend and only is not None else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
-        keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() == "on"  # 1.155.4
+        # 1.155.4; 1.155.10 (outside audits, 12-04: B P3-02): on / 1 / true / yes, as the other switches read "on" (LIVE_TRADING_ALLOWED) —
+        # "yes" read off
+        keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() in {"on", "1", "true", "yes"}
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
             app = [int(str(e.get(name, "0")).strip() or 0) for name in ("PREOPEN_APP_TRADING_PER_MIN", "PREOPEN_APP_GENERAL_PER_MIN")]
@@ -854,7 +924,7 @@ class PreopenSettings:
                 raise ValueError(f"PREOPEN_{stem}_LEVELS（{name}自己的价格档位，含第一档）至多 {PREOPEN_MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、"
                                  f"每边不少于 ${PREOPEN_MIN_SIDE_USD:g}，价格逐档递减；空 = 跟所有卡一样")
             # 1.154.56: the card's first level and its deeper ones, each by itself (0 / empty = as every card's)
-            o_cents, o_shares = int(str(e.get(f"PREOPEN_{stem}_PRICE_CENTS", "0")).strip() or 0), int(str(e.get(f"PREOPEN_{stem}_SHARES", "0")).strip() or 0)
+            o_cents, o_shares = int_of(f"PREOPEN_{stem}_PRICE_CENTS", "0", True), int_of(f"PREOPEN_{stem}_SHARES", "0", True)
             deep_text = str(e.get(f"PREOPEN_{stem}_DEEP_LEVELS", "")).strip()
             o_deep = (None if not deep_text else [] if deep_text.lower() in PREOPEN_NO_DEEP
                       else ladder(f"PREOPEN_{stem}_DEEP_LEVELS", "43x40,40x80（第 2 档起；none = 不挂更深的档；空 = 跟所有卡一样）"))
@@ -869,11 +939,11 @@ class PreopenSettings:
             if mine == levels:
                 mine = []  # (as every card's: nothing of its own)
             own_ladders[key] = (mine, o_cents, o_shares, o_deep, whole)
-        deep = int(e.get("PREOPEN_DEEP_AHEAD_MINUTES", "0") or 0) or ahead
+        deep = int_of("PREOPEN_DEEP_AHEAD_MINUTES", "0", True) or ahead
         limit_gap = float(e.get("PREOPEN_LIMIT_GAP_PCT", "2") or 0)
         if not 0 <= limit_gap <= 20:
             raise ValueError("PREOPEN_LIMIT_GAP_PCT 0～20（0 = 不管涨跌停）")
-        open_quiet = int(e.get("PREOPEN_OPEN_QUIET_MINUTES", "15") or 0)
+        open_quiet = int_of("PREOPEN_OPEN_QUIET_MINUTES", "15", True)
         if not 0 <= open_quiet <= 120:
             raise ValueError("PREOPEN_OPEN_QUIET_MINUTES 0～120（开盘后第一场固定不挂，这里只能再加长；0 按 15 算）")
         if bad_ladder(levels) or not 3 <= deep <= ahead:
@@ -887,7 +957,7 @@ class PreopenSettings:
                              "PREOPEN_EXPIRY_SECONDS 5～600，PREOPEN_CANCEL_SECONDS 至少比它大 5 秒、至多 900，PREOPEN_ENTRY_SECONDS 至少比撤单时间大 60 秒、至多 3600")
         own = []
         for key, stem, name, _ in PREOPEN_OWN:  # 1.152.0's timing of BTC 5-minute's; 1.154.75 ETH 5- and 15-minute's alike
-            t = [int(e.get(f"PREOPEN_{stem}_{part}", "0") or 0) for part in ("CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")]
+            t = [int_of(f"PREOPEN_{stem}_{part}", "0", True) for part in ("CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")]
             o_cancel, o_expiry, o_entry, o_ahead = (mine or general for mine, general in zip(t, (cancel, expiry, entry, ahead)))
             if (min(t) < 0 or not 5 <= o_expiry <= 600 or not o_expiry + 5 <= o_cancel <= 900 or not o_cancel + 60 <= o_entry <= 3600
                     or not 3 <= o_ahead <= 1440):
@@ -1357,7 +1427,7 @@ CONTROL_PRESETS: tuple[tuple[str, str, str, dict[str, str]], ...] = (
 
 @dataclass(frozen=True)
 class Config:
-    token: str
+    token: str = field(repr=False)  # TELEGRAM_BOT_TOKEN (1.155.10, outside audits, 12-04: B P2-06 — none of the secrets in the repr)
     admin_id: int
     symbols: tuple[str, ...]
     db_path: str
@@ -1387,7 +1457,7 @@ class Config:
     quote_refresh: int = 1   # seconds between realtime stock quotes while a stock's session runs (QUOTE_REFRESH_SECONDS)
     a50_beta_dynamic: bool = True  # fit the A50 → Composite coefficient from the bot's own after-hours record (A50_BETA is the prior)
     web_port: int = 0        # Read-only probability web page; 0 = disabled. Railway injects PORT.
-    web_token: str = ""      # Secret path segment; generated and persisted when empty.
+    web_token: str = field(default="", repr=False)  # Secret path segment; generated and persisted when empty.
     web_base: str = ""       # Public base URL, e.g. https://xxx.up.railway.app
     hl_tickers: dict[str, tuple[str, str]] = field(default_factory=dict)  # symbol -> (dex, coin) on Hyperliquid
     ladder_deadlines: dict[str, int] = field(default_factory=dict)  # STOCK_HIT_MARKETS key -> deadline (23:59 ET, ms) pinned by hand
@@ -1399,7 +1469,7 @@ class Config:
     hl_ws: bool = True       # HL_WS: Hyperliquid's context stream beside the REST reads (HyperliquidStream); off = REST only
     predict: bool = True     # Fetch the matching Predict.fun up/down orderbooks and compare them with the model.
     predict_slugs: dict[str, str] = field(default_factory=dict)  # HSI/KOSPI/SSE/symbol -> Predict slug stem
-    predict_api_key: str = ""  # Optional x-api-key for api.predict.fun (REST orderbook).
+    predict_api_key: str = field(default="", repr=False)  # Optional x-api-key for api.predict.fun (REST orderbook).
     predict_graphql: bool = True  # PREDICT_GRAPHQL: ask graphql.predict.fun at all (the category lookup, the start price); off = REST alone (1.112.0)
     predict_poll: int = 10   # seconds between orderbook refreshes (PREDICT_POLL_SECONDS)
     predict_ws: bool = True  # PREDICT_WS: Predict's WebSocket beside the REST rounds, the hot markets' books pushed as they change (PredictStream); off = REST only
@@ -1517,7 +1587,7 @@ class Config:
     live_orders_page: int = 50         # LIVE_ORDERS_PAGE: orders per page when the account's open list is read (a page is a round trip; 1.112.1)
     predict_rate_per_min: float = 220.0  # PREDICT_RATE_PER_MIN: every API key's requests paced to this many a minute (PredictPacer, 1.154.0); 0 = no pacing
     predict_rate_auto: bool = True       # PREDICT_RATE_AUTO (1.154.66): a key whose answers say its limits, paced by them (predict_rate) — never under the above
-    preopen_api_key: str = ""          # PREOPEN_API_KEY: a second Predict API key for the pre-open mode alone — its own request budget (1.154.0)
+    preopen_api_key: str = field(default="", repr=False)  # PREOPEN_API_KEY: a second Predict API key for the pre-open mode alone — its own request budget (1.154.0)
     preopen_api_keys: tuple = field(default=(), repr=False)  # PREOPEN_API_KEYS (1.154.59): further keys for the pre-open mode alone, each a budget of
     #                                    its own — the mode's requests go out on them when its first key has no token (preopen.Controller.lane)
     preopen_rate_per_min: float = 0.0  # PREOPEN_RATE_PER_MIN (1.154.57): that key's own pace, 0 = PREDICT_RATE_PER_MIN — raised a step at a time to
@@ -1528,15 +1598,17 @@ class Config:
     live_read_lend: bool = True        # LIVE_READ_LEND: on = ...and the model trader's own reads (its orders' fills, the open list, the positions) once
     #                                    they have waited two seconds on the bot's key for a token — used up by its orders and cancels
     #                                    (live.ReadRelief, 1.154.45); off = those reads wait on the bot's key, as before
-    rule_api_key: str = ""             # RULE_API_KEY: a Predict API key for the rule taker alone (its reads, orders and push) — its own budget and its own
+    rule_api_key: str = field(default="", repr=False)  # RULE_API_KEY: a Predict API key for the rule taker alone (its reads, orders and push) — its own budget and its own
     #                                    429 cooldown: the bot's key's cooldowns no longer blind it (1.154.12); unset: PREDICT_API_KEY
-    predict_book_api_key: str = ""     # PREDICT_BOOK_API_KEY: a Predict API key for the orderbook feed alone (its REST reads and push) — its own budget,
+    predict_book_api_key: str = field(default="", repr=False)  # PREDICT_BOOK_API_KEY: a Predict API key for the orderbook feed alone (its REST reads and push) — its own budget,
     #                                    so the model trader's orders and sync never queue behind the book reads (1.154.5); unset: PREDICT_API_KEY
     live_max_open_usd: float = 500.0   # LIVE_MAX_OPEN_USD: filled positions plus resting orders, at cost
     live_max_daily_loss_usd: float = 200.0  # LIVE_MAX_DAILY_LOSS_USD: realised loss per Beijing day that stops new orders; 0 = no limit
     live_auto_redeem: bool = True      # LIVE_AUTO_REDEEM: redeem resolved positions for USDT on-chain
     live_redeem_min_usd: float = 0.0   # LIVE_REDEEM_MIN_USD: a resolved winner worth less than this is left unredeemed (its gas saved),
     #                                    unmarked — redeemed once the setting is lowered or cleared; 0 = every winner (1.150.0)
+    live_redeem_max_gwei: float = 10.0  # LIVE_REDEEM_MAX_GWEI: a redeem is not signed while the node's gas price is above this (gwei; BNB
+    #                                    Chain runs at 0.05–1); 0 = no cap (1.155.10, outside audits 12-04: B P1-06)
     live_notify: bool = True           # LIVE_NOTIFY: Telegram lines for orders, fills and failures
     live_orphan_cancel: bool = True    # LIVE_ORPHAN_CANCEL: an unrecorded open order on one of the bot's own markets is withdrawn after two minutes (1.136.2)
     web_control_key: str = field(default="", repr=False)  # WEB_CONTROL_KEY: the control page's secret; "" = the page is read-only
@@ -1606,8 +1678,9 @@ class Config:
             raise ValueError("PREDICT_ACCOUNT 应为 0x 开头的 40 位十六进制地址（网站账户设置里的充值地址）")
         if live_chain not in {56, 97}:
             raise ValueError("PREDICT_CHAIN_ID 只能是 56（BNB 主网）或 97（BNB 测试网）")
-        if live_rpc and urllib.parse.urlsplit(live_rpc).scheme not in {"http", "https"}:
-            raise ValueError("BSC_RPC_URL 必须是 http(s) 节点地址")
+        # (1.155.10, B P1-06: several nodes, comma-separated — each one an http(s) address; Chain fails over between them)
+        if live_rpc and any(urllib.parse.urlsplit(u.strip()).scheme not in {"http", "https"} for u in live_rpc.split(",") if u.strip()):
+            raise ValueError("BSC_RPC_URL 必须是 http(s) 节点地址（几个节点用英文逗号隔开）")
         if live and not live_key:
             raise ValueError("LIVE=on 需要 PREDICT_PRIVATE_KEY（签名钱包的私钥）")
         control_key = e.get("WEB_CONTROL_KEY", "").strip()
@@ -1770,6 +1843,7 @@ class Config:
             live_max_daily_loss_usd=parse_bounded(e, "LIVE_MAX_DAILY_LOSS_USD", "200", 0, 100_000_000),
             live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")),
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
+            live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
             live_notify=not off(e.get("LIVE_NOTIFY", "on")),
             live_orphan_cancel=not off(e.get("LIVE_ORPHAN_CANCEL", "on")),
             web_control_key=control_key, env={k: v for k, v in e.items() if isinstance(k, str) and isinstance(v, str)},
@@ -1820,21 +1894,25 @@ class Store:
     FLUSH_SECONDS = 10.0
 
     def __init__(self, path: str, persist: bool = True):
-        if path != ":memory:":
+        # 1.155.10 (outside audits, 12-04: A §4 --calib): ``persist=False`` on a file opens what is there and nothing else — no folder
+        # made, no database created (sqlite3.OperationalError where there is none), no journal mode, table or commit written
+        reading = path != ":memory:" and not persist
+        if path != ":memory:" and persist:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path  # (the rule taker keeps its orders' journal beside it: rules.RuleTaker.journal, 1.154.15)
         # 1.154.33 (an outside review, R23): ``persist=False`` (`--calib`) reads the file and keeps every write in memory (the
         # overlay): a report must not change the database a running bot uses — its Bot pruned the saved settings it could not
         # read (control:env) and saved a web token of its own
         self.persist = persist
-        self.conn = sqlite3.connect(path)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        # 1.111.0: NORMAL, not FULL — with WAL a committed transaction survives a process crash either way; FULL also fsyncs the
-        # WAL on every commit, which an order waits for (Store.flush before the request goes out). What NORMAL risks is the
-        # last transactions on a power loss of the machine, not on a crash of the bot
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS records (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        self.conn.commit()
+        self.conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True) if reading else sqlite3.connect(path)
+        if not reading:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            # 1.111.0: NORMAL, not FULL — with WAL a committed transaction survives a process crash either way; FULL also fsyncs the
+            # WAL on every commit, which an order waits for (Store.flush before the request goes out). What NORMAL risks is the
+            # last transactions on a power loss of the machine, not on a crash of the bot
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS records (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            self.conn.commit()
         self.touched: dict[str, int] = {}  # key family ("sim", "notice"...) -> how many writes it has seen: in-memory views check this
         self.lock = threading.Condition()
         self.queue: list[tuple[int, list[tuple[str, str | None]]]] = []  # (version, rows) batches for the writer, oldest first; a None row deletes
@@ -2430,6 +2508,15 @@ def bucket_minute(sample: Mapping) -> int:
     return int(sample["minute"]) if "minute" in sample else int(sample["limit"])
 
 
+def bucket_settled(sample: Mapping) -> bool:
+    """Whether a sample's window is known (1.155.10): said (a policy), or told by the resets — a count ending later than the next
+    second (a minute's), or BURST_RESETS answers in a row each ending within it (a second's) — or never to be told (no reset
+    said: a minute's, as predict_bucket_sample takes it). Before that, a plain answer's limit reads as a minute's (bucket_minute)
+    though it may be a second's: four answers at most."""
+    return (bool(sample.get("policies")) or sample.get("reset") is None or int(sample.get("reset_top") or 0) > 1
+            or int(sample.get("resets") or 0) >= BURST_RESETS)
+
+
 def burst_span(seconds: int) -> str:
     """每秒 / 每 10 秒 — a shorter window's words (1.154.98)."""
     return "每秒" if int(seconds) <= 1 else f"每 {int(seconds)} 秒"
@@ -2554,10 +2641,11 @@ def http_net(host: str) -> dict:
     return HTTP_NET.setdefault(host, {"connect": collections.deque(maxlen=40), "edge": ""})
 
 
-def _pool_take(host: str, port: int, timeout: float, max_idle: float, body: bool = False) -> tuple[Any, bool]:
+def _pool_take(host: str, port: int, timeout: float, max_idle: float, body: bool = False, fresh: bool = False) -> tuple[Any, bool]:
     """The most recently used pooled connection to host:port, when used within ``max_idle`` seconds, else a new one.
     On a miss only the pooled connections idle longer than KEEPALIVE_IDLE_SECONDS are dropped: the others stay for the
-    GETs. (connection, whether it came from the pool).
+    GETs. (connection, whether it came from the pool). ``fresh``: a new one whatever the pool holds (_http_keepalive's
+    one retry, 1.155.10).
 
     1.154.40 — on a host that is also sent requests with a body (``body``: an order, a cancel — reused only on a connection
     used within KEEPALIVE_POST_IDLE_SECONDS, and never sent twice), a read takes the pooled connection unused the LONGEST
@@ -2567,6 +2655,10 @@ def _pool_take(host: str, port: int, timeout: float, max_idle: float, body: bool
     first (31 ms at the median by /rules' own line, 11-18): some 4–13% of orders by a replay of the pool's rules at the
     bot's request rates, 13–46% for the second order of a burst. Taking turns, the reads keep every pooled connection in
     use (opened anew a hundredth as often) and leave the newest where it is. A host that is only ever read is as before."""
+    if fresh:
+        with _POOL_LOCK:
+            HTTP_STATS["new"] += 1
+        return HTTPS_CONNECTION(host, port, timeout=timeout, context=SSL_CONTEXT), False
     with _POOL_LOCK:
         rows = _POOL.get((host, port))
         now = time.monotonic()
@@ -2699,15 +2791,22 @@ def _http_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: in
 
 def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, str], timeout: int) -> bytes:
     """The request on a pooled connection (see _http_get). A pooled connection the server had closed: the request is
-    sent again on a fresh one when nothing was sent yet, or, for a GET, when no answer came; a POST that may have been
-    taken is never repeated (the caller treats it as "result unknown"). Redirects of a GET are followed (3 at most)."""
+    sent again on a fresh one when nothing was sent yet, or, for a GET, when no answer came — once, on a new connection;
+    a POST that may have been taken is never repeated (the caller treats it as "result unknown"). Redirects of a GET are
+    followed (3 at most), to http or https alone."""
     host, port = split.hostname, split.port or 443
     path = (split.path or "/") + (f"?{split.query}" if split.query else "")
     method = "POST" if data is not None else "GET"
     for _hop in range(4):
         max_idle = KEEPALIVE_POST_IDLE_SECONDS if data is not None else KEEPALIVE_IDLE_SECONDS
+        # 1.155.10 (outside audits, 12-04: B P1-10): the retry is one, and on a new connection (fresh) — as said above and in
+        # tests/test_http.py since 1.62.0. Each retry took the pool's next connection, itself reused and so retried in turn:
+        # a GET that timed out (TimeoutError is an OSError) went out once per pooled connection to the host, one timeout
+        # apart — 13 sends and 13 s with twelve pooled at a 1 s timeout; a Predict read stalling held one of its client's
+        # three read slots 36–48 s, its key's pacer and PREDICT_SENT counting one request
+        fresh = False
         while True:
-            conn, reused = _pool_take(host, port, timeout, max_idle, data is not None)
+            conn, reused = _pool_take(host, port, timeout, max_idle, data is not None, fresh)
             try:
                 if not reused and callable(getattr(conn, "connect", None)):  # (timed: http_net — request() would have made it itself)
                     began = time.perf_counter()
@@ -2718,6 +2817,7 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
                 conn.close()
                 if reused:  # the server had closed it; nothing of this request was taken: once more, on a fresh one
                     HTTP_STATS["retried"] += 1
+                    fresh = True
                     continue
                 raise _net_error(error) from None
             try:
@@ -2726,6 +2826,7 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
                 conn.close()
                 if reused and data is None:  # a GET the closed connection swallowed: again; a POST may have been taken
                     HTTP_STATS["retried"] += 1
+                    fresh = True
                     continue
                 raise _net_error(error) from None
             break
@@ -2741,14 +2842,26 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
                 raise _remote_error(host, status, response.getheader("Retry-After"), raw, response.getheader("Content-Encoding") or "")
             location = response.getheader("Location")
             if 300 <= status < 400 and location and data is None:
+                # 1.155.10 (outside audits, 12-04: B P1-10): pooled again only once its answer was read to the end (the response
+                # closed itself: isclosed) — a drain that failed (a body stalling past the timeout, one cut short) left the rest
+                # of it on the connection, and the pool gave that to the next request to the host: a read took this answer's
+                # tail for its own, an order failed unsent (ResponseNotReady)
+                drained = False
                 with contextlib.suppress(Exception):
                     _read_body(response, timeout)  # drained: the connection stays usable
-                if response.will_close:
-                    conn.close()
-                else:
+                    drained = bool(response.isclosed())
+                if drained and not response.will_close:
                     _pool_put(host, port, conn)
+                else:
+                    conn.close()
                 url = urllib.parse.urljoin(url, location)
                 split = urllib.parse.urlsplit(url)
+                # 1.155.10 (outside audits, 12-04: B P2-04): followed to an http or https address alone — anything else (file://,
+                # data:, ftp://) went to urllib's urlopen, whose default handlers read a local file (8 MB at most) into the
+                # caller's parser: urllib's own redirect handler refuses that, this path did not
+                if split.scheme not in ("http", "https") or not split.hostname:
+                    conn = None  # (handed back above: not this error's to close)
+                    raise RemoteError(f"HTTP {status}: 重定向没有跟随（去向不是 http/https 网址）")
                 if split.scheme != "https" or (split.hostname, split.port or 443) != (host, port):
                     hdrs = {k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS}  # another host, or not https: no credentials (SECRET_HEADERS)
                 if split.scheme != "https" or not split.hostname:
@@ -3603,6 +3716,7 @@ class StockMarket:
         failures: dict[str, list[str]] = {symbol: [] for symbol in due}
         fresh: set[str] = set()
         newest: dict[str, IndexQuote] = {}
+        held = {symbol: self.live[symbol] for symbol in due if symbol in self.live}  # the quotes from the rounds before
 
         def consider(symbol: str, name: str, q: IndexQuote) -> None:
             q = q if q.fetched_ms else dataclasses.replace(q, fetched_ms=now_ms)  # 1.131.2: the A-share parsers stamp no fetch time; the pre-open stock guard reads it
@@ -3645,6 +3759,15 @@ class StockMarket:
                 consider(symbol, name, q)
                 if symbol in fresh:
                     break
+        for symbol, q in newest.items():
+            # 1.155.10 (outside audits, 12-04: B P1-09): a later source's older print never replaces the quote held from a
+            # round before while that one is newer and still current (live_quote judges it, put back in place): Tencent
+            # missing one round, Sina's two-minute-old print was served as current, the card stepping back by its lag.
+            # (Which sources are asked is the round's own matter, as before: a stale answer still sends it to the next one.)
+            if (old := held.get(symbol)) is not None and old.quoted_ms > q.quoted_ms:
+                self.live[symbol] = old
+                if self.live_quote(symbol, now_ms)[1]:
+                    self.live[symbol] = q  # no longer current either: the round's newest, as before
         for symbol in due:
             if symbol in fresh:
                 self.live_errors.pop(symbol, None)
@@ -3945,6 +4068,8 @@ class FuturesQuote:
     session: str = ""           # "日市" / "夜市" when the source says which block this is; else derived from the time
     fetched_ms: int = 0         # when the bot read the futures quote
     spot_ms: int = 0            # market time of the cash index (0 = unknown: the futures page's own time stands in)
+    ended_ms: int = 0           # an untimed block of a finished session (etnet): that session's end, which quoted_ms was set to
+    #                             (parse_etnet_futures); IndexFutures.dated puts the bot's own sighting there when it has one
 
     def session_name(self, holidays: frozenset = frozenset()) -> str:
         return self.session or hk_futures_session(self.quoted_ms, holidays)
@@ -4052,8 +4177,10 @@ def parse_etnet_futures(raw: bytes, now_ms: int, holidays: frozenset = frozenset
     else:
         chosen = day or night
     if not chosen.quoted_ms and hk_futures_session(now_ms, holidays) != chosen.session:
-        # a block whose session is over printed its last price by that session's end
-        chosen = dataclasses.replace(chosen, quoted_ms=hk_session_end(chosen.session, now_ms, holidays))
+        # a block whose session is over printed its last price by that session's end (at the latest: IndexFutures.dated
+        # puts the time the bot saw its figures last change there, when it watched that session)
+        ended = hk_session_end(chosen.session, now_ms, holidays)
+        chosen = dataclasses.replace(chosen, quoted_ms=ended, ended_ms=ended)
     return chosen  # the running session's block keeps quoted_ms 0: unknown, never "now" (IndexFutures dates it)
 
 
@@ -4279,10 +4406,15 @@ class IndexFutures:
     def futures_problem(self, q: FuturesQuote, now_ms: int) -> str:
         """Why q cannot stand for the futures now ("" when it can): while a session trades it must have moved within
         10 minutes (the lunch break aside); while the market is shut it must come from the session that ended last.
-        (A quote that stands may still be too still for the after-hours card to suggest anything from: futures_hold.)"""
+        (A quote that stands may still be too still for the after-hours card to suggest anything from: futures_hold.)
+        1.155.10 (outside audits, 12-04: B P1-08): while shut it must also have been current when that session ended — judged
+        as at its end, as a50_problem does for the A50's break. "From the last session" alone (its final hour) let a page that
+        froze at 02:35 (dated 03:00 by the calendar) price the card from 03:00 to 09:15 — 300 涨 bought on it at 03:00:01."""
         live = hk_futures_session(now_ms, self.holidays) in ("日市", "夜市")
-        last_end = max(hk_session_end("日市", now_ms, self.holidays), hk_session_end("夜市", now_ms, self.holidays))
-        why = quote_problem(q.quoted_ms, now_ms, live, last_end, self.LUNCH)
+        if not live:
+            why = self.ended_problem(q, now_ms, LIVE_STALE_MS)
+        else:
+            why = quote_problem(q.quoted_ms, now_ms, live, self.last_end(now_ms), self.LUNCH)
         if (not why and not live and not self.cash_open(now_ms) and q.source == "etnet"
                 and q.spot is not None and q.spot_source == q.source):
             # 1.149.x (audit FEED-ETNET-CLOSED-BLOCK): etnet prints no time, and parse_etnet_futures dates the block
@@ -4298,6 +4430,21 @@ class IndexFutures:
             if spot_why:
                 why = f"etnet 页面不是最近交易日的（{spot_why}）"
         return why
+
+    def last_end(self, now_ms: int) -> int:
+        """When the futures session that ended last (day or night) ended, at or before ``now_ms``."""
+        return max(hk_session_end("日市", now_ms, self.holidays), hk_session_end("夜市", now_ms, self.holidays))
+
+    def ended_problem(self, q: FuturesQuote, now_ms: int, stale_ms: int) -> str:
+        """While the futures are shut: why q was not current when the session that ended last ended ("" when it was) —
+        unchanged for more than ``stale_ms`` by then (a lunch break aside), or of unknown time (1.155.10, B P1-08)."""
+        end = self.last_end(now_ms)
+        if q.quoted_ms <= 0:
+            return "报价时间未知"
+        if quiet_ms(q.quoted_ms, end, self.LUNCH) > stale_ms:
+            return (f"报价停在 {stamp(q.quoted_ms, seconds=False)}，到 {stamp(end, seconds=False)} 收市时已超 "
+                    f"{stale_ms // 60_000} 分钟未更新")
+        return ""
 
     def spot_problem(self, q: FuturesQuote, now_ms: int, as_close: bool = True) -> str:
         """Why q's cash index cannot be used now ("" when it can). During the cash session it must be today's and
@@ -4387,11 +4534,17 @@ class IndexFutures:
         return fetched_ms
 
     def dated(self, q: FuturesQuote, now_ms: int) -> FuturesQuote:
-        """An untimed live block (etnet) and its cash index get the time their values were first seen unchanged."""
+        """An untimed live block (etnet) and its cash index get the time their values were first seen unchanged.
+        1.155.10 (outside audits, 12-04: B P1-08): so does a finished session's block the bot saw before that session ended —
+        by its own record of when the figures last changed, not the calendar's end (parse_etnet_futures): a page that froze
+        at 02:35 passed for the close at 03:00 and priced the card until 09:15. First seen after the end (a restart while
+        shut), nothing tells when they last changed: the calendar's end stands, as before."""
         changes: dict[str, int] = {}
-        if not q.quoted_ms:
-            changes["quoted_ms"] = self.observed(("futures", q.source), (q.name, q.last, q.high, q.low, q.open,
-                                                                        q.prev_settle, q.water), now_ms)
+        if not q.quoted_ms or q.ended_ms:
+            seen = self.observed(("futures", q.source), (q.name, q.last, q.high, q.low, q.open, q.prev_settle, q.water),
+                                 now_ms)
+            if not q.quoted_ms or seen < q.ended_ms:
+                changes["quoted_ms"] = seen
         if q.spot is not None and q.spot_source == q.source and not q.spot_ms:
             changes["spot_ms"] = self.observed(("spot", q.source), (q.spot, q.spot_prev), now_ms)
         return dataclasses.replace(q, **changes) if changes else q
@@ -4417,11 +4570,10 @@ class IndexFutures:
           without a change is a stuck page or record (or a halted market), not a quiet one.
         Only the suggestions are held: which source is used, what the card shows, futures_problem's ten minutes
         (through a short etnet outage its last quote still keeps the card and its exact anchor; the sources behind a
-        still page are asked once it is turned down, as before) and the 16:10 anchor are as they were. A finished
-        session's block is dated from the calendar (parse_etnet_futures) and is not judged here: nothing is held while
-        the market is shut."""
-        if hk_futures_session(now_ms, self.holidays) not in ("日市", "夜市"):
-            return ""
+        still page are asked once it is turned down, as before) and the 16:10 anchor are as they were.
+        1.155.10 (outside audits, 12-04: B P1-08): while the market is shut both rules are judged as at the end of the session
+        that ended last (futures_stale) — before, nothing was held while shut, and a page that stood still from 16:22 priced
+        the card from 16:30 on (a finished session's block was dated by the calendar's end: dated)."""
         key = ("futures", q.source)
         if key in self.unmoved and self.seen[key][1] == q.quoted_ms:
             return f"恒指期货 {q.source} 页面启动后尚未见变动，报价时间无法确认"
@@ -4441,10 +4593,13 @@ class IndexFutures:
         SimMarket.price_problem), as the up/down card's stale price is. Not the first rule's: a page not yet seen to move
         after a start is of no known age, but a live one moves within seconds — withdrawn for that, every order resting
         at a restart during a session would be cancelled and placed again moments later. Counted from that first read, a
-        page that does not move is this rule's after three minutes like any other."""
+        page that does not move is this rule's after three minutes like any other.
+        1.155.10 (outside audits, 12-04: B P1-08): while the market is shut, as at the end of the session that ended last
+        (ended_problem) — before, "" while shut."""
         if hk_futures_session(now_ms, self.holidays) not in ("日市", "夜市"):
-            return ""
-        why = quote_problem(q.quoted_ms, now_ms, True, 0, self.LUNCH, INDEX_STALE_MS)
+            why = self.ended_problem(q, now_ms, INDEX_STALE_MS)
+        else:
+            why = quote_problem(q.quoted_ms, now_ms, True, 0, self.LUNCH, INDEX_STALE_MS)
         return f"恒指期货{why}" if why else ""
 
     def cash_close_due(self, now_ms: int) -> bool:
@@ -4754,10 +4909,12 @@ class Hyperliquid:
             return False  # not due yet: nothing fetched
         self.refreshed = time.monotonic()
         by_dex: dict[str, dict[str, HlQuote] | str] = {}
+        asked: dict[str, int] = {}  # dex -> when its request went out (wall ms, as HlQuote.fetched_ms)
         for dex in {dex for dex, _ in self.tickers.values()}:
             payload: dict[str, Any] = {"type": "metaAndAssetCtxs"}
             if dex:
                 payload["dex"] = dex
+            asked[dex] = int(time.time() * 1000)
             try:
                 by_dex[dex] = self.parse_dex(await http_json(self.URL, payload))
             except Exception as error:
@@ -4768,7 +4925,12 @@ class Hyperliquid:
             if isinstance(result, str):  # Fetch failed: keep the last quote, remember the failure.
                 self.notes[symbol] = f"获取失败（{result}）"
             elif coin in result:
-                self.quotes[symbol] = result[coin]
+                # 1.155.10 (outside audits, 12-04: B P1-09): a context pushed in after this request went out (Bot.hl_pushed,
+                # its arrival stamped as fetched_ms) is newer than the answer: kept — the answer, landing 100 ms after a push,
+                # put the server's earlier state back over it until the next push
+                held = self.quotes.get(symbol)
+                if held is None or held.fetched_ms < asked.get(dex, 0):
+                    self.quotes[symbol] = result[coin]
                 self.notes.pop(symbol, None)
             else:
                 similar = [q.coin for k, q in result.items() if coin[:3] in k][:4]
@@ -5066,7 +5228,11 @@ def parse_cn_index(source: str, raw: bytes, now_ms: int, name: str = "上证指�
     try:
         if source == "腾讯":  # [2] code, [3] current, [4] prev close, [5] open, [30] yyyymmddHHMMSS
             last, prev, opening = fields[3], fields[4], fields[5]
-            quoted = dt.datetime.strptime(re.sub(r"\D", "", fields[30])[:12], "%Y%m%d%H%M")
+            # 1.155.10 (outside audits, 12-04: A §4(b)): its seconds kept, as the stock's record (parse_stock_record) keeps them —
+            # cut to the minute, 14:59:59 read as 14:59:00 (a 12-digit stamp, minutes only, is still read)
+            digits = re.sub(r"\D", "", fields[30])
+            quoted = (dt.datetime.strptime(digits[:14], "%Y%m%d%H%M%S") if len(digits) >= 14
+                      else dt.datetime.strptime(digits[:12], "%Y%m%d%H%M"))
         else:  # Sina: name, open, prev, current, high, low, ..., date [30], time [31]
             last, prev, opening = fields[3], fields[2], fields[1]
             quoted = dt.datetime.strptime(f"{fields[30]} {fields[31]}", "%Y-%m-%d %H:%M:%S")
@@ -5392,14 +5558,23 @@ class CnIndex:
         async def composite() -> None:
             quote, _, self.error = await pick_quote(self.SSE_SOURCES, lambda n, r: parse_cn_index(n, r, now_ms),
                                                     lambda q: self.sse_problem(q, now_ms))
-            self.quote = newer(quote, self.quote) if self.error else quote
+            # 1.155.10 (outside audits, 12-04: B P1-09): nor, with a current answer, does it replace the quote held from the round
+            # before while that one is newer and still current: Tencent missing one round, Sina's print from 90 s earlier stood
+            held = self.quote
+            self.quote = (newer(quote, held) if self.error or (held is not None and not self.sse_problem(held, now_ms))
+                          else quote)
             self.note_minute(now_ms)
             quote_in(self)  # the session's price: told as it arrives, whatever the A50's answer takes
 
         async def proxy() -> None:
             a50, skipped, self.a50_error = await pick_quote(self.A50_SOURCES, lambda n, r: self.parse_a50(n, r, now_ms),
                                                             lambda q: self.a50_problem(q, now_ms))
-            self.a50 = newer(a50, self.a50) if self.a50_error else a50
+            # 1.155.10 (B P1-09): a newer held quote, still current, stays as the Composite's does — of the same family only (the
+            # Sina CFD is another instrument: the preferred contract answering again takes over at once, as before)
+            held = self.a50
+            keep = (held is not None and a50 is not None and a50_family(held.source) == a50_family(a50.source)
+                    and not self.a50_problem(held, now_ms))
+            self.a50 = newer(a50, held) if self.a50_error or keep else a50
             self.a50_skipped = "" if self.a50_error else "；".join(skipped)  # why earlier sources were passed over
             if self.a50_skipped:
                 LOG.info("A50 fell back to %s: %s", self.a50.source if self.a50 else "-", self.a50_skipped)
@@ -5779,7 +5954,10 @@ class KospiIndex:
         current one the newest quote known is kept, and the error says why."""
         quote, _, error = await pick_quote(sources, lambda name, raw: self.parse(name, raw, now_ms),
                                            lambda q: self.problem(q, now_ms))
-        return (newer(quote, previous) if error else quote), error
+        # 1.155.10 (outside audits, 12-04: B P1-09): nor does a current answer replace the quote held from the round before
+        # while that one is newer and still current: Naver missing one round, Sina's print 8 s older was told to the card
+        keep = previous is not None and not self.problem(previous, now_ms)
+        return (newer(quote, previous) if error or keep else quote), error
 
     def line(self, now_ms: int, style: str) -> str:
         if not self.enabled:
@@ -5848,10 +6026,11 @@ class SessionCalendar:
                   sg_half: frozenset = frozenset(), cme_early: frozenset | None = None, cme_closed: frozenset | None = None) -> None:
         self.hk_half, self.kr_late = frozenset(hk_half), frozenset(kr_late)
         self.sg_holidays, self.sg_half = frozenset(sg_holidays), frozenset(sg_half)
+        # (1.155.10: a table set to "none" stays a NoHolidays, which calendar_warning takes as meant)
         if cme_early is not None:
-            self.cme_early = frozenset(cme_early)
+            self.cme_early = cme_early if isinstance(cme_early, frozenset) else frozenset(cme_early)
         if cme_closed is not None:
-            self.cme_closed = frozenset(cme_closed)
+            self.cme_closed = cme_closed if isinstance(cme_closed, frozenset) else frozenset(cme_closed)
 
     def half_day(self, market: str, day: dt.date) -> bool:
         return (market == "hk" and day in self.hk_half) or (market == "sg" and day in self.sg_half)
@@ -6198,19 +6377,29 @@ def calibration_report(preds: list[dict], outcomes: dict[str, float]) -> list[st
         if struck:
             lines.append(f"  其中 {struck} 条按 Predict 目标价评估（与网页显示一致）")
 
-        scores = brier_scores
-        brier, loss = scores([r["up"] for r in done], [r["hit"] for r in done])
-        lines.append(f"  现行模型：Brier {brier:.3f}（抛硬币 0.250）｜对数损失 {loss:.3f}（0.693）")
-        baseline = market_baseline_line(done)
+        # 1.155.10 (outside audits, 12-04: b10 5): each target day one unit of weight — its snapshots share one outcome — as
+        # residual_rms, fit_proxy and calib_walk_scores weigh them. By snapshot, a day read nine times (a weekend's 盘后) outweighed
+        # the others: 90% said nine times on a day that closed up and once on one that closed down scored Brier 0.090 against
+        # the market's 0.250, where by day it is 0.410 — the model no better than the market. The coin flip is scored on the
+        # same rows (a close at the reference is ½: a coin flip's 0 there, not 0.25)
+        per_day = collections.Counter(r["target"] for r in done)
+        weight = lambda r: 1.0 / per_day[r["target"]]
+
+        def scores(ps: list[float], sample: list[dict]) -> tuple[float, float]:
+            return brier_scores(ps, [r["hit"] for r in sample], [weight(r) for r in sample])
+        brier, loss = scores([r["up"] for r in done], done)
+        flip, flip_loss = scores([0.5] * len(done), done)
+        lines.append(f"  现行模型：Brier {brier:.3f}（抛硬币 {flip:.3f}）｜对数损失 {loss:.3f}（{flip_loss:.3f}）｜每个目标日算一份")
+        baseline = market_baseline_line(done, weight=weight)
         if baseline:
             lines.append(baseline)
         alt = [r for r in done if r.get("up_alt") is not None]
         if alt:  # 1.148.0: the alternative in-session σ, scored on the same snapshots as the card's
-            a, c = scores([float(r["up_alt"]) for r in alt], [r["hit"] for r in alt]), scores([r["up"] for r in alt], [r["hit"] for r in alt])
+            a, c = scores([float(r["up_alt"]) for r in alt], alt), scores([r["up"] for r in alt], alt)
             lines.append(f"  改进 σ（开盘到收盘按 {ALT_HALF_LIFE} 日半衰期加权 + 当天已走的分钟波动；只评估，卡片未用）：{len(alt)} 条/{len({r['target'] for r in alt})} 日｜"
                          f"Brier {a[0]:.3f} / 对数损失 {a[1]:.3f}｜同样本现行 {c[0]:.3f} / {c[1]:.3f}"
                          + ("｜改进 σ 更准" if a[0] < c[0] else "｜还没有更准"))
-        for line in (blend_line(done), blend_line(alt, "up_alt", "改进 σ") if alt else ""):
+        for line in (blend_line(done, weight=weight), blend_line(alt, "up_alt", "改进 σ", weight=weight) if alt else ""):
             if line:
                 lines.append(line)
         bins = []
@@ -6218,10 +6407,12 @@ def calibration_report(preds: list[dict], outcomes: dict[str, float]) -> list[st
             sel = [r for r in done if lo <= r["up"] < lo + 0.2 or (lo == 0.8 and r["up"] == 1.0)]
             if sel:
                 # the interval is counted in days: a bin's snapshots of one day share one outcome, so 40 snapshots of
-                # 4 days say no more than 4 tries do
-                hit, bin_days = sum(r["hit"] for r in sel) / len(sel), len({r["target"] for r in sel})
+                # 4 days say no more than 4 tries do (and the rates are by day too: weight)
+                ws = [weight(r) for r in sel]
+                hit, said, bin_days = (sum(w * r["hit"] for r, w in zip(sel, ws)) / sum(ws), sum(w * r["up"] for r, w in zip(sel, ws)) / sum(ws),
+                                       len({r["target"] for r in sel}))
                 low, high = wilson(hit * bin_days, bin_days)
-                bins.append(f"{lo * 100:.0f}–{lo * 100 + 20:.0f}%：预测 {sum(r['up'] for r in sel) / len(sel) * 100:.0f}% "
+                bins.append(f"{lo * 100:.0f}–{lo * 100 + 20:.0f}%：预测 {said * 100:.0f}% "
                             f"实际 {hit * 100:.0f}%（95% 区间 {low * 100:.0f}–{high * 100:.0f}%，{len(sel)} 条/{bin_days} 日）")
         lines.append("  校准：" + "；".join(bins) + "；区间按日数算，窄到能分辨几个点的差别之前，别把小数点后的优势当真")
         lines.extend(residual_lines(done))
@@ -6273,8 +6464,8 @@ def calibration_report(preds: list[dict], outcomes: dict[str, float]) -> list[st
                 shift = math.log(ref / ref_raw) if ref > 0 and ref_raw > 0 else 0.0
                 fitted.append(norm_cdf((a + b * r["move"] - shift) / max(k * math.sqrt(max(r["R"], 1e-6)), 1e-9)))
         if tested:
-            old = scores([r["up"] for r in tested], [r["hit"] for r in tested])
-            new = scores(fitted, [r["hit"] for r in tested])
+            old = scores([r["up"] for r in tested], tested)
+            new = scores(fitted, tested)
             lines.append(f"  逐日向前检验（{len({r['target'] for r in tested})} 日 {len(tested)} 条）：拟合模型 Brier {new[0]:.3f} / "
                          f"对数损失 {new[1]:.3f}，现行 {old[0]:.3f} / {old[1]:.3f}")
     return lines or ["📐 还没有保存的预测快照（每个指数和个股卡每 30 分钟存一条，需要概率功能开启）"]
@@ -6515,24 +6706,28 @@ BLEND_MIN_DAYS = 5   # the model / market blend is first scored once this many t
 BLEND_GRID = [i / 10 for i in range(11)]  # the model's share tried (0 = the market's middle alone, 1 = the model alone)
 
 
-def blend_weight(rows: list[dict], key: str = "up") -> float:
-    """The model's share in w·model + (1 − w)·market with the least Brier over ``rows`` (each with mkt and hit)."""
-    return min(BLEND_GRID, key=lambda w: (sum((w * float(r[key]) + (1 - w) * float(r["mkt"]) - r["hit"]) ** 2 for r in rows), -w))
+def blend_weight(rows: list[dict], key: str = "up", weight: Any = None) -> float:
+    """The model's share in w·model + (1 − w)·market with the least Brier over ``rows`` (each with mkt and hit), each row at
+    ``weight(row)`` when given (calibration_report: each target day one unit, 1.155.10)."""
+    ws = [float(weight(r)) if weight is not None else 1.0 for r in rows]
+    return min(BLEND_GRID, key=lambda w: (sum(x * (w * float(r[key]) + (1 - w) * float(r["mkt"]) - r["hit"]) ** 2 for r, x in zip(rows, ws)), -w))
 
 
-def blend_line(rows: list[dict], key: str = "up", label: str = "现行模型") -> str:
+def blend_line(rows: list[dict], key: str = "up", label: str = "现行模型", weight: Any = None) -> str:
     """1.148.0 (/calib): the model blended with Predict's middle, walked forward by target day — each day priced with the share
-    the days before it chose — against the model and the market alone on the same rows. "" without enough days."""
+    the days before it chose — against the model and the market alone on the same rows, each row at ``weight(row)`` when
+    given (1.155.10: calibration_report's, each target day one unit). "" without enough days."""
     both = [r for r in rows if r.get("mkt") is not None and r.get(key) is not None]
     days = sorted({r["target"] for r in both})
     if len(days) <= BLEND_MIN_DAYS:
         return ""
     test = [r for r in both if r["target"] in set(days[BLEND_MIN_DAYS:])]
-    weights = {day: blend_weight([r for r in both if r["target"] < day], key) for day in days[BLEND_MIN_DAYS:]}
-    blend = brier_scores([weights[r["target"]] * float(r[key]) + (1 - weights[r["target"]]) * float(r["mkt"]) for r in test], [r["hit"] for r in test])
-    alone = brier_scores([float(r[key]) for r in test], [r["hit"] for r in test])
-    market = brier_scores([float(r["mkt"]) for r in test], [r["hit"] for r in test])
-    now_w = blend_weight(both, key)
+    weights = {day: blend_weight([r for r in both if r["target"] < day], key, weight) for day in days[BLEND_MIN_DAYS:]}
+    hits, ws = [r["hit"] for r in test], [float(weight(r)) if weight is not None else 1.0 for r in test]
+    blend = brier_scores([weights[r["target"]] * float(r[key]) + (1 - weights[r["target"]]) * float(r["mkt"]) for r in test], hits, ws)
+    alone = brier_scores([float(r[key]) for r in test], hits, ws)
+    market = brier_scores([float(r["mkt"]) for r in test], hits, ws)
+    now_w = blend_weight(both, key, weight)
     best = min((blend[0], "加权"), (alone[0], label), (market[0], "盘口"))[1]
     return (f"  {label}与盘口加权（逐日向前，{len(test)} 条/{len(days) - BLEND_MIN_DAYS} 日；每天的权重只用之前的日子拟合）："
             f"Brier {blend[0]:.3f} / 对数损失 {blend[1]:.3f}｜{label}单独 {alone[0]:.3f} / {alone[1]:.3f}｜盘口单独 {market[0]:.3f} / {market[1]:.3f}"
@@ -7104,6 +7299,10 @@ class PredictPacer:
     the orderbook feed, the model trader, the pre-open mode, the rule taker — shares it (predict_pacer, one a key)."""
     BURST = 8.0
     LOW_RESERVE = 2.0  # 1.154.9: a low read (the orderbook feed's) leaves this many tokens in the bucket for the others — the trader's reads
+    # 1.155.10 (outside audits, 12-04: B P2-02): sent and waits keep this long, by age (as SendCount) — 4,096 entries each, they held
+    # less than a minute above ~4,100 a minute (the paces go to 100,000): last_minute() said 4,096 for 5,000, and a 429's cut,
+    # made from that count (preopen_refused), went twice as deep (3,276 a minute where 7,900 had gone through: 6,320)
+    KEEP_S = 120.0
 
     def __init__(self, per_min: float):
         self.per_min = float(per_min)
@@ -7112,9 +7311,17 @@ class PredictPacer:
         self.tokens = 0.0
         self.at = time.monotonic()
         self.waited = 0.0  # seconds the reads have waited for a token, in all (/diag)
-        self.waits: collections.deque = collections.deque(maxlen=4096)  # (monotonic, seconds) of each request that waited for its token (waited_last, 1.154.21)
-        self.sent: collections.deque = collections.deque(maxlen=4096)  # monotonic times of the requests let through (/diag: the key's minute)
+        self.waits: collections.deque = collections.deque()  # (monotonic, seconds) of each request that waited for its token (waited_last, 1.154.21), KEEP_S of them
+        self.sent: collections.deque = collections.deque()  # monotonic times of the requests let through (/diag: the key's minute), KEEP_S of them
         self.limits: collections.deque = collections.deque(maxlen=200)  # (monotonic, the minute's count then) at each 429 on the key (note_429)
+
+    def prune(self) -> None:
+        """sent and waits cut to their last KEEP_S seconds (oldest first: appended as they come)."""
+        cut = time.monotonic() - self.KEEP_S
+        while self.sent and self.sent[0] < cut:
+            self.sent.popleft()
+        while self.waits and self.waits[0][0] < cut:
+            self.waits.popleft()
 
     def refill(self) -> None:
         now = time.monotonic()
@@ -7148,6 +7355,7 @@ class PredictPacer:
             if began:
                 self.waits.append((time.monotonic(), time.monotonic() - began))
         self.sent.append(time.monotonic())
+        self.prune()
 
     def spare(self, low: bool = False, leave: float = 0.0) -> bool:
         """Whether a read (a ``low`` one, leaving ``leave`` more behind) would get its token this instant: what a request that
@@ -7171,12 +7379,14 @@ class PredictPacer:
     def waited_last(self, seconds: float = 60.0) -> tuple[int, float]:
         """(requests that waited for a token, the seconds they waited together) in the last ``seconds``: a key at its pace
         shows them, an idle one none (/diag: 等节拍)."""
+        self.prune()
         cut = time.monotonic() - seconds
         waits = [w for t, w in self.waits if t >= cut]
         return len(waits), sum(waits)
 
     def last_minute(self) -> int:
         """The requests let through on the key in the last 60 seconds, every client's (what Predict's per-minute limit counts)."""
+        self.prune()
         cut = time.monotonic() - 60.0
         return sum(1 for t in self.sent if t >= cut)
 
@@ -7325,6 +7535,13 @@ def preopen_auto_freeze(config: Any) -> bool:
             or home not in preopen_own_keys(config)):
         return False
     trading, general = predict_said_limits(home)
+    # 1.155.10 (outside audits, 12-04: B P1-07): Trading from the orders' own answers (下单撤单) alone, once their window is known
+    # (bucket_settled) — held for the controller's life, a figure taken was the first look's: the order reads' 4,000 (订单)
+    # where no order or cancel had been answered yet (orders and cancels then paced to 3,200 a minute, the console's Trading
+    # 2,000), or the trade burst's 320 a second read as a minute's (answers 1–4, before predict_bucket_sample tells it)
+    orders = (PREDICT_BUCKETS_SAID.get(home) or {}).get("下单撤单")
+    if orders is None or time.time() - orders["at"] > BUCKET_FRESH_S or not bucket_settled(orders):
+        trading = 0
     if trading >= PREOPEN_APP_MIN and general >= PREOPEN_APP_MIN:
         PREOPEN_AUTO_LIMITS[home] = (min(trading, PREOPEN_APP_MAX), min(general, PREOPEN_APP_MAX))
     return home in PREOPEN_AUTO_LIMITS
@@ -7509,14 +7726,20 @@ def preopen_writes_uncapped(config: Any) -> tuple[int, int] | None:
 def preopen_orders_pace(config: Any) -> float:
     """1.154.97: the pre-open key's order reads a minute where Predict's answers say their group (订单) apart, above its orders' and
     cancels' (the Trading pace): PREOPEN_APP_SHARE of that limit, less the orders' pace (every /orders request of the app may count
-    in it), never under the orders' pace — 0 where it is not said, comes under them, or a read of it met a 429 in the last hour (the
-    reads then go by the orders' bucket again, as before)."""
+    in it), never under the orders' pace — 0 where it is not said, comes under them (or would at the paces before any cut, 1.155.10),
+    or a read of it met a 429 in the last hour (the reads then go by the orders' bucket again, as before)."""
     trade, read = preopen_paces(config)
     key = str(getattr(config, "preopen_api_key", "") or "")
     said = predict_group_said(key, "订单")
     if not (trade and read) or said < PREOPEN_APP_MIN or predict_refused_lately(PREDICT_ORDERS_PACERS, key):
         return 0.0
     pace = math.floor(PREOPEN_APP_SHARE * said) - trade
+    # 1.155.10 (outside audits, 12-04: B P2-01): apart only where they are apart at the paces as given too (whole: no cut) — a
+    # 429's cut of the orders' pace (preopen_refused) turned it on for an app whose order reads count in the orders' bucket
+    # (订单 said as Trading, as 11-26): 1,200 a minute cut to 700, the order reads given 900 beside it — the cut undone
+    whole = preopen_paces(config, whole=True)[0]
+    if math.floor(PREOPEN_APP_SHARE * said) - whole < whole:
+        return 0.0
     return float(pace) if pace >= trade else 0.0
 
 
@@ -7862,22 +8085,35 @@ def floor_price(price: float) -> float:
     return float(ticks * tick)
 
 
+def held_fee(price: float, bps: int) -> float:
+    """A taker's fee per share it keeps. Predict takes the fee in shares (the fee over the price, of every share bought:
+    LiveBot.live_fee_trim), so a share kept costs price² / (price − fee): the price plus price × fee / (price − fee) — at 50¢
+    and 200 bps 100 bought keep 98, a kept share costs 51.02¢, not 51¢. $1 when the fee would take every share (no fair
+    price leaves an edge; finite, for the page's JSON)."""
+    fee = taker_fee(price, bps)
+    return price * fee / (price - fee) if price > fee else 1.0
+
+
 def taker_cap(fair: float, required: float, bps: int) -> float:
-    """The dearest price a taker may pay for one side and still keep ``required`` of edge per share after the fee
-    (rate × min(p, 1 − p)): the paper trader buys every ask at or under it, nothing above it. 0 when no price does."""
-    budget = fair - required  # price + fee must stay within this
+    """The dearest whole-cent price a taker may pay for one side and still keep ``required`` of edge on every share it
+    holds after the fee (held_fee): the paper trader buys every ask at or under it, nothing above it. 0 when no price does.
+    1.155.10 (outside audits, 12-04: b10 4a): the fee was counted per share bought (price + fee within fair − required),
+    while Predict takes it in shares: at fair 56¢ and a 5¢ bar the 50¢ level was bought for 4.98¢ a share kept."""
+    budget = fair - required  # what a share kept may cost
     if budget <= 0:
         return 0.0
-    rate = bps / 10_000
-    price = budget / (1 + rate)  # fee = rate × p under 50¢
-    if price > 0.5 and rate < 1:
-        price = (budget - rate) / (1 - rate)  # fee = rate × (1 − p) above
-    return floor_price(price)
+    price = floor_price(budget)  # a share kept costs more than its price: never above the budget
+    while price >= 0.01 - 1e-9:
+        if price + held_fee(price, bps) <= budget + 1e-9:
+            return price
+        price = round(price - 0.01, 2)
+    return 0.0
 
 
 def book_edges(fair_up: float, book: PredictBook, costs: EdgeCosts | None = None) -> list[BookEdge]:
     """挂涨 = rest a bid at 买1, 挂跌 = rest a 跌 bid at 1 − 卖1, 吃涨 = buy at 卖1, 吃跌 = buy 跌 at 1 − 买1. Edges are
-    net: a taker pays the fee and walks the book for the trade size; a maker pays no fee."""
+    net: a taker pays the fee and walks the book for the trade size; a maker pays no fee. 1.155.10 (outside audits, 12-04:
+    b10 4a): a taker's edge is per share kept, its fee taken in shares (held_fee), as taker_cap and taker_quote count it."""
     costs = costs or EdgeCosts()
     bps = book.fee_bps if book.fee_bps is not None else costs.fee_bps
     fair_down = 1 - fair_up
@@ -7886,13 +8122,13 @@ def book_edges(fair_up: float, book: PredictBook, costs: EdgeCosts | None = None
         bid, size = float(book.bid[0]), float(book.bid[1])
         edges.append(BookEdge("涨", True, bid, fair_up - bid, size, fair_up - bid))
         avg, shares, short = taker_fill(tuple((round(1 - float(p), 6), float(q)) for p, q in book.bids), costs.notional)
-        fee = taker_fee(avg, bps)
+        fee = held_fee(avg, bps)
         edges.append(BookEdge("跌", False, 1 - bid, fair_down - avg - fee, shares, fair_down - (1 - bid), fee, avg - (1 - bid), short))
     if book.ask:
         ask, size = float(book.ask[0]), float(book.ask[1])
         edges.append(BookEdge("跌", True, 1 - ask, fair_down - (1 - ask), size, fair_down - (1 - ask)))
         avg, shares, short = taker_fill(tuple((float(p), float(q)) for p, q in book.asks), costs.notional)
-        fee = taker_fee(avg, bps)
+        fee = held_fee(avg, bps)
         edges.append(BookEdge("涨", False, ask, fair_up - avg - fee, shares, fair_up - ask, fee, avg - ask, short))
     return sorted(edges, key=lambda e: (not e.maker, e.side != "涨"))
 
@@ -8050,7 +8286,10 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
     ask = f"{cents(float(book.ask[0]))}×{fmt(book.ask[1])}" if book.ask else "无"
     age = (now_ms - book.fetched_ms) // 1000
     head = f"📕 Predict 涨 买1 {bid}｜卖1 {ask}"
-    if book.bid and book.ask:
+    crossed = book_crossed(book)
+    if crossed:
+        head += "｜⚠️ 买1 ≥ 卖1（交叉）"
+    elif book.bid and book.ask:
         head += f"｜中间 {cents(float(book.bid[0] + book.ask[0]) / 2)}"
     lines = [head + (f"｜⚠️ {age} 秒前" if book.stale(now_ms) else "")]
     if error:
@@ -8065,6 +8304,13 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
     swing = model_swing(odds)
     need = max(min_edge, swing)
     lines.append(f"模型 涨 {cents(odds.fair_up)}｜跌 {cents(odds.fair_down)}｜净优势门槛 {cents(need)}（模型误差 {cents(swing)}）")
+    if crossed:
+        # 1.155.10 (outside audits, 12-04: B P2-09): a snapshot caught mid-update (the trader skips it: book_crossed) — its "edges"
+        # are no prices anyone could trade (吃跌 +14¢ on a 65/40 book), never shown as one, never suggested
+        lines.append("盘口交叉（快照停在更新中途），不比较优势、不给建议")
+        if url:
+            lines.append(url)
+        return lines
     notional = costs.notional if costs else 0.0
     for maker in (True, False):
         row = [f"{e.label} {cents(e.price)} 净 {bold(cents(e.edge, True)) if e.edge > need else cents(e.edge, True)}"
@@ -8708,7 +8954,10 @@ class PredictFeed:
                 self.express_by_key.pop(key, None)
             if key in self.express_dirty and self.on_update is not None:
                 self.express_dirty.discard(key)
-                self.express(key)
+                # (1.155.10, the review after the merge: not a look cancelled — the bot stopping, Bot.loose_tasks: started again here,
+                # after the loose tasks were gathered, it ran on past the pools' and the store's close)
+                if not finished.cancelled():
+                    self.express(key)
         task.add_done_callback(done)
 
     def stream_targets(self, hot: set[str] | None, rows: set[str] | None) -> dict[str, tuple[str, bool]]:
@@ -8737,7 +8986,7 @@ class PredictFeed:
         PREDICT_PUSH_FRESH_MS (the heartbeat restarts it while the topic lives). The REST rounds leave them to the stream,
         as the hot round does a pushed single market (refresh's pushing), and read each every PREDICT_PUSH_CHECK_SECONDS
         as a check."""
-        if not self.stream.connected_at:
+        if not self.stream.connected_at or self.stream.lagging():  # (1.155.10, A R07: a stream fallen behind keeps none current)
             return set()
         wall = int(time.time() * 1000)
         return {mid for mid, row in (self.ladder_rows.get(key) or {}).items()
@@ -8881,6 +9130,11 @@ class PredictFeed:
             for slug in [s for s in table if s not in keep]:
                 table.pop(slug, None)
         now = time.monotonic()
+        # 1.155.10 (outside audits, 12-04: B P3-03): strike_seen is keyed by a slug's stem — one for all of a 15-minute card's
+        # windows, but an hourly card's stem names its hour and a daily card's its day, so it grew an entry an hour for the life
+        # of the process. strike_possible reads an entry for a day only: an older one decides nothing and goes
+        for stem in [k for k, at in self.strike_seen.items() if now - at >= 86_400]:
+            self.strike_seen.pop(stem, None)
         # FEED-CACHE-GROWTH: the market-id tables (details incl. rules, fee, the key that answered the orderbook, the
         # last details failure) grew by one market per window too. A market some current card still follows (its book,
         # a level of its ladder, its resolved market) is never dropped here; any other entry goes once nothing has
@@ -8902,7 +9156,8 @@ class PredictFeed:
         def pushing(key: str) -> bool:  # PREDICT_PUSH_FRESH_MS: the stream keeps this book current (repeats restart its age, refresh_age)
             book = self.books.get(key)
             return (hot is not None and key not in self.ladder_keys and book is not None and bool(self.stream.connected_at)
-                    and str(book.market_id) in self.stream.live and 0 <= wall - int(book.fetched_ms or 0) <= PREDICT_PUSH_FRESH_MS)
+                    and str(book.market_id) in self.stream.live and 0 <= wall - int(book.fetched_ms or 0) <= PREDICT_PUSH_FRESH_MS
+                    and not self.stream.lagging())  # 1.155.10 (A R07): a stream fallen behind keeps no book current
         def absent(key: str) -> bool:  # 1.154.9: its book answered 404 a moment ago — asked again in PREDICT_ABSENT_SECONDS, not every round
             return now - self.absent_at.get(key, -1e9) < PREDICT_ABSENT_SECONDS
         due = {key: slug for key, slug in targets.items()
@@ -8950,6 +9205,10 @@ PREDICT_ABSENT_SECONDS = 120.0              # 1.154.9: a single market whose boo
 #                                             not every round as a key with no book yet (11-17: NVDA-2027, BNB-2027 every ten seconds); no failure either
 PREDICT_PUSH_CHECK_SECONDS = 120.0          # 1.154.5: a pushed market (a single one, a ladder's level) is checked by REST this often (the cold round) —
 #                                             not every PREDICT_COLD_POLL_SECONDS: 11-17, "REST 覆盖推送 36 次，其中盘口不同 0 次"
+PREDICT_WS_STAMP_SLACK_MS = 1_000           # 1.155.10 (A R07): a changed push stamped (updateTimestampMs) more than this before the last one applied to
+#                                             its market is older content arriving late: dropped (server stamps against server stamps alone)
+PREDICT_WS_LAG_LIVE_MS = 5_000              # 1.155.10 (A R07): the recent pushes' lag (stamp to arrival) at this median or more: the stream keeps no book
+PREDICT_WS_LAG_RECENT = 20                  # current (pushing, pushed_rows) — the REST rounds read them as without it; over this many latest pushes
 
 
 async def ws_connect(url: str, headers: dict[str, str]) -> Any:
@@ -8989,6 +9248,7 @@ class PredictStream:
         self.subscribed: dict[str, tuple[str, bool]] = {}  # the same, for the markets subscribed (asked for and not refused)
         self.pending: dict[int, tuple[str, str]] = {}     # requestId -> (method, market id) awaiting the server's answer
         self.versions: dict[str, int] = {}                # market id -> the last version applied (an older push is dropped)
+        self.stamps: dict[str, int] = {}                  # market id -> the server's stamp on the last change applied (a far older one is dropped)
         self.refused: dict[str, tuple[str, float]] = {}   # market id -> (the server's error, when): asked for again later
         self.live: set[str] = set()                       # market ids pushed at least once on this connection (their books are current)
         self.heard: dict[str, float] = {}                 # market id -> monotonic time its topic last brought its book, a change or a re-send:
@@ -9006,6 +9266,7 @@ class PredictStream:
         self.dropped = 0              # pushes dropped: unreadable, an older version, a market with no book of its own to put them in
         self.repeated = 0             # the same levels pushed again — the server does so every second or so: the book's age restarts
         self.lag: list[int] = []      # ms from the server's stamp on a pushed book (updateTimestampMs) to its arrival, the last 300
+        self.lag_fresh = 0            # ...of which on this connection (lagging)
         self.replaced = 0             # pushed books a later REST read replaced...
         self.mismatch = 0             # ...of which with another top of book
         self.last_mismatch = ""
@@ -9055,6 +9316,8 @@ class PredictStream:
             since = time.monotonic()
             self.ws, self.connected_at, self.last_frame, self.connects = ws, since, since, self.connects + 1
             self.subscribed.clear(); self.pending.clear(); self.versions.clear(); self.live.clear(); self.pushed.clear(); self.heard.clear()
+            self.stamps.clear()
+            self.lag_fresh = 0  # (lagging: this connection's pushes alone — the review after the merge)
             self.wake.set()
             LOG.info("Predict 推送已连接（第 %d 次），订阅 %d 个市场", self.connects, len(self.wanted))
             why = ""
@@ -9135,6 +9398,7 @@ class PredictStream:
         for mid in [mid for mid in self.subscribed if mid not in self.wanted]:
             self.subscribed.pop(mid, None)  # (the same: let go before the request, a push read meanwhile dropped)
             self.versions.pop(mid, None)
+            self.stamps.pop(mid, None)
             self.live.discard(mid)
             self.heard.pop(mid, None)
             await self.request(ws, "unsubscribe", mid)
@@ -9227,6 +9491,16 @@ class PredictStream:
         if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= now_ms + 60_000:
             self.lag.append(now_ms - int(stamp))
             del self.lag[:-300]
+            self.lag_fresh += 1
+            # 1.155.10 (outside audits, 12-04: A R07): new levels stamped well before the last change applied to this market are
+            # older content arriving late (the version does not count every change, 1.104.4): applied, they put the book back
+            # to how it stood seconds before, stamped fresh and the express lane woken on it. Compared with the server's own
+            # stamps only (never with a REST read's local time: the two clocks differ); cleared with the versions
+            last = self.stamps.get(mid)
+            if last is not None and stamp < last - PREDICT_WS_STAMP_SLACK_MS:
+                self.dropped += 1
+                return
+            self.stamps[mid] = max(int(stamp), last or 0)
         book = dataclasses.replace(old, bids=old.bids if bids is None else bids, asks=old.asks if asks is None else asks, fetched_ms=now_ms,
                                    content_ms=now_ms)  # new levels: taken now (FEED-FETCHED-MS; a re-send or a heartbeat keeps this)
         if level:
@@ -9242,6 +9516,16 @@ class PredictStream:
         self.heard[mid] = asked
         self.books += 1
         feed.updated(key)
+
+    def lagging(self) -> bool:
+        """1.155.10 (outside audits, 12-04: A R07): the recent pushes arrive several seconds after the server stamped them
+        (PREDICT_WS_LAG_LIVE_MS over the last PREDICT_WS_LAG_RECENT): the stream has fallen behind, and keeps no book current —
+        the REST rounds read the pushed markets as they would without it (PredictFeed.refresh's pushing, pushed_rows). The lag
+        is the server's stamp against the local clock: a clock off by that much reads the same way, and costs REST reads only.
+        This connection's pushes alone (the review after the merge: the backlog a connection fell behind with, kept for
+        /diag's figures, held the new one lagging for its first ten or twenty pushes)."""
+        recent = self.lag[-min(PREDICT_WS_LAG_RECENT, self.lag_fresh):] if self.lag_fresh else []
+        return len(recent) >= 5 and sorted(recent)[len(recent) // 2] >= PREDICT_WS_LAG_LIVE_MS
 
     def lag_text(self) -> str:
         """The push's lag — the server's stamp on a book to its arrival — over the last pushes applied, for /diag."""
@@ -9405,12 +9689,16 @@ class PushStream:
     NAME = "推送"
     SILENT_SECONDS = 60.0
     TICK_SECONDS = 30.0
+    DATA_SILENT = False          # the silence limit counts the frames that bring a price only (HyperliquidStream: a pong is none)
+    ERROR_GRACE_SECONDS = 10.0   # DATA_SILENT: after a subscription error (sub_error_at), no price for this long ends the connection
 
     def __init__(self, connect: Any = None):
         self.connect = connect or ws_connect
         self.ws: Any = None
         self.connected_at = 0.0   # monotonic; 0 = not connected
         self.last_frame = 0.0
+        self.last_data = 0.0      # monotonic: the last frame that brought a price (or the connection's start)
+        self.sub_error_at = 0.0   # monotonic: a subscription error on this connection (subclass's frame); 0 = none
         self.connects = 0
         self.frames = 0
         self.pushed = 0           # prices applied
@@ -9466,6 +9754,7 @@ class PushStream:
                 continue
             since, frames_before, pushed_before = time.monotonic(), self.frames, self.pushed
             self.ws, self.connected_at, self.last_frame, self.connects, self.url = ws, since, since, self.connects + 1, url
+            self.last_data, self.sub_error_at = since, 0.0
             LOG.info("%s已连接（第 %d 次）：%s", self.NAME, self.connects, url.partition("?")[0])
             why = ""
             try:
@@ -9512,15 +9801,45 @@ class PushStream:
                 task.cancel()
             await asyncio.gather(reader, ticker, stopper, return_exceptions=True)
 
+    def data_deadline(self) -> float:
+        """DATA_SILENT: when the connection is given up for want of a price (monotonic): SILENT_SECONDS after the last one,
+        sooner (ERROR_GRACE_SECONDS) after a subscription error that no price has followed."""
+        end = self.last_data + self.SILENT_SECONDS
+        if self.sub_error_at > self.last_data:
+            end = min(end, self.sub_error_at + self.ERROR_GRACE_SECONDS)
+        return end
+
+    def data_silence(self, now: float) -> str:
+        """Why the connection is given up for want of a price ("" while it is not: data_deadline)."""
+        if now < self.data_deadline():
+            return ""
+        if self.sub_error_at > self.last_data:
+            return f"订阅出错（{brief_error(self.error, 60)}）后 {self.ERROR_GRACE_SECONDS:.0f} 秒没有收到行情"
+        return f"{self.SILENT_SECONDS:.0f} 秒没有收到行情（只有心跳或应答）"
+
     async def read(self, ws: Any) -> str:
         while True:
+            timeout = self.SILENT_SECONDS
+            if self.DATA_SILENT:
+                # 1.155.10 (outside audits, 12-04: B P1-09): a pong every TICK_SECONDS restarted the silence clock and a
+                # subscription error was only noted: a connection whose subscriptions were lost lived on pongs, pushing
+                # nothing, and the cards fell back to the REST reads without a word. Only a price counts now
+                now = time.monotonic()
+                if why := self.data_silence(now):
+                    return why
+                timeout = min(timeout, self.data_deadline() - now)
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=self.SILENT_SECONDS)
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
             except asyncio.TimeoutError:
+                if self.DATA_SILENT and self.last_frame > self.last_data:  # frames came, no price: the price's limit ran out first
+                    return self.data_silence(float("inf"))
                 return f"{self.SILENT_SECONDS:.0f} 秒没有收到任何帧"
             self.frames += 1
             self.last_frame = time.monotonic()
+            pushed = self.pushed
             await self.frame(ws, raw)
+            if self.pushed > pushed:
+                self.last_data = self.last_frame
 
     async def tick_loop(self, ws: Any) -> str:
         while True:
@@ -9561,6 +9880,7 @@ class BinanceStream(PushStream):
     took the streams at all. /diag lists each pair's last push."""
     NAME = "币安推送"
     FRESH_SECONDS = 10.0  # a symbol's row pushed within this stands in for the REST read (the mark price comes every second)
+    TRADE_CHECK_SECONDS = 60.0  # ...unless the stream has learned of no newer trade of it for this long: REST is read once (rows)
 
     def __init__(self, bot: "Bot", venue: str, connect: Any = None):
         super().__init__(connect)
@@ -9568,6 +9888,9 @@ class BinanceStream(PushStream):
         self.NAME = "币安合约推送" if venue == "futures" else "币安现货推送"
         self.latest: dict[str, dict] = {}   # symbol -> the row in the REST read's shape: symbol, price, time, markPrice, markTime, indexPrice
         self.row_at: dict[str, float] = {}  # symbol -> monotonic time of its last push
+        self.trade_at: dict[str, float] = {}     # symbol -> monotonic time the stream last learned of a newer trade (pushed or seeded)
+        self.trade_asked: dict[str, float] = {}  # symbol -> when the REST read was last asked for because its trades stood still
+        self.trade_answered: dict[str, float] = {}  # symbol -> when a REST read last answered for it (seed), its trade newer or not
         self.request_id = 0
         self.asked: dict[int, str] = {}     # request id -> method, until the server answers
         self.registered: list[str] | None = None  # the server's latest list of the streams registered; None until a connection answers
@@ -9700,6 +10023,7 @@ class BinanceStream(PushStream):
         try:
             if kind == "aggTrade":
                 row["price"], row["time"] = str(data["p"]), int(data["T"])
+                self.trade_at[symbol] = time.monotonic()
             else:
                 row["markPrice"], row["markTime"] = str(data["p"]), int(data["E"])
                 if data.get("i") is not None:
@@ -9742,15 +10066,30 @@ class BinanceStream(PushStream):
 
     def rows(self, symbols: Any) -> dict[str, dict] | None:
         """The pushed rows for ``symbols`` in the REST read's shape, when the connection lives and every one is fresh
-        (FRESH_SECONDS) and has a last trade (pushed, or seeded from the last REST read); else None."""
+        (FRESH_SECONDS) and has a last trade (pushed, or seeded from the last REST read); else None.
+        1.155.10 (outside audits, 12-04: B P1-09): a row kept fresh by its mark frames alone says nothing of its trades — an
+        aggTrade subscription gone dead left the last trade standing while REST was never asked (the quote went over to the
+        mark after two minutes, /diag healthy). A pair whose newer trade the stream has not learned of for TRADE_CHECK_SECONDS
+        has the REST read asked once (None here): a newer trade there is taken (seed) and counts as learned; the same old one
+        (a thin contract trading nothing) is not asked about again until a newer trade comes — unless that read never answered
+        (a timeout, a 429: the review after the merge — one failed read left the old trade standing for good, the REST read
+        never asked again): asked once more each TRADE_CHECK_SECONDS until one does."""
         if not self.connected:
             return None
-        now, out = time.monotonic(), {}
+        now, out, check = time.monotonic(), {}, []
         for symbol in symbols:
             row = self.latest.get(symbol)
             if row is None or "price" not in row or "time" not in row or now - self.row_at.get(symbol, -1e9) > self.FRESH_SECONDS:
                 return None
+            learned, asked = self.trade_at.get(symbol, -1e9), self.trade_asked.get(symbol, -1e9)
+            unanswered = self.trade_answered.get(symbol, -1e9) < asked and now - asked > self.TRADE_CHECK_SECONDS
+            if now - learned > self.TRADE_CHECK_SECONDS and (asked < learned or unanswered):
+                check.append(symbol)
             out[symbol] = dict(row)
+        if check:
+            for symbol in check:
+                self.trade_asked[symbol] = now
+            return None
         return out
 
     def seed(self, rows: dict[str, dict]) -> None:
@@ -9760,9 +10099,11 @@ class BinanceStream(PushStream):
             if not isinstance(row, dict):
                 continue
             mine = self.latest.setdefault(symbol, {"symbol": symbol})
+            self.trade_answered[symbol] = time.monotonic()  # (rows: the read asked for answered)
             with contextlib.suppress(KeyError, TypeError, ValueError):
                 if row.get("price") is not None and ("time" not in mine or int(row.get("time") or 0) > int(mine["time"])):
                     mine["price"], mine["time"] = str(row["price"]), int(row["time"])
+                    self.trade_at[symbol] = time.monotonic()  # a newer trade learned (rows)
                 if row.get("markPrice") is not None and ("markTime" not in mine or int(row.get("markTime") or 0) > int(mine["markTime"])):
                     mine["markPrice"], mine["markTime"] = str(row["markPrice"]), int(row["markTime"])
                     if row.get("indexPrice") is not None:
@@ -9776,6 +10117,7 @@ class HyperliquidStream(PushStream):
     closing a quiet connection."""
     NAME = "Hyperliquid 推送"
     TICK_SECONDS = 45.0
+    DATA_SILENT = True  # 1.155.10 (B P1-09): the pong answering each ping is no price (PushStream.read)
 
     def __init__(self, bot: "Bot", connect: Any = None):
         super().__init__(connect)
@@ -9821,6 +10163,7 @@ class HyperliquidStream(PushStream):
             return
         if channel == "error":
             self.error, self.error_at = brief_error(str(msg.get("data") or "error"), 120), time.time()
+            self.sub_error_at = time.monotonic()  # 1.155.10 (B P1-09): no price after it soon ends the connection (PushStream.read)
             return
         if channel != "activeAssetCtx":
             return
@@ -10209,8 +10552,25 @@ class TouchMarket:
             rows = await self.get("klines", symbol=self.spec.symbol, interval="1h", startTime=cursor - cursor % 3_600_000,
                                   endTime=end, limit=1000)
             done = [r for r in rows if isinstance(r, list) and len(r) > 6 and int(r[6]) < end]
+            expect = cursor - cursor % 3_600_000  # the next hour the answer should hold
             for row in done:
-                if int(row[6]) < cursor or not (float(row[3]) <= low or float(row[2]) >= high):
+                if int(row[6]) < cursor:
+                    continue
+                while expect < int(row[0]):
+                    # 1.155.10 (outside audits, 12-04: A R11): an hour missing from the hourly answer was stepped over — a line
+                    # reached in it never seen, a later hour's touch of the other line recorded as first (or the window read
+                    # clear through it). It is read from its minutes; those incomplete too, the record stops before it
+                    result = await self.scan_hour(expect, cursor, end)
+                    if result and result["kind"] == "unread":
+                        self.store.put(f"touch:{self.spec.slug}", {"kind": "clear", "through": max(cursor, int(result["time"])),
+                                                                   "start": self.start_ms})
+                        return
+                    if result:
+                        self.store.put(f"touch:{self.spec.slug}", {**result, "start": self.start_ms})
+                        return
+                    expect += 3_600_000
+                expect = int(row[0]) + 3_600_000
+                if not (float(row[3]) <= low or float(row[2]) >= high):
                     continue
                 result = await self.scan_hour(int(row[0]), cursor, end, (float(row[2]), float(row[3])))
                 if result:
@@ -10235,6 +10595,7 @@ class TouchMarket:
                                   endTime=self.window_end - 1, limit=1000)
             minutes = [r for r in rows if isinstance(r, list) and len(r) > 6 and int(r[0]) >= cursor - 59_999
                        and int(r[0]) <= self.spec.deadline_ms]
+            shown: set[int] = set()
             for row in minutes:
                 opened, closed, hi, lo = int(row[0]), int(row[6]), float(row[2]), float(row[3])
                 if closed < cursor:
@@ -10242,9 +10603,13 @@ class TouchMarket:
                 hit_low, hit_high = lo <= low, hi >= high
                 if hit_low or hit_high:
                     kind = "ambiguous" if (hit_low and hit_high) or opened < self.start_ms else "low" if hit_low else "high"
-                    self.store.put(f"touch:{self.spec.slug}", {"kind": kind, "time": opened, "hi": hi, "lo": lo,
-                                                               "start": self.start_ms})
+                    record = {"kind": kind, "time": opened, "hi": hi, "lo": lo}
+                    if gap := [t for t in range(cursor - cursor % 60_000, opened, 60_000) if t not in shown]:
+                        # 1.155.10 (A R11): a minute missing before the first one shown to reach a line may hold the first touch
+                        record = {"kind": "ambiguous", "time": gap[0], "gap": len(gap), "hi": hi, "lo": lo}
+                    self.store.put(f"touch:{self.spec.slug}", {**record, "start": self.start_ms})
                     return
+                shown.add(opened)
             seen = {int(r[0]) for r in minutes}
             gap = [t for t in range(cursor - cursor % 60_000, min(self.spec.deadline_ms, max(seen, default=0)) + 1, 60_000) if t not in seen]
             if gap:
@@ -10261,9 +10626,12 @@ class TouchMarket:
 
     async def peek(self, start: int, now_ms: int) -> dict | None:
         """The closed minutes from ``start`` (inside the hour still running) up to now: a line reached in one of them
-        is a hit like any other; the minute still forming decides nothing."""
+        is a hit like any other; the minute still forming decides nothing. 1.155.10 (outside audits, 12-04: A R11): nor
+        does one shown after a minute missing from the answer (that minute may have reached the other line first): the
+        hour is left to the hourly pass once it has closed, where its own bar decides (scan_hour)."""
         rows = await self.get("klines", symbol=self.spec.symbol, interval="1m", startTime=start, endTime=now_ms, limit=60)
         low, high = float(self.spec.low), float(self.spec.high)
+        shown: set[int] = set()
         for row in rows:
             if not (isinstance(row, list) and len(row) > 6):
                 continue
@@ -10272,8 +10640,11 @@ class TouchMarket:
                 continue
             hit_low, hit_high = lo <= low, hi >= high
             if hit_low or hit_high:
+                if any(t not in shown for t in range(start - start % 60_000, opened, 60_000)):
+                    return None
                 kind = "ambiguous" if (hit_low and hit_high) or opened < self.start_ms else "low" if hit_low else "high"
                 return {"kind": kind, "time": opened, "hi": hi, "lo": lo}
+            shown.add(opened)
         return None
 
     def verified_clear(self) -> bool:
@@ -10287,27 +10658,45 @@ class TouchMarket:
         clear (a line reached first in it, the other one later: the market settled here on the other one — a YES bought at 47¢
         booked −$47 where it made +$53, in the day's loss stop until Predict's result). The bar decides then: one line reached,
         that one (no earlier hour reached either); both, or the window's opening hour (the bar holds the minutes before it), a
-        manual check."""
+        manual check. 1.155.10 (outside audits, 12-04: A R11): so it does when the missing minute comes before the first one
+        shown to reach a line (the hit shown was taken as first; the missing minute may have reached the other line). ``bar``
+        None (the hourly answer left the hour out, scan): a hit after a missing minute is a manual check; no hit with minutes
+        missing, the hour is unread ({"kind": "unread", "time": the first missing minute})."""
         rows = await self.get("klines", symbol=self.spec.symbol, interval="1m", startTime=hour_ms, endTime=hour_ms + 3_599_999, limit=60)
+        first = max(hour_ms, start - start % 60_000)
+        shown: set[int] = set()
         for row in rows:
             opened, closed, hi, lo = int(row[0]), int(row[6]), float(row[2]), float(row[3])
             if closed < start:
                 continue
             hit_low, hit_high = lo <= float(self.spec.low), hi >= float(self.spec.high)
             if not (hit_low or hit_high):
+                shown.add(opened)
                 continue
+            if gap := [t for t in range(first, opened, 60_000) if t not in shown]:
+                decided = self.bar_decides(bar, hour_ms, gap)
+                return decided or {"kind": "ambiguous", "time": gap[0], "hi": hi, "lo": lo, "gap": len(gap)}
             if opened < self.start_ms or closed > end or (hit_low and hit_high):
                 return {"kind": "ambiguous", "time": opened, "hi": hi, "lo": lo}
             return {"kind": "low" if hit_low else "high", "time": opened, "hi": hi, "lo": lo}
         seen = {int(row[0]) for row in rows if isinstance(row, list) and row}
-        gap = [t for t in range(max(hour_ms, start - start % 60_000), hour_ms + 3_600_000, 60_000) if t not in seen]
-        if bar is not None and gap:
-            hi, lo = bar
-            hit_low, hit_high = lo <= float(self.spec.low), hi >= float(self.spec.high)
-            if hit_low or hit_high:
-                kind = "ambiguous" if (hit_low and hit_high) or hour_ms < self.start_ms else "low" if hit_low else "high"
-                return {"kind": kind, "time": hour_ms, "hi": hi, "lo": lo, "gap": len(gap)}
-        return None
+        gap = [t for t in range(first, hour_ms + 3_600_000, 60_000) if t not in seen]
+        if gap and bar is None:
+            return {"kind": "unread", "time": gap[0], "gap": len(gap)}
+        return self.bar_decides(bar, hour_ms, gap) if gap else None
+
+    def bar_decides(self, bar: tuple[float, float] | None, hour_ms: int, gap: list[int]) -> dict | None:
+        """The hour's own bar on a minute missing from its 1-minute answer (scan_hour): one line reached in the hour, that one
+        (a missing minute can have reached no other); both, or the window's opening hour, a manual check; None without a bar
+        or when the bar reached neither."""
+        if bar is None:
+            return None
+        hi, lo = bar
+        hit_low, hit_high = lo <= float(self.spec.low), hi >= float(self.spec.high)
+        if not (hit_low or hit_high):
+            return None
+        kind = "ambiguous" if (hit_low and hit_high) or hour_ms < self.start_ms else "low" if hit_low else "high"
+        return {"kind": kind, "time": hour_ms, "hi": hi, "lo": lo, "gap": len(gap)}
 
     def odds(self, now_ms: int) -> TouchOdds | str:
         hist = self.history
@@ -10574,7 +10963,10 @@ def window_hours_hold(spec: "UpDownSpec") -> str:
 
 def window_title_text(question: str, spec: "UpDownSpec") -> str:
     """A 15-minute market's question names its time range ("… 10:00PM-10:15PM ET"): when it does, it must start where the
-    slug's time was read as the start (WindowUpDownSpec), or nothing is suggested. "" when it agrees or says no time."""
+    slug's time was read as the start (WindowUpDownSpec), or nothing is suggested. "" when it agrees or says no time.
+    1.155.10 (outside audits, 12-04: A §4): and end where the window ends, on the date it starts (ET) when the question
+    names one — the start alone let a 30-minute or hour range, a 5-minute card's question over 15 minutes, or another
+    day's market pass (a wrong τ for the model trader and the rule taker)."""
     found = re.search(r"(\d{1,2}):(\d{2})\s*([AP]M)?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})\s*([AP]M)?\s*(?:ET|EST|EDT)\b", question, re.I)
     if not found:
         return ""
@@ -10590,9 +10982,16 @@ def window_title_text(question: str, spec: "UpDownSpec") -> str:
         start = wall(h1, m1, half1)
     at = spec.start_ms + 60_000
     et = dt.datetime.fromtimestamp(at / 1000, dt.timezone(dt.timedelta(hours=us_eastern_offset(at))))
-    if start == et.hour * 60 + et.minute:
-        return ""
-    return (f"Predict 市场写的时间段（{found.group(0)}）和按链接推算的窗口（{et:%H:%M} ET 起）对不上，请核实；暂不给建议")
+    if start != et.hour * 60 + et.minute:
+        return (f"Predict 市场写的时间段（{found.group(0)}）和按链接推算的窗口（{et:%H:%M} ET 起）对不上，请核实；暂不给建议")
+    finish = et_clock(spec.end_ms + 60_000)
+    if (end - (finish.hour * 60 + finish.minute)) % 1440:  # (a window ending at midnight: 12:00AM)
+        return (f"Predict 市场写的时间段（{found.group(0)}）和按链接推算的窗口（{et:%H:%M}–{finish:%H:%M} ET）对不上，"
+                "请核实；暂不给建议")
+    day = MONTH_DAY.search(question[:found.start()])  # (the date named before the time range)
+    if day and (MONTHS.index(day.group(1).lower()) + 1, int(day.group(2))) != (et.month, et.day):
+        return f"Predict 市场写的日期（{day.group(0)}）和按链接推算的窗口（{et:%m-%d} ET）对不上，请核实；暂不给建议"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -10831,11 +11230,12 @@ class HourlyUpDownSpec:
             day = dt.date(int(found.group(3)), MONTHS.index(found.group(1)) + 1, int(found.group(2)))
         except ValueError:
             return None
-        for offset in (-4, -5):  # the date's own offset (on a switch day, the one that names the slug back)
-            ms = et_ms(day.year, day.month, day.day, hour, 0, offset)
-            if self.slug_of(ms) == slug:
-                return ms
-        return None
+        # the date's own offset (on a switch day, the one that names the slug back). 1.155.10 (outside audits, 12-04: B P2-10):
+        # on the fall-back night 1am ET comes twice (05:00 and 06:00 UTC), both hours named by this one slug, and the first
+        # was taken whichever the listing meant. Which hour a listing is cannot be told from its slug: neither is taken (that
+        # market is left alone, once a year)
+        starts = [ms for offset in (-4, -5) if self.slug_of(ms := et_ms(day.year, day.month, day.day, hour, 0, offset)) == slug]
+        return starts[0] if len(starts) == 1 else None
 
     def on_grid(self, start_ms: int) -> bool:
         return start_ms % self.window_ms == 0
@@ -11886,6 +12286,26 @@ class IndexUpDownMarket(UpDownMarket):
             return candle
         return self.strike if abs(self.strike - candle) <= candle * self.STRIKE_TOLERANCE else candle
 
+    def keep_strike(self, value: D) -> None:
+        """Predict's start price for this window, kept with it (updown:<slug>:strike; written when it changes): a window
+        judged after the card has moved on (Bot.updown_of: another object, no figure in hand) still knows it (odds).
+        What was written is remembered with its window (the review after the merge: a new window whose start price was the
+        last one's to the cent was never written — the card rolls on to the next slug in the same object)."""
+        kept = (self.spec.slug, value)
+        if self.__dict__.get("strike_kept") != kept:
+            self.strike_kept = kept
+            self.store.put(f"updown:{self.spec.slug}:strike", {"price": str(value)})
+
+    def kept_strike(self) -> D | None:
+        """The start price Predict showed for this window: the one in hand, else the one kept (keep_strike)."""
+        if self.strike is not None:
+            return self.strike
+        saved = kept_read(self, "strike", "updown", self.spec.slug, lambda: self.store.get(f"updown:{self.spec.slug}:strike"))
+        with contextlib.suppress(TypeError, KeyError, ValueError, decimal.InvalidOperation):
+            if isinstance(saved, dict) and saved.get("price") is not None:
+                return D(str(saved["price"]))
+        return None
+
     def lead_start(self) -> tuple[D, int] | None:
         """The exchange price in force at the window's start moment and its time, kept per window (updown:<slug>:lead);
         None until kept, or when the bot came too late for it (note_lead). (1.154.40: read once a write — kept_read.)"""
@@ -12179,6 +12599,14 @@ class IndexUpDownMarket(UpDownMarket):
         if line is not None and final is not None:
             if abs(final - line) <= line * self.TIE:
                 return (f"终点{self.WORD} {final:,.4f} 与起点 {line:,.4f} 相差不到 {float(self.TIE) * 100:g}%，"
+                        "Chainlink 的报价可能不同：以 Predict 的结算为准")
+            strike = self.kept_strike()
+            if (strike is not None and strike > 0 and strike != line and abs(strike - line) <= line * self.STRIKE_TOLERANCE
+                    and not (final > max(line, strike) or final < min(line, strike))):
+                # 1.155.10 (outside audits, 12-04: A R12): the window was priced against Predict's start price (line_used), a little
+                # off the candle, and the end lies between the two: settled here on the candle it read 涨 where the line priced
+                # (and the sample scored) said 跌 — which side Chainlink's own end lands is not known here
+                return (f"终点{self.WORD} {final:,.4f} 在起点 K 线 {line:,.4f} 与 Predict 起点价 {strike:,.4f} 之间，"
                         "Chainlink 的报价可能不同：以 Predict 的结算为准")
             up, down = float(final > line), float(final < line)
             return UpDownOdds(up, 0.0, down, 0.0, line, final, 0.0, True)
@@ -13209,10 +13637,15 @@ def et_date(ms: int) -> dt.date:
 
 
 def et_wall_ms(day: dt.date, hour: int, minute: int) -> int:
-    """US Eastern wall time on a date -> epoch ms, with that date's own offset (DST switches at 02:00; 17:00 UTC is the
-    same civil day either side of the switch)."""
-    probe = int(dt.datetime(day.year, day.month, day.day, 17, tzinfo=dt.timezone.utc).timestamp() * 1000)
-    return et_ms(day.year, day.month, day.day, hour, minute, us_eastern_offset(probe))
+    """US Eastern wall time on a date -> epoch ms, with the offset in force at that wall time. 1.155.10 (outside audits,
+    12-04: B P2-10): the date's afternoon offset was used, an hour out before the 02:00 switch: midnight of a switch day
+    (the stock cards' "read through" cursor) was 23:00 or 01:00. 01:00–01:59 of the fall-back night comes twice: the first
+    (EDT) is taken; a wall time the spring-forward skips is read on the offset before it."""
+    for offset in (-4, -5):
+        ms = et_ms(day.year, day.month, day.day, hour, minute, offset)
+        if us_eastern_offset(ms) == offset:
+            return ms
+    return et_ms(day.year, day.month, day.day, hour, minute, -5)
 
 
 def us_session(day: dt.date) -> tuple[int, int] | None:
@@ -13286,12 +13719,13 @@ def deadline_from_text(texts: list[str], after_ms: int) -> int:
                 continue
             try:
                 year, mon, day = pick(found.groups())
-                if not day:  # "by December": the month's last day
-                    nxt = dt.date(year or since.year, mon, 1) + dt.timedelta(days=32)
-                    day = (nxt.replace(day=1) - dt.timedelta(days=1)).day
-                date = dt.date(year or since.year, mon, day)
-                if not year and date < since:
-                    date = dt.date(since.year + 1, mon, day)
+                # 1.155.10 (outside audits, 12-04: B P2-10): the year first, then the month's last day. The last day was
+                # taken from the creation year and kept when the date moved to the next: "by February" created in mid-2027
+                # ended 2028-02-28, a day early (2028 is a leap year), and created in mid-2028 it was no date at all
+                last = lambda y: (dt.date(y + mon // 12, mon % 12 + 1, 1) - dt.timedelta(days=1)).day
+                if not year:  # the first such date on or after the market's creation
+                    year = since.year if (mon, day or last(since.year)) >= (since.month, since.day) else since.year + 1
+                date = dt.date(year, mon, day or last(year))  # "by December": the month's last day
             except ValueError:
                 continue
             return et_wall_ms(date, 23, 59)
@@ -13676,10 +14110,18 @@ class RangeMarket:
         hist = dict(self.history) or {"start": start, "through": start - start % 60_000, "high": None, "high_at": 0, "low": None, "low_at": 0}
         running: dict = {}
 
+        gaps: list[int] = []  # 1.155.10 (A R11): where a candle was missing from an answer (the first only matters)
+
         def take(row: list) -> None:
             opened, closed, high, low = int(row[0]), int(row[6]), float(row[2]), float(row[3])
             if opened <= start < closed and hist.get("open") is None:
                 hist["open"] = float(row[1])  # the window's first price: which side of it a level sits on
+            if opened > int(hist["through"]) and not gaps:
+                # 1.155.10 (outside audits, 12-04: A R11): a candle missing from the answer before this one — "through" stepped
+                # over it, and a level reached only in it read as not reached (complete(): settled NO for good, a missed touch
+                # bought as No at a few cents). The extremes after it still count (a level reached there is reached);
+                # "through" stays at the gap until a read brings it (complete() False, advice held: SCAN_STALE_MS)
+                gaps.append(int(hist["through"]))
             if closed >= now_ms:  # still running: counts now, persisted once it is over
                 running.update(open=opened, high=high, low=low)
                 return
@@ -13687,7 +14129,8 @@ class RangeMarket:
                 hist["high"], hist["high_at"] = high, opened
             if hist["low"] is None or low < hist["low"]:
                 hist["low"], hist["low_at"] = low, opened
-            hist["through"] = closed + 1
+            if not gaps:
+                hist["through"] = closed + 1
 
         def candles(rows: Any, cursor: int, until: int, word: str) -> list:
             if not isinstance(rows, list):  # an error object is not "no candles" (that would close the window unread)
@@ -13702,17 +14145,19 @@ class RangeMarket:
                 take(row)
                 if running:
                     break
-            if not running and now_ms >= first_hour and rows:  # (1.154.76, P1-14: on an answer with candles in it — an empty one is read again)
-                hist["through"] = max(int(hist["through"]), first_hour)  # minutes without a candle had no trades
+            if not running and now_ms >= first_hour and rows and not gaps:  # (1.154.76, P1-14: on an answer with candles in it — an empty one is read again)
+                # the opening hour's minutes after the last one in the answer: those had no trades (1.155.10: none missing
+                # between the candles the answer has — those are a read that failed, as an hour is below)
+                hist["through"] = max(int(hist["through"]), first_hour)
         for _ in range(50):
             cursor = int(hist["through"])
-            if running or cursor >= end:
+            if running or cursor >= end or gaps:
                 break
             rows = candles(await self.get("klines", symbol=self.spec.symbol, interval="1h", startTime=cursor,
                                           endTime=min(now_ms, end) - 1, limit=1000), cursor, end, "小时")
             for row in rows:
                 take(row)
-            if len(rows) < 1000 or running:
+            if len(rows) < 1000 or running or gaps:
                 break
         # 1.154.76 (an outside audit, P1-14): the window is read to its end once its last hour's candle is in (that candle's close
         # is the end: "through" reaches it by itself). It was stamped so, over the end, whatever the read had brought — "hours
@@ -14570,7 +15015,10 @@ CONTROL_FORMS: dict[str, dict] = {
 CONTROL_FORMS["PREOPEN_WEEKEND_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
                                            "nonecap": "无（周末一张都不挂）",
                                            "offask": "一键全关：北京时间周六 00:00 到周一 08:00 开始的场次一张都不挂，周末里已挂的撤掉（再点亮一张卡就恢复）。继续？"}
-CONTROL_CLEARABLE = frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
+CONTROL_CLEARABLE = (frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
+                     # 1.155.10 (outside audits, 12-04: B P1-15): ...and the pre-open ladders whose empty button means something of its own —
+                     # 只挂第一档, 跟所有卡一样, 不用: it removed the saved value, and the environment's ladder (a longer one) came back
+                     | {k for k, form in CONTROL_FORMS.items() if k.startswith("PREOPEN_") and form.get("kind") == "text" and "" in form.get("presets", ())})
 # A resting paper order is placed only on a book it could fill in: both sides quoted, no further apart than this. A lone
 # 0.2¢ bid under an 80¢ ask is not a quote anyone sells into: an order joining it would rest until the result and tell
 # nothing (10-03: 54 such price-ladder orders sat as 挂单中 0/100 for weeks).
@@ -15975,8 +16423,8 @@ def merge_preopen_summary(rows: list[dict], extra: Mapping, days: int = 14) -> l
 def book_mark(book: "PredictBook | None", side: str) -> float | None:
     """The book's middle as the mark of an open position on ``side`` (the Yes bid and ask for 涨 / Yes, their complement
     for 跌 / No); None on a one-sided or empty book, which marks nothing (a lone quote is no price)."""
-    if book is None or not book.bid or not book.ask:
-        return None
+    if book is None or not book.bid or not book.ask or book_crossed(book):
+        return None  # 1.155.10 (B P2-09 / A §4): nor a crossed one (a snapshot mid-update: 65/40 marked +$2.50 on 100 bought at 50¢)
     mid = (float(book.bid[0]) + float(book.ask[0])) / 2
     return mid if side == "up" else 1 - mid
 
@@ -16155,9 +16603,13 @@ def judged_fair(trade: Mapping, fair: Any = None) -> float:
 
 
 def sim_ev_bets(trades: list[dict]) -> list[dict]:
-    """The model trader's settled records as bets: EV = the net edge at the order × shares (the page's 下单时预期), P&L =
-    (payout − price) × shares; the way (挂单 / 吃单) is the strategy, the card (card_of) the market. A record without a
-    fill or a result is no bet."""
+    """The model trader's settled records as bets: EV = (the fair price the order was judged by − the price paid) × shares,
+    P&L = (payout − price) × shares; the way (挂单 / 吃单) is the strategy, the card (card_of) the market. A record without a
+    fill or a result is no bet. 1.155.10 (outside audits, 12-04: B P2-03(2)): EV was the net edge at the order × shares —
+    the edge is set once, at the decision, and a real taker's price is its fill's (average + fee), a fee trim's (the money
+    spent over the shares held) or an adoption's later: a taker decided at 51¢ and filled at 54¢ claimed $8.85 where its cost
+    left $4.98, the slippage booked as the model's error (z down, the hourly notice). The same figure for a record whose price
+    stayed (every paper one, a maker): its edge is that difference. A record without its fair price keeps the edge."""
     out = []
     for t in trades:
         shares = float(t.get("shares") or 0)
@@ -16166,8 +16618,8 @@ def sim_ev_bets(trades: list[dict]) -> list[dict]:
         price, edge = float(t.get("price") or 0), float(t.get("edge") or 0)
         fair = judged_fair(t) if t.get("fair") is not None else price + edge  # (the probability its edge was judged by: capped as it was)
         out.append(ev_bet(int(t.get("opened") or 0), "原策略挂单" if t.get("maker") else "原策略吃单", card_of(t), price, shares, fair,
-                          edge * shares, (float(t["payout"]) - price) * shares, ev_event(t.get("market_id"), t.get("market")),
-                          1 if t.get("side") == "up" else -1))
+                          ((fair - price) if t.get("fair") is not None else edge) * shares, (float(t["payout"]) - price) * shares,
+                          ev_event(t.get("market_id"), t.get("market")), 1 if t.get("side") == "up" else -1))
     return out
 
 
@@ -16685,21 +17137,55 @@ def journal_days_label(d0: dt.date, d1: dt.date, today: dt.date) -> str:
 
 
 
-def journal_filter_of(params: Mapping) -> dict[str, str]:
+def journal_filter_of(params: Mapping, cards: Any = None) -> dict[str, str]:
     """The filter in a query's parameters (parse_qs): a card (card_of), a kind (SIM_KINDS), a way (maker / taker); unknown
-    values dropped, a card cut at 80 characters."""
+    values dropped, a card cut at 80 characters. ``cards``: the cards known (Bot.journal_card_names, called with the card asked
+    for) — a card not among them is dropped too (1.155.10, outside audits, 12-04: B P1-14); None: a card is kept as given."""
     first = lambda key: str((params.get(key) or [""])[0]).strip()
     flt = {"card": first("card")[:80], "kind": first("kind"), "way": first("way")}
     if flt["kind"] not in SIM_KINDS:
         flt["kind"] = ""
     if flt["way"] not in JOURNAL_WAYS:
         flt["way"] = ""
+    if flt["card"] and cards is not None and flt["card"] not in (cards(flt["card"]) if callable(cards) else cards):
+        flt["card"] = ""
     return {k: v for k, v in flt.items() if v}
 
 
 def journal_match(trade: dict, flt: Mapping) -> bool:
     return ((not flt.get("card") or card_of(trade) == flt["card"]) and (not flt.get("kind") or trade.get("kind") == flt["kind"])
             and (not flt.get("way") or bool(trade.get("maker")) == JOURNAL_WAYS[flt["way"]]))
+
+
+CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")  # a cell beginning with one of these is a formula to a spreadsheet app
+
+
+def csv_safe(value: Any) -> Any:
+    """A cell of an export as a spreadsheet app reads it as text (1.155.10, outside audits, 12-04: B P1-14): one that begins like a
+    formula (=, +, -, @, a tab, a carriage return) and is not a number gets a leading ' — a market's title, a note or a link's
+    filter written in as =HYPERLINK(…) ran when the owner opened the file in Excel. A number written as text (-0.234568) stays."""
+    if not isinstance(value, str) or not value.startswith(CSV_RISKY):
+        return value
+    try:
+        float(value)
+        return value
+    except ValueError:
+        return "'" + value
+
+
+class CsvSafeWriter:
+    """csv.writer's writerow / writerows, every cell through csv_safe: what the exports write with (window_csv, export_csv,
+    journal_csv, journal_summary_csv)."""
+
+    def __init__(self, out: Any):
+        self.writer = csv.writer(out)
+
+    def writerow(self, row: Iterable) -> Any:
+        return self.writer.writerow([csv_safe(v) for v in row])
+
+    def writerows(self, rows: Iterable) -> None:
+        for row in rows:
+            self.writerow(row)
 
 
 def journal_filter_text(flt: Mapping) -> str:
@@ -17017,7 +17503,9 @@ def price_evidence(what: str, source: str, symbol: str, kind: str, price: Any, q
 def taker_quote(book: PredictBook, side: str, shares: float, fee_bps: int, cap: float | None = None) -> dict | None:
     """Buying up to ``shares`` of one side now across the book — only the levels at or under ``cap`` when one is given
     (the dearest acceptable price, taker_cap): average price, shares got (fewer when the book is thin or dear), fee per
-    share, cost per share (average + fee), the best price, the levels walked and the cap. None when nothing is there."""
+    share bought, the shares kept once Predict takes the fee in shares (held), cost per share kept (average + held_fee:
+    1.155.10, outside audits, 12-04: b10 4a — it was average + fee, a share bought), the best price, the levels walked and
+    the cap. None when nothing is there."""
     levels = side_levels(book, side)
     if cap is not None:
         levels = [(p, q) for p, q in levels if p <= cap + 1e-9]
@@ -17034,8 +17522,8 @@ def taker_quote(book: PredictBook, side: str, shares: float, fee_bps: int, cap: 
         walked.append([price, take])
         left -= take
     fee = taker_fee(avg, fee_bps)
-    return {"avg": avg, "got": got, "fee": fee, "cost": avg + fee, "best": levels[0][0], "short": got < shares - 1e-9, "want": shares,
-            "levels": walked, "cap": cap}
+    return {"avg": avg, "got": got, "fee": fee, "held": got * max(avg - fee, 0.0) / avg if avg > 0 else 0.0, "cost": avg + held_fee(avg, fee_bps),
+            "best": levels[0][0], "short": got < shares - 1e-9, "want": shares, "levels": walked, "cap": cap}
 
 
 def maker_fill(trade: dict, book: PredictBook) -> tuple[float, dict]:
@@ -17130,9 +17618,15 @@ def sim_fill_expectation(trade: dict) -> float:
     fills = trade.get("fills") or []
     if not fills:
         return trade["edge"] * trade["shares"]
+    # 1.155.10 (outside audits, 12-04: B P2-03(2)): a record trimmed to fewer shares than its fills bought — the fee Predict takes
+    # in shares (live_fee_trim, the positions check's trim) — costs the money spent over the shares held: its price went up,
+    # the fills' shares stayed what was bought, and the post-trim price × the shares bought read $5.06 where the cost made it
+    # $4.98. Each fill is counted for its part of the shares held.
+    bought = sum(float(f["shares"]) for f in fills)
+    part = float(trade.get("shares") or 0) / bought if bought > float(trade.get("shares") or 0) + 1e-9 else 1.0
     # (each fill's fair price capped as the trader caps a side, 1.154.77: judged_fair — the order's edge is the capped one)
     # (1.154.79: a fill of a card SIM_MARKET_BLEND takes toward the market — its own "judged" fair, as the order's edge)
-    return sum((judged_fair(trade, f["judged"] if f.get("judged") is not None else f.get("fair", trade["fair"])) - trade["price"]) * float(f["shares"])
+    return sum((judged_fair(trade, f["judged"] if f.get("judged") is not None else f.get("fair", trade["fair"])) - trade["price"]) * (float(f["shares"]) * part)
                for f in fills)
 
 
@@ -17251,6 +17745,19 @@ def sim_stats_of(rows: list[tuple]) -> dict:
             "markout": markout}
 
 
+PNL_EVEN = 1e-9  # (a P&L this close to 0 is even: preopen.review_summary's)
+
+
+def pnl_signs(trades: list[dict]) -> dict:
+    """The settled records among ``trades`` won, lost or even by their P&L's sign — (payout − price) × shares — as the pre-open
+    mode (preopen.review_summary) and the rule taker (rules.tile_money) count theirs. 1.155.10 (outside audits, 12-04: A §4
+    平 vs 赢): the review page's live tiles add the model trader's real orders (journal_part) to those two, and sim_stats counts
+    by the result's direction — a 50/50 result bought at 40¢ (+$10) read 平 beside the others' 赢."""
+    pnls = [(t["payout"] - t["price"]) * t["shares"] for t in trades if t["status"] == "settled"]
+    return {"wins": sum(1 for x in pnls if x > PNL_EVEN), "losses": sum(1 for x in pnls if x < -PNL_EVEN),
+            "ties": sum(1 for x in pnls if abs(x) <= PNL_EVEN)}
+
+
 def sim_status(trade: dict) -> str:
     """'持仓' / '挂单中' / '挂单中（推定成交 30/100 份）' / '未成交' / '已撤单' / '赢 +$38.00' / '输 −$62.00' / '平局 −$12.00'."""
     status = trade["status"]
@@ -17281,7 +17788,8 @@ WEB_PAGE = """<!doctype html>
 <title>收盘涨跌概率</title>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#dd3a40;--down:#17a05b;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#e4262d;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+/* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on white was 3.4:1, on its tint 3.0:1 (AA asks 4.5:1) */
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#e4262d;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -17647,7 +18155,8 @@ const sideOf=x=>Array.isArray(x)?x.filter(l=>Array.isArray(l)&&fin(l[0])&&fin(l[
 function edgesFor(p,fair){  // the server's four edges, for the viewer's trade size: 挂涨@买1, 挂跌@1−卖1, 吃涨@卖1, 吃跌@1−买1
   // 1.154.89 (an outside audit, 11-29: BE-02): cut — the buy ran past the levels this page was sent while the server holds more
   // (the block's "more": a deep side comes cut at the levels worth PREDICT_PAGE_DEPTH_USD): its average is too good, never suggested
-  const n=amount||p.notional||100,bps=p.fee_bps||0,fd=1-fair,fee=x=>bps/1e4*Math.min(x,1-x),[up,dn]=p.sides||["涨","跌"],out=[];
+  // 1.155.10 (outside audits, 12-04: b10 4a): the fee per share kept, as the server's held_fee — Predict takes it in shares
+  const n=amount||p.notional||100,bps=p.fee_bps||0,fd=1-fair,fee=x=>{const f=bps/1e4*Math.min(x,1-x);return x>f?x*f/(x-f):1},[up,dn]=p.sides||["涨","跌"],out=[];
   const bids=sideOf(p.bids),asks=sideOf(p.asks),more=Array.isArray(p.more)?p.more:[];
   if(bids.length){const[bid,size]=bids[0];out.push({label:"挂"+up,up:true,maker:true,price:bid,edge:fair-bid,size,gross:fair-bid,fee:0,slip:0,short:false});
     const[avg,sh,short]=takerFill(bids.map(([x,q])=>[1-x,q]),n),f=fee(avg);
@@ -17660,8 +18169,10 @@ function bestOf(edges,need){  // the largest net edge above the bar; a maker win
   return edges.filter(e=>e.edge>need).reduce((a,b)=>!a||rank(b)>rank(a)||(rank(b)===rank(a)&&b.maker&&!a.maker)?b:a,null)}
 function bookView(p){  // a book block's edges for the chosen size, its suggestion, and every direction that may be suggested
   if(!p||p.fair==null||p.need==null)return{edges:[],pool:[],best:null,ok:[]};  // priced blocks carry need; the chips are computed here from the depth (data.json carries no edges)
-  const edges=edgesFor(p,p.fair),pool=(p.makers===false?edges.filter(e=>!e.maker):edges).filter(e=>!e.cut),blocked=!!(p.stale||p.hold),need=p.need||0;
-  return{edges,pool,best:blocked?null:bestOf(pool.filter(e=>e.maker||!e.short),need),ok:blocked?[]:pool.filter(e=>e.edge>need)}}  // pool: the directions that may be suggested (a cut buy never: BE-02); the best never a buy the book cannot fill (1.154.99)
+  const edges=edgesFor(p,p.fair),pool=(p.makers===false?edges.filter(e=>!e.maker):edges).filter(e=>!e.cut),blocked=!!(p.stale||p.hold||p.crossed),need=p.need||0;
+  // 1.155.10 (outside audits, 12-04: B P2-09 / A §4): a crossed book suggests nothing; nor does a buy the book cannot fill — in ok too
+  // (the hot strip, the filters, a ladder's red cells: a one-share "吃涨 +35¢" stood there while the best chip left it out)
+  return{edges,pool,best:blocked?null:bestOf(pool.filter(e=>e.maker||!e.short),need),ok:blocked?[]:pool.filter(e=>e.edge>need&&(e.maker||!e.short))}}  // pool: the directions that may be suggested (a cut buy never: BE-02); the best never a buy the book cannot fill (1.154.99)
 function view(it){  // a card's suggestions (a ladder: every level's) and its best one, for highlights, filters and sorting
   if(it.kind==="ladder"){const ok=[];let best=null;
     (it.ladder.rows||[]).filter(r=>!r.touched).forEach(r=>{const v=bookView(r);ok.push(...v.ok);if(v.best&&(!best||v.best.edge>best.edge))best=v.best});
@@ -17672,14 +18183,14 @@ function chipDetail(e,ctx){  // everything behind one edge chip, readable on a p
   line($("b","",e.label+" @ "+cent(e.price)),e.maker?"：挂单排队，成交不保证，免手续费":"：立即成交");
   line("模型公平价 "+cent(fair)+" − "+cent(e.price)+" = 毛优势 "+sg(e.gross));
   if(e.maker)line("这个价位已有 "+qty(e.size)+" 份在排队");
-  else line("按 $"+(amount||ctx.notional)+" 吃单：均价 "+cent(e.price+e.slip)+"（深度滑点 "+sg(e.slip)+"）· 手续费 "+cent(e.fee)+"/份 · "+
+  else line("按 $"+(amount||ctx.notional)+" 吃单：均价 "+cent(e.price+e.slip)+"（深度滑点 "+sg(e.slip)+"）· 手续费 "+cent(e.fee)+"/到手份（以份额扣）· "+
     (e.cut?"本页收到的档位只够买 "+qty(e.size)+" 份":e.short?"盘口只够买 "+qty(e.size)+" 份，金额超出已读取的深度":"约 "+qty(e.size)+" 份"));
   const counted=!(e.maker&&ctx.makers===false)&&!e.cut,ok=counted&&e.edge>ctx.need;
   if(e.cut)line($("span","warn","这个金额要吃到本页没收到的更深档位，实际均价更高、净优势更低：不算建议，也不标红框"));  // (1.154.89, BE-02)
   else if(!counted)line($("span","warn",ctx.maker_note||"这类档位的挂单不算建议：挂的价位往往只是对面一张远离行情的挂单，基本不会成交"));
   line("净优势 "+sg(e.edge)+" · 建议门槛 "+cent(ctx.need)+(ctx.swing&&ctx.swing>=ctx.need-1e-9?"（模型误差）":"（最低净优势）")+" → ",$("b",ok?"ok":"no",ok?"满足":counted?"不满足":"不计入"));
   const hb=ctx.hot??HOT;if(ok)line("高亮门槛 "+Math.round(hb*100)+"¢ → "+(e.edge>=hb?"标红框":"不标红框"));
-  if(ctx.stale)line($("span","warn","盘口过期：不给建议"));else if(ctx.hold)line($("span","warn","暂不建议："+ctx.hold));
+  if(ctx.stale)line($("span","warn","盘口过期：不给建议"));else if(ctx.crossed)line($("span","warn","盘口交叉（买1 ≥ 卖1）：不给建议"));else if(ctx.hold)line($("span","warn","暂不建议："+ctx.hold));
   return d}
 function chips(key,v,ctx){  // the four edge chips; tap one for its details (kept open across the 10-second refresh)
   const box=$("div","edgebox"),g=$("div","edges"),sel=openChip[key];
@@ -17689,7 +18200,7 @@ function chips(key,v,ctx){  // the four edge chips; tap one for its details (kep
     if(e.short)x.append($("span","short","深度不足"));
     x.addEventListener("click",ev=>{ev.preventDefault();ev.stopPropagation();openChip[key]=sel===e.label?null:e.label;if(last)render(last)});g.append(x)});
   box.append(g);const e=v.edges.find(x=>x.label===sel);if(e)box.append(chipDetail(e,ctx));return box}
-const ctxOf=p=>({fair:p.fair,need:p.need||0,swing:p.swing||0,hold:p.hold||"",stale:p.stale,notional:p.notional||100,makers:p.makers!==false,maker_note:p.maker_note||""});
+const ctxOf=p=>({fair:p.fair,need:p.need||0,swing:p.swing||0,hold:p.hold||"",stale:p.stale,crossed:!!p.crossed,notional:p.notional||100,makers:p.makers!==false,maker_note:p.maker_note||""});
 function ageSpan(ms,old){const s=$("span","age");s.dataset.ms=ms;s.dataset.old=old;return s}
 function ages(it){  // when this card's price and book were last read, and what the price is (spot, a proxy's estimate, ...)
   const row=$("div","ages"),book=it.kind==="ladder"?Math.min(...(it.ladder.rows||[]).map(r=>r.fetched_ms||Infinity)):it.predict&&it.predict.fetched_ms;
@@ -17722,12 +18233,14 @@ function book(p,key){
   if(has&&!bids.length&&!asks.length){q.append($("span","mut","暂无挂单"));if(p.stale)q.append($("span","warn",p.age+" 秒前"))}
   else if(has){const b=bids[0],k=asks[0],lv=(t,l)=>{const x=$("span","",t+" ");x.append($("b","",l?cent(l[0]):"无"));if(l)x.append("×"+qk(l[1]));if(l)x.title=qty(l[1])+" 份";return x};
     q.append(lv("买1",b),lv("卖1",k));if(b&&k)q.title="价差 "+cent(k[0]-b[0]);
+    if(p.crossed)q.append($("span","warn","交叉"));  // (1.155.10, B P2-09: 买1 ≥ 卖1 — a snapshot mid-update)
     if(p.stale)q.append($("span","warn",p.age+" 秒前"))}
   else if(!p.error)q.append($("span","","等待获取"));
   const pp=pointsPill(p);if(pp)q.append(pp);  // the market's points, after the quotes (a narrow card wraps it, not the quotes)
   if(p.error)w.append($("div","warn small",(has?"刷新失败，显示上次盘口：":"")+p.error));
   const v=bookView(p);
-  if(v.edges.length){w.append(chips(key,v,{...ctxOf(p),hot:hotByCard[key]??HOT}));if(p.stale)w.append($("div","warn small","盘口过期，不给建议"))}  // framed = suggested, grey = not big enough
+  if(v.edges.length){w.append(chips(key,v,{...ctxOf(p),hot:hotByCard[key]??HOT}));if(p.stale)w.append($("div","warn small","盘口过期，不给建议"));
+    else if(p.crossed)w.append($("div","warn small","盘口交叉（买1 ≥ 卖1，快照停在更新中途），不给建议"))}  // framed = suggested, grey = not big enough
   const ml=makerLine(p.maker);if(ml)w.append(ml);
   const tl=takerLine(p.taker);if(tl)w.append(tl);
   const wr=whyRow(p);if(wr)w.append(wr);
@@ -17756,8 +18269,12 @@ function keyDialog(msg){  // the control key asked for in the page (1.154.36): p
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
-    const end=v=>{back.remove();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null)});box.append(p,inp,row);back.append(box);document.body.append(back);setTimeout(()=>inp.focus(),0)})}
+    // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
+    const prev=document.activeElement,wrap=document.querySelector(".wrap");
+    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
+    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实盘账户的挂单和持仓，需要控制口令（环境变量 WEB_CONTROL_KEY）：");
   if(k===null||!k.trim()){whyKeyBad=true;return false}try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}whyKeyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-11): a read is cut off after WHY_TIMEOUT_MS (it waited for ever, and no other read went out
@@ -17808,8 +18325,9 @@ function upColor(){return style==="us"?"var(--down)":"var(--up)"}function downCo
 function simCard(c,it){
   // paper trading: would buying every suggestion of 10¢ or more have made money? Results only, nothing is ever ordered
   // (1.154.89, an outside audit, 11-29: F02: a sum that is missing, null or not finite reads "—" — it read +$0.00, −$NaN, +$Infinity; a real 0 is +$0.00)
-  const s=it.sim,t=s.total,cents=fin(s.edge)?(s.edge*100).toFixed(0):"—",money=x=>fin(x)?(x>=0?"+$":"−$")+Math.abs(x).toFixed(2):"—",usd=x=>fin(x)?"$"+x.toFixed(2):"—";
-  const col=x=>x>0?upColor():x<0?downColor():"var(--muted)";
+  // (1.155.10, outside audits, 12-04: B P2-13: the sign and the colour go by the cents shown — −0.004 read a red "−$0.00")
+  const s=it.sim,t=s.total,cents=fin(s.edge)?(s.edge*100).toFixed(0):"—",money=x=>{if(!fin(x))return "—";const c=Math.round(x*100);return (c>=0?"+$":"−$")+(Math.abs(c)/100).toFixed(2)},usd=x=>fin(x)?"$"+x.toFixed(2):"—";
+  const col=x=>{const c=fin(x)?Math.round(x*100):0;return c>0?upColor():c<0?downColor():"var(--muted)"};
   const how=[];if(s.ways!=="只挂单")how.push("吃单按这么多份吃到的均价和手续费成交");if(s.ways!=="只吃单")how.push("挂单跟有效买1，只按盘口出现的卖单数量推定成交，出结果时没成交的部分作废，不再做的挂单撤掉");
   c.append($("div","small mut","净优势 ≥"+cents+"¢ 时按卡片建议买 "+s.shares+" 份，只记账不下单。"+(s.scope?"范围："+s.scope+"；"+s.ways+"。":"")+how.join("；")+"。先预结算，再以 Predict 结果确认。"));
   const jl=$("a","simj","完整复盘（每笔证据、导出）↗");jl.href=location.pathname.replace(/\\/$/,"")+"/journal";c.append(jl);
@@ -18086,10 +18604,12 @@ function tick(){
     const a=Math.max(0,now-ms);
     el.textContent=a<60e3?Math.round(a/1000)+" 秒前":a<3600e3?Math.floor(a/60e3)+" 分钟前":Math.floor(a/3600e3)+" 小时前";el.classList.toggle("old",a>Number(el.dataset.old))});
   drawStale();watchLive()}
+// 1.155.10 (outside audits, 12-04: B P2-13): the last good refresh in Beijing time, as the review page's (it was the device's)
+const BJT=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});
 function drawStale(){  // a failed refresh says the cards are old; past STALE_MS their suggestions stop being highlighted
   const el=document.getElementById("stale"),gone=okAt?Date.now()-okAt:Infinity,old=gone>STALE_MS,bad=!!failMsg||old&&!!okAt;
   document.body.classList.toggle("olddata",old&&(!!okAt||!!failMsg));el.hidden=!bad;if(!bad)return;
-  const at=okAt?new Date(okAt):null,hms=at?two(at.getHours())+":"+two(at.getMinutes())+":"+two(at.getSeconds()):"";
+  const hms=okAt?BJT.format(new Date(okAt)):"";
   document.getElementById("stalemsg").textContent="⚠️ "+(failMsg?"刷新失败（"+failMsg+"），":"")+(okAt?"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）":"还没取到数据")+
     (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮")}
 let plan={};  // section -> the card keys it shows, for the ◀ ▶ buttons while a render is being built
@@ -18290,9 +18810,13 @@ let es=null,live=false,pushReload=0,esBeat=0,esTries=0,esTimer=0;  // pushReload
 const LIVE_KEYS=["quote_ms","effective","move","ref","up","flat","down","z","fair_up","fair_down","sigma","remaining","warn","remark","proxy_note","source","eff_label","missing"];
 function patchLive(d){
   if(!last||!d||!Array.isArray(d.items))return;if(fin(d.server_ms))skew=d.server_ms-Date.now();
-  let changed=false,looks=false,fairMoved=false;const timed=[];
+  let changed=false,looks=false,fairMoved=false,moved=false;const timed=[];
   for(const li of d.items){const it=li&&last.items.find(x=>x.name===li.name&&(x.symbol||"")===(li.symbol||""));if(!it)continue;
     if(!!li.missing!==!!it.missing)continue;  // a card that just appeared or paused: the next full answer draws it whole
+    // 1.155.10 (outside audits, 12-04: A §4 (c)): the Predict market the card's book block is priced against now (the server's, as
+    // data.json gives it). Past a close the card's target moves to the next day before the page's next full answer, and the new day's
+    // fair price went onto the finished day's book (its edge chips) for 1–5 s: such a card is left as it was and the page read anew
+    if("market_id" in li&&String(li.market_id||"")!==String(it.predict&&typeof it.predict==="object"&&it.predict.market_id||"")){moved=true;continue}
     let mine=false,seen=false;
     for(const k of LIVE_KEYS){if(!(k in li)||JSON.stringify(li[k])===JSON.stringify(it[k]))continue;
       if(k==="fair_up"&&it.fair_up!=null&&li.fair_up!=null&&Math.abs(li.fair_up-it.fair_up)>=5e-4){changedAt[favKey(it)]={at:Date.now(),up:li.fair_up>it.fair_up};fairMoved=true}
@@ -18303,6 +18827,7 @@ function patchLive(d){
     // 1.154.89 (an outside audit, 11-29: UI-P1-11): the card's book block was priced at the card's fair price (and held back by its
     // warning) — they follow it now; the chips under the new headline were the old fair price's until the next full answer
     const p=it.predict;if(it.kind!=="ladder"&&p&&typeof p==="object"&&"fair" in p){if(fin(it.fair_up))p.fair=it.fair_up;if("hold" in p&&"warn" in li)p.hold=it.warn||""}}
+  if(moved){clearTimeout(pushReload);pushReload=setTimeout(reloadSoon,1000)}  // (a second: data.json is built at most once a second)
   if(!changed)return;if(d.generated_at)last.generated_at=d.generated_at;fetchedAt=Date.now();  // okAt / failMsg are the full refresh's: a stream patch is not one (the books it leaves are as old as before)
   // 1.154.89 (an outside audit, 11-29: UI-P0-08): the page is rebuilt only for a change it shows (and not while a sort list is open: show)
   if(document.visibilityState==="hidden")behind=true;
@@ -18375,12 +18900,15 @@ JOURNAL_PAGE = r"""<!doctype html>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}
 try{if(localStorage.getItem("jrncolor")==="us")document.documentElement.dataset.color="us"}catch(e){}</script>
 <style>
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#dd3a40;--down:#17a05b;--hot:#e4262d;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+/* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker (and --evm below), the table heads in --muted — the
+   tally's green on white was 3.4:1, the EV sums on their chip 2.7:1, a head 2.3:1 (AA asks 4.5:1); .tbl.tdays: the picked day's first cell kept its tint under the pointer;
+   .thb: a sortable head's button (sortable) as tall as its cell, its padding taken back by its margin — a touch target, the row's height as it was */
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--hot:#e4262d;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 /* 1.154.89 (an outside audit, 11-29: UI-P0-07): the EV chart's grid and ±2σ band as tokens of each theme — var(--line2) on var(--chip) was
    1.01:1, the band 1.07:1 (light) / 1.15:1 (dark); D02: --rise / --fall follow COLOR_STYLE (journal_payload's color_style: us = green up) */
-:root{--grid:#c3cad4;--band:rgba(42,102,224,.2);--rise:var(--up);--fall:var(--down);--evm:#e5732a;--evband:rgba(229,115,42,.27)}
+:root{--grid:#c3cad4;--band:rgba(42,102,224,.2);--rise:var(--up);--fall:var(--down);--evm:#ae5115;--evband:rgba(229,115,42,.27)}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--grid:#404853;--band:rgba(121,167,247,.24);--evm:#f0904f;--evband:rgba(240,144,79,.18)}}
 :root[data-theme=dark]{--grid:#404853;--band:rgba(121,167,247,.24);--evm:#f0904f;--evband:rgba(240,144,79,.18)}
 :root[data-color=us]{--rise:var(--down);--fall:var(--up)}
@@ -18423,7 +18951,7 @@ a{color:var(--best)}.mut{color:var(--muted)}.small{font-size:12.5px}.warn{color:
 table{border-collapse:collapse;font-size:12.5px;width:100%;font-variant-numeric:tabular-nums}
 .tbl tr.sub td{color:var(--muted)}.tbl tr.sub td:first-child{padding-left:22px}.tbl tr.sub.way td{font-size:11.5px}.tbl tr.sub.way td:first-child{padding-left:38px}.tbl tr.all td{font-weight:700;border-top:2px solid var(--line)}.tbl tr.dayrow td{cursor:pointer}.tbl tr.dayrow td:first-child{font-weight:600}.tbl tr.dayrow.open td{background:var(--chip)}#s-detail,#d-detail{margin-top:10px}#s-detail .day,#d-detail .day{margin:6px 2px}.tbl tr.grp td{font-weight:650;border-top:2px solid var(--line);background:var(--chip)}.tbl tr.rec td{cursor:pointer}.tbl tr.rec.open td{background:var(--chip)}.tbl tr.det>td{white-space:normal;padding:0;background:var(--chip)}.tbl tr.det:hover td{background:var(--chip)}#scat{font-weight:400;margin-left:4px}
 td,th{border-bottom:1px solid var(--line2);padding:6px 10px;text-align:left;vertical-align:top;white-space:nowrap}
-th{color:var(--faint);font-weight:600;font-size:11.5px;letter-spacing:.03em;background:var(--chip)}tr:last-child td{border-bottom:0}tr:hover td{background:var(--chip)}td.wrap{white-space:normal;min-width:160px}
+th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.03em;background:var(--chip)}tr:last-child td{border-bottom:0}tr:hover td{background:var(--chip)}td.wrap{white-space:normal;min-width:160px}
 .filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px}
 .search{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:14px 0 0}.search input{flex:1 1 240px;max-width:460px;font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--text);transition:box-shadow .15s}
 .search input:focus,.tbar input:focus,.tbar select:focus,.kbox input.kin:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring);outline:2px solid transparent}
@@ -18453,7 +18981,7 @@ dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
 .note{font-size:12.5px;background:var(--chip);border-radius:10px;padding:8px 10px;border-left:3px solid var(--warn)}.note.bad{border-left-color:var(--hot)}
 footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px}
 .evchart{width:100%;height:auto;display:block;margin:6px 0 2px;background:var(--chip);border-radius:10px}.evchart .grid{stroke:var(--grid)}.evchart .zero{stroke:var(--muted);stroke-dasharray:3 3}.evchart text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}.evchart .band{fill:var(--evband)}.evchart .ev{fill:none;stroke:var(--evm);stroke-width:2}.evchart .pnl{fill:none;stroke:var(--best);stroke-width:2}.evchart circle.pnl{fill:var(--best)}.evchart circle.ev{fill:var(--evm)}.evchart text.end{font-size:12.5px;font-weight:700;stroke:none}.evchart text.end.ev{fill:var(--evm)}.evchart text.end.pnl{fill:var(--best)}
-.evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}th.srt{cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}th.srt::after{content:" ↕";color:var(--faint);font-weight:400}th.srt[data-sort=desc]::after{content:" ▼";color:var(--best)}th.srt[data-sort=asc]::after{content:" ▲";color:var(--best)}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}.tbl tr.tot td{font-weight:700;background:var(--chip)}
+.evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}th.srt{cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}th.srt::after{content:" ↕";color:var(--faint);font-weight:400}th.srt[data-sort=desc]::after{content:" ▼";color:var(--best)}th.srt[data-sort=asc]::after{content:" ▲";color:var(--best)}.thb{font:inherit;color:inherit;background:none;border:0;padding:6px 0;margin:-6px 0;text-align:inherit;cursor:pointer;letter-spacing:inherit;white-space:inherit}#jtoast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:40;width:max-content;max-width:min(560px,calc(100vw - 32px));display:flex;gap:8px;align-items:flex-start;padding:10px 12px;background:var(--card);color:var(--text);border:1px solid var(--hot);border-left-width:4px;border-radius:12px;box-shadow:var(--shadow2);font-size:13.5px;line-height:1.5;white-space:pre-line}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}.tbl tr.tot td{font-weight:700;background:var(--chip)}
 /* 1.155.3 (the owner: "第一列固定不动"): a table's first column stays put while the table scrolls sideways — borders of their own
    (separate), so they move with it; its background the row's (a hovered, opened or total row's tint comes from the rules above) */
 .tbl table{border-collapse:separate;border-spacing:0}
@@ -18472,7 +19000,7 @@ footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:v
   .box .hd{min-height:48px}.evpts>summary{min-height:36px;display:flex;align-items:center}details.menu .mlist a{padding:10px 12px}
   .tdots .tdot{width:18px;height:18px}.trow .tcells{gap:6px}.trow .tl{line-height:18px}.rowbtn{min-height:28px}}.tbl tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
 .ulist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px 12px}.ulist .urow{padding:8px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.5}.ulist .urow:last-child{border-bottom:0}.ulist .urow>a,.ulist .urow>span{overflow-wrap:anywhere}.ulist .urow .small{margin-top:2px}
-details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tdays tr.on td{background:var(--best-bg)}
+details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tbl.tdays tr.on td{background:var(--best-bg)}
 .kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
 /* 1.154.89 (an outside audit, 11-29: J12): a record opened in a table of records (recTable) — its row a table row again (tr.det took the
    list's .det, display:flex: the row went into an anonymous cell of the first column, 95px to 543px on a phone), the detail as wide as the
@@ -18532,7 +19060,8 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 const $=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
 const cent=x=>x==null||!isFinite(x)?"—":(x*100).toFixed(1)+"¢",sg=x=>x==null||!isFinite(x)?"—":(x>=0?"+":"")+cent(x);
 const M2=new Intl.NumberFormat("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});  // 1.155.3: thousands separated (+$13,643.90; it was +$13643.90)
-const money=x=>(x>=0?"+$":"−$")+M2.format(Math.abs(x)),usd=x=>"$"+M2.format(Number(x));
+// 1.155.10 (outside audits, 12-04: B P2-13): the sign and the colour (tone) by the amount to the cent — a loss of a fraction of a cent read a red −$0.00
+const money=x=>{const c=Math.round(x*100)/100;return (c>=0?"+$":"−$")+M2.format(Math.abs(c))},usd=x=>"$"+M2.format(Number(x)),tone=x=>Math.round(x*100)>=0?"ok":"bad";
 const NUMF=new Intl.NumberFormat("en-US",{maximumFractionDigits:6});  // 1.154.89 (J03): one formatter, not one built per number (toLocaleString)
 const num=x=>x==null||x===""?"—":typeof x==="number"?NUMF.format(x):String(x);
 const cents=x=>x==null||!isFinite(x)?"—":String(+(x*100).toFixed(2))+"¢";  // 1.154.89 (J08): a setting in cents, as many places as it has (0.5¢, 1¢, 1.25¢)
@@ -18542,6 +19071,9 @@ const HMF=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h
 const hm=ms=>ms?HMF.format(new Date(ms)):"—",dayKey=ms=>DAYF.format(new Date(ms||0)),dayName=ms=>{const d=new Date(ms||0);return MDF.format(d).replace("/","-")+" "+WDF.format(d)};
 const span=ms=>{if(ms==null||!isFinite(ms))return"—";const a=Math.abs(ms),s=Math.round(a/1000);
   const t=s<90?s+" 秒":s<5400?Math.round(s/60)+" 分钟":s<172800?(s/3600).toFixed(1)+" 小时":(s/86400).toFixed(1)+" 天";return ms<0?t+"后":t};
+// 1.155.10 (outside audits, 12-04: B P2-11): a table cell with its own sort value ({t, k}: table() keeps k on the cell, cellKey reads it first) —
+// what its text cannot say: a time (when() writes 12/02 10:55:03, sorted by its month), a span (3.0 天 under 45 秒), a bucket (<10¢ after 20–30¢)
+const sk=(t,k)=>({t,k:k==null||(typeof k==="number"&&!isFinite(k))?null:k}),whenK=ms=>sk(when(ms),ms||null),spanK=ms=>sk(span(ms),ms);
 const KINDS={close:"指数/个股日涨跌",touch:"先触价",updown:"加密涨跌",flip:"反超",range:"价格阶梯",ladder:"市值阶梯"};
 const LABELS={fair_up:"模型 涨/Yes 公平价",ref:"参考线",ref_note:"参考说明",effective:"有效价",sigma_daily:"σ（日）",sigma_note:"σ 来源",
   remaining:"剩余方差占比",sigma:"σ（年化）",z:"z",beta:"β",mode:"口径",direct:"直接用现货",proxy_note:"代理换算",target:"目标日",warn:"提示",
@@ -18597,6 +19129,18 @@ function showForce(){const m=document.getElementById("meta");if(!m||dead||docume
 // 1.154.26: the error of an answer that is not ok — a 503 carries the server's own words (the review data is not rebuilt while the rule taker goes first)
 async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||"HTTP 503");if(j.busy)e.busy=true;return e}
   return new Error("HTTP "+r.status)}
+// 1.155.10 (outside audits, 12-04: B P2-12): the page's other reads under load()'s deadline — 按市场's days, 模型 EV's span, the filter's tables,
+// a record, a panel's rows, 周末数据, 市场涨跌统计 (and an export): a connection that stalled held 读取中… / 重试中… (the read's busy mark)
+// until the page was reloaded. ``read`` takes the answer (its body read under the deadline too); headOnly — an export's file, once it
+// flows, is not cut off however long it takes
+async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
+  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});if(headOnly)clearTimeout(timer);return await read(r)}
+  catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
+  finally{clearTimeout(timer)}}
+const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
+// 1.155.10 (B P2-13): a note in the page, not alert() — some in-app browsers (Telegram's, where this page is mostly opened) show none
+function toast(text){let box=document.getElementById("jtoast");if(!box){box=$("div","");box.id="jtoast";box.setAttribute("role","alert");document.body.append(box)}
+  const x=$("button","lnk","知道了");x.type="button";x.addEventListener("click",()=>{box.hidden=true});box.replaceChildren($("div","msg",text),x);box.hidden=false}
 document.getElementById("back").href=base;document.getElementById("ctl").href=base+"/control";
 document.getElementById("csv").href=base+"/journal.csv";document.getElementById("scsv").href=base+"/summary.csv";document.getElementById("json").href=base+"/journal.json?full=1";document.getElementById("mcsv").href=base+"/samples.csv";  // also right under /journal/ (CTRL-MCSV: the 导出模型样本 link too, else /journal/samples.csv 404s)
 function val(k,v){if(v==null||v==="")return"—";if(typeof v==="boolean")return v?"是":"否";
@@ -18610,28 +19154,42 @@ function table(head,rows,opts){if(opts&&opts.first){const idx=[0];opts.first.for
     head.forEach((_,i)=>{if(idx.indexOf(i)<0)idx.push(i)});head=idx.map(i=>head[i]);rows=rows.map(r=>idx.map(i=>r[i]))}
   const w=$("div","tbl"),t=$("table"),h=$("tr");head.forEach(x=>h.append($("th","",x)));t.append(h);
   const tots=opts&&opts.total?(opts.total===true?1:+opts.total):0;  // (1.155.2: a number — that many last rows, 预挂按前面连涨 / 连跌's two totals)
-  rows.forEach((r,k)=>{const tr=$("tr",k>=rows.length-tots?"tot":"");r.forEach((x,i)=>{const td=$("td",i===r.length-1&&WRAP.has(head[i])?"wrap":"");td.append(x instanceof Node?x:String(x??"—"));tr.append(td)});t.append(tr)});w.append(t);
+  rows.forEach((r,k)=>{const tr=$("tr",k>=rows.length-tots?"tot":"");r.forEach((x,i)=>{const td=$("td",i===r.length-1&&WRAP.has(head[i])?"wrap":"");
+    if(x&&typeof x==="object"&&!(x instanceof Node)){td.dataset.k=x.k==null?"":String(x.k);x=x.t}  // (1.155.10: a cell's own sort value, sk)
+    td.append(x instanceof Node?x:String(x??"—"));tr.append(td)});t.append(tr)});w.append(t);
+  if(opts&&opts.key)t.dataset.key=opts.key;  // (1.155.10: a table's own name for its sort, where twins may come and go: sortable)
   if(!(opts&&opts.sort===false))sortable(t,head.join("|"));return w}
 // 1.155.1 (the owner: "这些可以升降序 方便查看"): a click on a column's head sorts the rows by it — the larger first for figures (money, counts,
 // σ, %), A→Z for words; a second click the other way, a third as they came. A 合计 row (tr.tot) stays last; "—" goes last either way.
-// Kept by the table's head line through the page's re-draws (every refresh, every filter) and in this browser (localStorage)
+// Kept by the table (1.155.10: its box and place, sortable — it was its head line) through the page's re-draws (every refresh, every filter) and in this browser (localStorage)
 const SORTS=(()=>{try{return JSON.parse(localStorage.getItem("jsort")||"{}")||{}}catch(e){return {}}})();
 function sortKeep(){try{localStorage.setItem("jsort",JSON.stringify(SORTS))}catch(e){}}
-function cellKey(td){const s=(td.textContent||"").replace(/^[▸▾\s]+/,"").trim();if(!s||s==="—"||s==="-")return null;
-  if(/^\d{1,4}-\d{2}/.test(s))return s;  // a date or a time sorts as text (MM-DD HH:MM, YYYY-MM-DD)
+function cellKey(td){const d=td.dataset&&td.dataset.k;if(d!=null){if(d==="")return null;const v=Number(d);return isFinite(v)?v:d}  // (1.155.10: the cell's own, sk)
+  const s=(td.textContent||"").replace(/^[▸▾\s]+/,"").trim();if(!s||s==="—"||s==="-")return null;
+  if(/^\d{1,4}[-\/]\d{2}/.test(s))return s;  // a date or a time sorts as text (MM-DD HH:MM, YYYY-MM-DD; 1.155.10: MM/DD HH:MM:SS too — it sorted by its month)
+  const ver=s.match(/^(\d+)\.(\d+)\.(\d+)(?![\d.])/);if(ver)return ver[1]*1e6+ver[2]*1e3+ +ver[3];  // (1.155.10: a version, 1.99.0 under 1.155.10)
   const m=s.match(/^([+\-−]?)\s*[$¥]?\s*([\d,]*\.?\d+)\s*([kK万]?)/);if(!m||!/\d/.test(m[2]))return s;
-  let v=parseFloat(m[2].replace(/,/g,""));if(m[3]==="k"||m[3]==="K")v*=1e3;else if(m[3]==="万")v*=1e4;return m[1]==="-"||m[1]==="−"?-v:v}
+  let v=parseFloat(m[2].replace(/,/g,""));if(m[3]==="k"||m[3]==="K")v*=1e3;else if(m[3]==="万")v*=1e4;
+  else{const u=s.slice(m[0].length).match(/^(秒|分钟|小时|天)/);if(u)v*={秒:1,分钟:60,小时:3600,天:86400}[u[1]]}  // (1.155.10: a span by its unit)
+  return m[1]==="-"||m[1]==="−"?-v:v}
+// 1.155.10 (outside audits, 12-04: B P2-11, P2-13): kept per table, not per head line — the box it stands in (its id), its own name
+// (table's opts.key) or else its place among that box's tables of the same heads: 按标的 / 按净优势 / 按公平价, a setting's values, the
+// weekend's twins sorted each other. The head a button (Tab reaches it, Enter / Space sorts) with aria-sort
 function sortable(t,key){const body=[...t.rows].slice(1);if(body.filter(tr=>!tr.classList.contains("tot")).length<2)return;
+  const own=t.dataset.key||"";t._line=own?"":key;
+  const id=()=>{const box=t.parentNode?t.closest("[id]"):null;
+    return (box?box.id:"")+":"+(own||[...(box||t).querySelectorAll("table")].filter(x=>x._line===key).indexOf(t))+"|"+key};
   const head=[...t.rows[0].cells],keep=body.slice(),isNum=c=>{let n=0,all=0;body.forEach(tr=>{const k=tr.cells[c]?cellKey(tr.cells[c]):null;if(k!==null){all++;if(typeof k==="number")n++}});return all>0&&n*2>=all};
-  const apply=()=>{const s=SORTS[key],rows=keep.filter(tr=>!tr.classList.contains("tot")),tot=keep.filter(tr=>tr.classList.contains("tot"));
+  const apply=()=>{const s=SORTS[id()],rows=keep.filter(tr=>!tr.classList.contains("tot")),tot=keep.filter(tr=>tr.classList.contains("tot"));
     if(s&&s.col<head.length){const ks=new Map(rows.map(tr=>[tr,tr.cells[s.col]?cellKey(tr.cells[s.col]):null]));
       rows.sort((a,b)=>{const x=ks.get(a),y=ks.get(b);if(x===null||y===null)return x===null?(y===null?0:1):-1;
         if(typeof x!==typeof y)return typeof x==="number"?-1:1;return s.dir*(typeof x==="number"?x-y:String(x).localeCompare(String(y),"zh"))})}
     rows.concat(tot).forEach(tr=>t.append(tr));
-    head.forEach((th,c)=>{th.dataset.sort=s&&s.col===c?(s.dir>0?"asc":"desc"):""})};
+    head.forEach((th,c)=>{const on=s&&s.col===c;th.dataset.sort=on?(s.dir>0?"asc":"desc"):"";if(on)th.setAttribute("aria-sort",s.dir>0?"ascending":"descending");else th.removeAttribute("aria-sort")})};
   head.forEach((th,c)=>{th.classList.add("srt");th.title="点一下按这一列排序，再点换方向，第三下恢复原来的顺序";
-    th.addEventListener("click",()=>{const s=SORTS[key],first=isNum(c)?-1:1;
-      if(!s||s.col!==c)SORTS[key]={col:c,dir:first};else if(s.dir===first)SORTS[key]={col:c,dir:-first};else delete SORTS[key];sortKeep();apply()})});
+    const b=$("button","thb");b.type="button";b.append(...th.childNodes);th.append(b);
+    th.addEventListener("click",()=>{const k=id(),s=SORTS[k],first=isNum(c)?-1:1;
+      if(!s||s.col!==c)SORTS[k]={col:c,dir:first};else if(s.dir===first)SORTS[k]={col:c,dir:-first};else delete SORTS[k];sortKeep();apply()})});
   queueMicrotask(apply)}  // (after the caller's own work on the rows as they came: cardsTable binds each row to its record by its place)
 function hint(...texts){const d=$("details","hint");d.append($("summary","","说明"),...texts.map(t=>$("p","",t)));return d}  // an explanation, folded behind 说明 (1.152.1)
 function bigTable(title,node,count,n){if(count<=(n||12))return [$("div","sub",title),node];  // a long table folded behind its title and row count (1.152.1)
@@ -18643,7 +19201,7 @@ function badge(t){const c=cat(t),b=$("span","badge"+(c==="ok"?" ok":c==="bad"?" 
 function perShare(t){return t.shares>0?t.expected_fill/t.shares:null}
 function sources(list,at){if(!list||!list.length)return $("p","small mut","没有记录行情来源");
   return table(["项目","来源","代码","类型","价格","报价时间","报价距下单","抓取时间"],list.map(x=>[x.what||"",x.source||"",x.symbol||"",x.type||"",
-    x.price==null?"—":num(x.price),x.quoted_ms?when(x.quoted_ms):"—",x.quoted_ms?span(at-x.quoted_ms):"—",x.fetched_ms?when(x.fetched_ms):"—"]))}
+    x.price==null?"—":num(x.price),x.quoted_ms?whenK(x.quoted_ms):"—",x.quoted_ms?spanK(at-x.quoted_ms):"—",x.fetched_ms?whenK(x.fetched_ms):"—"]))}  // (1.155.10: sk)
 function bookTable(b){if(!b)return null;const n=Math.max((b.bids||[]).length,(b.asks||[]).length),rows=[];
   for(let i=0;i<n;i++){const x=(b.bids||[])[i],y=(b.asks||[])[i];rows.push([x?cent(x[0]):"",x?num(x[1]):"",y?cent(y[0]):"",y?num(y[1]):""])}
   const w=$("div");w.append($("div","sub","盘口快照（涨/Yes 一侧，"+when(b.fetched_ms)+" 读取"+(b.fee_bps!=null?"，费率 "+b.fee_bps+" 基点":"")+"）"),
@@ -18671,12 +19229,12 @@ function detail(t){
     if(!t.real&&t.queue_ahead!=null)add("排队假设","排在挂单时该价位已有的 "+num(t.queue_ahead)+" 份之后；之后最少剩 "+num(t.queue_min)+" 份")}
   else{add("成交方式",t.real?"真实吃单：限价单"+(t.limit!=null?"，限价 "+cent(t.limit):"")+(t.cap!=null?"（封顶价 "+cent(t.cap)+"）":""):"吃单立即成交");add("成交均价",cent(t.avg));add("最优价",cent(t.best));add("深度滑点",sg(t.slip));add("手续费",cent(t.fee)+" /份")}
   fx.append(fl);
-  if((t.fills||[]).length)fx.append($("div","sub","成交记录"),table(["时间","份数","当时公平价","依据"],t.fills.map(f=>[when(f.at),num(f.shares),cent(f.fair),
+  if((t.fills||[]).length)fx.append($("div","sub","成交记录"),table(["时间","份数","当时公平价","依据"],t.fills.map(f=>[whenK(f.at),num(f.shares),cent(f.fair),
     f.levels?"吃过："+f.levels.map(l=>cent(l[0])+"×"+num(l[1])).join("、")+(f.short?"（盘口不够）":""):
     f.seen?"看到卖单："+(f.seen.through||[]).map(l=>cent(l[0])+"×"+num(l[1])).join("、")+"，共 "+num(f.seen.visible)+" 份；挂价排队剩 "+num(f.seen.queue_now):f.how||""])));
   const mo=t.markout||{},mks=["1m","5m","30m"].filter(k=>mo[k]);
   if(mks.length)fx.append($("div","sub","成交后市场走向（盘口中间价 − 成交价；模型公平价 − 成交时公平价）"),
-    table(["之后","实际间隔","中间价","市价变动","模型变动"],mks.map(k=>[k.replace("m"," 分钟"),span(mo[k].after_s*1000),cent(mo[k].mid),sg(mo[k].move),sg(mo[k].fair_move)])));
+    table(["之后","实际间隔","中间价","市价变动","模型变动"],mks.map(k=>[k.replace("m"," 分钟"),spanK(mo[k].after_s*1000),cent(mo[k].mid),sg(mo[k].move),sg(mo[k].fair_move)])));
   const bt=bookTable(e.book);if(bt)fx.append(bt);
   if(e.card&&e.card.length)fx.append($("div","sub","下单时卡片上的四个方向（按 $"+((t.version||{}).trade_usd||"")+" 计）"),
     table(["方向","价格","净优势","建议"],e.card.map(c=>[c.label,cent(c.price),sg(c.edge),c.best?"✓ 加框":""])));
@@ -18687,7 +19245,7 @@ function detail(t){
     p("订单号",lv.order_id?"#"+lv.order_id:"—");p("状态",(ST[lv.state]||lv.state||"—")+(lv.final?" · "+(FN[lv.final]||lv.final):""));
     if(lv.placed_at)p("下单时间",when(lv.placed_at));if(lv.attempt>1)p("尝试次数",num(lv.attempt));
     if(t.cost_confirmed===false&&t.shares>0)p("成本","待对账：按限价计，读到 Predict 的成交均价后改为实际值");if(lv.error)p("错误",String(lv.error));
-    const ev=$("div");ev.append(ld);if((lv.events||[]).length)ev.append($("div","sub","订单事件"),table(["时间","事件"],lv.events.map(x=>[when(x.at),x.what||""])));
+    const ev=$("div");ev.append(ld);if((lv.events||[]).length)ev.append($("div","sub","订单事件"),table(["时间","事件"],lv.events.map(x=>[whenK(x.at),x.what||""])));
     d.append(sec("真实订单",ev))}
   // 6. how it was settled
   const st=$("div"),sl=$("dl"),put=(k,v)=>sl.append($("dt","",k),$("dd","",v));
@@ -18699,7 +19257,7 @@ function detail(t){
   if(t.wait)put("现在等什么",t.wait);
   st.append(sl);
   if(t.local&&t.local.evidence&&Object.keys(t.local.evidence).length)st.append($("div","sub","本地结算依据"),dl(t.local.evidence));
-  if((t.revisions||[]).length)st.append($("div","sub","修订记录"),table(["时间","依据","回款/份","说明"],t.revisions.map(r=>[when(r.at),r.by,num(r.from)+" → "+num(r.to),r.note||""])));
+  if((t.revisions||[]).length)st.append($("div","sub","修订记录"),table(["时间","依据","回款/份","说明"],t.revisions.map(r=>[whenK(r.at),r.by,num(r.from)+" → "+num(r.to),r.note||""])));
   if(t.confirm==="mismatch")st.prepend($("div","note bad","本地结果与 Predict 不一致，已按 Predict 的结果重新结算"));
   d.append(sec("结算证据",st));
   // 7. version
@@ -18718,53 +19276,64 @@ function row(t){
   if(t.order_id)bits.push("#"+t.order_id);if(t.cost_confirmed===false&&t.shares>0)bits.push("成本待对账");
   l.append($("div","t2",bits.join(" · ")));
   if(t.wait)l.append($("div","t3","⏳ "+t.wait));
-  const pn=$("b","",t.pnl==null?"":money(t.pnl));if(t.pnl!=null)pn.className=t.pnl>=0?"ok":"bad";r.append(pn,badge(t));
+  const pn=$("b","",t.pnl==null?"":money(t.pnl));if(t.pnl!=null)pn.className=tone(t.pnl);r.append(pn,badge(t));
   b.append(l,r);b.addEventListener("click",()=>toggleTrade(t.id,open));w.dataset.id=t.id;
   w.append(b);if(open)w.append(detailBox(t));return w}
 function toggleTrade(id,open){openId=open?"":id;linkSeek="";linkNote(null);  // (a trade opened by hand: a link's search is over)
-  history.replaceState(null,"",openId?"#"+encodeURIComponent(openId):location.pathname);render()}
+  history.replaceState(null,"",openId?"#"+encodeURIComponent(openId):location.pathname);openRedraw()}
+// 1.155.10 (outside audits, 12-04: B P2-14): a record opened or closed (or its whole record come) draws what shows it — the list, and the
+// summary when a panel of records is open under it (a card's, a day's) — not the whole page: 9–16 ms a tap with 300 records
+function openRedraw(){renderList();if(cardOpen||dayOpen)summary()}
 function detailBox(t){const d=details.get(t.id);if(d)return detail(d);loadDetail(t.id);const p=$("div","det");p.append($("p","small mut","读取这笔的完整记录…"));return p}
-async function loadDetail(id){  // one trade's whole record (its snapshots, sources, fills, order events), fetched when it is opened — the record (or its error; missing: a 404)
-  const now=loadDetail.busy;if(now&&now.id===id)return now.p;
+// 1.155.10 (outside audits, 12-04: A §4 d): an answer kept only when it is the last read asked for that record — a slow first read landing
+// after a newer one (the trade opened again, the list refreshed: settled +$53) put back the state before it (filled) until the next
+// refresh. A read of a record already on its way is that read (each draw of the open record asks); fresh (the list's refresh) asks anew,
+// a read still on its way then dropped when it lands (the list's row may be newer than what that read was built from)
+async function loadDetail(id,fresh){  // one trade's whole record (its snapshots, sources, fills, order events), fetched when it is opened — the record (or its error; missing: a 404)
+  const go=loadDetail.go||(loadDetail.go=new Map()),now=go.get(id);if(now&&!fresh)return now.p;
+  const seq=loadDetail.seq=(loadDetail.seq||0)+1,last=()=>{const g=go.get(id);return !!g&&g.seq===seq};
   const p=(async()=>{let rec;
-    try{const key=ctlKey();const r=await fetch(base+"/journal.json?id="+encodeURIComponent(id),{cache:"no-store",headers:key?{"X-Control-Key":key}:{}});
-      if(!r.ok){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||("HTTP "+r.status));e.status=r.status;throw e}
-      rec=(await r.json()).trade}
+    try{rec=await fetchTimed(base+"/journal.json?id="+encodeURIComponent(id),async r=>{
+        if(!r.ok){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||("HTTP "+r.status));e.status=r.status;throw e}
+        return (await r.json()).trade})}
     catch(e){rec={id:id,error:e.message||"读取失败",...(e.status===404?{missing:true}:{})}}
-    keepDetail(id,rec);return rec})();
-  loadDetail.busy={id,p};
+    if(last())keepDetail(id,rec);return rec})();
+  go.set(id,{p,seq});
   try{return await p}
-  finally{if(loadDetail.busy&&loadDetail.busy.p===p)loadDetail.busy=null;if(openId===id)render()}}
+  finally{if(last()){go.delete(id);if(openId===id)openRedraw()}}}
 function filterKey(){const p=[];if(cardF!=="all")p.push("card="+encodeURIComponent(cardF));if(kindF!=="all")p.push("kind="+encodeURIComponent(kindF));
   if(wayF!=="all")p.push("way="+wayF);return p.join("&")}
 function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]||kindF):"",wayF!=="all"?(wayF==="maker"?"挂单":"吃单"):""].filter(Boolean).join(" · ")}
+// 1.155.10 (outside audits, 12-04: B P2-12, A §4 e): an answer for a filter no longer picked is dropped (it was kept, the picked one then
+// read again); ana.ok — when the figures shown were read; a refresh that failed keeps them, said as such (ana.error beside them: they
+// stood silently under the list's newer 已刷新 time)
 async function loadAna(){  // the daily summary and the analysis over the filter: the server's, the records the list holds being only the latest
   const fk=filterKey();if(!fk||loadAna.busy===fk)return;loadAna.busy=fk;
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json?analysis=1&"+fk,{cache:"no-store",headers:key?{"X-Control-Key":key}:{}});
-    if(!r.ok)throw await oops(r);const j=await r.json();ana=Object.assign(j,{key:fk})}
-  catch(e){if(!(ana&&ana.key===fk&&!ana.error))ana={key:fk,error:e.message||"读取失败"}}  // a failed refresh keeps what was shown
+  try{const j=await fetchTimed(base+"/journal.json?analysis=1&"+fk,readJ);if(fk!==filterKey())return;ana=Object.assign(j,{key:fk,ok:Date.now()})}
+  catch(e){if(fk!==filterKey())return;if(ana&&ana.key===fk&&ana.ok)ana.error=e.message||"读取失败";else ana={key:fk,error:e.message||"读取失败"}}  // a failed refresh keeps what was shown
   finally{if(loadAna.busy===fk)loadAna.busy=null}
   if(fk===filterKey())render()}
-function src(){  // what the summary and the analysis show: every record, or the filter's (fetched once per filter, then with each refresh)
-  const fk=filterKey();if(!fk)return{s:data.summary||[],a:data.analysis||{},label:""};
-  if(ana&&ana.key===fk)return ana.error?{s:null,a:null,label:filterText(),err:ana.error}:{s:ana.summary||[],a:ana.analysis||{},label:filterText()};
+function src(){  // what the summary and the analysis show: every record, or the filter's (fetched once per filter, then with each refresh) — at: read when; fail: its refresh failed
+  const fk=filterKey();if(!fk)return{s:data.summary||[],a:data.analysis||{},label:"",at:okAt};
+  if(ana&&ana.key===fk)return !ana.ok?{s:null,a:null,label:filterText(),err:ana.error}:{s:ana.summary||[],a:ana.analysis||{},label:filterText(),at:ana.ok,fail:ana.error||""};
   loadAna();return{s:null,a:null,label:filterText()}}
 function filterLine(el,S){el.hidden=!S.label;if(!S.label)return;
   const b=$("button","lnk","清除筛选");b.type="button";b.addEventListener("click",e=>{e.stopPropagation();cardF=kindF=wayF="all";shown=PAGE;render()});
-  el.replaceChildren("按筛选：",$("b","",S.label),"（下面列表的市场、类型、挂/吃筛选；状态筛选只管列表） ",b)}
+  el.replaceChildren("按筛选：",$("b","",S.label),"（下面列表的市场、类型、挂/吃筛选；状态筛选只管列表） ",b);
+  if(S.fail)el.append($("div","bad","按筛选刷新失败："+S.fail+"，下面是 "+clock(S.at)+" 的"))}
 function summary(){  // per day the records were opened on: records, markets, what filled, what settled and its P&L, what is open — by kind and way under each
   const S=src(),rows=S.s,el=document.getElementById("summary"),head=document.getElementById("sumsum"),sx=el.scrollLeft;el.replaceChildren();
   filterLine(document.getElementById("sumfilt"),S);const fk=filterKey();document.getElementById("scsv").href=base+"/summary.csv"+(fk?"?"+fk:"");document.getElementById("csv").href=base+"/journal.csv"+(fk?"?"+fk:"");
   exportNotes();
-  const cel=document.getElementById("s-cards");document.getElementById("scat").textContent=okAt?"已刷新 "+clock(okAt):"";
+  const cel=document.getElementById("s-cards");document.getElementById("scat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
   if(rows===null){el.append($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;
     document.getElementById("sumbody").hidden=!sumOpen;return}
   if(!rows.length){el.append($("p","small mut",S.label?"这个筛选下没有交易":"还没有交易"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;document.getElementById("sumbody").hidden=!sumOpen;return}
   const t=$("table"),h=$("tr");["日期 / 类别","盈亏","已结算","浮动盈亏","持仓中","成交额","成交份数","记录","市场"].forEach(x=>h.append($("th","",x)));t.append(h);  // 1.155.3: the P&L first
   const cell=(v,cls)=>{const c=$("td","",v);if(cls)c.className=cls;return c};
   const wl=r=>r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）";
-  const line=(r,name,cls)=>{const tr=$("tr",cls);tr.append(cell(name),cell(r.settled?money(r.pnl):"—",r.settled?(r.pnl>=0?"ok":"bad"):""),cell(r.settled?wl(r):"—"),
-    cell(r.marked?money(r.unrealized)+(r.marked<r.open?"（"+r.marked+"/"+r.open+" 笔有报价）":""):"—",r.marked?(r.unrealized>=0?"ok":"bad"):""),
+  const line=(r,name,cls)=>{const tr=$("tr",cls);tr.append(cell(name),cell(r.settled?money(r.pnl):"—",r.settled?tone(r.pnl):""),cell(r.settled?wl(r):"—"),
+    cell(r.marked?money(r.unrealized)+(r.marked<r.open?"（"+r.marked+"/"+r.open+" 笔有报价）":""):"—",r.marked?tone(r.unrealized):""),
     cell((r.open?r.open+"（"+usd(r.open_cost)+"）":"")+(r.resting?(r.open?" · ":"")+"挂单 "+r.resting:"")||"—"),cell(usd(r.volume)),cell(num(r.filled)),cell(r.records),cell(r.markets));return tr};
   if(dayOpen&&!rows.some(r=>r.day===dayOpen))dayOpen="";  // 1.113.0: a day is one line until it is clicked; 1.115.0: the open day's records show under the table (dayDetail)
   rows.forEach(r=>{if(!r.day){t.append(line(r,r.label,"all"));return}  // 累计: one line
@@ -18776,11 +19345,11 @@ function summary(){  // per day the records were opened on: records, markets, wh
   const RV=realView();if(RV&&RV.paper&&RV.paper.total&&RV.paper.total.trades)el.append($("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片"));  // 1.154.82: the live mode's days, not split
   dayDetail(rows);
   const d=rows[0];head.replaceChildren((S.label?S.label+"｜":"")+d.label+"："+(d.settled?"盈亏 ":""));  // 1.155.2: the P&L first (a phone cut the line before it)
-  if(d.settled){const b=$("b","",money(d.pnl));b.className=d.pnl>=0?"ok":"bad";head.append(b," · ")}
+  if(d.settled){const b=$("b","",money(d.pnl));b.className=tone(d.pnl);head.append(b," · ")}
   head.append("成交 "+usd(d.volume)+" · 记录 "+d.records);
   cardsView(S);
   document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开"}
-function pn(x){const b=$("b","",money(x));b.className=x>=0?"ok":"bad";return b}
+function pn(x){const b=$("b","",money(x));b.className=tone(x);return b}
 // 1.154.89 (an outside audit, 11-29: A01): a line that opens (a day, a market, a weekend) or picks (a day of 市场涨跌统计) — its first cell a
 // button, so Tab reaches it and Enter / Space opens it (aria-expanded / aria-pressed); the click goes on to the line's own handler. The
 // table is drawn anew on it (and again as its records come): the line's new button takes the focus back, when the focus was lost with the old one
@@ -18830,7 +19399,7 @@ function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the use
   const d=$("dl");poEvRows(pl.ev,pl.pnl).forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
   el.replaceChildren(...(d.children.length?[d]:[]),(pl.levels||[]).length?poLevels(pl.levels):$("p","small mut","这段时间预挂没有记录"),hint(PO_LEVEL_HINT))}
 async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.add(q);
-  try{const k=ctlKey();const r=await fetch(base+"/journal.json?"+q,{cache:"no-store",headers:k?{"X-Control-Key":k}:{}});if(!r.ok)throw await oops(r);cardsCache[q]={at,data:await r.json()}}
+  try{cardsCache[q]={at,data:await fetchTimed(base+"/journal.json?"+q,readJ)}}  // (1.155.10: fetchTimed)
   catch(e){cardsCache[q]={at,error:e.message||"读取失败",data:(cardsCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{cardsBusy.delete(q)}
   summary()}
@@ -18838,11 +19407,13 @@ function cardsPick(rng,from,to,since){cardRng=rng;cardFrom=from||"";cardTo=to||"
 const evCache={},evBusy=new Set();  // 1.154.70: 模型 EV 对实际盈亏 over a span, read for it (journal.json?ev=1&…) — 1.155.3: the span picked in the date bar at the top, 按市场's
 let evQ="";  // 1.154.89: the span shown's query (journal.json?ev=1&…), "" for the analysis' own 近 30 天
 function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模型 EV): the days picked at the top — the analysis' own 近 30 天, or read for the span
-  const own=cardRng==="30d"&&!cardSince&&!cardWeek,lab=document.getElementById("evrng"),box=document.getElementById("a-ev");let ev=own?a.ev:null,wait="",c=null;evQ="";
-  if(!own){const fk=filterKey(),q=["ev=1",...cardsRange()].join("&")+(fk?"&"+fk:"");c=evCache[q];evQ=q;if(!c||c.at!==okAt)loadEv(q);
+  // 1.155.10 (outside audits, 12-04: B P2-14): 今天, the page's first span, comes with the analysis too (sim_analysis' ev_today) — read apart at every opening
+  const own=cardRng==="30d"&&!cardSince&&!cardWeek,today=!own&&cardRng==="today"&&!cardSince&&!cardWeek&&a.ev_today?a.ev_today:null;
+  const lab=document.getElementById("evrng"),box=document.getElementById("a-ev");let ev=own?a.ev:today?today.ev:null,wait="",c=null;evQ="";
+  if(!own&&!today){const fk=filterKey(),q=["ev=1",...cardsRange()].join("&")+(fk?"&"+fk:"");c=evCache[q];evQ=q;if(!c||c.at!==okAt)loadEv(q);
     if(c&&c.data){ev=c.data.ev;lab.textContent=c.data.label}
     else wait=c&&c.error?"读取失败："+c.error:"读取中…"}
-  else lab.textContent="近 30 天";
+  else lab.textContent=own?"近 30 天":today.label;
   const has=!!(ev&&ev.total&&ev.total.bets);
   // 1.154.89 (an outside audit, 11-29: J05): the section whatever the span holds — an empty 近 30 天 hid it, the way to 全部 with it
   ["h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=false});
@@ -18856,7 +19427,7 @@ function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模�
 function evRetry(q){const b=$("button","lnk","重试");b.type="button";b.addEventListener("click",()=>{b.disabled=true;b.textContent="重试中…";loadEv(q)});return b}
 function evStale(c,q){const p=$("p","small bad evnote","这个区间这次没读到（"+c.error+"），下面是 "+(c.ok?clock(c.ok):"上一次")+" 读到的");p.append(evRetry(q));return p}
 async function loadEv(q){const at=okAt;if(evBusy.has(q))return;evBusy.add(q);
-  try{const k=ctlKey();const r=await fetch(base+"/journal.json?"+q,{cache:"no-store",headers:k?{"X-Control-Key":k}:{}});if(!r.ok)throw await oops(r);evCache[q]={at,ok:Date.now(),data:await r.json()}}
+  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ);evCache[q]={at,ok:Date.now(),data:d}}  // (1.155.10: fetchTimed)
   catch(e){const old=evCache[q]||{};evCache[q]={at,ok:old.ok||0,error:e.message||"读取失败",data:old.data}}  // a failed re-read keeps what was shown, and when it was read
   finally{evBusy.delete(q)}
   analysis()}
@@ -18912,15 +19483,15 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
     +(o.z!=null?"，偏离 "+tallyZ(o.z):"")+"）"
     +(o.shares?"；按份数 "+num(o.shares)+" 份赢 "+num(o.won_shares||0)+" 份（"+tallyPc(o.won_shares||0,o.shares)+"），花 "+usd(o.cost||0)+"，盈亏 "+money(o.pnl||0)+(o.pnl_z!=null?"（对五五开偏离 "+tallyZ(o.pnl_z)+"）":""):"")
     +" · 两边都成交 "+(b.windows||0)+" 场"+(b.settled?"（配成对的部分对冲，"+money(b.pnl)+"）":"")));
-  const line=x=>[x.name,x.windows,x.settled||"—",x.settled?poPn(x.pnl):"—",x.one?x.won+"/"+x.one+"（"+tallyPc(x.won,x.one)+"）":"—"];
+  const line=(x,i)=>[sk(x.name,i),x.windows,x.settled||"—",x.settled?poPn(x.pnl):"—",x.one?x.won+"/"+x.one+"（"+tallyPc(x.won,x.one)+"）":"—"];  // (1.155.10: a bucket by its place, sk)
   const cols=["有成交","已结算","盈亏","只成交一边：那边赢"];
   if((d.hours||[]).length)kids.push($("div","sub","按开始时间（北京时间，几天里同一小时合在一起）"),table(["开始",...cols],d.hours.map(line)));
   if((d.lead||[]).length)kids.push($("div","sub","按成交时距开场（第一次看到成交的时刻，1.151.0 起才记）"),table(["成交",...cols],d.lead.map(line)));
   const cs=d.cancel;  // 1.154.75: 撤单时间参考 — each record by when its first fill was seen, and each cancel time weighed on them (1.154.82: side by side, share by share; the reads after a record's own cancel apart)
   const lateCell=x=>{if(!x.late_n)return "—";const s=$("span","",x.late_n+" 条 ");s.append(poPn(x.late_pnl));return s};
   if(cs&&cs.n)kids.push($("div","sub","撤单时间参考（一条记录 = 一场的一个档位；按第一次看到成交的时刻，比真实成交晚几秒到一分钟）"),
-    table(["第一次看到成交","记录","只成交一边","盈亏","每条平均"],cs.buckets.map(x=>[x.name,x.n,x.one,poPn(x.pnl),poPn(x.avg)])),
-    table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏","时刻不详（当时撤单后才读到）"],cs.cuts.map(x=>[x.label,x.n,poPn(x.pnl),poPn(x.avoided),lateCell(x)])),
+    table(["第一次看到成交","记录","只成交一边","盈亏","每条平均"],cs.buckets.map((x,i)=>[sk(x.name,i),x.n,x.one,poPn(x.pnl),poPn(x.avg)])),
+    table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏","时刻不详（当时撤单后才读到）"],cs.cuts.map((x,i)=>[sk(x.label,i),x.n,poPn(x.pnl),poPn(x.avoided),lateCell(x)])),
     hint("每一边的成交按第一次看到的时刻算：早于撤单时间的照样成交，其余的避开（一场两边都成交、另一边来得晚的，提前撤就只剩先成交的那一边）；不早于当时撤单时间的几档照实际算——那些成交在当时的撤单下照样发生；"
       +"当时撤单后才读到的成交时刻不详，单列在最后一栏，不算避开，也不参与比较。靠近开场的几档会偏乐观（成交时刻看到得晚）；1.154.82 之前的成交只记了每张单第一次成交的时刻，后来补的份数按那一刻算。"
       +"这张卡的撤单时间在控制台单独设（BTC、ETH、BNB 的 5 分钟和 15 分钟卡各有一组）。"));
@@ -18935,14 +19506,14 @@ function poEvRows(e,pnl){  // 预期对实际 and 差在哪 (1.154.34): the sett
     // 1.154.82 (an outside audit, 11-28): ev_line splits an unequal window — its pairs under 两边都成交, its excess under 只成交一边
     ["差在哪",(b.windows?"两边都成交 "+b.windows+" 场（配成对的部分）"+money(b.pnl)+" · ":"")+(o.windows?"只成交一边（含两边不等时多出的）"+o.windows+" 场 "+money(o.pnl)+"，成交那边赢 "+o.won+" 场（"+Math.round(o.won*100/o.windows)+"%）":"没有只成交一边的场次")]]}
 const PO_LEVEL_HINT="按价格档：预期 = (50¢ − 买价) × 已结算的成交份数，按五五开算，47¢ 一份预期赚 3¢；实际 − 预期就是结果给的或拿走的，偏离在 ±2σ 以内可以是运气。只成交一边时，成交那边赢的占比要高过买价（47¢ 要赢过 47%）才赚钱，明显低于保本线就是被挑着吃；两边都成交的那几场，配成对的部分是对冲，每对赚 1 − 两边价格，两边份数不等时多出的部分是单边押注，算在只成交一边里。";
-function poLevels(rows){  // 按价格档位 (1.154.34; the user: "47 抽 3 个点，期望值盈利跟实际盈利对比"): each level's settled fills against a coin toss (preopen.ev_line) — worth 50¢ − the price a share at the order, what they made, and where the gap came from
+function poLevels(rows,key){  // 按价格档位 (1.154.34; the user: "47 抽 3 个点，期望值盈利跟实际盈利对比"): each level's settled fills against a coin toss (preopen.ev_line) — worth 50¢ − the price a share at the order, what they made, and where the gap came from
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s},zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—";
   return table(["档位","有成交 / 场次","已结算","已结算份数","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
     rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{};
       return [r.name,num(r.windows_filled??r.filled_windows??0)+" / "+num(r.windows),r.settled||"—",sh?num(sh):"—",sh?per(0.5-r.price)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",
         sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
-        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算","已结算份数"]})}
+        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算","已结算份数"],key})}
 function dayDetail(rows){  // under the daily summary (1.115.0): the opened day's records (the filter's; journal.json?rows=1&day=…), by card with each card's figures first
   const el=document.getElementById("d-detail"),r=dayOpen&&rows?rows.find(x=>x.day===dayOpen):null;if(!r){el.replaceChildren();el.hidden=true;return}
   const fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{dayOpen="";summary()});
@@ -18973,32 +19544,36 @@ function recTable(ts,g){  // one compact table of records (1.114.1): in groups b
     rows.forEach(t=>{const open=openId===t.id,tr=$("tr","rec"+(open?" open":"")),m=g.sub(t);tr.title=[t.text,t.wait].filter(Boolean).join("；");
       tr.append(cell(several&&m===label?"":m),cell(days?mdhm(t.opened):hm(t.opened)),cell(pl(t)),cell(res(t)),cell(t.label+(t.deep?" · 低价挂单":"")+(data.live&&!t.real?" · 模拟":"")),cell(cent(t.price)),
         cell(num(t.shares)+(t.maker&&t.shares<t.order?"/"+num(t.order):"")),cell(t.shares>0?usd(t.shares*t.price):"—"),cell(st(t)),cell(t.order_id?oidCell(t.order_id):"—"));
+      // (1.155.10, outside audits, 12-04: B P2-13: the time a button — Tab reaches the row, Enter / Space opens it, as the list's rows)
+      const rb=rowBtn(tr.cells[1],open,"rec:"+t.id);rb.setAttribute("aria-label",[t.item,t.label,rb.textContent].filter(Boolean).join(" "));
       tr.addEventListener("click",()=>toggleTrade(t.id,open));tb.append(tr);
       // 1.154.89 (J12): the record in a row across the table, as wide as the table's visible part (.dwrap) — not widening the first column
       if(open){const d=$("tr","det"),td=$("td","wrap"),box=$("div","dwrap");td.colSpan=10;box.append(detailBox(t));td.append(box);d.append(td);tb.append(d)}})});
   tb.append(sumRow("合计",stat(ts),"all"));w.append(tb);return w}
 async function loadRows(q){const at=okAt;if(rowsBusy.has(q))return;rowsBusy.add(q);  // a panel's records, as the page stood (at): read again once it refreshes
-  try{const k=ctlKey();const r=await fetch(base+"/journal.json?"+q,{cache:"no-store",headers:k?{"X-Control-Key":k}:{}});if(!r.ok)throw await oops(r);rowsCache[q]={at,rows:await r.json()}}
+  try{rowsCache[q]={at,rows:await fetchTimed(base+"/journal.json?"+q,readJ)}}  // (1.155.10: fetchTimed)
   catch(e){rowsCache[q]={at,error:e.message||"读取失败",rows:(rowsCache[q]||{}).rows}}  // a failed re-read keeps what was shown
   finally{rowsBusy.delete(q)}
   summary()}
 function anaTable(rows,extra){  // one summary table: records, fills, the settled P&L against the model's expectation, the hit rate against the mean fair price, open, unrealized — plus a table's own columns
-  const head=["分组","记录","市场","成交份数","成交额","已结算","盈亏","下单时预期","胜率 / 平均公平价","持仓中","浮动盈亏"].concat(extra?extra.head:[]);
+  // (1.155.10, B P2-11: extra.ord — the groups are buckets, sorted by their place: <10¢ … ≥30¢, 剩 ≥12 分 … 剩 <3 分, a setting's values as they
+  // came; 持仓中 by the positions, then the resting orders — 挂单 N went last; extra.key — the table's own name, sortable)
+  const head=["分组","记录","市场","成交份数","成交额","已结算","盈亏","下单时预期","胜率 / 平均公平价","持仓中","浮动盈亏"].concat(extra&&extra.head||[]);
   const wl=r=>r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）";
-  return table(head,rows.map(r=>[r.name,r.records,r.markets,num(r.filled),usd(r.volume),r.settled?wl(r):"—",r.settled?pn(r.pnl):"—",r.settled?money(r.expected):"—",
-    r.settled?(r.hit*100).toFixed(0)+"% / "+cent(r.avg_fair):"—",(r.open?r.open+"（"+usd(r.open_cost)+"）":"")+(r.resting?(r.open?" · ":"")+"挂单 "+r.resting:"")||"—",r.marked?pn(r.unrealized):"—"].concat(extra?extra.cells(r):[])),
-    {first:["盈亏",...(extra&&extra.front?extra.head:[]),"已结算","下单时预期","胜率 / 平均公平价","浮动盈亏","持仓中","成交额"]})}
+  return table(head,rows.map((r,i)=>[extra&&extra.ord?sk(r.name,i):r.name,r.records,r.markets,num(r.filled),usd(r.volume),r.settled?wl(r):"—",r.settled?pn(r.pnl):"—",r.settled?money(r.expected):"—",
+    r.settled?(r.hit*100).toFixed(0)+"% / "+cent(r.avg_fair):"—",sk((r.open?r.open+"（"+usd(r.open_cost)+"）":"")+(r.resting?(r.open?" · ":"")+"挂单 "+r.resting:"")||"—",r.open||r.resting?(r.open||0)+(r.resting||0)/1e6:null),r.marked?pn(r.unrealized):"—"].concat(extra&&extra.cells?extra.cells(r):[])),
+    {first:["盈亏",...(extra&&extra.front?extra.head:[]),"已结算","下单时预期","胜率 / 平均公平价","浮动盈亏","持仓中","成交额"],key:extra&&extra.key})}
 const VER_SHOW=6,mdhm=ms=>ms?MDF.format(new Date(ms)).replace("/","-")+" "+HMF.format(new Date(ms)):"—";
 function versions(a){  // 按设置版本: one table per setting that changed, a row per value with the stretch it was used
   const vs=a.versions||[],vb=document.getElementById("a-versions");vb.replaceChildren();
   if(!vs.length){vb.append($("p","small mut","这些记录下单时的设置都一样（或还没有记录设置）"));return}
   (verAll?vs:vs.slice(0,VER_SHOW)).forEach(k=>{vb.append($("div","sub",k.label+(k.env?"（"+k.env+"）":"")+" · 改过 "+k.switches+" 次，最近一次 "+mdhm(k.changed)),
-    anaTable(k.rows,{head:["用的时间段"],cells:r=>[mdhm(r.first)+" – "+mdhm(r.last)+(r.runs>1?"（"+r.runs+" 段）":"")]}))});
+    anaTable(k.rows,{head:["用的时间段"],cells:r=>[sk(mdhm(r.first)+" – "+mdhm(r.last)+(r.runs>1?"（"+r.runs+" 段）":""),r.first)],ord:true,key:"v:"+k.key}))});  // (1.155.10: sk; the values as they came)
   if(vs.length>VER_SHOW){const b=$("button","lnk",verAll?"只看最近改的 "+VER_SHOW+" 个设置":"再显示 "+(vs.length-VER_SHOW)+" 个改过的设置");b.type="button";
     b.addEventListener("click",()=>{verAll=!verAll;versions(a)});vb.append(b)}}
-const poPn=x=>{const b=$("b","",money(x));b.className=x>=0?"ok":"bad";return b},poWl=r=>r.settled?r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）":"—";
-function poTable(rows){  // the pre-open mode's summary table: a row per day / card / start hour
-  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.withdrawn||"—"]),{first:["盈亏","已结算","待结算"]})}
+const poPn=x=>{const b=$("b","",money(x));b.className=tone(x);return b},poWl=r=>r.settled?r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）":"—";
+function poTable(rows,key){  // the pre-open mode's summary table: a row per day / card / start hour (1.155.10: key — each its own sort, sortable)
+  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.withdrawn||"—"]),{first:["盈亏","已结算","待结算"],key})}
 function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledger — the totals, by day / card / start hour / side, the windows that filled
   const el=document.getElementById("a-preopen");el.replaceChildren();
   const t=po.total,d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};
@@ -19007,16 +19582,16 @@ function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledge
   p("已结算",t.settled?[t.settled+" 场（赢 "+t.wins+" 输 "+t.losses+(t.ties?" 平 "+t.ties:"")+"）盈亏 ",poPn(t.pnl)," · 平均每场 ",poPn(t.pnl/t.settled)]:"还没有结算的场次");
   poEvRows(po.ev,t.pnl).forEach(([k,v])=>p(k,v));  // 1.154.34: the settled fills against a coin toss, and where the gap came from
   if(po.archive_note)el.append($("p","small warn","⚠️ "+po.archive_note));  // 1.154.53: the archive's records not counted in yet (being counted in the background)
-  el.append(d,...bigTable("按日期",poTable(po.days||[]),(po.days||[]).length),$("div","sub","按标的"),poTable(po.cards||[]));
+  el.append(d,...bigTable("按日期",poTable(po.days||[],"days"),(po.days||[]).length),$("div","sub","按标的"),poTable(po.cards||[],"cards"));
   if((po.levels||[]).length)el.append($("p","small mut","按价格档位的预期对实际在上面“按市场”下方，跟着那里选的日期（全部日子选“全部”）。"));  // 1.154.35: moved up
-  el.append(...bigTable("按开始时间",poTable(po.hours||[]),(po.hours||[]).length));
+  el.append(...bigTable("按开始时间",poTable(po.hours||[],"hours"),(po.hours||[]).length));
   if((po.weekly||[]).length){const go=$("button","lnk","看完整的周末数据 ↑");go.type="button";go.addEventListener("click",()=>{wkFold(true);document.getElementById("wkbox").scrollIntoView({block:"start"})});
-    const h=$("div","sub","周末 vs 工作日（按场次开始时间；周末 = 北京时间周六 00:00 到周一 08:00，和“周末也挂”的开关同一区间） ");h.append(go);el.append(h,poTable(po.weekly))}  // 1.154.80: the whole of it above
+    const h=$("div","sub","周末 vs 工作日（按场次开始时间；周末 = 北京时间周六 00:00 到周一 08:00，和“周末也挂”的开关同一区间） ");h.append(go);el.append(h,poTable(po.weekly,"weekly"))}  // 1.154.80: the whole of it above
   el.append($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏"],(po.sides||[]).map(r=>[r.name,r.records,r.filled_windows||"—",num(r.filled),usd(r.volume),poWl(r),r.settled?poPn(r.pnl):"—"]),{first:["盈亏","已结算"]}));
   if((po.recent||[]).length){const res=x=>x==="up"?"涨":x==="down"?"跌":x==="split"?"平":"未出";
-    const fl=m=>m==null?"—":m<0?"撤单后才读到":m>=120?(m/60).toFixed(1)+" 小时":m.toFixed(0)+" 分钟";  // 1.151.0: the first fill seen, this long before the start
+    const fl=m=>sk(m==null?"—":m<0?"撤单后才读到":m>=120?(m/60).toFixed(1)+" 小时":m.toFixed(0)+" 分钟",m==null||m<0?null:m);  // 1.151.0: the first fill seen, this long before the start
     el.append(...bigTable("有成交的场次（最近 "+po.recent.length+" 场，新的在前）",table(["开始","场次","涨成交","跌成交","价格","成交额","结果","盈亏","状态","挂上时距开场","成交时距开场","撤单确认","第几次报价"],
-      po.recent.map(r=>[when(r.start_ms),r.name,num(r.filled_up),num(r.filled_down),cent(r.price),usd(r.volume),res(r.result),r.pnl==null?"—":poPn(r.pnl),r.status,r.lead_min==null?"—":r.lead_min.toFixed(0)+" 分钟",fl(r.fill_lead_min),r.cancel_s==null?"—":r.cancel_s.toFixed(1)+" 秒",r.attempt+1]),{first:["场次","盈亏","结果"]}),po.recent.length,8))}}
+      po.recent.map(r=>[whenK(r.start_ms),r.name,num(r.filled_up),num(r.filled_down),cent(r.price),usd(r.volume),res(r.result),r.pnl==null?"—":poPn(r.pnl),r.status,r.lead_min==null?"—":r.lead_min.toFixed(0)+" 分钟",fl(r.fill_lead_min),r.cancel_s==null?"—":r.cancel_s.toFixed(1)+" 秒",r.attempt+1]),{first:["场次","盈亏","结果"]}),po.recent.length,8))}}
 const evZ=g=>g.bets&&g.sigma>0?(g.z>=0?"+":"−")+Math.abs(g.z).toFixed(1)+"σ":"—";
 const evN=g=>g.bets+(g.events!=null&&g.events<g.bets?"（"+g.events+" 场）":"");  // 1.154.73: the bets, and the events they settle on when fewer
 // 1.154.89 (an outside audit, 11-29: J04, J06): the days on a calendar axis (Beijing dates — 11-01, 11-02 and 11-28 sat at 54, 341 and 628,
@@ -19082,15 +19657,24 @@ function evCurve(pts,width){  // 1.155.0 (the owner's screenshot of another revi
   const day=t=>Math.floor((t+8*3600e3)/864e5),runs=[];pts.forEach((p,k)=>{if(k&&day(p.t)-day(pts[k-1].t)<2)runs[runs.length-1].push(p);else runs.push([p])});
   runs.forEach(r=>{if(r.length>1)svg.append(el("polygon",{points:r.map(p=>pt(p,p.ev+2*p.sigma)).concat(r.slice().reverse().map(p=>pt(p,p.ev-2*p.sigma))).join(" "),class:"band"}),
       el("polyline",{points:r.map(p=>pt(p,p.ev)).join(" "),class:"ev"}),el("polyline",{points:r.map(p=>pt(p,p.pnl)).join(" "),class:"pnl"}));
-    else{const p=r[0];svg.append(el("rect",{x:(x(p.t)-3).toFixed(1),width:6,y:y(p.ev+2*p.sigma).toFixed(1),height:Math.max(0,y(p.ev-2*p.sigma)-y(p.ev+2*p.sigma)).toFixed(1),class:"band"}))}});
+    else{const p=r[0];svg.append(el("rect",{x:(x(p.t)-3).toFixed(1),width:6,y:y(p.ev+2*p.sigma).toFixed(1),height:Math.max(0,y(p.ev-2*p.sigma)-y(p.ev+2*p.sigma)).toFixed(1),class:"band"}),
+      // 1.155.10 (outside audits, 12-04: B P2-11): a point alone between two gaps its dots, as the day chart draws one — it had the band's sliver alone
+      el("circle",{cx:x(p.t).toFixed(1),cy:y(p.ev).toFixed(1),r:2.5,class:"ev"}),el("circle",{cx:x(p.t).toFixed(1),cy:y(p.pnl).toFixed(1),r:2.5,class:"pnl"}))}});
   let ye=y(last.ev),yp=y(last.pnl);if(Math.abs(ye-yp)<15){const mid=(ye+yp)/2,s=last.ev>=last.pnl?1:-1;ye=mid-7.5*s;yp=mid+7.5*s}  // (the two sums apart where they would overlap)
+  // 1.155.10 (B P2-11): the two kept inside the chart, over the times under it — a sum at the very bottom, pushed down by the other, was written over the last time
+  const sh=Math.max(0,Math.max(ye,yp)-(H-B-2))-Math.max(0,10-Math.min(ye,yp));ye-=sh;yp-=sh;
   [[last.ev,ye,"ev",ends[0]],[last.pnl,yp,"pnl",ends[1]]].forEach(([v,yy,c,txt])=>{svg.append(el("circle",{cx:x(last.t).toFixed(1),cy:y(v).toFixed(1),r:3.5,class:c}));
     const t=el("text",{x:(x(last.t)+8).toFixed(1),y:(yy+4).toFixed(1),class:"end "+c});t.textContent=txt;svg.append(t)});
   // the times under it (Beijing): the first, the middle, the last — the date once where they are of one day, the middle left out where they would not fit
   const one=evWhen(t0).slice(0,5)===evWhen(last.t).slice(0,5),tx=(m,k)=>one&&k>0?evWhen(m).slice(6):evWhen(m);
   let marks=span>0?[t0,t0+span/2,last.t]:[t0];
   if(marks.length===3&&evTextW(tx(t0,0))+evTextW(tx(marks[1],1))+evTextW(tx(last.t,2))+40>pw)marks=[t0,last.t];
-  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,"text-anchor":marks.length===1?"middle":k===0?"start":k===marks.length-1?"end":"middle"});t.textContent=tx(m,k===marks.length-1&&marks.length===2?2:k);svg.append(t)});
+  let txt=marks.map((m,k)=>tx(m,k===marks.length-1&&marks.length===2?2:k));
+  // 1.155.10 (outside audits, 12-04: B P2-11): two that do not fit either (a phone's 280–300 px chart with $1M sums) overprinted each other —
+  // written shorter (the days alone; the times alone within one day), the first left out where even that does not fit
+  if(marks.length===2&&evTextW(txt[0])+evTextW(txt[1])+20>pw){txt=marks.map(m=>one?evWhen(m).slice(6):evWhen(m).slice(0,5));
+    if(evTextW(txt[0])+evTextW(txt[1])+20>pw){marks=[last.t];txt=[txt[1]]}}
+  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,"text-anchor":span===0?"middle":k===0&&marks.length>1?"start":k===marks.length-1?"end":"middle"});t.textContent=txt[k];svg.append(t)});
   return svg}
 if(typeof ResizeObserver==="function")new ResizeObserver(()=>evFit()).observe(document.getElementById("a-ev"));
 function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0; 1.155.0 after the owner's screenshot of another review: the conclusion first, a legend, the curve by each window's start with its last sums, by market its windows, shares and cost with a 合计, the curve's numbers)
@@ -19105,6 +19689,7 @@ function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0; 1.155.0 af
       :"，在运气能解释的范围内（±"+ev.flag_z+"σ）：还看不出比"+ref+"好或差")),
     $("p","small mut","已结算，按"+(own?"下单":fifty?"开场":"开场（原策略按下单）")+"时间累计 · "+g.bets+" 笔"+(g.events!=null&&g.events<g.bets?"、"+g.events+" 场":"")
       +" · 实际 "+money(g.pnl)+"，模型 EV "+money(g.ev)+(ev.pending?" · 另有 "+ev.pending+" 场有成交还没结算，没算在内":"")));
+  if(ev.note)el.append($("p","small mut",ev.note));  // 1.155.10 (B P2-03(1)): the real orders' alone, the paper records' apart (sim_ev)
   // 1.155.2 (a check of the review page): each strategy / market past −2σ on its own, named — the total of all read +4.5σ 比模型的预期好
   // over 预挂 at −4.7σ and one market at −8.4σ. (A lone strategy or market is the total itself: the sentence above says it.)
   const subs=[...(names.length>1?ev.strategies:[]),...((ev.cards||[]).length>1?ev.cards:[])],worst=subs.filter(low).sort((a,b)=>a.z-b.z);
@@ -19123,9 +19708,9 @@ function evSection(ev,stale){  // 模型 EV 对实际盈亏 (1.140.0; 1.155.0 af
   if(names.length>1)el.append($("div","sub","按策略"),tbl("策略",ev.strategies));
   if(pts.length){const d=$("details","evpts");  // 曲线每个点的数字 (the screenshot's): the newest first
     d.append($("summary","","曲线每个点的数字（"+pts.length+" 个"+(ev.points_max&&pts.length>=ev.points_max?"，点太多已按时间均匀抽取":"")+"）"),
-      table(["时间（北京）","模型 EV 累计","实际累计","实际 − 模型","运气范围（±2σ）","笔数"],pts.slice().reverse().map(p=>[evWhen(p.t),money(p.ev),pn(p.pnl),pn(p.pnl-p.ev),money(p.ev-2*p.sigma)+" ～ "+money(p.ev+2*p.sigma),num(p.bets)])));
+      table(["时间（北京）","模型 EV 累计","实际累计","实际 − 模型","运气范围（±2σ）","笔数"],pts.slice().reverse().map(p=>[sk(evWhen(p.t),p.t),money(p.ev),pn(p.pnl),pn(p.pnl-p.ev),money(p.ev-2*p.sigma)+" ～ "+money(p.ev+2*p.sigma),num(p.bets)])));
     el.append(d)}
-  if((ev.days||[]).length>1)el.append(...bigTable("按日期（新的在前）",table(["日期","笔数","当日预期","当日实际","累计预期","累计实际","偏离"],ev.days.slice().reverse().map(x=>[x.label,evN(x),money(x.ev),pn(x.pnl),money(x.cum_ev),pn(x.cum_pnl),evZ(x)])),ev.days.length,7))}
+  if((ev.days||[]).length>1)el.append(...bigTable("按日期（新的在前）",table(["日期","笔数","当日预期","当日实际","累计预期","累计实际","偏离"],ev.days.slice().reverse().map(x=>[sk(x.label,x.day||x.label),evN(x),money(x.ev),pn(x.pnl),money(x.cum_ev),pn(x.cum_pnl),evZ(x)])),ev.days.length,7))}
 function rulesSection(ru){  // 规则吃单 (1.153.0): each rule's totals, the real and the paper apart, and the last windows bought
   const MODE={on:"真实",paper:"只记录"},RES={up:"涨",down:"跌",split:"平"},side=s=>s==="up"?"涨":"跌",kids=[];
   const mk=Object.values(ru.markets||{}).map(x=>x.name+(x.on?" 开（每场最多 "+num(x.shares)+" 份）":" 关")).join("、");
@@ -19152,27 +19737,27 @@ function rulesSection(ru){  // 规则吃单 (1.153.0): each rule's totals, the r
     +(o.lag==null?"":"，推送 "+o.lag+" ms")+(o.own==null?"":"，到达→发出 "+o.own+" ms"+(o.fresh===false?"（不是盘口一到就下的）":""))+(o.trip==null?"":"，往返 "+o.trip+" ms");
   // 1.154.16: each window's race — when the offer at the rule's price showed, how soon it was first taken from and gone (Predict's own stamps), what was bought, each order against the clock
   if(rc.length)kids.push(...bigTable("抢单记录（北京时间；开始被吃 / 被吃光 = 卖单出现之后多久，按 Predict 盘口的时间戳）",table(["场次","规则","卖单出现","开场前","最多份数","开始被吃","被吃光","买到","我们的单"],
-    rc.map(r=>[dayKey(r.start_ms).slice(5)+" "+(r.window||""),r.name,r.offer_at?when(r.offer_at):"没记到",r.lead_min==null?"—":r.lead_min+" 分钟",r.offer_at?num(r.peak):"—",sec(r.cut_ms),
+    rc.map(r=>[sk(dayKey(r.start_ms).slice(5)+" "+(r.window||""),r.start_ms),r.name,r.offer_at?whenK(r.offer_at):"没记到",r.lead_min==null?"—":r.lead_min+" 分钟",r.offer_at?num(r.peak):"—",sec(r.cut_ms),
       r.gone_ms==null?(r.offer_at&&r.open?"还在":"—"):sec(r.gone_ms),r.orders.length?(r.bought?num(r.bought)+"/"+num(r.asked):"没买到"):"没下单",
       r.orders.filter(o=>!o.paper).map(ord).join("；")||(r.orders.length?"只记录":"—")])),rc.length));
   const rec=ru.recent||[];
   if(rec.length)kids.push(...bigTable("最近的场次（北京时间）",table(["场次","规则","买","份数","均价","成本","结果","盈亏","模式"],
-    rec.map(r=>[dayKey(r.start_ms).slice(5)+" "+(r.window||""),r.name,side(r.side),num(r.shares)+(r.live?"（盘中 "+num(r.live)+"）":""),cent(r.avg),usd(r.cost),RES[r.result]||"待结算",r.pnl==null?"—":money(r.pnl),MODE[r.mode]||r.mode])),rec.length));
+    rec.map(r=>[sk(dayKey(r.start_ms).slice(5)+" "+(r.window||""),r.start_ms),r.name,side(r.side),num(r.shares)+(r.live?"（盘中 "+num(r.live)+"）":""),cent(r.avg),usd(r.cost),RES[r.result]||"待结算",r.pnl==null?"—":money(r.pnl),MODE[r.mode]||r.mode])),rec.length));
   document.getElementById("a-rules").replaceChildren(...kids)}
 function analysis(){  // per setting, per underlying, per net edge and fair price at the order, per part of the underlying's day, the 15-minute windows, the pre-open quotes, the resting orders' record, the refused buys' outcomes: folded away
   const S=src(),hd=document.getElementById("anasum");filterLine(document.getElementById("anafilt"),S);filterLine(document.getElementById("evfilt"),S);  // (1.155.3: 模型 EV is a section of its own)
-  document.getElementById("anaat").textContent=okAt?"已刷新 "+clock(okAt):"";
+  document.getElementById("anaat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
   const ids=["a-versions","a-items","a-edges","a-fairs","a-sessions","a-makers","a-blocked"];
   if(S.a===null){ids.forEach(id=>document.getElementById(id).replaceChildren($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…")));
     ["h-windows","a-windows","p-windows","h-preopen","a-preopen","p-preopen","h-rules","h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=true});hd.textContent=S.label;
     document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开";return}
   const a=S.a,put=(id,rows,extra)=>{const el=document.getElementById(id);el.replaceChildren(rows&&rows.length?anaTable(rows,extra):$("p","small mut","还没有记录"))};
-  versions(a);put("a-items",a.items);put("a-edges",a.edges);put("a-fairs",a.fairs);
+  versions(a);put("a-items",a.items);put("a-edges",a.edges,{ord:true});put("a-fairs",a.fairs,{ord:true});  // (1.155.10: buckets, anaTable's ord)
   const mo=(r,k)=>r.markout&&r.markout[k]?sg(r.markout[k].avg)+"（"+r.markout[k].n+" 笔）":"—";
   put("a-sessions",a.sessions,{head:["成交后 5 分钟","成交后 30 分钟"],cells:r=>[mo(r,"5m"),mo(r,"30m")]});
   const w=a.windows||{},wins=(w.hours||[]).length>0;["h-windows","a-windows","p-windows"].forEach(id=>{document.getElementById(id).hidden=!wins});
   if(wins){const ex={head:["成交后 1 分钟","成交后 5 分钟"],cells:r=>[mo(r,"1m"),mo(r,"5m")]};
-    document.getElementById("a-windows").replaceChildren(...bigTable("按窗口开始（北京时间）",anaTable(w.hours,ex),w.hours.length),$("div","sub","按下单时离窗口结束"),anaTable(w.left||[],ex),$("div","sub","按方向（涨 / 跌各算）"),anaTable(w.sides||[],ex))}
+    document.getElementById("a-windows").replaceChildren(...bigTable("按窗口开始（北京时间）",anaTable(w.hours,{...ex,key:"hours"}),w.hours.length),$("div","sub","按下单时离窗口结束"),anaTable(w.left||[],{...ex,ord:true,key:"left"}),$("div","sub","按方向（涨 / 跌各算）"),anaTable(w.sides||[],{...ex,key:"sides"}))}  // (1.155.10: each its own sort)
   const po=a.preopen,pos=!!(po&&po.total&&po.total.records);["h-preopen","a-preopen","p-preopen"].forEach(id=>{document.getElementById(id).hidden=!pos});
   if(pos)preopenSection(po);
   const ru=a.rules,rus=!!(ru&&((ru.rules||[]).length||(ru.recent||[]).length));document.getElementById("h-rules").hidden=!rus;
@@ -19191,7 +19776,7 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
   if(!bl.n)bb.append($("p","small mut","最近一周没有被组上限拦下的买入"));
   else{const s=$("p","small","最近一周被拦下 "+bl.n+" 次，其中市场已出结果的 "+bl.settled+" 次"+(bl.settled?"；若按 "+num(bl.shares)+" 份买入：赢 "+bl.wins+" 输 "+bl.losses+(bl.ties?" 平 "+bl.ties:"")+"，盈亏 ":""));
     if(bl.settled)s.append(pn(bl.pnl));bb.append(s);
-    if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","结果","若买入的盈亏","原因"],bl.rows.map(r=>[when(r.at),r.item,r.label,cent(r.price),r.payout===1?"赢":r.payout===0?"输":"平",money(r.pnl),r.why])))}
+    if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","结果","若买入的盈亏","原因"],bl.rows.map(r=>[whenK(r.at),r.item,r.label,cent(r.price),r.payout===1?"赢":r.payout===0?"输":"平",money(r.pnl),r.why])))}
   hd.replaceChildren((S.label?S.label+"｜":"")+"标的 "+(a.items||[]).length+" 个"+((a.versions||[]).length?" · 改过的设置 "+a.versions.length+" 个":"")+(mk.fill_rate!=null?" · 挂单成交率 "+(mk.fill_rate*100).toFixed(0)+"%":"")+(pos?" · 预挂 "+po.total.windows+" 场"+(po.total.settled?"，已结算 ":""):""));
   if(pos&&po.total.settled)hd.append(poPn(po.total.pnl));
   if(evs)hd.append(" · EV 对实际（近 "+(ev.window_days||7)+" 天）"+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
@@ -19243,7 +19828,7 @@ function stats(){  // the model's expectation, how results were confirmed, the m
   document.getElementById("intro").textContent="净优势 ≥"+cents(data.edge)+" 时按卡片建议买 "+data.shares+" 份。"+(data.scope?"范围："+data.scope+"；"+data.ways+"。":"")+how.join("；")+"。";  // 1.154.89 (J08): 0.5¢ read 1¢
   groups();risk();
   const top=(data.groups||[]).filter(g=>g.positions)[0],sum=document.getElementById("statsum");sum.replaceChildren();
-  if(top){sum.append("最坏单一事件 ");const b=$("b","",money(top.worst));b.className=top.worst<0?"bad":"ok";sum.append(b," · "+top.name+"（"+(top.event||"")+"）")}
+  if(top){sum.append("最坏单一事件 ");const b=$("b","",money(top.worst));b.className=tone(top.worst);sum.append(b," · "+top.name+"（"+(top.event||"")+"）")}
   else sum.textContent="模型预期（成交时）"+money(s.expected_fill);
   document.getElementById("statsbody").hidden=!statsOpen;document.getElementById("foldstats").textContent=statsOpen?"收起":"展开"}
 function groups(){
@@ -19255,12 +19840,12 @@ function risk(){  // the open positions by the event that settles them (ten mark
   el.hidden=h.hidden=!gs.length&&!bl.length;if(el.hidden)return;
   const parts=[];
   if(gs.length){parts.push(hint("持仓按结算事件分组：同一标的的几档、同一指数同一天的几笔，一次行情一起亏。最坏单一事件 = 对这组最不利的那一个走势（涨到某档、跌到某档、收涨/收跌、都没触及）下的合计盈亏；挂单按未成交份数另计。"+(data.group_cap?"每组最坏单一事件不超过 $"+data.group_cap+"（SIM_GROUP_USD），超过的建议不买、记在下面。":"")));
-    parts.push(table(["事件 / 标的","持仓","成本","占持仓","最坏单一事件","合计盈亏","挂单中","市场"],gs.map(g=>{const v=$("b","",g.positions?money(g.worst):"—");v.className=g.worst<0?"bad":"ok";
+    parts.push(table(["事件 / 标的","持仓","成本","占持仓","最坏单一事件","合计盈亏","挂单中","市场"],gs.map(g=>{const v=$("b","",g.positions?money(g.worst):"—");v.className=tone(g.worst);
       const n=$("span","",g.name);n.title=(g.items||[]).join("、");return[n,g.positions+" 笔",usd(g.cost),g.positions?(g.share*100).toFixed(0)+"%":"—",g.event||"—",v,g.resting?g.resting+" 笔（"+usd(g.resting_usd)+"）":"—",(g.items||[]).join("、")]})))}
   if(src.length){parts.push($("div","sub","持仓依赖的数据源（一个源停更或出错，这些仓位的判断一起失效）"));
     parts.push(table(["数据源","持仓/挂单","金额","市场"],src.map(x=>[x.source,x.trades+" 笔",usd(x.cost),(x.items||[]).join("、")])))}
   if(bl.length){parts.push($("div","sub","组上限拦下的买入（最近一周）"));
-    parts.push(table(["时间","市场","方向","价格","原因"],bl.map(b=>[when(b.at),b.item,b.label,cent(b.price),b.why])))}
+    parts.push(table(["时间","市场","方向","价格","原因"],bl.map(b=>[whenK(b.at),b.item,b.label,cent(b.price),b.why])))}
   el.replaceChildren(...parts)}
 function filters(){  // one row of chips with counts; a chip nobody matches is not shown; 全部 is the status's own, 清除筛选 clears them all (1.143.1)
   const ts=data.trades,cnt=fn=>ts.filter(fn).length,parts=[];
@@ -19282,8 +19867,8 @@ function dayLine(items){  // one line over some rows: fills, the settled P&L, wh
   const open=items.filter(t=>t.status==="filled"),rest=items.filter(t=>t.status==="resting"),marked=open.filter(t=>t.unrealized!=null),unr=marked.reduce((a,t)=>a+t.unrealized,0);
   const s=$("span","",items.length+" 笔"+(filled.length?" · 成交 "+num(filled.reduce((a,t)=>a+t.shares,0))+" 份 "+usd(filled.reduce((a,t)=>a+t.shares*t.price,0)):"")
     +(done.length?" · 已结算 "+done.length+" 笔（赢 "+done.filter(t=>t.payout===1).length+" 输 "+done.filter(t=>t.payout===0).length+"）":""));
-  if(done.length){const b=$("b","",money(pnl));b.className=pnl>=0?"ok":"bad";s.append(b)}
-  if(open.length){s.append(" · 持仓 "+open.length+" 笔");if(marked.length){const u=$("b","",money(unr));u.className=unr>=0?"ok":"bad";s.append("（浮动 ",u,"）")}}
+  if(done.length){const b=$("b","",money(pnl));b.className=tone(pnl);s.append(b)}
+  if(open.length){s.append(" · 持仓 "+open.length+" 笔");if(marked.length){const u=$("b","",money(unr));u.className=tone(unr);s.append("（浮动 ",u,"）")}}
   if(rest.length)s.append(" · 挂单中 "+rest.length+" 笔");
   return s}
 function dayHead(ms,items){const h=$("div","day");h.append($("b","dn",dayName(ms)),dayLine(items));return h}  // the day's line over the rows shown (a card's, when one is chosen)
@@ -19354,8 +19939,12 @@ function keyDialog(msg){  // the control key asked for in the page (1.154.36): p
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
-    const end=v=>{back.remove();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null)});box.append(p,inp,row);back.append(box);document.body.append(back);setTimeout(()=>inp.focus(),0)})}
+    // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
+    const prev=document.activeElement,wrap=document.querySelector(".wrap");
+    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
+    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function askKey(msg){const k=await keyDialog(msg+"\n这是实盘账户的交易记录，需要控制口令（环境变量 WEB_CONTROL_KEY）：");if(k===null||!k.trim()){load.keyBad=true;return false}
   try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}load.keyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-09): the dialog cancelled (or the key refused), 刷新 was stopped by keyBad without a word — the line
@@ -19377,7 +19966,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
     document.getElementById("meta").replaceChildren($("span","","数据 "+data.generated_at+(Date.now()-(data.server_ms||Date.now())>120000?"（"+Math.round((Date.now()-data.server_ms)/60000)+" 分钟前算的：重算一次要占住机器人几秒，所以隔几分钟才重算，规则吃单的优先时段里不重算）":"")),$("span","","v"+data.version),$("span","",data.trades.length+" 笔"+(data.more>0?"（更早的 "+data.more+" 笔可载入）":"")));
     if(Date.now()-(data.server_ms||Date.now())>120000)showForce();  // 1.155.3: offered when what is shown is minutes old (the line says so), or a read failed — the one 刷新 otherwise
     const seek=seekPlan();
-    render();if(openId&&details.has(openId))loadDetail(openId);wkView();
+    render();if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek)}
   catch(e){const hms=okAt?clock(okAt):"";
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
@@ -19387,9 +19976,10 @@ async function load(){  // the list: light rows, the open trades and the last fe
   finally{clearTimeout(timer);load.busy=false}
   if(again||load.again){load.again=false;load()}}
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
-  try{const r=await fetch(a.href,{cache:"no-store",headers:{"X-Control-Key":key}});if(!r.ok)throw await oops(r);const u=URL.createObjectURL(await r.blob());
+  // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
+  try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
-  catch(err){alert("导出失败："+err.message+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
+  catch(err){toast("导出失败："+err.message+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -19410,7 +20000,10 @@ document.getElementById("sumhd").addEventListener("click",()=>{sumOpen=!sumOpen;
   document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开"});
 async function reread(b){  // a 刷新 button (1.113.0 by 今日按市场, 1.113.1 on the 复盘分析 header): the list, the summary and the analysis re-read at once
   if(b.disabled)return;if(load.keyBad&&!load.noKey)load.keyBad=false;b.disabled=true;b.textContent="刷新中…";  // 1.154.89 (UI-P1-09): the key asked for again
-  try{if(load.busy)load.again=true;else await load()}finally{b.disabled=false;b.textContent="刷新"}}
+  // 1.155.10 (outside audits, 12-04: B P2-12): 刷新中… until the read is done — the one in flight and the one it was asked to follow with, and the
+  // filter's tables (it said 刷新 again while both were still on their way; a minute at the most)
+  try{if(load.busy)load.again=true;else await load();for(let i=0;i<600&&(load.busy||load.again||loadAna.busy);i++)await new Promise(r=>setTimeout(r,100))}
+  finally{b.disabled=false;b.textContent="刷新"}}
 document.getElementById("scref").addEventListener("click",e=>reread(e.currentTarget));  // 1.155.3: the one 刷新, at the top (by 按市场 and on 复盘分析's header before)
 function boxFold(){document.getElementById("mktbody").hidden=!mktOpen;document.getElementById("foldmkt").textContent=mktOpen?"收起":"展开";
   document.getElementById("evbody").hidden=!evOpen;document.getElementById("foldev").textContent=evOpen?"收起":"展开"}
@@ -19465,7 +20058,7 @@ function tallyNav(e,box){const dot=e.target&&e.target.closest?e.target.closest("
   e.preventDefault();if(to){tallyRove(box,to);to.focus()}}
 function tallyDays(j){  // 按日期 (1.143.1): a row a day — its counts, its share of ups, its own longest runs; a row tapped shows that day's dots
   const w=table(["日期","场次","涨","跌","平","涨占比","连涨/跌"],j.days.map(d=>{const n=d.up+d.down;  // short heads: a phone's width (平 = an exact tie, 连涨/跌 = the day's longest runs)
-    return [d.label,d.total,d.up,d.down,(d.flat||0)+(d.missing?" · 缺 "+d.missing:""),n?Math.round(d.up*100/n)+"%":"—",d.best_up+"/"+d.best_down]}));
+    return [sk(d.label,d.d),d.total,d.up,d.down,(d.flat||0)+(d.missing?" · 缺 "+d.missing:""),n?Math.round(d.up*100/n)+"%":"—",d.best_up+"/"+d.best_down]}));
   w.classList.add("tdays");
   w.querySelectorAll("tr").forEach((tr,i)=>{if(!i)return;const d=j.days[i-1];if(j.cycle_ms>=86400e3)return;tr.classList.add("pick");if(d.d===tallyDay)tr.classList.add("on");
     rowBtn(tr.firstChild,d.d===tallyDay,"tday:"+d.d,true);tr.addEventListener("click",()=>{tallyDay=d.d;tallyRender(tallyLast)})});  // (1.154.89, A01: the date a button)
@@ -19542,8 +20135,7 @@ function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{}
   document.getElementById("tallysum").textContent=j.name+" 涨 "+c.up+" · 跌 "+c.down+(c.flat?" · 平 "+c.flat:"")}
 async function tallyLoad(tries){const my=++tallySeq,el=document.getElementById("tally");if(!tries)el.replaceChildren($("p","small mut","读取中…"));
   const q=tallyRng?"&range="+tallyRng:"&from="+tallyFrom+"&to="+tallyTo;
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,{cache:"no-store",headers:key?{"X-Control-Key":key}:{}});
-    if(!r.ok)throw await oops(r);const j=await r.json();if(my!==tallySeq)return;
+  try{const j=await fetchTimed(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,readJ);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
     const sel=document.getElementById("tcard");if(!sel.options.length)(j.cards||[]).forEach(c=>{const o=document.createElement("option");o.value=c.key;o.textContent=c.name;sel.append(o)});
     if(j.key!==tallyKey||j.from!==(tallyLast||{}).from||j.to!==(tallyLast||{}).to)tallyDay="";
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
@@ -19557,26 +20149,26 @@ try{wkOpen=localStorage.getItem("jrnwk")==="1";const m=localStorage.getItem("jrn
   if(m==="preopen"||m==="sim"||m==="both"){wkMode=m;wkModeSet=true}if(c==="crypto"||c==="all")wkScope=c}catch(e){}
 function wkQuery(){return ["weekend=1",...(wkSince?["since="+wkSince]:wkSpan?["span="+wkSpan]:["from="+wkFrom,"to="+(wkTo||wkFrom)]),"scope="+wkScope].join("&")}
 async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);
-  try{const k=ctlKey();const r=await fetch(base+"/journal.json?"+q,{cache:"no-store",headers:k?{"X-Control-Key":k}:{}});if(!r.ok)throw await oops(r);wkCache[q]={at,data:await r.json()}}
+  try{wkCache[q]={at,data:await fetchTimed(base+"/journal.json?"+q,readJ)}}  // (1.155.10: fetchTimed)
   catch(e){wkCache[q]={at,error:e.message||"读取失败",data:(wkCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{wkBusy.delete(q)}
   wkView()}
-function wkTable(rows,head,denom){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones
+function wkTable(rows,head,denom,opt){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones (1.155.10: opt.key, opt.ord as anaTable's)
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
   return table([head,denom?"有成交 / 场次（成交率）":"有成交场次","已结算份数","成交额","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
-    rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{},fw=r.windows_filled??r.filled_windows??0;  // 1.154.82: windows with a fill, not records (past 100%)
-      return [r.name,denom?num(fw)+" / "+num(r.windows||0)+"（"+pc(fw,r.windows||0)+"）":num(fw),sh?num(sh):"—",r.volume?usd(r.volume):"—",
+    rows.map((r,i)=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{},fw=r.windows_filled??r.filled_windows??0;  // 1.154.82: windows with a fill, not records (past 100%)
+      return [opt&&opt.ord?sk(r.name,i):r.name,denom?num(fw)+" / "+num(r.windows||0)+"（"+pc(fw,r.windows||0)+"）":num(fw),sh?num(sh):"—",r.volume?usd(r.volume):"—",
         sh?per(r.ev/sh)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
-        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+(r.avg_price!=null?"，保本 "+Math.round(r.avg_price*100)+"%":"")+"）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算份数"]})}
+        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+(r.avg_price!=null?"，保本 "+Math.round(r.avg_price*100)+"%":"")+"）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算份数"],key:opt&&opt.key})}
 function wkWeeks(rows){  // ② a line a weekend, the newest first; a line opened shows that weekend's cards and stretches
   if(!rows.length)return [$("p","small mut","这段时间没有周末的记录")];
   if(wkPickSat&&!rows.some(r=>r.sat===wkPickSat))wkPickSat="";
-  const w=wkTable(rows,"周末",true);[...w.querySelectorAll("tr")].slice(1).forEach((tr,i)=>{const r=rows[i],open=r.sat===wkPickSat;tr.className="dayrow"+(open?" open":"");
+  const w=wkTable(rows,"周末",true,{key:"weeks",ord:true});[...w.querySelectorAll("tr")].slice(1).forEach((tr,i)=>{const r=rows[i],open=r.sat===wkPickSat;tr.className="dayrow"+(open?" open":"");
     tr.title=open?"收起":"点开看这个周末各张卡、各个时段";tr.firstChild.textContent=(open?"▾ ":"▸ ")+r.name;rowBtn(tr.firstChild,open,"wk:"+r.sat);tr.addEventListener("click",()=>{wkPickSat=open?"":r.sat;wkView()})});
   const out=[w],r=rows.find(x=>x.sat===wkPickSat);
-  if(r)out.push($("div","sub",r.name+"：按标的"),(r.cards||[]).length?wkTable(r.cards,"标的",false):$("p","small mut","这个周末没有成交"),
-    $("div","sub",r.name+"：按时段（北京时间）"),(r.slots||[]).length?wkTable(r.slots,"时段",false):$("p","small mut","这个周末没有成交"));
+  if(r)out.push($("div","sub",r.name+"：按标的"),(r.cards||[]).length?wkTable(r.cards,"标的",false,{key:"wcards"}):$("p","small mut","这个周末没有成交"),
+    $("div","sub",r.name+"：按时段（北京时间）"),(r.slots||[]).length?wkTable(r.slots,"时段",false,{key:"wslots",ord:true}):$("p","small mut","这个周末没有成交"));
   return out}
 function wkCards(rows,label){  // ④ by card as 按市场 shows them; a line opened shows where its money went (poDiag)
   if(!rows.length)return [$("p","small mut","这段时间周末没有记录")];
@@ -19591,27 +20183,27 @@ function wkPreopen(p,label){const out=[sec("开盘前预挂")];
   if(!p){out.push($("p","small mut","没有开盘前预挂的记录"));return out}
   if(p.archive_note)out.push($("p","small warn","⚠️ "+p.archive_note));
   if((p.notes||[]).length){const ul=$("ul","notes");p.notes.forEach(n=>ul.append($("li","",n)));out.push(ul)}
-  out.push($("div","sub","① 周末 vs 同区间工作日（按场次开始时间）"),wkTable(p.compare||[],"分组",true));
+  out.push($("div","sub","① 周末 vs 同区间工作日（按场次开始时间）"),wkTable(p.compare||[],"分组",true,{key:"compare"}));
   out.push($("div","sub","② 逐个周末（新的在前，点一行看那个周末各张卡、各个时段）"),...wkWeeks(p.weekends||[]));
-  const lv=p.levels||{};out.push($("div","sub","③ 周末按价格档位"),(lv.levels||[]).length?poLevels(lv.levels):$("p","small mut","没有记录"));
+  const lv=p.levels||{};out.push($("div","sub","③ 周末按价格档位"),(lv.levels||[]).length?poLevels(lv.levels,"levels"):$("p","small mut","没有记录"));
   if((lv.levels||[]).length&&!lv.archived)out.push($("p","small mut","（“仅加密”时这张表的场次只算最近两天还没归档的记录：归档只按日期记了各档挂出多少，分不出是哪张卡的。成交、盈亏、预期、偏离、胜率不受影响；要看完整的场次数选“全部卡”。）"));
   out.push($("div","sub","④ 周末按标的（点一行看钱亏在哪）"),...wkCards(p.cards||[],label));
   const slots=(p.slots||[]).filter(s=>s.records).map(s=>({...s,name:s.name+"（"+s.note+"）"}));
-  out.push($("div","sub","⑤ 周末按时段（北京时间，按场次开始）"),slots.length?wkTable(slots,"时段",false):$("p","small mut","没有记录"),
-    ...bigTable("按小时（周六 00 时到周一 07 时）",wkTable(p.hours||[],"小时",false),(p.hours||[]).length,-1));
-  const line=x=>[x.name,x.windows,x.settled||"—",x.settled?poPn(x.pnl):"—",x.one?x.won+"/"+x.one+"（"+tallyPc(x.won,x.one)+"）":"—"];
-  if((p.lead||[]).length)out.push($("div","sub","⑥ 按成交时距开场（第一次看到成交的时刻，1.151.0 起才记）"),table(["成交","有成交","已结算","盈亏","只成交一边：那边赢"],p.lead.map(line)));
+  out.push($("div","sub","⑤ 周末按时段（北京时间，按场次开始）"),slots.length?wkTable(slots,"时段",false,{key:"slots",ord:true}):$("p","small mut","没有记录"),
+    ...bigTable("按小时（周六 00 时到周一 07 时）",wkTable(p.hours||[],"小时",false,{key:"hours",ord:true}),(p.hours||[]).length,-1));
+  const line=(x,i)=>[sk(x.name,i),x.windows,x.settled||"—",x.settled?poPn(x.pnl):"—",x.one?x.won+"/"+x.one+"（"+tallyPc(x.won,x.one)+"）":"—"];  // (1.155.10: a bucket by its place, sk)
+  if((p.lead||[]).length)out.push($("div","sub","⑥ 按成交时距开场（第一次看到成交的时刻，1.151.0 起才记）"),table(["成交","有成交","已结算","盈亏","只成交一边：那边赢"],p.lead.map(line),{key:"lead"}));
   if((p.recent||[]).length){const res=x=>x==="up"?"涨":x==="down"?"跌":x==="split"?"平":"未出";
-    const fl=m=>m==null?"—":m<0?"撤单后才读到":m>=120?(m/60).toFixed(1)+" 小时":m.toFixed(0)+" 分钟";
+    const fl=m=>sk(m==null?"—":m<0?"撤单后才读到":m>=120?(m/60).toFixed(1)+" 小时":m.toFixed(0)+" 分钟",m==null||m<0?null:m);
     out.push(...bigTable("周末有成交的场次（最近 "+p.recent.length+" 场，新的在前）",table(["开始","场次","涨成交","跌成交","价格","成交额","结果","盈亏","状态","挂上时距开场","成交时距开场"],
-      p.recent.map(r=>[when(r.start_ms),r.name,num(r.filled_up),num(r.filled_down),cent(r.price),usd(r.volume),res(r.result),r.pnl==null?"—":poPn(r.pnl),r.status,r.lead_min==null?"—":r.lead_min.toFixed(0)+" 分钟",fl(r.fill_lead_min)]),{first:["场次","盈亏","结果"]}),p.recent.length,-1))}
+      p.recent.map(r=>[whenK(r.start_ms),r.name,num(r.filled_up),num(r.filled_down),cent(r.price),usd(r.volume),res(r.result),r.pnl==null?"—":poPn(r.pnl),r.status,r.lead_min==null?"—":r.lead_min.toFixed(0)+" 分钟",fl(r.fill_lead_min)]),{first:["场次","盈亏","结果"]}),p.recent.length,-1))}
   return out}
 function wkSim(m,label){const out=[sec("原策略（按下单时间；不分加密和全部卡）")];
   if(!m||!(m.compare||[]).some(r=>r.records)){out.push($("p","small mut","这段时间原策略没有记录"));return out}
   const luck={head:["偏离"],cells:r=>[luckCell(r)],front:true};
-  out.push($("div","sub","周末 vs 同区间工作日"),anaTable(m.compare,luck));
-  if((m.weekends||[]).length)out.push(...bigTable("逐个周末（新的在前）",anaTable(m.weekends,luck),m.weekends.length,8));
-  if((m.cards||[]).length)out.push($("div","sub","周末按市场"),anaTable(m.cards,luck));
+  out.push($("div","sub","周末 vs 同区间工作日"),anaTable(m.compare,{...luck,key:"scompare"}));  // (1.155.10: each its own sort — the three share their heads)
+  if((m.weekends||[]).length)out.push(...bigTable("逐个周末（新的在前）",anaTable(m.weekends,{...luck,key:"sweekends",ord:true}),m.weekends.length,8));
+  if((m.cards||[]).length)out.push($("div","sub","周末按市场"),anaTable(m.cards,{...luck,key:"scards"}));
   return out}
 function wkView(){if(!wkOpen)return;const el=document.getElementById("wk"),q=wkQuery(),c=wkCache[q];if(!c||c.at!==okAt)wkLoad(q);
   fillVersions(document.getElementById("wkver"),wkSince);
@@ -19684,7 +20276,9 @@ CONTROL_PAGE = r"""<!doctype html>
 <title>交易控制台</title>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#b86e00;--warn-bg:#fff4df;--up:#dd3a40;--down:#17a05b;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+/* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on its tint (已保存, 运行中) was 3.0:1,
+   the stale line's red on its tint 3.8:1, white on 急停's red 4.4:1 (AA asks 4.5:1) */
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -19914,9 +20508,10 @@ function ask(text,o){o=o||{};if(asking)asking();
   return new Promise(done=>{const back=el("div","dlg"),box=el("div","dbox"),p=el("p","",text),btns=el("div","dbtns"),no=el("button","","取消"),yes=el("button",o.danger?"danger":"pri",o.ok||"确定");
     no.type=yes.type="button";p.id="dlgtext";box.setAttribute("role","alertdialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label",o.title||"请确认");box.setAttribute("aria-describedby","dlgtext");
     const inp=o.input===undefined?null:el("input");if(inp){inp.type="text";inp.value=o.input;inp.placeholder=o.placeholder||"";inp.autocomplete="off";inp.maxLength=200;inp.setAttribute("aria-label",o.title||"输入")}
-    const prev=document.activeElement,wrap=document.querySelector(".wrap");
+    const prev=document.activeElement,wrap=document.querySelector(".wrap"),mark=focusMark();
+    // (1.155.10, outside audits, 12-04: B P2-14: a read meanwhile draws the opener anew — the focus goes to its new self, focusBack)
     const end=v=>{if(asking!==cancel)return;asking=null;document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;
-      if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};
+      if(prev&&prev.focus&&document.contains(prev))prev.focus();else focusBack(mark,true);done(v)};
     const cancel=()=>end(inp?null:false);
     const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();cancel()}
       else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")];const i=f.indexOf(document.activeElement);e.preventDefault();f[(i+(e.shiftKey?f.length-1:1))%f.length].focus()}
@@ -19924,7 +20519,7 @@ function ask(text,o){o=o||{};if(asking)asking();
     no.addEventListener("click",cancel);yes.addEventListener("click",()=>end(inp?inp.value:true));
     if(o.title)box.append(el("h3","",o.title));box.append(p);if(inp)box.append(inp);btns.append(no,yes);box.append(btns);back.append(box);document.body.append(back);
     asking=cancel;document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;(inp||no).focus()})}
-function lockView(on,msg){document.body.classList.toggle("locked",on);
+function lockView(on,msg){document.body.classList.toggle("locked",on);showStale.sig="";  // (1.155.10: the bar's height may change: showStale measures it again)
   if(on){$("keycard").classList.remove("keyok");$("reset").disabled=true;["modebtns","livebtns","presetbtns"].forEach(id=>$(id).querySelectorAll("button").forEach(b=>b.disabled=true));
     $("bar").replaceChildren(el("span","mut",msg||"需要正确的口令才显示账户数据"))}}
 // 1.154.89 (an outside audit, 11-29: C03, UI-P0-04): one read at a time. Each poll's new read made the one in flight stale: at 6.15 s an
@@ -19945,7 +20540,7 @@ async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lo
     if(!r.ok)throw new Error("HTTP "+r.status);
     const j=await r.json();if(kg!==keyGen)return false;
     if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
-    data=j;keyBad=false;failMsg="";okMs=Date.now();okFrom=from;okAt=new Date().toTimeString().slice(0,8);lockView(false);render();barStop();showStale();return true}
+    data=j;keyBad=false;failMsg="";okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
   catch(e){if(kg!==keyGen)return false;failMsg=e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e);
     $("meta").textContent="加载失败："+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
   finally{clearTimeout(timer);if(ctlRead===ctl)ctlRead=null}}
@@ -19953,6 +20548,8 @@ function lockFor(msg){const s=/(\d+)\s*秒后再试/.exec(msg||"");lockUntil=Dat
 function refused(st,msg,k){data=null;if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
   $("meta").textContent=(msg||("HTTP "+st))+"｜账户、订单与设置只在口令正确时显示"+(k&&st===403?"｜改一下口令再按回车，或点“刷新”再试":"");
   lockView(true);$("authnote").textContent=st===429?"":(msg||"")+(k&&st===403?"：输入正确的口令后按回车（错 5 次会锁 10 分钟）":"");showStale()}
+// 1.155.10 (outside audits, 12-04: B P2-13): the console's times in Beijing time, as the review page's (they were the device's)
+const BJT=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"}),bjTime=()=>BJT.format(new Date());
 function showStale(){const s=$("stale"),b=$("bar"),now=Date.now(),age=okMs?Math.round((now-okMs)/1000):0;let t="";
   if(lockShown&&now>=lockUntil){lockShown=false;$("authnote").textContent="锁定已结束："+(keyBad?"输入正确的口令后按回车再试":"自动刷新已恢复")}
   if(gone)t="页面链接已失效（HTTP 404）：机器人可能换了网页链接。请在 Telegram 重新发 /web，用新的链接打开控制台。已停止自动刷新。";
@@ -19961,8 +20558,12 @@ function showStale(){const s=$("stale"),b=$("bar"),now=Date.now(),age=okMs?Math.
   else if(keyBad)t="口令被拒绝，已停止自动刷新｜下面是 "+okAt+" 的数据：输入正确的口令后按回车";
   else if(failMsg)t="读取失败："+failMsg+"｜下面是 "+age+" 秒前（"+okAt+"）的数据，可能已过期";
   else if(age>=READ.staleS)t="数据已过期 "+age+" 秒"+(document.visibilityState==="visible"?"：最近一次读取还没有返回":"（页面在后台时不刷新）")+"｜下面是 "+okAt+" 的数据";
+  // 1.155.10 (outside audits, 12-04: B P2-14): the line and the room under the bar set when they change (the bar drawn anew, the line's
+  // text, the window's size) — each second's call measured the bar, a layout, for nothing
+  const sig=t+"|"+!!data;if(sig===showStale.sig)return;showStale.sig=sig;
   if(s.textContent!==t)s.textContent=t;s.hidden=!t;b.classList.toggle("stale",!!t&&!!data);
   s.style.top=b.offsetHeight+"px";document.documentElement.style.setProperty("--barh",(b.offsetHeight+(t?s.offsetHeight:0))+"px")}  // (the settings' tabs stick under both)
+addEventListener("resize",()=>{showStale.sig="";showStale()});
 async function reread(){const t=Date.now();await load(true);return okFrom>=t}  // a read begun now: whether it was taken
 // 1.154.89 (an outside audit, 11-29: C02, C04, UI-P0-01): one ordinary action at a time, and one emergency stop, each counted on its own
 // (the stop's answer freed the lock of an action still in flight; a second click sent a second stop); an action that cannot go now is
@@ -19998,19 +20599,28 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
   finally{clearTimeout(timer);if(urgent)stopping=false;else busy=""}
   actGen++;
-  if(lost){toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();toast(verify(body,name,fresh,was),false)}
+  if(lost){toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();
+    // 1.155.10 (outside audits, 12-04: B P2-14): the state read shows the values saved — the draft goes as a saved one's does (it stayed 未保存 beside 已保存)
+    if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();renderSettings()}
+    toast(verify(body,name,fresh,was),false)}
   else if(reload)load(true);
   return ok}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
   if(a!==""&&c!==""&&!isNaN(Number(a))&&!isNaN(Number(c)))return Number(a)===Number(c);
   const n=x=>x.toUpperCase().split(",").map(y=>y.trim()).filter(Boolean).sort().join(",");return n(a)===n(c)}
+function setHeld(values){const S={};((data&&data.settings)||[]).forEach(s=>{S[s.key]=s});return Object.keys(values||{}).every(k=>same(S[k],values[k]))}  // (1.155.10: each value as saved)
+// 1.155.10 (outside audits, 12-04: A §4 message scope): the orders the stop withdraws beside this strategy's — the pre-open mode's and the rule
+// taker's still out (live status' others_open; null: not counted), said with the stop's count: "还剩 0 张" stood while they rested
+function othersOpen(L){const o=L.others_open||{},say=(k,w)=>!(k in o)?"":o[k]==null?w+"的挂单数没读到":o[k]?w+"还挂着 "+o[k]+" 张":"";
+  return [say("preopen","预挂"),say("rules","规则吃单")].filter(Boolean).join("，")}
 function verify(b,name,fresh,was){
   if(!fresh)return "“"+name+"”结果未知，核对也没读到状态（"+(gone?"页面链接已失效":failMsg||"读取没有返回")+"）：操作可能已经执行，也可能没有。稍后点“刷新”看清状态再决定，不要直接重复操作。";
   const L=data.live||{},S={};(data.settings||[]).forEach(s=>{S[s.key]=s});let t;
   const anew=L.paused&&L.pause_id!==(was||{}).pause_id;  // a pause written since the request went out
   if(b.action==="pause")t=anew?"已暂停开新仓（"+L.paused+"）。":L.paused?"还是之前的暂停（"+L.paused+"）——这次可能没有执行。":"没有暂停——这次可能没有执行，需要的话再点一次“暂停开新仓”。";
-  else if(b.action==="stop")t=anew&&L.paused==="紧急停止"?"紧急停止已生效：已暂停开新仓；本策略挂单还剩 "+L.resting+" 张（撤单以 Predict 的确认为准，看下面的订单）。"
+  else if(b.action==="stop")t=anew&&L.paused==="紧急停止"?"紧急停止已生效：已暂停开新仓；本策略挂单还剩 "+L.resting+" 张"+(L.unconfirmed?"，未确认 "+L.unconfirmed+" 张":"")
+      +(othersOpen(L)?"；"+othersOpen(L):"")+"（撤单以 Predict 的确认为准，看下面的订单）。"
     :"没有看到这次的紧急停止"+(L.paused?"（现在是之前的暂停："+L.paused+"）":"")+"——它可能没有执行：请立即再点“⛔ 紧急停止”。";
   else if(b.action==="resume"){const left=[L.paused&&"暂停（"+L.paused+"）",L.killed&&"今日亏损停机",L.preopen_paused&&"预挂的手动暂停"].filter(Boolean);
     t=left.length?"还在"+left.join("、")+"——这次可能没有执行。":"已恢复：没有暂停，也没有停机。"}
@@ -20046,7 +20656,14 @@ function posTone(line){return /⚠️|无记录/.test(line)?"bad":/比记录[多
 // whose totals the bar and the list's head show (C05): the real orders' with the paper records' apart — the review page's split
 // (journal_part) — while real trading runs or real orders are on record; every record's (data.sim) otherwise
 function splitOf(d){const L=d.live,R=d.real,P=d.paper;return {R,P,split:!!(R&&P)&&(!!L&&L.mode!=="off"||R.trades>0)}}
-function render(){
+// 1.155.10 (outside audits, 12-04: B P2-14): each read draws the page anew — the focus (a button Tab reached) went to the page itself; it goes
+// back to the same control drawn anew, found in its box by its card (data-key) and its own data (data-v, data-q, data-tab…) or its text
+function focusSig(x){const set=x.parentElement&&x.parentElement.closest("[data-key]"),d=Object.entries(x.dataset).map(([k,v])=>k+"="+v).join("&");
+  return x.tagName+"|"+(set?set.dataset.key:"")+"|"+(d||x.textContent)}
+function focusMark(){const a=document.activeElement;if(!a||a===document.body||!a.closest)return null;const box=a.closest("[id]");return box?{a,box:box.id,sig:focusSig(a)}:null}
+function focusBack(m,force){const a=document.activeElement;if(!m||(!force&&a&&a!==document.body))return;
+  const box=$(m.box),x=m.a.isConnected?m.a:box?[...box.querySelectorAll(m.a.tagName)].find(y=>focusSig(y)===m.sig):null;if(x&&!x.disabled&&x!==a)x.focus({preventScroll:true})}
+function render(){const fm=focusMark();
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
   $("keycard").classList.toggle("keyok",!!data.enabled&&!!key);  // (1.154.88: the key taken — the card shrinks to its field)
@@ -20067,7 +20684,7 @@ function render(){
   renderChecks();renderChecksFold();
   $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";$("jpos").hidden=$("jerr").hidden=!L;
   if(L){renderPositions(L);$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
-}
+  focusBack(fm)}
 // 挂单检查: a market a row — a card a market on a narrow screen, each cell named (1.154.89, R03: the table was 720 px in a 582 px column)
 const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂单","吃单"];
 function renderChecks(){const cb=$("checks");cb.replaceChildren();
@@ -20117,8 +20734,10 @@ function card(s){
   const t=el("div","ttl");t.append(el("b","",s.label));
   // 1.155.6 (the owner: "当前的值 也要显示出来"): a card's own pre-open setting left at 0 / empty (s.inforce) — 当前 says what that
   // card is quoted and timed by instead, and whose it is: 当前 49¢（跟所有卡一样）, not 当前 0¢ (the button below still says 0 = 跟所有卡一样)
-  const inf=s.inforce,cur=inf?(s.kind==="number"?fmt(s,inf.value):inf.value==="none"?((s.captions||{}).none||"none"):inf.value)
-    :s.kind==="number"?fmt(s,s.value)+capOf(s,s.value):s.none&&s.value===s.none?(s.nonecap||"无（一键全关）"):s.value;
+  // 1.155.10 (outside audits, 12-04: B P2-14): one wording for a value of its own and one in force — a preset's name on both (1440 分钟（挂满）:
+  // the inherited one lost it), the form's own words for empty (只挂第一档, 不用: "当前  默认值" by default) and for none (it read "none")
+  const say=v=>s.kind==="number"?fmt(s,v)+capOf(s,v):s.none&&v===s.none?(s.nonecap||"无（一键全关）"):v===""?(s.empty||"空"):v==="none"&&(s.captions||{}).none||v+capOf(s,v);
+  const inf=s.inforce,cur=say(inf?inf.value:s.value);
   // (...and a ladder too long for its line breaks after a comma — <wbr>, the text as it was — before it breaks anywhere)
   const shown=el("b","");String(cur).split(",").forEach((part,i,all)=>{shown.append(part+(i<all.length-1?",":""));if(i<all.length-1)shown.append(document.createElement("wbr"))});
   const now=el("span","now");now.append("当前 ",shown,inf?"（"+inf.of+"） ":" ");
@@ -20238,7 +20857,7 @@ function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=
     const tds=el("td","stc");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
     // (1.154.89, C05: a paper record says so — 模拟 — beside the real ones' order numbers; it was a blank cell while LIVE was on)
     tr.append(el("td","",r.order_id?"#"+r.order_id:r.live_state||(data.live?"模拟":"纸面")));
-    const td=el("td");if(r.cancellable&&data.live){const b=el("button","bad","撤单");b.disabled=!data.enabled;b.addEventListener("click",()=>askAct({action:"cancel",id:r.order_id},"撤掉这张真实挂单（#"+r.order_id+"）？",{ok:"撤单",danger:true}));td.append(b)}tr.append(td);
+    const td=el("td");if(r.cancellable&&data.live){const b=el("button","bad","撤单");b.dataset.v=r.order_id;b.disabled=!data.enabled;b.addEventListener("click",()=>askAct({action:"cancel",id:r.order_id},"撤掉这张真实挂单（#"+r.order_id+"）？",{ok:"撤单",danger:true}));td.append(b)}tr.append(td);  // (data-v: focusBack finds this order's button)
     [...tr.children].forEach((c,i)=>{c.dataset.l=REC_LABELS[i]||"";if(i===REC_LABELS.length-1)c.classList.add("act")});t.append(tr)});  // (act: the cancel cell, held to the right edge)
   o.append(t)}
 // the real-trading facts as a label / value grid, coloured by state; the last order test as a foldable step list
@@ -20314,7 +20933,9 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
     b.append(chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，亏损停机按这个数"),chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
       chip("未确认",L.unconfirmed,L.unconfirmed?"warn":""),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—",toneSync(L.sync_age_s)))}
   if(split&&P.trades){const g=el("span","who","模拟另计");g.title="只记账的模拟记录，不是账户的钱";b.append(g,chip("持仓",P.open));if(P.resting)b.append(chip("挂单中",P.resting));b.append(chip("已结算",P.settled+" 笔 "+money(P.pnl)))}
-  b.append(chip("刷新于",new Date().toTimeString().slice(0,8)));
+  b.append(chip("刷新于",bjTime()));  // (1.155.10: Beijing time)
+  // 1.155.10 (outside audits, 12-04: B P2-14): 急停 put in before the bar is measured — put after, the bar scrolled to its end jumped back
+  barStop();showStale.sig="";
   document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
 const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15"};
@@ -20351,7 +20972,9 @@ $("livebtns").addEventListener("click",e=>{const b=e.target.closest("button");if
   else if(a==="cancelaccount")askAct({action:"cancel",id:"account"},"撤掉这个 Predict 账户上的全部挂单，包括手动单和本机器人没有记录的单？",{ok:"撤掉账户全部挂单",danger:true});
   else if(a==="resume")resumeAsk();
   else askAct({action:a})});
-async function pauseAsk(){if(!canAct("暂停开新仓"))return;const why=await ask("暂停开新仓：不再开新仓，已有挂单保留。\n\n暂停原因（可留空）：",{input:"",ok:"暂停",title:"暂停开新仓",placeholder:"例如 午休、调参数"});
+// 1.155.10 (outside audits, 12-04: A §4 message scope): what a pause does to each — it said every order stays, but the pre-open mode withdraws
+// its pairs (PREOPEN.md: 撤掉挂着的场次的只有操作员的停止) and quotes them again after 恢复; the rule taker sends nothing new
+async function pauseAsk(){if(!canAct("暂停开新仓"))return;const why=await ask("暂停开新仓：不再开新仓。原策略已有的挂单保留（要撤点“撤掉本策略挂单”）；开盘前预挂会撤掉挂着的单，恢复后重新挂；规则吃单不再下单。\n\n暂停原因（可留空）：",{input:"",ok:"暂停",title:"暂停开新仓",placeholder:"例如 午休、调参数"});
   if(why!==null)act({action:"pause",why})}
 // the emergency stop: asked in the page as well, its own count (stopping) — never held back by an ordinary action in flight
 async function stopAsk(){if(!canAct("紧急停止",true))return;
@@ -20472,6 +21095,24 @@ class WebBusy(Exception):
 # own flag (a contextvar: set around that request's route alone)
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
 
+FILE_LIMIT_WANTED = 65536  # the open files asked for when the system sets no ceiling (raise_file_limit)
+
+
+def raise_file_limit() -> tuple[int, int] | None:
+    """The process's soft limit of open files raised to its hard one (1.155.10, outside audits, 12-04: B P1-13): a container often
+    starts at 1024 or less, and every connection — a page's, Predict's, Binance's, Telegram's — is one. (soft, hard) after, or None
+    where the system cannot say (no resource module)."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = hard if hard != resource.RLIM_INFINITY else max(soft, FILE_LIMIT_WANTED)
+        if soft != resource.RLIM_INFINITY and 0 <= soft < want:
+            with contextlib.suppress(ValueError, OSError):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        return resource.getrlimit(resource.RLIMIT_NOFILE)
+    except Exception:
+        return None
+
 
 class WebServer:
     """Tiny read-only HTTP server (stdlib asyncio) for the probability page.
@@ -20486,7 +21127,8 @@ class WebServer:
     """
     MAX_HEADER_BYTES = 8192
     GZIP_MIN_BYTES = 512  # below this a gzip header costs about as much as it saves
-    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
+    # (1.155.10, outside audits, 12-04: B P1-13 — samples.csv too: every request built the whole file on the event loop, seconds of it)
+    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "samples.csv": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
     # 1.154.26 — the review page's data is seconds of the event loop a build (11-18 20:55: 6–7 s each, every minute the page
     # stood open: 57.9 s in ten minutes, the pushed books and the orders waiting behind it). While the rule taker goes first, or
     # will within HEAVY_CLEAR_S (Bot.rules_clear: its per-second hours, a makers' moment, a window's last quarter hour and its
@@ -20517,14 +21159,29 @@ class WebServer:
     # holds): fifty wrong keys from anyone with the page link shut the owner out of the control page, its emergency stop included,
     # for ten minutes, and again — the guesses' count for all is unchanged, an address the key was never given from is refused
     CONTROL_TRUST_SECONDS = 86_400
+    # ...the actions carried out while the bot stops all the same (1.155.10, the review after the merge): those that only take risk
+    # off — the emergency stop, the pause, a withdrawal. Refused with the rest (B P1-11), an emergency stop pressed during a redeploy
+    # did nothing for up to 45 seconds, and the new process came back unpaused, the pre-open mode's orders kept across the restart.
+    # The pause is a write the store commits at the process's end (main: Store.close); the stop's and a withdrawal's requests go out
+    # while the pools are there (closed, the next request makes a fresh one), and what they could not do their reply says
+    CONTROL_WHILE_STOPPING = frozenset({"stop", "pause", "cancel"})
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
     STREAM_LIFE_SECONDS = 3600  # then the stream ends; the browser's EventSource reconnects by itself
     STREAM_MAX = 32             # concurrent streams; beyond it a request is told to retry later
+    # 1.155.10 (outside audits, 12-04: B P2-06, P1-13): ...and this many from one address (one page link could hold all 32); and the
+    # connections open at once, whatever they are — beyond it a new one is answered 503 and closed at once: idle sockets by the
+    # hundred took the process's file handles, and the bot's own connections (Predict, Binance, Telegram) failed with EMFILE.
+    # 8, not 4 (the review after the merge): behind Railway an address is the home router's — a phone and a laptop share it — and a tab
+    # that slept keeps its old stream counted until a write to it fails (minutes through the proxy); the one refused polls every 5 s
+    STREAM_PER_CLIENT = 8
+    CONN_MAX = 128
 
     def __init__(self, bot: "Bot", port: int, token: str):
         self.bot, self.port, self.token = bot, port, token
         self.streams = 0  # event streams open now
+        self.stream_by: dict[str, int] = {}  # client -> its event streams open now (STREAM_PER_CLIENT)
+        self.conns = 0  # connections open now (CONN_MAX)
         self.server: asyncio.base_events.Server | None = None
         self.pages = {"page": WEB_PAGE.encode("utf-8"), "journal": JOURNAL_PAGE.encode("utf-8"), "control": CONTROL_PAGE.encode("utf-8")}
         self.control_failures: dict[str, list[float]] = {}  # client -> monotonic times of wrong keys (CONTROL_TRIES in CONTROL_LOCK_SECONDS locks)
@@ -20682,9 +21339,28 @@ class WebServer:
         return out
 
     async def start(self) -> int:
-        self.server = await asyncio.start_server(self.handle, "0.0.0.0", self.port)
+        raise_file_limit()  # (1.155.10, B P1-13: the process's file handles as many as the system lets it have)
+        # (limit: a request's head is read up to MAX_HEADER_BYTES and refused past it — never 64 KiB held for each connection)
+        self.server = await asyncio.start_server(self.accept, "0.0.0.0", self.port, limit=2 * self.MAX_HEADER_BYTES)
         self.port = self.server.sockets[0].getsockname()[1]
         return self.port
+
+    CONN_BUSY = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+
+    async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """A connection (start_server): handled while fewer than CONN_MAX are open, else answered 503 and closed at once (1.155.10,
+        outside audits, 12-04: B P1-13 — nothing bounded them: 347 idle sockets ran the process out of file handles, the bot's own
+        requests to Predict and Telegram failing with them)."""
+        if self.conns >= self.CONN_MAX:
+            with contextlib.suppress(Exception):
+                writer.write(self.CONN_BUSY)
+                writer.close()
+            return
+        self.conns += 1
+        try:
+            await self.handle(reader, writer)
+        finally:
+            self.conns -= 1
 
     DRAIN_SECONDS = 10.0  # a write to a viewer may wait this long for its socket (1.154.76, P1-11: a slow one held the stop for ever)
     STOP_SECONDS = 5.0    # ...and the stop this long for the open connections to end
@@ -20737,19 +21413,29 @@ class WebServer:
         first and nothing built before can be served instead (cached)."""
         if name == "journal.json":
             return self.journal_json(query)
+        if name == "samples.csv":  # 1.155.10 (outside audits, 12-04: B P1-13): built once per CACHE_SECONDS (cached), as the review data
+            # is — it needs no key (the model's own figures, 1.154.78), and every request built the whole file on the event loop:
+            # 1.3 s at 50,000 samples, 8 s at 300,000, a stall each, whoever asked and however often
+            return 200, "text/csv; charset=utf-8", self.cached("samples.csv", lambda: self.bot.window_csv().encode("utf-8"))
         if self.busy():  # (an export is built whole each time: none kept to serve instead)
             raise WebBusy(self.busy_text())
         began = time.perf_counter()
         try:
             if name == "journal.csv":  # with the review page's filter, when it has one (1.107.2; summary.csv since 1.107.0)
-                flt = journal_filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
+                flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
                 return 200, "text/csv; charset=utf-8", self.bot.journal_csv(flt).encode("utf-8")
-            if name == "summary.csv":  # with the review page's filter, when it has one (1.107.0)
-                flt = journal_filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
-                return 200, "text/csv; charset=utf-8", self.bot.journal_summary_csv(flt).encode("utf-8")
-            return 200, "text/csv; charset=utf-8", self.bot.window_csv().encode("utf-8")  # samples.csv: the model samples (window_sample) — the model's own figures, nothing of an account
+            # summary.csv: with the review page's filter, when it has one (1.107.0)
+            flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
+            return 200, "text/csv; charset=utf-8", self.bot.journal_summary_csv(flt).encode("utf-8")
         finally:
             self.forced_note(name, began)
+
+    def filter_of(self, params: Mapping) -> dict[str, str]:
+        """journal_filter_of, a card checked against the records' (Bot.journal_card_names, 1.155.10 — outside audits, 12-04: B P1-14):
+        one no record was traded under is dropped, as an unknown kind or way is — a link's own text was written back into the
+        exports (summary.csv's 筛选 line) and into the cache's keys. A bot that cannot say keeps the card as given."""
+        names = getattr(self.bot, "journal_card_names", None)
+        return journal_filter_of(params, names if callable(names) else None)
 
     def journal_json(self, query: str) -> tuple[int, str, bytes]:
         """journal.json: the review page's list (light rows: the open trades and the last JOURNAL_HISTORY finished
@@ -20773,29 +21459,33 @@ class WebServer:
             payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
             return 200, ctype, self.json_body(payload)
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
-            flt = journal_filter_of(params)
+            flt = self.filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_analysis(flt)))
         arg = lambda key: (params.get(key) or [""])[0].strip()[:10]
         since = (params.get("since") or [""])[0].strip()[:16]  # 1.154.70: from a version's first run (ms), to the minute
         week = journal_week(arg("week"))  # 1.154.80: 按市场 / 模型 EV / a line's records over the weekend's alone, or the weekdays'
+        # 1.155.10 (outside audits, 12-04: B P2-08): the bodies below are kept by the span they cover — the days, the moment, its label
+        # (today's words: 今天, 本周末) as journal_span / weekend_span read them — not by the query's own words: from=2026-11-1 and
+        # from=2026-11-01, or a range beside a from it overrides, were builds of their own, seconds each, as many as a link cared to ask
         if flag("weekend"):  # 1.154.80: 周末数据 — a preset of weekends, days, or since a version; the round-the-clock cards or every card
             scope = "all" if arg("scope") == "all" else "crypto"
             span = arg("span") if arg("span") in WEEKEND_SPANS else "" if (arg("from") or since) else "4w"
-            name = f"journal.json?weekend&span={span}&from={arg('from')}&to={arg('to')}&since={since}&scope={scope}"
+            first, last, since_ms, label = weekend_span(span, arg("from"), arg("to"), since, self.bot.market.now_ms())
+            name = f"journal.json?weekend&span={span}&from={first}&to={last}&since={since_ms}&label={label}&scope={scope}"
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope)))
-        if flag("cards"):  # 按市场 over a range of days (1.151.0): today, yesterday, 7d, 30d, all, or from..to — or since a version (1.154.70)
-            flt = journal_filter_of(params)
-            name = (f"journal.json?cards&range={arg('range')}&from={arg('from')}&to={arg('to')}&since={since}&week={week}"
+        if flag("cards") or flag("ev"):  # 按市场 over a range of days (1.151.0): today, yesterday, 7d, 30d, all, or from..to — or since a version (1.154.70)
+            flt, what = self.filter_of(params), "cards" if flag("cards") else "ev"
+            first, last, since_ms, label = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS)
+            rng = arg("range") if not since_ms and (arg("range") in JOURNAL_RANGES or arg("range") == "all") else ""
+            name = (f"journal.json?{what}&range={rng}&from={first}&to={last}&since={since_ms}&label={label}&week={week}"
                     + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week)))
-        if flag("ev"):  # 模型 EV 对实际盈亏 over a span (1.154.70): the same presets, days, or since a version
-            flt = journal_filter_of(params)
-            name = (f"journal.json?ev&range={arg('range')}&from={arg('from')}&to={arg('to')}&since={since}&week={week}"
-                    + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
+            if what == "cards":
+                return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week)))
+            # 模型 EV 对实际盈亏 over a span (1.154.70): the same presets, days, or since a version
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week)))
         if flag("rows"):  # the records of a card (the filter) opened on a day, as list rows: under a line of 今日按市场 (1.114.0); or over a range (1.151.0)
-            flt, day, lean = journal_filter_of(params), arg("day"), flag("lean")
+            flt, day, lean = self.filter_of(params), arg("day"), flag("lean")
             # 1.154.82 (an outside audit, 11-28): ...or since a version, as 按市场's line above it (journal_span) — the page sends
             # since= for a line's records under a version chosen, and it was read as no days at all: every record of the card ever
             ranged, since_ms = bool(arg("from") or arg("range") or since), 0
@@ -20973,6 +21663,15 @@ class WebServer:
         configured = self.bot.config.web_control_key
         if not configured:
             return answer(403, False, "网页控制未开启：请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
+        # 1.155.10 (outside audits, 12-04: B P1-12): the control page's own requests alone — JSON, from the page itself. Any web page the
+        # owner opened could post a guess here (a no-cors text/plain POST needs no permission): five of them locked the owner's own
+        # address out of the console, the emergency stop included, for ten minutes and again. Refused before the key is looked at,
+        # so nothing is counted against the address
+        ctype = re.search(r"(?im)^content-type:[ \t]*([^;\r\n]*)", head)
+        site = re.search(r"(?im)^sec-fetch-site:[ \t]*([^\r\n]*)", head)
+        if (not ctype or ctype.group(1).strip().lower() != "application/json"
+                or (site and site.group(1).strip().lower() not in {"same-origin", "none"})):
+            return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
         if now < self.control_global_lock_until and not self.control_trusted(client, now):
             return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
@@ -20983,7 +21682,15 @@ class WebServer:
             self.control_key_failed(client, now)
             return answer(403, False, "口令错误")
         self.control_key_ok(client, now)
+        stopping = getattr(self.bot, "stopping", None)
+        held = stopping is not None and stopping.is_set()
+        if held and str(data.get("action") or "") not in self.CONTROL_WHILE_STOPPING:
+            # 1.155.10 (outside audits, 12-04: B P1-11): nothing is changed while the bot stops (a redeploy, a restart) — an action taken
+            # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
+            return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
         result = await self.bot.control_action(data)
+        if held and result.get("ok") and str(data.get("action") or "") in {"stop", "pause"}:
+            result = {**result, "message": f"{result.get('message') or ''}\n（机器人正在重新部署或重启：暂停在重新启动后仍然有效）"}
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
         self.cache.pop("live.json", None)
         return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""))
@@ -20999,7 +21706,7 @@ class WebServer:
             split = urllib.parse.urlsplit(target)
             path, query = split.path, split.query
             if method.upper() == "GET" and self.is_stream(path):
-                await self.stream(writer)
+                await self.stream(writer, self.client_of(rest, writer))
                 return
             if method.upper() == "POST" and self.is_control(path):
                 status, ctype, body = await self.control(reader, rest, self.client_of(rest, writer))
@@ -21034,7 +21741,9 @@ class WebServer:
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                    "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
-                   "script-src 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n")
+                   # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
+                   "script-src 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'\r\n"
+                   "Connection: close\r\n\r\n")
         with contextlib.suppress(Exception):
             writer.write(headers.encode("latin-1") + (b"" if method.upper() == "HEAD" else body))
             await self.drain(writer)
@@ -21062,13 +21771,13 @@ class WebServer:
         body = self.cached("live.json", build)
         return body, self.live_sig[1] if self.live_sig[0] is body else body
 
-    async def stream(self, writer: asyncio.StreamWriter) -> None:
+    async def stream(self, writer: asyncio.StreamWriter, client: str = "-") -> None:
         """Server-sent events: Bot.live_payload as an ``event: live`` whenever the cards' figures change (its clock aside:
         live_body), checked every second (one build per second shared by every open stream); otherwise an ``event: beat``
         every STREAM_PING_SECONDS — the page's sign that the stream still stands (1.154.89: it reconnects when none comes; a
         comment, as before, it could not see). Ends when the viewer leaves, the bot stops, or after STREAM_LIFE_SECONDS (the
-        browser reconnects)."""
-        if self.streams >= self.STREAM_MAX:
+        browser reconnects). STREAM_MAX at once, STREAM_PER_CLIENT of them from one ``client`` (client_of, 1.155.10)."""
+        if self.streams >= self.STREAM_MAX or self.stream_by.get(client, 0) >= self.STREAM_PER_CLIENT:
             with contextlib.suppress(Exception):
                 writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n"
                              b"Retry-After: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nbusy")
@@ -21076,6 +21785,7 @@ class WebServer:
                 writer.close()
             return
         self.streams += 1
+        self.stream_by[client] = self.stream_by.get(client, 0) + 1
         try:
             writer.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
                           "X-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
@@ -21100,6 +21810,10 @@ class WebServer:
             pass
         finally:
             self.streams -= 1
+            if self.stream_by.get(client, 0) <= 1:
+                self.stream_by.pop(client, None)
+            else:
+                self.stream_by[client] -= 1
             with contextlib.suppress(Exception):
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), self.DRAIN_SECONDS)
@@ -21425,7 +22139,19 @@ class Telegram:
                 payload["message_thread_id"] = thread
             if reply_markup and index == len(chunks) - 1:
                 payload["reply_markup"] = reply_markup  # Buttons belong under the final chunk.
-            await self.paced("sendMessage", payload)
+            render = SEND_RENDER.get()  # (paced uses it up: kept for the plain-text retry below)
+            try:
+                await self.paced("sendMessage", payload)
+            except RemoteError as error:
+                # 1.155.10 (outside audits, 12-04: B P3-02): markup Telegram cannot parse (a tag to_html let through, an entity
+                # cut) lost the whole message — an alert, a command's answer. Sent again as plain text: the tags dropped,
+                # the entities written out
+                if parse_mode != "HTML" or "can't parse entities" not in str(error).lower():
+                    raise
+                LOG.warning("telegram: HTML not accepted, sent as plain text: %s", clean_error(error))
+                text = split_text(render(), html_mode=True)[0] if render is not None else chunk
+                await self.paced("sendMessage", {**{k: v for k, v in payload.items() if k != "parse_mode"},
+                                                 "text": html.unescape(HTML_TAG.sub("", text))})
             SEND_CHECK.set(None)  # once the first part is out, the rest of the message follows it
 
     async def send_document(self, chat: int, thread: int, doc: "Document") -> None:
@@ -21818,6 +22544,10 @@ class Bot:
         if config.web_port and not self.web_token:
             self.web_token = secrets.token_urlsafe(18)
             self.store.put("web_token", self.web_token)
+        elif config.web_token and self.store.get("web_token") != config.web_token:
+            # 1.155.10 (outside audits, 12-04: A §4): WEB_TOKEN set is the link from now on, kept as the stored one too — the one stored
+            # before it (a link handed out, maybe leaked) came back the day WEB_TOKEN was removed again
+            self.store.put("web_token", config.web_token)
         self.web: WebServer | None = None
         self.vols = VolBook(config.prob_vol, self.store)
         if config.sigma_calib:
@@ -22837,6 +23567,11 @@ class Bot:
                        line=float(odds.line), need=self.edge_need(mkt.model_swing(odds)), hold=self.updown_hold(mkt, odds, now_ms)[0], settled=odds.settled,
                        model=getattr(mkt, "SIGMA_MODEL", 1),  # the estimator's version: the calibration counts the current one's samples alone
                        shape=getattr(mkt, "shape_factor", 1.0))  # the shape of the day's factor in that σ (1.121.0)
+            # 1.155.10 (outside audits, 12-04: A R12): which line that is — Predict's start price (line_used) or the start candle —
+            # and the candle beside it: the result is scored against the line (window_settle_row), the window pre-settled on the candle
+            candle = mkt.close_of("start")
+            row.update(line_src="predict" if candle is not None and odds.line != candle else "candle",
+                       candle=float(candle) if candle is not None else None)
             if isinstance(mkt, IndexUpDownMarket) and not odds.settled and mkt.price and mkt.sigma_used:
                 led, gap, _ = mkt.lead_price(now_ms)  # LEAD_QUOTE: both prices' fair values, whichever the card trades on (window_report compares)
                 if led is not None:
@@ -22858,6 +23593,22 @@ class Bot:
         near = row.get("kind") == "window" and abs(final - line) <= line * tie
         row.update(final=final, move=math.log(final / line), result=None if near else 1.0 if final > line else 0.0 if final < line else 0.5)
         return True
+
+    def window_backfill(self, trade: Mapping, up: float) -> int:
+        """1.155.10 (outside audits, 12-04: A R12): a 15-minute window's samples, scored on the bot's own candles (window_resolve),
+        take Predict's result once a paper trade on that window has it (sim_confirm) — Chainlink's figures settle the market, and
+        a sample whose line is Predict's start price was scored with the Binance end against it. Kept: the own score
+        (result_own), where the answer came from (result_src). The number of samples changed."""
+        if trade.get("kind") != "updown":
+            return 0
+        slug, changed = str(trade.get("slug") or trade.get("market") or "").partition("#")[0], 0
+        for left in WSAMPLE_HORIZONS["window"]:
+            key = f"wsample:{slug}:{left}"
+            row = self.store.get(key)
+            if isinstance(row, dict) and row.get("kind") == "window" and row.get("final") is not None and row.get("result_src") != "predict":
+                self.store.put(key, {**row, "result": float(up), "result_src": "predict", "result_own": row.get("result")})
+                changed += 1
+        return changed
 
     def window_tie(self, row: Mapping) -> float:
         """The tie band a sample is judged with: its card's TIE (by the sample's key), the index windows' when the card is not listed."""
@@ -23136,7 +23887,7 @@ class Bot:
         the market has none. ``rows``: window_rows() already read (1.154.33, R21: /samples read and sorted them all twice)."""
         out = io.StringIO()
         out.write("\ufeff")
-        writer = csv.writer(out)
+        writer = CsvSafeWriter(out)  # (1.155.10, B P1-14: no cell a formula)
         writer.writerow(self.WSAMPLE_COLUMNS)
         when = lambda ms: dt.datetime.fromtimestamp(int(ms) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S") if ms else ""
         num = lambda v: "" if v is None else f"{v:.6g}" if isinstance(v, float) else v
@@ -23171,6 +23922,22 @@ class Bot:
         done = sum(r.get("result") is not None for r in rows)
         return Document(f"model-samples-{day}.csv", self.window_csv(rows).encode("utf-8"),
                         f"模型样本 {len(rows)} 条（已有结果 {done} 条），{len({r.get('slug') for r in rows})} 个市场；列的含义见 README")
+
+    JOURNAL_CARDS_KEEP_S = 60.0  # the records' cards (journal_card_names) are read again after this long...
+    JOURNAL_CARDS_AGAIN_S = 5.0  # ...or after this long, for a card asked for and not among them (one traded since)
+
+    def journal_card_names(self, wanted: str = "") -> frozenset:
+        """The cards the records were traded under (card_of; the deleted resting orders' too, sim_pruned): what a review query's card
+        may name (WebServer.filter_of — 1.155.10, outside audits, 12-04: B P1-14). Kept JOURNAL_CARDS_KEEP_S: a walk of every record."""
+        now = time.monotonic()
+        held = self.__dict__.get("_journal_cards")
+        if (held is None or now - held[0] >= self.JOURNAL_CARDS_KEEP_S
+                or (wanted and wanted not in held[1] and now - held[0] >= self.JOURNAL_CARDS_AGAIN_S)):
+            names = {card_of(t) for t in self.sim_trades().values()}
+            pruned = self.store.get(SIM_PRUNED_KEY)
+            names.update(str(r["card"]) for r in (pruned if isinstance(pruned, list) else []) if isinstance(r, dict) and r.get("card"))
+            held = self.__dict__["_journal_cards"] = (now, frozenset(names))
+        return held[1]
 
     def journal_filter_words(self, words: list[str]) -> tuple[dict[str, str], str]:
         """The review page's filter (journal_filter_of) from a command's words (/journal, /summary; 1.107.2): 挂 / 挂单 or
@@ -23327,7 +24094,10 @@ class Bot:
     # columns the same (dow, slot_bj), so the two files line up row by row (preopen.slot_table)
     SLOT_COLUMNS = ("dow", "slot_bj", "卡片", "周末可挂场次", "周末有成交场次", "周末成交率（%）", "周末成交额", "周末盈亏", "周末盈亏率（%）",
                     "工作日可挂场次", "工作日有成交场次", "工作日成交率（%）", "工作日成交额", "工作日盈亏", "工作日盈亏率（%）")
-    RULES_COLUMNS = ("场次", "规则", "规则名", "场次名", "开场时间", "方向", "模式", "规则价（¢）", "成交份数", "成交均价", "成本", "其中盘中买的份数", "结果", "盈亏",
+    # (1.155.10, outside audits, 12-04: B P2-03(5) — 净持仓份数 / 手续费份数: Predict takes a taker's fee in shares, the result pays the
+    # shares held — 100 bought at 50¢ won 48, not 成交份数 − 成本 = 50)
+    RULES_COLUMNS = ("场次", "规则", "规则名", "场次名", "开场时间", "方向", "模式", "规则价（¢）", "成交份数", "成交均价", "成本", "净持仓份数", "手续费份数",
+                     "其中盘中买的份数", "结果", "盈亏",
                      "卖单出现时间", "卖单出现距开场（分钟）", "卖单最多份数", "多久被吃第一口（毫秒）", "多久被吃光（毫秒）", "开场前要了多少", "开场前买到多少")
     TALLY_WINDOW_COLUMNS = ("卡片", "开始", "结束", "起点价", "终点价", "K线结果", "接近平", "Predict结果", "前面连续方向", "前面连续场数",
                             "预挂成交涨", "预挂成交跌", "预挂成本", "按五五开预期", "预挂盈亏")
@@ -23361,7 +24131,7 @@ class Bot:
     def export_csv(columns: tuple, rows: Iterable) -> bytes:
         """A table as a CSV file's bytes: UTF-8 with a BOM (spreadsheet apps read the Chinese), the header first."""
         out = io.StringIO()
-        writer = csv.writer(out)
+        writer = CsvSafeWriter(out)  # (1.155.10, B P1-14: no cell a formula)
         writer.writerow(columns)
         writer.writerows(rows)
         return ("﻿" + out.getvalue()).encode("utf-8")
@@ -23472,6 +24242,14 @@ class Bot:
         trades = [t for t in payload.pop("trades") if not flt or journal_match(mine.get(t["id"]) or {}, flt)]
         if not trades:
             return f"没有符合的记录（筛选：{journal_filter_text(flt)}）" if flt else "还没有交易记录"
+        if flt:
+            # 1.155.10 (outside audits, 12-04: A §4 筛选导出): the header over the records in the filter too — its totals, kinds and
+            # ways, the daily summary, the analysis, the real orders' and the paper ones' apart. They were the whole ledger's beside
+            # the filter's rows (/export json 挂: 3 trades and +$6 over the one row it held)
+            with self.review_scope():
+                for key in ("real", "paper"):  # (the whole ledger's: the filter's come with its figures when it holds a real order)
+                    payload.pop(key, None)
+                payload.update(self.journal_figures([r for t in trades if (r := mine.get(t["id"])) is not None], flt))
         packer, out = zlib.compressobj(6, zlib.DEFLATED, 31), bytearray()  # (31: a gzip file)
 
         async def feed(text: str) -> None:
@@ -23813,6 +24591,7 @@ class Bot:
             out.append([rec.get("slug", ""), rec.get("rule", ""), rule.name if rule else "", rec.get("name", ""), when(rec.get("start_ms")),
                         "涨" if rec.get("side") == "up" else "跌", "真实" if rec.get("mode") == "on" else "只记录", rec.get("cents", ""),
                         r4(shares), r4(rules.avg_price(rec)) if shares > rules.DUST else "", r4(rules.cost(rec)) if shares > rules.DUST else "",
+                        r4(rules.net(rec)) if shares > rules.DUST else "", r4(shares - rules.net(rec)) if shares > rules.DUST else "",
                         r4(rules.course_part(rec)[0]) if shares > rules.DUST else "", result.get(str(rec.get("result") or ""), ""), r4(rec.get("pnl")),
                         when(seen.get("offer_at")), "" if seen.get("lead_min") is None else seen["lead_min"], r4(seen.get("peak")) if seen else "",
                         "" if seen.get("cut_ms") is None else seen["cut_ms"], "" if seen.get("gone_ms") is None else seen["gone_ms"],
@@ -24382,6 +25161,8 @@ class Bot:
         outcomes = {k.removeprefix("outcome:"): float(v) for key in indices for k, v in self.store.items(f"outcome:{key}:")}
         groups: dict[tuple[str, str], list[dict]] = {}
         for p in saved:
+            if p.get("warn"):
+                continue  # 1.155.10 (outside audits, 12-04: B P2-09): what the card itself held back on (an anchor it did not trust), as proxy_beta
             close = outcomes.get(f"{p['key']}:{p['target']}")
             if close is not None and p.get("ref_raw", p.get("ref")):
                 groups.setdefault((p["key"], str(p.get("mode") or "")), []).append(dict(p, y=math.log(close / float(p.get("ref_raw", p["ref"])))))
@@ -24403,8 +25184,8 @@ class Bot:
                     outcomes[k.removeprefix("outcome:")] = float(v)
             groups: dict[str, list[dict]] = {}
             for _, p in self.store.items(f"pred:{symbol}:"):
-                if not (isinstance(p, dict) and self.PRED_FIELDS <= p.keys() and p.get("key") == symbol):
-                    continue
+                if not (isinstance(p, dict) and self.PRED_FIELDS <= p.keys() and p.get("key") == symbol) or p.get("warn"):
+                    continue  # (1.155.10, B P2-09: a warn row too, as index_sigma_calibs and proxy_beta)
                 close = outcomes.get(f"{symbol}:{p['target']}")
                 with contextlib.suppress(TypeError, ValueError, ZeroDivisionError):
                     ref, raw = float(p["ref"]), float(p.get("ref_raw", p["ref"]))
@@ -24873,7 +25654,18 @@ class Bot:
         sigma_day = self.vols.get(symbol, ticker.market, calibrated=False)[0]
         unit = "" if ticker.same_unit else ((ref.currency if ref else "") or info.currency)
         live, live_why = self.stocks.live_quote(symbol, now_ms)
-        closed_today = close_date == dt.datetime.fromtimestamp(now_ms / 1000, tz).date() and base_ms <= now_ms
+        today = dt.datetime.fromtimestamp(now_ms / 1000, tz).date()
+        closed_today = close_date == today and base_ms <= now_ms
+        today_close = int(dt.datetime.combine(today, CALENDAR.close_time(ticker.market, today), tz).timestamp() * 1000)
+        if (close_date < today and now_ms >= today_close and session_remaining(ticker.market, now_ms, close_date, holidays)[1] == today
+                and (live is None or live.quoted_ms < today_close - 5 * 60_000)):
+            # 1.155.10 (outside audits, 12-04: B P1-08): KOSPI's 1.154.99 guard (kospi_odds) for a stock. Today's session is over and
+            # the reference is still the day before's (the close print not noted: note_live_close), with no trade of the stock's
+            # own from its closing auction on (the same five minutes): until the close is final (+15 min: expected_close_date) the
+            # card priced today's finished close from the Binance proxy with a minute of variance left — 100¢, no warning,
+            # shown and alerted as a 新机会 (its feed down 15:00–15:15)
+            why = live_why or (f"最后一笔 {stamp(live.quoted_ms, seconds=False)} 早于收盘竞价" if live else "现货行情未取得")
+            return f"{today:%m-%d} 已收盘，收盘价还没读到（{why}）；暂不输出概率"
         if live is not None and not closed_today:
             # The stock itself is trading: use its own price, not the Binance proxy.
             same_unit = not live.prev_close or abs(percent(base_value, live.prev_close)) < 20  # a manual close in another unit
@@ -25063,6 +25855,14 @@ class Bot:
         choices = [c for c in self.hsi_choices(now_ms) if not self.hsi.futures_problem(c, now_ms)]
         if not choices:
             return f"恒指期货{self.hsi.futures_problem(q, now_ms)}，暂不输出新概率"
+        # 1.155.10 (outside audits, 12-04: B P1-08): the move is measured from the futures' price at that day's cash close (the
+        # anchor): a quote from before that close (a minute's lag aside — an anchor print may be that late: note_hsi_close_print)
+        # is not a move since it, whatever else lets it stand
+        close_ms = int(dt.datetime.combine(close_date, CALENDAR.close_time("hk", close_date), BEIJING).timestamp() * 1000)
+        if not (after := [c for c in choices if c.quoted_ms >= close_ms - 60_000]):
+            return (f"恒指期货报价停在 {stamp(choices[0].quoted_ms, seconds=False)}，早于 {stamp(close_ms, seconds=False)} "
+                    f"现货收市（期货锚点），暂不输出概率")
+        choices = after
         if close_date not in self.hsi_daily.daily:  # the close comes from the cash quote itself: it must be that day's
             why = self.hsi.spot_problem(q, now_ms)
             if why:
@@ -25367,10 +26167,17 @@ class Bot:
         items = []
         for title, odds in (self.odds_items(now_ms) if self.config.probability else []):
             name, _, symbol = title.partition("｜")
+            # 1.155.10 (outside audits, 12-04: A §4 (c)): the market the card's book block is priced against now — predict_payload's
+            # choice (daily_book), "" with none. The page matched the stream's items by name + symbol alone: past a close the card's
+            # target moved on before its next full answer, and the new day's fair price was set on the finished day's book for 1–5 s.
+            # It patches only a card whose block is this market's, and reads data.json anew when they differ.
+            key = self.predict_key(title)
+            book = self.daily_book(key, odds)[0] if self.config.predict and self.predict.slugs.get(key) else None
+            market = {"market_id": str(book.market_id) if book is not None and book.market_id not in (None, "") else ""}
             if isinstance(odds, str):
-                items.append({"name": name, "symbol": symbol, "missing": odds})
+                items.append({"name": name, "symbol": symbol, **market, "missing": odds})
             else:
-                items.append({"name": name, "symbol": symbol, **self.odds_numbers(title, name, odds)})
+                items.append({"name": name, "symbol": symbol, **market, **self.odds_numbers(title, name, odds)})
         return {"server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）", "items": items}
 
     def safe_card(self, name: str, key: str, group: str, build: Any, *args: Any) -> dict:
@@ -26301,7 +27108,10 @@ class Bot:
                          **({"floor": True} if maker.floor else {}),
                          **({"join_level": maker.level} if maker.level > 1 else {}))  # SIM_MAKER_DEEPER: it waits at 买2, 买3…
         else:
-            trade.update(price=taker["cost"], avg=taker["avg"], fee=taker["fee"], best=taker["best"],
+            # (1.155.10: booked as a real taker's record is until its fee is taken in shares — every share bought at the average
+            # plus the fee (LiveBot's want and expected cost read this price); sim_paper_fee_trim books what is kept at settlement.
+            # The signal is what the decision compared: the quote's edge per share kept)
+            trade.update(price=taker["avg"] + taker["fee"], avg=taker["avg"], fee=taker["fee"], best=taker["best"],
                          slip=taker["avg"] - taker["best"], signal=fair - taker["cost"], shares=taker["got"], status="filled", cap=taker.get("cap"),
                          filled=now_ms, fill_fair=model,
                          fills=[{"at": now_ms, "shares": taker["got"], "fair": model, **self.sim_judged(mk, side), "how": "吃单立即成交",
@@ -28094,6 +28904,7 @@ class Bot:
             if trade["status"] != "expired":
                 trade.update(status="expired", settled=now_ms, note="市场已出结果，挂单一直没成交：" + note)
             return
+        self.sim_paper_fee_trim(trade)
         payout = sim_payout(trade["side"], up)
         if trade["status"] == "settled" and abs(float(trade.get("payout", payout)) - payout) > 1e-9:
             # (1.154.72: with the shares it was made on — LiveBot.live_daily_pnl weighs it by them: shares stated after it are
@@ -28108,6 +28919,23 @@ class Bot:
         # day before and counted by no day's loss stop (LiveBot.live_daily_pnl counts by this stamp).
         settled = now_ms if trade["status"] == "expired" else trade.get("settled") or now_ms
         trade.update(status="settled", payout=payout, note=note, settled=settled)
+
+    @staticmethod
+    def sim_paper_fee_trim(trade: dict) -> None:
+        """1.155.10 (outside audits, 12-04: b10 4a): a paper taker at its first settlement booked as the account would hold
+        it, as LiveBot.live_fee_trim books a real one: Predict takes the fee in shares (the fee over the average, of every
+        share bought), the money spent is the average × the shares bought. Paid out on every share bought at the average plus
+        the fee, 100 bought at 50¢ won +$49 and lost −$51 where a real taker books +$48 / −$50. Not a maker (no fee), a real
+        record (LiveBot trims those), one trimmed already (fee_shares) nor a re-settlement (the first one's figures stand)."""
+        if (trade.get("maker") or isinstance(trade.get("live"), dict) or trade.get("status") == "settled" or trade.get("avg") is None
+                or float(trade.get("fee_shares") or 0) > 1e-9):
+            return
+        bought, avg, fee = float(trade.get("shares") or 0), float(trade["avg"]), float(trade.get("fee") or 0)
+        cut = bought * fee / avg if avg > 0 else 0.0
+        if bought <= 1e-9 or not 1e-9 < cut < bought:
+            return
+        held = round(bought - cut, 6)
+        trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)
 
     SIM_CONFIRM_SECONDS = 600  # each market's final result is asked of Predict at most this often
     SIM_LOOKUPS_PER_STEP = 8   # old records without a market id: this many slugs looked up per step (side by side)
@@ -28241,6 +29069,7 @@ class Bot:
                     continue
                 trade["final"] = {"up": up, "name": resolved.get("name", ""), "how": resolved.get("how", ""), "at": now_ms,
                                   "status": details.get("status", ""), "outcomes": details.get("outcomes", [])}
+                self.window_backfill(trade, up)
                 local = trade.get("local")
                 mismatch = bool(local) and abs(float(local["up"]) - up) > 1e-9
                 self.sim_settle(trade, up, f"Predict 结算：{resolved.get('name', '')}"
@@ -29201,20 +30030,60 @@ class Bot:
         """{'今天': stats, '近 7 天': stats} over the trades settled in those windows (Beijing days): the lifetime total
         cannot say whether the model has stopped working lately. ``trades``: those records alone (1.154.82: the real orders',
         and the paper ones apart — journal_part), every one without."""
-        now_ms = self.market.now_ms()
-        today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
-        windows = {"今天": int(today.timestamp() * 1000), "近 7 天": int((today - dt.timedelta(days=6)).timestamp() * 1000)}
+        windows = self.sim_recent_windows()
         trades = [t for t in (self.sim_trades().values() if trades is None else trades) if t["status"] == "settled" and t.get("settled")]
         return {label: sim_stats([t for t in trades if int(t["settled"]) >= since]) for label, since in windows.items()}
+
+    def sim_recent_windows(self) -> dict[str, int]:
+        """sim_recent_stats' windows: name -> the moment (ms) from which a record settled counts — today's and the last 7 days' (Beijing)."""
+        now_ms = self.market.now_ms()
+        today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+        return {"今天": int(today.timestamp() * 1000), "近 7 天": int((today - dt.timedelta(days=6)).timestamp() * 1000)}
 
     def journal_part(self, trades: list[dict], marks: Mapping, figs: list[tuple] | None = None) -> dict:
         """The review page's four tiles over some of the records (1.154.82): the totals (sim_stats), the last days'
         (sim_recent_stats) and the open positions at the books' middles — journal_payload's ``real`` and ``paper``. ``figs``:
-        those records' sim_stat_row, in their order (1.154.89: the totals added up from them — sim_stats_of, the same figures)."""
+        those records' sim_stat_row, in their order (1.154.89: the totals added up from them — sim_stats_of, the same figures).
+        1.155.10 (outside audits, 12-04: A §4 平 vs 赢): the settled ones won, lost or even by their P&L's sign (pnl_signs), as the
+        pre-open mode's and the rule taker's parts count theirs (preopen.review_summary, rules.tile_money) — the live tiles add the
+        parts up: a 50/50 result bought at 40¢ (+$10) was 平 beside the others' 赢 (sim_stats counts by the result's direction)."""
         held = summary_of([t for t in trades if t.get("status") in {"filled", "resting"}], marks)
-        return {"total": sim_stats(trades) if figs is None else sim_stats_of(figs),
-                "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(trades).items()],
-                "unrealized": held["unrealized"], "marked": held["marked"]}
+        windows = self.sim_recent_windows()
+        done = [t for t in trades if t["status"] == "settled" and t.get("settled")]
+        recent = [{"name": name, **stats, **pnl_signs([t for t in done if int(t["settled"]) >= windows[name]])}
+                  for name, stats in self.sim_recent_stats(trades).items()]
+        return {"total": {**(sim_stats(trades) if figs is None else sim_stats_of(figs)), **pnl_signs(trades)},
+                "recent": recent, "unrealized": held["unrealized"], "marked": held["marked"]}
+
+    def journal_figures(self, values: list[dict], flt: Mapping) -> dict:
+        """journal_payload's figures over the records ``values`` — those in the filter ``flt`` (journal_filter_words), newest first:
+        /export json <筛选>'s header (1.155.10, outside audits, 12-04: A §4 筛选导出). Worked out as journal_payload works them out;
+        what no filter picks — the pre-open mode's quotes, the rule taker's windows — left out, as the review page's filtered tables
+        leave them (summary_rows and sim_analysis given the filter; real_more empty)."""
+        now_ms = self.market.now_ms()
+        markets: dict[str, SimMarket] = {}
+        if any(t["status"] in {"resting", "filled"} for t in values):
+            try:
+                markets = {mk.market: mk for mk in self.sim_markets(now_ms)}
+            except Exception as error:  # the figures still come; open trades just cannot be marked
+                LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
+        marks = self.sim_marks(markets, now_ms)
+        totals = summary_of(values, marks)
+        figs = [sim_stat_row(t) for t in values]
+        live = [isinstance(t.get("live"), dict) for t in values]
+        traded = {str(t.get("market") or "") for t in values}
+        part = lambda real: self.journal_part([t for t, x in zip(values, live) if x == real], marks, [c for c, x in zip(figs, live) if x == real])
+        return {"total": sim_stats_of(figs),
+                "recent": [{"name": name, **stats} for name, stats in self.sim_recent_stats(values).items()],
+                "kinds": [{"key": kind, "name": name, **sim_stats_of(rows)}
+                          for kind, name in SIM_KINDS.items() if (rows := [c for c in figs if c[SIM_STAT_KIND] == kind])],
+                "modes": [{"name": name, **sim_stats_of(rows)}
+                          for name, maker in (("挂单", True), ("吃单", False)) if (rows := [c for c in figs if c[SIM_STAT_MAKER] == maker])],
+                "groups": sim_groups(values), "sources": sim_sources(values),
+                "blocks": [b for b in self.sim_blocks() if block_matches(b, flt, traded)],
+                "summary": self.summary_rows(values, marks, flt), "analysis": self.sim_analysis(values, marks, flt),
+                "unrealized": totals["unrealized"], "marked": totals["marked"],
+                **({"real": part(True), "paper": part(False)} if any(live) else {}), "real_more": []}
 
     def real_more(self, now_ms: int) -> list[dict]:
         """The real money beside the model trader's real orders, for the review page's tiles (1.155.2 — a check of the page, 12-02:
@@ -29379,7 +30248,11 @@ class Bot:
                 "windows": sim_by_window(trades, marks),    # 1.107.0: the 15-minute windows by start hour and by minutes left
                 "preopen": self.preopen_review(),           # 1.128.0: the pre-open mode's own quotes (LiveBot; None without it)
                 "rules": self.rules_review(),               # 1.153.0: 规则吃单's records (LiveBot; None without it)
-                "ev": self.sim_ev(trades, preopen=not flt)}  # 1.140.0: the model's EV against the settled P&L, day by day (the pre-open fills counted in when unfiltered)
+                "ev": self.sim_ev(trades, preopen=not flt),  # 1.140.0: the model's EV against the settled P&L, day by day (the pre-open fills counted in when unfiltered)
+                # 1.155.10 (outside audits, 12-04: B P2-14): and today's, journal_ev's range=today to the figure — the review page opens on 今天
+                # and read it apart (journal.json?ev=1) every time it was opened
+                "ev_today": {"label": journal_days_label(today, today, today),
+                             "ev": self.sim_ev(trades, preopen=not flt, first=today.isoformat(), last=today.isoformat(), label=journal_days_label(today, today, today))}}
 
     def preopen_review(self) -> dict | None:
         """The review page's 开盘前预挂 section: the pre-open mode's ledger (preopen.review); None here, where there is no mode."""
@@ -29528,22 +30401,43 @@ class Bot:
                label: str = "", week: str = "") -> dict:
         """模型 EV 对实际盈亏 (sim_ev_timeline, 1.140.0) over ``trades`` (every record when None) and, when ``preopen``, the
         pre-open mode's settled fills (preopen.ev_bets: each window one coin-flip bet at its price, 1.150.x) — the last EV_DAYS
-        days, or the span given (1.154.70: journal_ev)."""
+        days, or the span given (1.154.70: journal_ev).
+        1.155.10 (outside audits, 12-04: B P2-03(1)): the real money's alone where there is any — the model trader's real orders
+        (a record with a "live" block, as journal_part splits the tiles) and the pre-open mode's fills: ``basis`` "real", the
+        paper records' figures apart (``paper``: their total and recent over the same span, ``note`` the line the page shows).
+        One curve over both drew a paper period's fills (LIVE=off: no adverse selection, the fee gross) into the real money's
+        verdict, the hourly notice (sim_ev_check) and /sim's line — 40 real bets as the model said and 40 paper ones far below
+        read 激进. Without any real order the paper records', as before (``basis`` "paper")."""
         trades = list(self.sim_trades().values()) if trades is None else trades
-        bets = sim_ev_bets(trades)
+        real = [t for t in trades if isinstance(t.get("live"), dict)]
+        paper = [t for t in trades if not isinstance(t.get("live"), dict)]
         # 1.155.0: and what has a fill the result has not priced yet — said beside the figures, not in them
         day_of = lambda at: dt.datetime.fromtimestamp(at / 1000, BEIJING).date().isoformat()
-        pending = [{"at": at, "day": day_of(at), "event": ev_event(t.get("market_id"), t.get("market")) or f"trade:{id(t)}"}
-                   for t in trades if float(t.get("shares") or 0) > 0 and t.get("status") != "settled" and t.get("payout") is None
-                   and (at := int(t.get("opened") or 0)) > 0]
+        waiting = lambda ts: [{"at": at, "day": day_of(at), "event": ev_event(t.get("market_id"), t.get("market")) or f"trade:{id(t)}"}
+                              for t in ts if float(t.get("shares") or 0) > 0 and t.get("status") != "settled" and t.get("payout") is None
+                              and (at := int(t.get("opened") or 0)) > 0]
+        bets, pending = sim_ev_bets(real), waiting(real)
         if preopen and (rows := self.preopen_rows()):
             from preopen import ev_bets, ev_pending
             bets += ev_bets(rows)
             pending += ev_pending(rows)
+        basis = "real" if real or bets or pending else "paper"
+        apart = sim_ev_bets(paper) if basis == "real" else []
+        if basis == "paper":
+            bets, pending = sim_ev_bets(paper), waiting(paper)
         if week:  # 1.154.80: the weekend's bets alone, or the weekdays'
             bets = [b for b in bets if at_week(int(b["at"]), week)]
             pending = [b for b in pending if at_week(int(b["at"]), week)]
-        return sim_ev_timeline(bets, self.market.now_ms(), first=first, last=last, since_ms=since_ms, label=label, pending=pending)
+            apart = [b for b in apart if at_week(int(b["at"]), week)]
+        now_ms = self.market.now_ms()
+        out = sim_ev_timeline(bets, now_ms, first=first, last=last, since_ms=since_ms, label=label, pending=pending)
+        out["basis"] = basis
+        if apart and (other := sim_ev_timeline(apart, now_ms, first=first, last=last, since_ms=since_ms, label=label))["total"]["bets"]:
+            p = other["total"]
+            out["paper"] = {"total": p, "recent": other["recent"]}
+            out["note"] = (f"只算真实订单（原策略的实盘单和预挂）；模拟记录另计：已结算 {p['bets']} 笔，实际 {signed_usd(p['pnl'])}，"
+                           f"模型 EV {signed_usd(p['ev'])}，偏离 {sigma_text(p['z'])}")
+        return out
 
     SIM_EV_CHECK_SECONDS = 3600  # the EV check's cadence (sim_step)
 
@@ -29554,14 +30448,16 @@ class Bot:
         if time.monotonic() - self.sim_ev_checked < self.SIM_EV_CHECK_SECONDS:
             return ""
         self.sim_ev_checked = time.monotonic()
-        r = self.sim_ev()["recent"]
+        ev = self.sim_ev()
+        r = ev["recent"]  # (1.155.10, B P2-03(1): the real orders' alone where there are any — sim_ev's basis)
         if not r["flag"]:
             return ""
         noted = self.store.get("ev_notice", {}) or {}
         if now_ms - int(noted.get("at") or 0) < EV_NOTICE_SECONDS * 1000:
             return ""
         self.store.put("ev_notice", {"at": now_ms, "z": r["z"], "bets": r["bets"]})
-        text = (f"⚠️ 模型近 {EV_WINDOW_DAYS} 天把优势看高了：{r['bets']} 笔已结算（{r['events']} 场），模型预期 {signed_usd(r['ev'])}，实际 {signed_usd(r['pnl'])}，"
+        text = (f"⚠️ 模型近 {EV_WINDOW_DAYS} 天把优势看高了{'（只算真实订单，模拟另计）' if ev.get('paper') else ''}："
+                f"{r['bets']} 笔已结算（{r['events']} 场），模型预期 {signed_usd(r['ev'])}，实际 {signed_usd(r['pnl'])}，"
                 f"偏离 {sigma_text(r['z'])}（按模型自己给的概率算，超过 {EV_FLAG_Z:g}σ 就不是运气）。"
                 f"先看复盘页“模型 EV 对实际盈亏”按策略、按市场是哪一组在亏，再考虑调高那一组的门槛或停掉它。")
         self.sim_notify(text)
@@ -29571,16 +30467,22 @@ class Bot:
         """/sim's line on the model's claim against the market's answer over the last EV_WINDOW_DAYS days (sim_ev); "" with
         no settled bet in them."""
         try:
-            r = self.sim_ev()["recent"]
+            ev = self.sim_ev()
         except Exception as error:
             LOG.warning("sim: EV 对比计算失败：%s", clean_error(error) or type(error).__name__)
             return ""
+        r = ev["recent"]
+        # 1.155.10 (outside audits, 12-04: B P2-03(1)): the real orders' alone where there are any (sim_ev's basis), the paper ones' apart
+        p = (ev.get("paper") or {}).get("recent") or {}
+        apart = f"｜模拟另计 {p['bets']} 笔 实际 {signed_usd(p['pnl'])}" if p.get("bets") else ""
         if not r["bets"]:
-            return ""
-        return (f"{'⚠️' if r['flag'] else '📐'} 模型 EV 对实际（近 {EV_WINDOW_DAYS} 天，含预挂）：{r['bets']} 笔｜预期 {signed_usd(r['ev'])}｜实际 {signed_usd(r['pnl'])}"
+            return f"📐 模型 EV 对实际（近 {EV_WINDOW_DAYS} 天）：真实订单还没有已结算的{apart}" if apart else ""
+        return (f"{'⚠️' if r['flag'] else '📐'} 模型 EV 对实际（近 {EV_WINDOW_DAYS} 天，{'真实订单，' if ev.get('basis') == 'real' else ''}含预挂）："
+                f"{r['bets']} 笔｜预期 {signed_usd(r['ev'])}｜实际 {signed_usd(r['pnl'])}"
                 f"｜偏离 {sigma_text(r['z'])} → {r['verdict']}"
                 # (1.154.77, P2-8: the verdict counts independent events since 1.154.73 — the note says that count, not the fills')
-                + ("" if int(r.get("events", r["bets"])) >= EV_MIN_BETS else f"（独立场次 {int(r.get('events', r['bets']))} 场，不足 {EV_MIN_BETS} 场）"))
+                + ("" if int(r.get("events", r["bets"])) >= EV_MIN_BETS else f"（独立场次 {int(r.get('events', r['bets']))} 场，不足 {EV_MIN_BETS} 场）")
+                + apart)
 
     def sim_notify(self, text: str) -> None:
         """A line to every active subscription (the administrator's chats), in the background (deliver): the model trader's
@@ -29814,23 +30716,32 @@ class Bot:
                        "Predict 结果", "结果不一致", "回款/份", "盈亏", "结算时间", "说明", "修订", "参考线", "有效价", "σ（日）",
                        "剩余方差占比", "β", "口径", "下单距收盘（小时）", "最旧报价年龄（秒）", "行情来源", "代理与锚点", "版本", "市场链接",
                        "起点", "下单时现价", "σ（年化）", "下单距结束（分钟）", "成交时公平价",  # 1.107.2: an up/down (15-minute, daily crypto) or touch record's basis
-                       "共同风险组", "成交后1分钟市价变动", "成交后5分钟市价变动", "成交后30分钟市价变动")
+                       "共同风险组", "成交后1分钟市价变动", "成交后5分钟市价变动", "成交后30分钟市价变动",
+                       "实盘/模拟", "订单号")  # 1.155.10 (outside audits, 12-04: A §4): a real order's record and its paper twin differed only in 编号
 
     def journal_csv(self, flt: Mapping | None = None) -> str:
         """The journal as one row per trade (UTF-8 with BOM, so spreadsheet apps read the Chinese), for analysis — the
-        records in ``flt`` (journal_filter_of: a card, a kind, a way; 1.107.2), every one without."""
-        import csv
-        import io
+        records in ``flt`` (journal_filter_of: a card, a kind, a way; 1.107.2), every one without.
+        1.155.10 (outside audits, 12-04: A §4): the records in the filter are picked first, and only they are made into rows
+        (journal_row) — every record was, with the review's totals and tables besides (journal_payload), and all but the filter's
+        thrown away: 1.5 s of the event loop at 16,000 records for a card's few dozen. The same rows in the same order."""
         when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S") if ms else ""
         result = lambda r: "" if not r else {1.0: "涨/Yes", 0.0: "跌/No", 0.5: "50/50"}.get(float(r["up"]), str(r["up"]))
         r6 = lambda v: round(float(v), 6) if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
-        keep = {tid for tid, t in self.sim_trades().items() if journal_match(t, flt)} if flt else None
+        now_ms = self.market.now_ms()
+        picked = sorted(((tid, t) for tid, t in self.sim_trades().items() if not flt or journal_match(t, flt)),
+                        key=lambda kv: kv[1].get("opened", 0), reverse=True)  # (newest first, as journal_payload lists them)
+        markets: dict[str, SimMarket] = {}
+        if any(t["status"] in {"resting", "filled"} for _, t in picked):  # (a book is what an open record's row reads)
+            try:
+                markets = {mk.market: mk for mk in self.sim_markets(now_ms)}
+            except Exception as error:  # the rows still come; open trades just cannot say where the book stands
+                LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
         out = io.StringIO()
-        writer = csv.writer(out)
+        writer = CsvSafeWriter(out)  # (1.155.10, B P1-14: no cell a formula)
         writer.writerow(self.JOURNAL_COLUMNS)
-        for t in self.journal_payload(full=True, history=0)["trades"]:
-            if keep is not None and t["id"] not in keep:
-                continue
+        for tid, record in picked:
+            t = self.journal_row(tid, record, markets.get(record["market"]), now_ms, True)
             entry = t.get("entry") or {}
             sources = "；".join(f"{x.get('what', '')}={x.get('source', '')}"
                                + (f" {x['symbol']}" if x.get("symbol") else "")
@@ -29862,7 +30773,8 @@ class Bot:
                 round(float(basis["years"]) * 525_600, 2) if isinstance(basis.get("years"), (int, float)) else "", r6(t.get("fill_fair")),
                 trade_driver(t)[1], *(round(float(marks[label]["move"]), 6) if isinstance(marks.get(label), dict) else ""
                                      for marks in [t.get("markout") if isinstance(t.get("markout"), dict) else {}]
-                                     for _, label in MARKOUT_HORIZONS)])
+                                     for _, label in MARKOUT_HORIZONS),
+                "实盘" if t.get("real") else "模拟", str((t.get("live") if isinstance(t.get("live"), dict) else {}).get("order_id") or "")])
         return "\ufeff" + out.getvalue()
 
     SUMMARY_COLUMNS = ("表", "行", "记录", "市场", "成交份数", "成交额", "已结算", "赢", "输", "平", "盈亏", "持仓中", "持仓成本", "挂单中",
@@ -29882,7 +30794,7 @@ class Bot:
         r4 = lambda x: round(float(x), 4) if isinstance(x, (int, float)) and not isinstance(x, bool) else ""
         col = {name: i for i, name in enumerate(self.SUMMARY_COLUMNS)}
         out = io.StringIO()
-        writer = csv.writer(out)
+        writer = CsvSafeWriter(out)  # (1.155.10, B P1-14: no cell a formula)
         writer.writerow(self.SUMMARY_COLUMNS)
 
         def put(table: str, name: str, cells: dict) -> None:
@@ -30212,8 +31124,20 @@ class Bot:
         """Observe one alert stream. Existing streams keep their original gate; range makers have separate history."""
         st = state.get(market, {})
         edges, sides, best = [], None, None
-        available = not mk.hold and not mk.book.stale(now_ms)
-        if maker_only and (not mk.maker_alerts or not available):
+        # 1.155.10 (outside audits, 12-04: B P1-08, B P2-09): nor a market whose end has passed (sim_quiet: nothing is placed
+        # there, the result is pending), nor a crossed book (a snapshot caught mid-update: the trader skips it) — either
+        # passed for a 新机会 after the confirm time
+        # The review after the merge: a crossed snapshot is skipped, not observed as "nothing suggested" — that restarted the
+        # confirm time of a 建议失效 / 方向反转 waiting it out, and took back a queued maker 新机会; and a market past its end
+        # suggests nothing on either side — a 新机会 sent before it gets its 建议失效 (as nothing moved, it never did)
+        if book_crossed(mk.book) and not mk.hold and not mk.book.stale(now_ms):
+            return
+        end = sim_end_ms(mk.settle)
+        ended = end is not None and now_ms >= end
+        available = not mk.hold and not mk.book.stale(now_ms) and not ended
+        if ended and not maker_only:
+            sides = {"up": None, "down": None}
+        elif maker_only and (not mk.maker_alerts or not available):
             # Stop retrying a queued new opportunity immediately. A previously sent one gets the confirmed
             # withdrawal reminder, including when points turn off but the same-side taker remains profitable.
             if (st.get("alert") or {}).get("kind") in {"appear", "flip"}:
@@ -30546,8 +31470,8 @@ class Bot:
             return
         # The review page's link carries the private page token, which (with WEB_CONTROL_KEY unset) opens control.json
         # and the journal, real orders included. /web calls it private ("请勿转发"), so the unprompted daily push carries
-        # it only to the admin's private chat; group topics get the same report without it. /web and /sim still answer
-        # with the link wherever the admin types them. Each variant is built at most once per call.
+        # it only to the admin's private chat; group topics get the same report without it. /sim still answers with the link
+        # wherever the admin types it; /web, typed in a group, asks for the private chat (1.155.10). Each variant is built at most once per call.
         texts: dict[bool, str] = {}
         for sub_id, sub in due:
             key = f"{day_key}:{sub_id}"
@@ -30625,7 +31549,9 @@ class Bot:
             rows = [f"昨收 {fmt(odds.ref)}{unit} → 现 {fmt(odds.effective)}{unit}（{percent(odds.effective, odds.ref):+.2f}%）",
                     f"模型 涨 {bold(cents(odds.fair_up))}｜跌 {bold(cents(odds.fair_down))}"]
             book, _ = self.daily_book(self.predict_key(title), odds)  # none for a market whose names say the book is not 涨's, or another day's
-            if book is not None and not book.stale(now_ms):
+            if book is not None and not book.stale(now_ms) and book_crossed(book):  # 1.155.10 (B P2-09): no quote, no pick from it
+                rows.append("Predict 盘口交叉（买1 ≥ 卖1，快照停在更新中途），暂不比较")
+            elif book is not None and not book.stale(now_ms):
                 need = self.edge_need(model_swing(odds))
                 best = None if odds.warn else best_edge(book_edges(odds.fair_up, book, self.edge_costs()), need)
                 quote = f"Predict 买1 {cents(float(book.bid[0])) if book.bid else '无'}｜卖1 {cents(float(book.ask[0])) if book.ask else '无'}"
@@ -30920,10 +31846,13 @@ class Bot:
                    market_id=str(book.market_id) if book.market_id not in (None, "") else "")
         if "points_active" not in out:  # a price ladder sets its levels' points itself (read every minute, with the maker gate)
             out.update(self.points_status(book.market_id, book, now_ms, PREDICT_POINTS_STALE_SECONDS))
+        # 1.155.10 (outside audits, 12-04: B P2-09): a crossed book (a snapshot mid-update; the trader skips it) is said so and
+        # suggests nothing — its best chip read 吃跌 +14¢, the page's strip and filters took it up
+        out["crossed"] = crossed = book_crossed(book)
         if fair is None:
             return
         edges = book_edges(fair, book, self.edge_costs())
-        best = None if book.stale(now_ms) or hold else best_edge([e for e in edges if makers or not e.maker], need)
+        best = None if book.stale(now_ms) or hold or crossed else best_edge([e for e in edges if makers or not e.maker], need)
         label = lambda e: e.label.replace("涨", sides[0]).replace("跌", sides[1])
         out.update(fair=fair, need=need, swing=swing, hold=hold, edges=[edge_json(e, best, label(e)) for e in edges])
 
@@ -31378,6 +32307,10 @@ class Bot:
                 saved[key] = value
             elif key in CONTROL_CLEARABLE and (str(self.config.env.get(key) or "").strip() or (key == "SIM_SKIP" and DEFAULT_SIM_SKIP)):
                 saved[key] = ""  # chosen over the environment's list (or SIM_SKIP's default, 1.135.0): kept, or popping it would bring that list back
+            elif key == "SIM_MARKET_BLEND" and key in self.config.env:
+                # 1.155.10 (outside audits, 12-04: B P1-15): 默认（上证 0.5） over an environment that sets the blend — the default saved as
+                # written: popping the saved value brought the environment's back, and an empty one reads as no blend at all
+                saved[key] = market_blend_text(DEFAULT_SIM_MARKET_BLEND)
             else:
                 saved.pop(key, None)
         unknown = [k for k in values if k not in CONTROL_KEY_SET]
@@ -31394,6 +32327,19 @@ class Bot:
             config = Config.from_env({**self.config.env, **saved})
         except ValueError as error:
             return {"ok": False, "message": clean_error(error)}
+        if not config.preopen.enabled and any(str(k).startswith("PREOPEN_") for k in values):
+            # 1.155.10 (outside audits, 12-04: B P3-02): a pre-open value is checked with the mode off too — read leniently then
+            # (PreopenSettings.from_env), 45.5 was saved without a word and refused only once the mode was switched on. Refused when
+            # it is this request's values that do not read: one that did not before it (the environment's) never blocks a save
+            try:
+                PreopenSettings.from_env({**self.config.env, **saved}, force=True)
+            except ValueError as error:
+                try:
+                    PreopenSettings.from_env({**self.config.env, **before_saved}, force=True)
+                except ValueError:
+                    pass
+                else:
+                    return {"ok": False, "message": clean_error(error)}
         config = dataclasses.replace(config, env=self.config.env)
         before = {key: self.control_value(key) for key, _, _ in CONTROL_KEYS}
         self.store.put("control:env", saved)
@@ -31406,6 +32352,9 @@ class Bot:
         return {"ok": False, "message": "真实交易模块未加载（LIVE=off，没有配置 PREDICT_PRIVATE_KEY）：这里只能改模拟交易的参数。"}
 
     def cmd_web(self, req: Request) -> str:
+        if req is not None and req.chat < 0:
+            # 1.155.10 (outside audits, 12-04: B P2-05): the link carries the private page token — not in a group, whoever is in it
+            return "🔒 网页链接含私密令牌，不在群里发。请在和机器人的私聊里发 /web。"
         if not self.config.web_port or not self.web_token:
             return ("网页未开启：需要一个监听端口。Railway 会自动提供 PORT；其他环境请设置 WEB_PORT。"
                     "设置 WEB=off 可显式关闭。")
@@ -31938,6 +32887,63 @@ class Bot:
         finally:
             HTTP_POOL.reset(token)
 
+    # 1.155.10 (outside audits, 12-04: B P2-07): the database's volume — nothing said how full it was, and full, the pre-open mode's
+    # ledger takes no write (no new quote goes out) and the bot's records written since are lost at the next restart
+    DISK_WARN_PCT = (80, 90)  # the volume this full is said to the owner, once each (disk_watch)
+    DISK_WARN_BACK = 5        # ...and said again only once it was this many points under the mark told
+    DISK_CHECK_SECONDS = 300  # how often the watchdog looks
+
+    def disk_usage(self) -> tuple[int, int, float] | None:
+        """(bytes used, the volume's size, % used as df counts it — the room the system keeps for itself aside) of the volume the
+        database is on; None for a database in memory, or where the system cannot say."""
+        path = str(getattr(self.store, "path", "") or "")
+        if not path or path == ":memory:":
+            return None
+        try:
+            st = os.statvfs(Path(path).resolve().parent)
+        except (OSError, AttributeError, ValueError):
+            return None
+        size, used, free = st.f_blocks * st.f_frsize, (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize
+        if size <= 0 or used + free <= 0:
+            return None
+        return used, size, used * 100 / (used + free)
+
+    def disk_line(self) -> str:
+        """/diag's 💽 数据盘 line: used / size (%); "" where disk_usage says nothing."""
+        usage = self.disk_usage()
+        if usage is None:
+            return ""
+        used, size, pct = usage
+        gb = lambda n: f"{n / 1e9:.2f} GB"
+        return f"已用 {gb(used)} / 共 {gb(size)}（{pct:.0f}%）" + ("，快满了" if pct >= self.DISK_WARN_PCT[0] else "")
+
+    def disk_watch(self, now_ms: int) -> str:
+        """Every DISK_CHECK_SECONDS (the watchdog): the volume past a mark of DISK_WARN_PCT is said to the owner once — the mark told kept
+        in the store (disk_notice) once Telegram took the message, so neither the next check nor a restart says it again; said again
+        only after the volume was DISK_WARN_BACK points under it. The text planned, or ""."""
+        if time.monotonic() - self.__dict__.get("disk_checked", -1e18) < self.DISK_CHECK_SECONDS:
+            return ""
+        self.disk_checked = time.monotonic()
+        usage = self.disk_usage()
+        if usage is None or not self.config.admin_id or self.telegram is None:
+            return ""
+        used, size, pct = usage
+        held = self.store.get("disk_notice")
+        told = int(held.get("level") or 0) if isinstance(held, dict) else 0
+        mark = max((x for x in self.DISK_WARN_PCT if pct >= x), default=0)
+        if mark <= told:
+            if told and pct < told - self.DISK_WARN_BACK:  # (well under the mark told: the next time past it is said again)
+                self.store.put("disk_notice", {"level": mark, "at": now_ms, "pct": round(pct, 1)})
+            return ""
+        text = (f"⚠️ 数据盘（放数据库的 Volume）已用 {pct:.0f}%：{used / 1e9:.2f} GB / 共 {size / 1e9:.2f} GB。满了以后预挂的账本写不进，"
+                "就不再挂新单；机器人的交易记录也存不下，重启时会丢。请在 Railway 给这个服务的 Volume 扩容。/diag 里“数据盘”一行随时可看。")
+
+        async def notice() -> None:
+            if await self.after_hello() and await self.tell(self.config.admin_id, 0, text):
+                self.store.put("disk_notice", {"level": mark, "at": now_ms, "pct": round(pct, 1)})
+        self.deliver(f"notice:disk-{mark}", notice)
+        return text
+
     def diag_state(self, now_ms: int) -> list[str]:
         """What the running bot currently holds: background refresh health and derived values."""
         lines = []
@@ -31948,6 +32954,8 @@ class Bot:
         lines.append("📡 行情推送：" + "｜".join(f"{name} {stream.line()}" for name, stream in (
             ("币安合约", self.binance_streams["futures"]), ("币安现货", self.binance_streams["spot"]), ("Hyperliquid", self.hl_stream))))
         lines.append(f"💾 数据库：{self.store.line()}")
+        if (disk := self.disk_line()):  # 1.155.10 (outside audits, 12-04: B P2-07): how full the database's volume is
+            lines.append(f"💽 数据盘：{disk}")
         if (watch := getattr(self, "loop_watch", None)) is not None:
             lines.append(f"⏱️ 主循环：{watch.line()}")
         if GC_WATCH.watching:
@@ -32506,7 +33514,11 @@ class Bot:
                     at_ms = int(row["time"]) if row.get("time") is not None else None
                 for card in cards:
                     if isinstance(card, SpotWindowMarket) and row.get("time") is not None:
-                        card.push_index(price, int(row["time"]), now_ms)  # a 15-minute spot window: the trade's own time, as an index push
+                        # a 15-minute spot window: the trade's own time, as an index push. 1.155.10 (outside audits, 12-04: B P3-03):
+                        # looked at only when the push moved it, as the futures index is above — every trade (the same price
+                        # again, one older than the index held and not taken) woke the card's look
+                        if not card.push_index(price, int(row["time"]), now_ms):
+                            continue
                     elif fresh:
                         card.push_price(price, now_ms, at_ms)
                     else:
@@ -32767,6 +33779,8 @@ class Bot:
                 with contextlib.suppress(Exception):  # best effort: the card prices on the candle meanwhile
                     value = await self.predict.strike(slug, str(market["id"]), eager=True)
         mkt.strike = value
+        if value is not None:
+            mkt.keep_strike(value)  # 1.155.10 (A R12): the window settled after the card moved on still knows its line (odds)
 
     UPDOWN_KEEP_MS = 8 * DAY_MS  # a window's kept closes outlive the settlement of its trades (SIM_GIVE_UP_MS, 7 days) by a day
 
@@ -32989,6 +34003,8 @@ class Bot:
         answers commands but no longer watches prices, which no "loop ended" check can see."""
         while not self.stopping.is_set():
             await self.wait(self.WATCHDOG_TICK)
+            with contextlib.suppress(Exception):  # (1.155.10, B P2-07: the data volume's room, every DISK_CHECK_SECONDS)
+                self.disk_watch(self.market.now_ms())
             idle = time.time() - max(self.last_cycle, self.started)
             if not self.stopping.is_set() and idle > WATCHDOG_SECONDS:
                 LOG.error("监控循环已 %s 秒没有开始新一轮采样：退出，等待 Railway 重启", int(idle))
@@ -33157,6 +34173,16 @@ class Bot:
         except Exception as error:
             LOG.warning("注册命令菜单失败（不影响手动输入命令）：%s", clean_error(error))
 
+    def loose_tasks(self) -> list[asyncio.Task]:
+        """The tasks the bot starts as it goes, not in run()'s list, still running: Predict's express reads and its cold round, /tally's
+        report and its chunks, the Korean stock round, the price look. 1.155.10 (outside audits, 12-04: B P1-11): cancelled at the stop
+        with the loops, before the HTTP pools close — asyncio.run cancelled them only after Bot.run had returned, a request of theirs
+        then finding no pool."""
+        predict = getattr(self, "predict", None)
+        found = [*list(getattr(predict, "express_tasks", None) or ()), getattr(predict, "cold_task", None), self.__dict__.get("tally_job"),
+                 *list((self.__dict__.get("tally_tasks") or {}).values()), self.__dict__.get("stock_kr_task"), self.__dict__.get("price_look")]
+        return [task for task in found if isinstance(task, asyncio.Task) and not task.done()]
+
     async def run(self) -> int:
         """The bot's life: 0 when it stopped on request (signal), 1 when a core loop ended on its own (the process
         exits so Railway restarts it; a bot that keeps answering commands but no longer samples prices must not live)."""
@@ -33247,6 +34273,12 @@ class Bot:
             for task in [*tasks, *pending]:
                 task.cancel()
             await asyncio.gather(*tasks, *pending, stopper, return_exceptions=True)
+            # 1.155.10 (outside audits, 12-04: B P1-11): and the tasks the bot started as it went (loose_tasks), those the loops just
+            # cancelled started included — they were left to asyncio.run's own end, after the pools and the store had gone
+            loose = self.loose_tasks()
+            for task in loose:
+                task.cancel()
+            await asyncio.gather(*loose, return_exceptions=True)
             # 1.154.76 (an outside audit, P1-11): what runs beside these loops (the real trader's rule taker, pre-open mode, fills
             # reads, redeem round) stops here, while the HTTP pools and the store's threads are still there. It stopped after
             # them: the rule taker's and the pre-open mode's last requests found the pool shut ("cannot schedule new futures
@@ -33351,6 +34383,11 @@ def main() -> int:
         if args.diag:
             return asyncio.run(run_diagnostics(config))
         if args.calib:
+            if config.db_path == ":memory:" or not Path(config.db_path).is_file():
+                # 1.155.10 (outside audits, 12-04: A §4 --calib): a path that names no database is said, nothing made — it made the folder
+                # and an empty database, and printed an empty report that read as a normal one
+                print(f"找不到数据库文件：{config.db_path}（STATE_DB）。--calib 只读已有的数据库，请把 STATE_DB 指向机器人用的那个文件")
+                return 1
             store = Store(config.db_path, persist=False)  # (1.154.33, R23: a report reads, it does not write)
             print(Bot(config, store, Binance(config), None).calibration_text())  # type: ignore[arg-type]
             return 0

@@ -90,7 +90,9 @@ e = {x.label: x for x in m.book_edges(0.514, book, costs)}
 # taking 涨: $100 = 40 at 50¢ then 150.9 at 53¢ -> avg ≈ 52.4¢, fee 2% × min(p, 1 − p) ≈ 0.95¢
 avg_up = 100 / (40 + (100 - 20) / 0.53)
 assert abs(e["吃涨"].gross - 0.014) < 1e-12 and abs(e["吃涨"].slip - (avg_up - 0.50)) < 1e-12, e["吃涨"]
-assert abs(e["吃涨"].fee - 0.02 * (1 - avg_up)) < 1e-12 and abs(e["吃涨"].edge - (0.514 - avg_up - e["吃涨"].fee)) < 1e-12
+# (1.155.10: the fee per share kept — Predict takes it in shares: avg × fee / (avg − fee))
+fee_up = 0.02 * (1 - avg_up)
+assert abs(e["吃涨"].fee - avg_up * fee_up / (avg_up - fee_up)) < 1e-12 and abs(e["吃涨"].edge - (0.514 - avg_up - e["吃涨"].fee)) < 1e-12
 assert e["吃涨"].edge < 0 < e["吃涨"].gross   # +1.4¢ on the screen, a loss once fee and depth are paid
 assert e["挂涨"].edge == e["挂涨"].gross and e["挂涨"].fee == 0  # makers pay no fee
 assert m.best_edge(list(e.values()), 0.02) is None  # nothing clears 2¢ net (挂涨 +1.9¢ is inside the threshold)

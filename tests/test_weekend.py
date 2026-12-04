@@ -210,7 +210,8 @@ status, _, body = web.route("GET", f"/p/{TOKEN}/journal.json", "weekend=1&span=l
 got = json.loads(body)
 assert status == 200 and got["span"] == "last" and got["scope"] == "all" and got["preopen"]["weekends"][0]["sat"] == "2026-11-21"
 web.route("GET", f"/p/{TOKEN}/journal.json", "weekend=1&span=last&scope=crypto")
-assert {"journal.json?weekend&span=last&from=&to=&since=&scope=all", "journal.json?weekend&span=last&from=&to=&since=&scope=crypto"} <= set(web.cache)
+# (1.155.10, B P2-08: kept by the span the query reads as — its days, moment and label — and the scope, apart)
+assert {k.rpartition("&scope=")[2] for k in web.cache if k.startswith("journal.json?weekend&span=last&from=2026-")} == {"all", "crypto"}, set(web.cache)
 assert json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "weekend=1")[2])["span"] == "4w", "no span: the latest four"
 cards = json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "cards=1&range=7d&week=weekend")[2])
 assert cards["week"] == "weekend" and cards["label"].endswith(" · 仅周末"), cards["label"]
@@ -219,9 +220,11 @@ assert sum(r["records"] for r in sim_rows) == 2 and sum(r["records"] for r in ca
 assert sum(r["records"] for r in json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "cards=1&range=7d&week=weekday")[2])["rows"] if not r.get("preopen")) == 1
 assert sum(r["records"] for r in json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "cards=1&range=7d")[2])["rows"] if not r.get("preopen")) == 3
 ev = json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "ev=1&range=30d&week=weekday")[2])
-assert ev["week"] == "weekday" and ev["label"].endswith(" · 仅工作日") and ev["ev"]["total"]["bets"] == 1 + 2, ev["ev"]["total"]  # (1 trade + 2 pre-open windows)
+# (1.155.10, B P2-03(1): the real money's alone where there is any — the pre-open windows — the model trader's paper records apart)
+assert ev["week"] == "weekday" and ev["label"].endswith(" · 仅工作日") and ev["ev"]["total"]["bets"] == 2, ev["ev"]["total"]  # (2 pre-open windows)
+assert ev["ev"]["basis"] == "real" and ev["ev"]["paper"]["total"]["bets"] == 1  # (1 paper trade)
 evw = json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "ev=1&range=30d&week=weekend")[2])
-assert evw["ev"]["total"]["bets"] == 2 + 4, evw["ev"]["total"]  # (2 trades + the four weekend windows: 模型 EV takes every card, the stock's Beijing Saturday 01:00 too)
+assert evw["ev"]["total"]["bets"] == 4 and evw["ev"]["paper"]["total"]["bets"] == 2, evw["ev"]["total"]  # (the four weekend windows: 模型 EV takes every card, the stock's Beijing Saturday 01:00 too; 2 paper trades apart)
 rows = json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "rows=1&range=7d&week=weekend")[2])
 assert len(rows["trades"]) == 2 and rows["total"]["records"] == 2
 

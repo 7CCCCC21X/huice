@@ -646,9 +646,9 @@ async def run():
     assert "USDT 余额 $10.00 不足本单 $58.00" in bot.live_room({}, mk, "up", 0.58, 100)
     bot.live.chain.usdt = 1000 * WEI
     await bot.live.refresh_balance()
-    bot.live.approvals["CTF_EXCHANGE"] = False
+    bot.live.approvals["CTF_EXCHANGE"], bot.live.allowances["CTF_EXCHANGE"] = False, 0  # (1.155.10: the gate reads the allowance's figure)
     assert "未授权交易所使用 USDT" in bot.live_room({}, mk, "up", 0.58, 100)
-    bot.live.approvals["CTF_EXCHANGE"] = True
+    bot.live.approvals["CTF_EXCHANGE"], bot.live.allowances["CTF_EXCHANGE"] = True, 10 ** 30
     bot.live.markets["101"] = L.parse_market(market_json("101", status="RESOLVED"), 200)
     assert "RESOLVED" in bot.live_room({}, mk, "up", 0.58, 100)
     bot.live.markets["101"] = L.parse_market(market_json("101", names=("A", "B")), 200)

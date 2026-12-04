@@ -123,7 +123,7 @@ assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){i
 assert "每 60 秒" not in PAGE and PAGE.count("页面每 5 分钟也会自动刷新") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
 assert "innerHTML" not in PAGE and "(function(){" not in PAGE.split("<script>", 2)[2][:200]
-assert PAGE.count("if(!r.ok)throw await oops(r)") == 8, "every read's 503 in the server's words (the count test_journal keeps)"
+assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count(",readJ)") == 8, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's)"
 for fn in ("function tallyCheck(", "function evTicks(", "function renderList(", "function seekPlan(", "function keepDetail(", "function exportNotes(",
            "function rowBtn(", "function keyBtn(", "function colorStyle(", "function keepX(", "function oidCell("):
     assert fn in PAGE, fn
@@ -465,7 +465,8 @@ async def browser_check() -> None:
     assert t["texts"][8].startswith("00:40–00:45 涨：0 → 5；") and "%" not in t["texts"][8], t["texts"][8]  # UI-P0-10: a start of 0
     hours = t["hours"]
     assert hours[0] == ["开始", "涨", "跌", "平", "没数据", "涨占比"] and hours[2][3:5] == ["0", "0"] and hours[1][3:5] == ["2", "1"], hours
-    assert t["colors"]["us"] == ["rgb(23, 160, 91)", "rgb(221, 58, 64)"] and t["colors"]["cn"] == ["rgb(221, 58, 64)", "rgb(23, 160, 91)"], t["colors"]
+    # (1.155.10: the light theme's --down / --up a shade darker, 4.5:1 and more on white — B P2-13)
+    assert t["colors"]["us"] == ["rgb(18, 125, 71)", "rgb(202, 35, 41)"] and t["colors"]["cn"] == ["rgb(202, 35, 41)", "rgb(18, 125, 71)"], t["colors"]
     assert t["near"] == "0.42"
     k = r["tallyKeys"]
     assert k["focused"] == t["labels"][1] and k["detail"] == t["texts"][1] and k["tabbable"] == 1 and r["tallyEnd"], k

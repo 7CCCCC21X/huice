@@ -9,11 +9,13 @@ import pathlib
 import sys
 import tempfile
 import time
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
+import live as L
 import preopen as P
 import test_preopen as tp
 
@@ -71,10 +73,25 @@ try:
     # an order read refused (429): the reads with the orders again
     m.PREDICT_TRADE_PACERS.clear()
     m.set_predict_rates(config)
+    # 1.155.10 (outside audits, 12-04: B P3-01): /diag's key line (LiveBot.live_key_load) — the order reads apart: their own count,
+    # pace and 429s beside the orders', "读订单" out of the Trading label, their 429 in the key's 24 hours (it counted the General
+    # pacer's alone, and the order reads among the orders at the orders' pace)
+    owner = types.SimpleNamespace(config=config, KEY_SHARED_BELOW=L.LiveBot.KEY_SHARED_BELOW, preopen=None, predict=None, live_relief=None, key_lending=None)
+    owner.preopen_own_key = lambda: L.LiveBot.preopen_own_key(owner)
+    owner.book_own_key = lambda: L.LiveBot.book_own_key(owner)
+    diag = lambda: L.LiveBot.live_key_load(owner)
+    m.predict_pacer("pre-key"), m.predict_pacer("pre-key", True)
+    m.PREDICT_ORDERS_PACERS["pre-key"].sent.extend([time.monotonic()] * 1500)
+    line = diag()
+    assert "Trading 一类（下单、撤单）另算" in line and "读订单另算，最近 60 秒 1500 次、节拍 1600 次" in line and "24 小时内 429" not in line, line
     m.PREDICT_ORDERS_PACERS["pre-key"].note_429()
+    line = diag()
+    assert "读订单另算，最近 60 秒 1500 次、节拍 1600 次、24 小时内 429 1 次" in line and "；24 小时内 429 1 次，当时前 60 秒 1500～1500 次" in line, line
     assert m.preopen_orders_pace(config) == 0.0
     m.set_predict_rates(config)
     assert "pre-key" not in m.PREDICT_ORDERS_OF and m.predict_pacer_for("pre-key", "GET", "/orders") is m.predict_pacer("pre-key", True)
+    line = diag()
+    assert "Trading 一类（下单、撤单、读订单）另算" in line and "读订单另算" not in line and "；24 小时内 429 1 次" in line, line
     m.PREDICT_ORDERS_PACERS.clear()
     # the order reads' figure unsaid (an answer half an hour old), or not above the orders': nothing apart
     said(orders=4000, at=time.time() - m.BUCKET_FRESH_S - 1)

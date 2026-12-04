@@ -198,13 +198,26 @@ class Cooldown(unittest.IsolatedAsyncioTestCase):
 
     async def test_c01_a_trading_429_or_a_shared_cooldown_still_holds_it(self):
         api = self.api()
-        self.refuse.add("/orders/0xabc")
+        self.refuse.add("/orders")
         with self.assertRaises(m.RemoteError):
-            await api.order("", "0xabc")  # an order read: Predict's Trading bucket
+            await api.create_order({"data": {"order": {"hash": "0xh"}}})  # an order: Predict's Trading bucket (下单撤单)
         self.sent.clear()
         with self.assertRaises(m.RemoteError) as caught:
             await api.remove_orders(["55"])
         self.assertIn("限流冷却中", str(caught.exception))
+        self.assertEqual(self.sent, [])
+        # 1.155.10 (outside audits, 12-04: B P1-01 e): an order read's 429 is its own group's (订单, said apart since 1.154.97) — it
+        # held the cancels as an order's would (this test's case until then); now as a General one: the cancel goes, the rest waits
+        reader = self.api()
+        self.refuse.add("/orders/0xabc")
+        with self.assertRaises(m.RemoteError):
+            await reader.order("", "0xabc")
+        self.sent.clear()
+        self.assertEqual(await reader.remove_orders(["55"]), {"removed": ["55"], "noop": []})
+        with self.assertRaises(m.RemoteError) as caught:
+            await reader.orders("OPEN")
+        self.assertIn("限流冷却中", str(caught.exception))
+        self.assertEqual(self.sent, ["/orders/remove"])
         other = self.api()
         other.blocked_until = time.monotonic() + 30  # another client's cooldown on the key, shared (preopen.safe_api, KeyLending)
         with self.assertRaises(m.RemoteError):

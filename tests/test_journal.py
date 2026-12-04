@@ -110,7 +110,9 @@ async def run():
     # 1.80.0: the daily summary — per day the records were opened on, by kind and way under each, and 累计
     s = data["summary"]
     assert [r["label"] for r in s] == ["10-05 周一", "10-04 周日", "累计"], [r["label"] for r in s]
-    assert s[0]["records"] == 5 and s[0]["markets"] == 3 and s[0]["settled"] == 3 and s[0]["open"] == 0 and s[0]["resting"] == 1 and s[0]["filled"] == 430 and abs(s[0]["volume"] - 251.23) < 1e-6, s[0]
+    # (1.155.10: the paper takers kept what Predict leaves once the fee is taken in shares — 300 bought at 58¢, 295.655172 kept;
+    # 30 at 65¢, 29.676923 — and cost the money spent, the average × the shares bought: $174.00 and $19.50)
+    assert s[0]["records"] == 5 and s[0]["markets"] == 3 and s[0]["settled"] == 3 and s[0]["open"] == 0 and s[0]["resting"] == 1 and abs(s[0]["filled"] - 425.332095) < 1e-6 and abs(s[0]["volume"] - 248.5) < 1e-6, s[0]
     assert [p["name"] for p in s[0]["parts"]] == ["指数/个股日涨跌", "反超", "挂单", "吃单"], [p["name"] for p in s[0]["parts"]]
     assert sum(p["records"] for p in s[0]["parts"][:2]) == 5 and sum(p["records"] for p in s[0]["parts"][2:]) == 5
     assert s[1]["records"] == 1 and s[1]["losses"] == 1 and abs(s[1]["pnl"] + 50) < 1e-9 and s[1]["parts"][0]["name"] == "指数/个股日涨跌"
@@ -139,7 +141,7 @@ async def run():
     assert m.card_of({"item": "BTC 11-04 涨跌", "kind": "updown", "settle": {"day": "2026-11-04"}, "driver": "BTCUSDT", "driver_name": "BTC"}) == "BTC 日涨跌"
     assert m.card_of({"item": "恒生指数｜10-05", "kind": "close"}) == "恒生指数" and 'id="s-cards"' in m.JOURNAL_PAGE and "cardF" in m.JOURNAL_PAGE
     hsi_row = next(r for r in a["items"] if r["name"] == "恒生指数")
-    assert hsi_row["settled"] == hsi_row["wins"] == 2 and hsi_row["hit"] == 1.0 and abs(hsi_row["avg_fair"] - 0.7) < 1e-9 and abs(hsi_row["expected"] - 48.48) < 1e-6, hsi_row
+    assert hsi_row["settled"] == hsi_row["wins"] == 2 and hsi_row["hit"] == 1.0 and abs(hsi_row["avg_fair"] - 0.7) < 1e-9 and abs(hsi_row["expected"] - (15 + (0.70 - 0.58 - 0.0084) * 295.655172)) < 1e-6, hsi_row  # (1.155.10: on the shares kept)
     assert [(r["name"], r["records"]) for r in a["edges"]] == [("10–15¢", 4), ("15–20¢", 2)], a["edges"]  # an edge of 0.0999…98 is 10¢; 15¢ starts the next bucket
     assert [(r["name"], r["records"]) for r in a["fairs"]] == [("30–50¢", 1), ("50–70¢", 1), ("70–90¢", 4)], a["fairs"]
     assert [(r["name"], r["records"]) for r in a["sessions"]] == [("盘中", 2), ("休市日", 3), ("无交易时段", 1)], a["sessions"]  # 10-05 is a KRX holiday; the old record a Sunday
@@ -207,7 +209,10 @@ async def run():
     assert (today["from"], today["to"], today["label"], today["range"]) == ("2026-10-05", "2026-10-05", "今天", "today")
     assert [(r["name"], r["records"], round(r["pnl"], 6)) for r in today["rows"]] == [(r["name"], r["records"], round(r["pnl"], 6)) for r in data["analysis"]["cards_today"]]
     hs = next(r for r in today["rows"] if r["name"] == "恒生指数")
-    assert hs["luck"]["bets"] == 2 and abs(hs["luck"]["pnl"] - hs["pnl"]) < 1e-6 and abs(hs["luck"]["ev"] - hs["expected"]) < 1e-6 and hs["luck"]["sigma"] > 0
+    # (luck_of rounds to 4 places: 1.155.10's paper takers keep 295.655172 shares, no longer a round figure. And its EV is
+    # (fair − price) × the shares kept (B P2-03(2)), where 预期 is the edge at the order × the shares kept — that edge per share
+    # bought, the fee taken in shares (A §4): a taker's 预期 reads a little higher, 47.995 against 47.959 here)
+    assert hs["luck"]["bets"] == 2 and abs(hs["luck"]["pnl"] - hs["pnl"]) < 5e-5 and 0 <= hs["expected"] - hs["luck"]["ev"] < 0.05 and hs["luck"]["sigma"] > 0
     assert abs(hs["luck"]["z"] - (hs["luck"]["pnl"] - hs["luck"]["ev"]) / hs["luck"]["sigma"]) < 1e-3 and hs["luck"]["verdict"] == "样本不足"
     yday = fj("cards=1&range=yesterday")
     assert (yday["from"], yday["label"], [r["name"] for r in yday["rows"]]) == ("2026-10-04", "昨天", ["上证指数"])
@@ -332,7 +337,9 @@ async def run():
     assert 'async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||"HTTP 503");if(j.busy)e.busy=true;return e}' in m.JOURNAL_PAGE
     assert 'return new Error("HTTP "+r.status)}' in m.JOURNAL_PAGE
     # (1.154.80: 周末数据's own loader the eighth — tests/test_weekend.py)
-    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") == 8 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
+    # (1.155.10: six of them through readJ, under fetchTimed's deadline — the list's own read and the export's keep theirs)
+    assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE
+    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 8 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
     assert '(Date.now()-(data.server_ms||Date.now())>120000?"（"+Math.round((Date.now()-data.server_ms)/60000)+" 分钟前算的：' in m.JOURNAL_PAGE
     assert 'load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);' in m.JOURNAL_PAGE and "setInterval(load,60000)" not in m.JOURNAL_PAGE
     assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});' in m.JOURNAL_PAGE
@@ -453,7 +460,11 @@ async def run():
     settled = [t for t in trades.values() if t["status"] == "settled" and float(t.get("shares") or 0) > 0]
     assert ev["total"]["bets"] == len(settled) == 4 and ev["total"]["verdict"] == "样本不足" and not ev["total"]["flag"], ev["total"]
     assert [d["label"] for d in ev["days"]] == ["10-04 周日", "10-05 周一"] and abs(ev["total"]["pnl"] - sum((t["payout"] - t["price"]) * t["shares"] for t in settled)) < 1e-9
-    assert abs(ev["total"]["ev"] - sum(t["edge"] * t["shares"] for t in settled)) < 1e-9 and [g["name"] for g in ev["strategies"]] == ["原策略挂单", "原策略吃单"]
+    # (1.155.10, B P2-03(2): a bet's EV is (fair − price) × shares — a paper taker's fee trim (A §4) makes its price the money spent
+    # over the shares kept while its edge stays the one per share bought: 64.2002 against 64.2389 here)
+    bet_ev = sum(((m.judged_fair(t) - t["price"]) if t.get("fair") is not None else t["edge"]) * t["shares"] for t in settled)
+    assert abs(ev["total"]["ev"] - bet_ev) < 1e-9 and 0 < sum(t["edge"] * t["shares"] for t in settled) - bet_ev < 0.05
+    assert [g["name"] for g in ev["strategies"]] == ["原策略挂单", "原策略吃单"]
     assert ev["cards"][0]["name"] in {"恒生指数", "KOSPI"} and (ev["days_span"], ev["window_days"], ev["min_bets"], ev["flag_z"]) == (30, 7, 30, 2.0)
     flt_ev = bot.journal_analysis({"card": "恒生指数"})["analysis"]["ev"]  # the filter: the model's records of that card only (the pre-open fills, had there been any, stay out)
     assert flt_ev["total"]["bets"] == sum(1 for t in settled if m.card_of(t) == "恒生指数") and [g["name"] for g in flt_ev["cards"]] == ["恒生指数"]
@@ -528,8 +539,9 @@ async def run():
     await bot.daily_report(at); await bot.drain_deliveries()
     assert len(sent) == 1 and sent[0][:2] == (1, 0), sent
     report = sent[0][2]
-    for want in ("模拟交易日报", "10-05 周一", "今天下单 5 笔（挂单 3 笔、吃单 2 笔）｜3 个市场｜成交 430 份 $251.23", "今天最多：恒生指数 2 笔、KOSPI 2 笔、HYPE 1 笔",
-                 "今天结算 4 笔：赢 3 输 1｜盈亏 +$128.77", "持仓 0 笔 成本 $0.00｜挂单中 1", "累计 结算 4 笔 赢 3 输 1｜盈亏 +$128.77｜收益率 +42.7%", "挂单成交率 67%（4 笔挂单"):
+    # (1.155.10: the paper takers on the shares kept and the money spent — 430 bought, $2.73 of fees taken in shares)
+    for want in ("模拟交易日报", "10-05 周一", "今天下单 5 笔（挂单 3 笔、吃单 2 笔）｜3 个市场｜成交 425.332 份 $248.50", "今天最多：恒生指数 2 笔、KOSPI 2 笔、HYPE 1 笔",
+                 "今天结算 4 笔：赢 3 输 1｜盈亏 +$126.83", "持仓 0 笔 成本 $0.00｜挂单中 1", "累计 结算 4 笔 赢 3 输 1｜盈亏 +$126.83｜收益率 +42.5%", "挂单成交率 67%（4 笔挂单"):
         assert want in report, (want, report)
     assert "复盘页" not in report  # no web port in this test
     assert bot.store.get("simreport:2026-10-05:1:0") and not bot.store.get("simreport:2026-10-05:2:0")
@@ -714,7 +726,7 @@ async def browser_check(bot, data):
         assert {x for x in await page.locator("#d-detail tr.grp td:first-child").all_inner_texts()} == {"恒生指数", "KOSPI", "HYPE"}
         assert await page.locator("#d-detail tr.rec").count() == 4 and "另有 1 笔未成交 / 撤单的没有列出" in await page.inner_text("#d-detail p.small")
         day_total = await page.locator("#d-detail tr.all td").all_inner_texts()
-        assert day_total[0] == "合计" and day_total[1] == "4 笔" and day_total[3] == "赢 3 输 0" and day_total[2] == "+$178.77", day_total  # (1.155.3: 盈亏, 结果 third and fourth)
+        assert day_total[0] == "合计" and day_total[1] == "4 笔" and day_total[3] == "赢 3 输 0" and day_total[2] == "+$176.83", day_total  # (1.155.3: 盈亏, 结果 third and fourth; 1.155.10: on the shares kept)
         await days.first.click()
         assert await page.locator("#summary tr.sub").count() == 0 and await page.is_hidden("#d-detail")
         assert (await page.inner_text("#scat")).startswith("已刷新 ") and await page.inner_text("#scref") == "刷新"
@@ -810,7 +822,8 @@ async def browser_check(bot, data):
         assert [r[0] for r in recs] == ["恒生指数"] * 2 and {r[4] for r in recs} == {"挂涨", "吃涨"} and all(r[3] == "赢" and r[8] == "已确认" for r in recs), recs  # the item is the card's name here
         assert await page.locator("#s-detail tr.grp").count() == 0 and await page.locator("#s-detail tr.all").count() == 1
         total = await page.locator("#s-detail tr.all td").all_inner_texts()
-        assert total[0] == "合计" and total[1] == "2 笔" and total[6] == "400" and total[7] == "$231.52" and total[3] == "赢 2 输 0" and total[2] == "+$168.48", total
+        # (1.155.10: the taker on the 295.655172 shares it kept of 300 bought, at the money spent — 300 × 58¢)
+        assert total[0] == "合计" and total[1] == "2 笔" and total[6] == "395.655172" and total[7] == "$229.00" and total[3] == "赢 2 输 0" and total[2] == "+$166.66", total
         await page.locator("#s-detail tr.rec").first.locator("td").first.click()
         det = page.locator("#s-detail tr.det .det")
         await det.locator("h3").first.wait_for()
@@ -920,9 +933,10 @@ async def browser_check(bot, data):
         await page.fill("#q", "KOSPI")
         await page.wait_for_selector("#qn:text-is('匹配 2 笔')")
         assert await page.locator("#list .tr").count() == 2 and await page.inner_text("#qn") == "匹配 2 笔"
-        await page.fill("#q", "恒生 吃涨 58.8")
+        # (1.155.10: a settled paper taker costs the money spent over the shares kept — 300 × 58¢ / 295.655172 = 58.85¢)
+        await page.fill("#q", "恒生 吃涨 58.9")
         await page.wait_for_selector("#qn:text-is('匹配 1 笔')")
-        assert await page.locator("#list .tr").count() == 1 and "恒生指数 吃涨 @ 58.8¢" in await page.inner_text("#list .tr .t1")
+        assert await page.locator("#list .tr").count() == 1 and "恒生指数 吃涨 @ 58.9¢" in await page.inner_text("#list .tr .t1")
         await page.fill("#q", "没有这个")
         await page.wait_for_selector("#qn:text-is('匹配 0 笔')")
         assert await page.locator("#list .tr").count() == 0 and "没有符合条件的交易" in await page.inner_text("#list")

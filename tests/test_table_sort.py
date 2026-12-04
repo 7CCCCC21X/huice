@@ -108,7 +108,8 @@ async def browser_check() -> None:
     assert r["desc"] == ["+$20.00", "+$5.00", "−$8.00", "+$17.00"] and r["mark"] == "desc", r  # the larger first, 合计 kept last
     assert r["asc"] == ["−$8.00", "+$5.00", "+$20.00", "+$17.00"] and r["back"] == r["before"], r  # the other way, then as they came
     assert r["names"] == ["BNB 5 分钟", "BTC 5 分钟", "ETH 5 分钟", "合计"] and r["redrawn"] == r["names"], r  # words A→Z; a re-draw keeps it
-    assert json.loads(r["kept"]) == {"市场|实际盈亏|模型 EV|实际 − 模型|z 值|成交场次|份数|成本": {"col": 0, "dir": 1}}, r["kept"]
+    # (1.155.10: kept by the table — its box (#a-ev) and its place there among tables of the same heads — not by its head line alone)
+    assert json.loads(r["kept"]) == {"a-ev:0|市场|实际盈亏|模型 EV|实际 − 模型|z 值|成交场次|份数|成本": {"col": 0, "dir": 1}}, r["kept"]
 
 
 asyncio.run(browser_check())

@@ -70,7 +70,9 @@ def the_setting() -> None:
     off, on = m.Config.from_env(base).preopen, m.Config.from_env({**base, **ON}).preopen
     assert (off.keep_placed, on.keep_placed, m.PreopenSettings().keep_placed) == (False, True, False), "off by default"
     assert off != on and dataclasses.replace(off, keep_placed=True) == on, "a change of it is a change of the settings: the mode starts again (LiveBot.preopen_apply)"
-    assert m.Config.from_env({**base, "PREOPEN_KEEP_PLACED": " ON "}).preopen.keep_placed and not m.Config.from_env({**base, "PREOPEN_KEEP_PLACED": "yes"}).preopen.keep_placed
+    # (1.155.10, B P3-02: on / 1 / true / yes — "yes" read off before)
+    assert m.Config.from_env({**base, "PREOPEN_KEEP_PLACED": " ON "}).preopen.keep_placed and m.Config.from_env({**base, "PREOPEN_KEEP_PLACED": "yes"}).preopen.keep_placed
+    assert not m.Config.from_env({**base, "PREOPEN_KEEP_PLACED": "no"}).preopen.keep_placed
     form = m.CONTROL_FORMS["PREOPEN_KEEP_PLACED"]
     assert (form["kind"], form["group"], [o[0] for o in form["options"]]) == ("choice", "预挂", ["off", "on"]) and "PREOPEN_KEEP_PLACED" in m.CONTROL_KEY_SET
     name, hint = next((label, text) for key, label, text in m.CONTROL_KEYS if key == "PREOPEN_KEEP_PLACED")

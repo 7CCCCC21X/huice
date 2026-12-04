@@ -161,7 +161,9 @@ async def run():
     assert abs(g["worst"] + cost) < 1e-9 and g["event"] == "$PONS FDV 涨到 $700M" and g["share"] == 1.0 and g["kinds"] == ["ladder"], g
     assert [(s["source"], s["trades"]) for s in r["sources"]] == [("DexScreener", 3), ("DexScreener FDV ÷ 价格", 3)]
     (b,) = r["blocks"]
-    assert b["item"] == "$PONS FDV $1B" and b["label"] == "吃No" and abs(b["price"] - t3["price"]) < 1e-12 and b["at"] == NOW and b["first"] == NOW
+    # (1.155.10: a block notes the quote's cost of a share kept — the fee taken in shares — where the record books a real
+    # taker's price before its trim, the average plus the fee)
+    assert b["item"] == "$PONS FDV $1B" and b["label"] == "吃No" and abs(b["price"] - (0.86 + m.held_fee(0.86, 200))) < 1e-12 and b["at"] == NOW and b["first"] == NOW
     assert b["why"].startswith("$PONS FDV 涨到 $1B时这组仓位合计将亏 $345.12，超过组上限 $259（$PONS FDV 已有 3 笔") and r["group_cap"] == 259, b["why"]
     assert (b["driver"], b["name"], b["id"]) == ("PONS", "$PONS FDV", "what-fdv-will-pons-hit-before-nov-2026#4|down|吃")
     text = bot.cmd_sim(None).text
@@ -183,8 +185,9 @@ async def run():
     assert -300 <= worst < -299 and sbot.sim_group_room(st, ladder(NOW)[3], "down", t4["price"], 1).startswith("$PONS FDV 涨到 $1B"), worst
     assert all(t["driver_name"] == "$PONS FDV" for t in j["trades"])
     rows = list(csv.reader(io.StringIO(bot.journal_csv()[1:])))
-    assert rows[0][-4:] == ["共同风险组", "成交后1分钟市价变动", "成交后5分钟市价变动", "成交后30分钟市价变动"]
-    assert [r[-4] for r in rows[1:]] == ["$PONS FDV"] * 3 and all(r[-3:] == ["", "", ""] for r in rows[1:])
+    # (1.155.10, A §4: 实盘/模拟 and 订单号 after them)
+    assert rows[0][-6:] == ["共同风险组", "成交后1分钟市价变动", "成交后5分钟市价变动", "成交后30分钟市价变动", "实盘/模拟", "订单号"]
+    assert [r[-6] for r in rows[1:]] == ["$PONS FDV"] * 3 and all(r[-5:-2] == ["", "", ""] for r in rows[1:])
     json.dumps(j)
 
     # --- markouts: the No middle a minute after the fills has moved from 85¢ to 77¢ (sellers hit the old quotes) ---------
@@ -215,7 +218,7 @@ async def run():
     text = bot.cmd_sim(None).text
     assert "📈 成交后市场走向（盘口中间价 − 成交价，每份）：1 分钟 -9.0¢（3 笔）｜5 分钟 -18.0¢（3 笔）｜30 分钟 +3.0¢（3 笔）；持续为负" in text, text
     rows = list(csv.reader(io.StringIO(bot.journal_csv()[1:])))
-    assert rows[1][-3:] == ["-0.09", "-0.18", "0.03"], rows[1][-3:]
+    assert rows[1][-5:-2] == ["-0.09", "-0.18", "0.03"], rows[1][-5:]  # (1.155.10: 实盘/模拟 and 订单号 after them)
     # 1.107.3: the summary CSV carries every horizon's market and fair-price moves and the counts; /markout says them in text
     srows = list(csv.reader(io.StringIO(bot.journal_summary_csv()[1:])))
     scol = dict(zip(srows[0], next(r for r in srows if r[0] == "按时段")))  # the tables with markouts: by session, by window (the daily summary has none)

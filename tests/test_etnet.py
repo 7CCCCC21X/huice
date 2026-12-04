@@ -87,7 +87,9 @@ async def run():
     CFD = 'var hq_str_hf_HSI="24830.5,,24830,24831,24900,24700,16:39:58,24800,24810,0,0,0,2026-09-23,恒生指数期货,1";'.encode("gbk")
     async def fake_get(url, timeout=15, headers=None):
         calls.append(url)
-        if "etnet" in url: return PAGE.encode("utf-8")
+        # (the day block as printed at the 16:30 end: 1.155.10 — B P1-08 — while shut a quote must have been current then;
+        # the 15:59 one above is half an hour old by then and is turned down at 16:40)
+        if "etnet" in url: return PAGE.replace("2026/09/23 15:59", "2026/09/23 16:29").encode("utf-8")
         if "hf_HSI" in url: return CFD
         raise AssertionError("spot must not be fetched separately: " + url)
     m.http_get = fake_get

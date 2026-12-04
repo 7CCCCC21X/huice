@@ -996,19 +996,19 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         quote = lambda last, prev="100", quoted=None, fetched=None: types.SimpleNamespace(last=m.D(last), prev_close=m.D(prev),
                                                                                        quoted_ms=clock.ms if quoted is None else quoted, fetched_ms=clock.ms if fetched is None else fetched)
         clock.ms = NOW + 3600_000  # 10:00 Beijing: the morning session
-        ctl.owner.updowns = {"ZHIPU-15M": types.SimpleNamespace(lead=quote("119")), "XAU-15M": types.SimpleNamespace(lead=quote("4000", "3000", quoted=clock.ms - 3600_000))}
+        ctl.owner.stocks = types.SimpleNamespace(live={zh.symbol: quote("119"), "XAUUSDT": quote("4000", "3000", quoted=clock.ms - 3600_000)})  # (1.155.10: the quote as fetched, R08)
         self.assertEqual(ctl.card_hold(zh), "", "up 19% on the day: HKEX has no limit")
         self.assertEqual(ctl.card_hold(next(r for r in m.WINDOW_UPDOWN_MARKETS if r.key == "XAU-15M")), "", "no exchange: nothing judged")
-        ctl.owner.updowns["ZHIPU-15M"].lead = quote("119", quoted=clock.ms - 4 * 60_000)
+        ctl.owner.stocks.live[zh.symbol] = quote("119", quoted=clock.ms - 4 * 60_000)
         self.assertIn("智谱 交易时段里成交时间 4 分钟没动", ctl.card_hold(zh))
         clock.ms = NOW + 3 * 3600_000 + 2 * 60_000  # 12:02: the break — nothing prints, no halt
-        ctl.owner.updowns["ZHIPU-15M"].lead = quote("119", quoted=NOW + 3 * 3600_000 - 60_000)
+        ctl.owner.stocks.live[zh.symbol] = quote("119", quoted=NOW + 3 * 3600_000 - 60_000)
         self.assertEqual(ctl.card_hold(zh), "")
         clock.ms = NOW + 4 * 3600_000 + 12 * 60_000  # 13:12, the last print 11:59: 13 minutes of trading without one
-        ctl.owner.updowns["ZHIPU-15M"].lead = quote("119", quoted=NOW + 3 * 3600_000 - 60_000)
+        ctl.owner.stocks.live[zh.symbol] = quote("119", quoted=NOW + 3 * 3600_000 - 60_000)
         self.assertIn("成交时间 13 分钟没动", ctl.card_hold(zh))
         clock.ms = NOW + 7 * 3600_000 + 5 * 60_000  # 16:05: the closing auction
-        ctl.owner.updowns["ZHIPU-15M"].lead = quote("119", quoted=clock.ms - 4 * 60_000)
+        ctl.owner.stocks.live[zh.symbol] = quote("119", quoted=clock.ms - 4 * 60_000)
         self.assertEqual(ctl.card_hold(zh), "")
         await self.finish(ctl)
 
@@ -1622,6 +1622,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # a row that cannot be read stops the snapshot, as before — the fills applied before it are saved
         api.rows[pairs[5]["orders"]["up"]["hash"]]["amountFilled"] = "30"
         api.rows[pairs[20]["orders"]["up"]["hash"]]["amountFilled"] = "30"
+        api.rows[pairs[12]["orders"]["up"]["hash"]]["amountFilled"] = "10"  # (1.155.10: the walk goes by the rows that state something — A §4 (b))
         plain = ctl.apply_fill
 
         def apply(order, row, pair):
@@ -3206,18 +3207,19 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_stock_card_near_its_limit_or_halted_is_not_quoted(self):
         """1.130.0: within PREOPEN_LIMIT_GAP_PCT of the day's limit (the previous close ± the exchange's limit) or halted (the
         quote's own time still HALT_MS in session), a stock card's resting pairs are withdrawn and its windows passed by;
-        quoted again once the hold lifts. Judged on the card's lead quote; none, or a quiet feed: nothing judged."""
+        quoted again once the hold lifts. Judged on the stock's exchange quote as fetched (1.155.10: not the card's lead quote);
+        none, or a quiet feed: nothing judged."""
         sk = next(r for r in m.WINDOW_UPDOWN_MARKETS if r.key == "SKHYNIX-15M")
         ctl, api, clock = controller([market("skhynix"), market("skhynix", at=NOW + 30 * 60_000, mid=9)])
         quote = lambda last, prev="100000", quoted=None, fetched=None: types.SimpleNamespace(last=m.D(last), prev_close=m.D(prev) if prev else None,
                                                                                             quoted_ms=clock.ms if quoted is None else quoted, fetched_ms=clock.ms if fetched is None else fetched)
-        ctl.owner.updowns = {"SKHYNIX-15M": types.SimpleNamespace(lead=None)}
+        ctl.owner.stocks = types.SimpleNamespace(live={})
         self.assertEqual(ctl.card_hold(sk), "", "no exchange quote: nothing judged")
         await ctl.discover()
         far_c, c = sorted((ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())), key=lambda x: x["start_ms"])  # 09:30 and 10:00
         await ctl.place_pair(c)
         pair = ctl.ledger.rows[c["slug"]]
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("129000")  # KRX ±30%: the limit up is 130,000, 2% under it is 127,400
+        ctl.owner.stocks.live[sk.symbol] = quote("129000")  # KRX ±30%: the limit up is 130,000, 2% under it is 127,400
         self.assertEqual(ctl.card_hold(sk), "SK 海力士 现价 129,000.00 距涨停 130,000.00 不足 2%")
         await ctl.check_cards(clock.ms)
         self.assertEqual((set(api.removed), pair["phase"], ctl.card_holds["SKHYNIX-15M"].startswith("SK 海力士 现价")), ({"1", "2"}, "closed", True))
@@ -3227,31 +3229,31 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         await ctl.discover()
         self.assertFalse([x for x in api.calls if "skhynix" in x], "held: its windows are not even asked for")
         self.assertEqual(ctl.card_hold(sk) and ctl.card_hold(sk)[:4], "SK 海")
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("71000")  # the limit down is 70,000: 2% over it is 71,400
+        ctl.owner.stocks.live[sk.symbol] = quote("71000")  # the limit down is 70,000: 2% over it is 71,400
         self.assertIn("距跌停 70,000.00", ctl.card_hold(sk))
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("110000", quoted=clock.ms - 4 * 60_000)  # in session (10:00 KST), the quote's time 4 minutes still
+        ctl.owner.stocks.live[sk.symbol] = quote("110000", quoted=clock.ms - 4 * 60_000)  # in session (10:00 KST), the quote's time 4 minutes still
         self.assertIn("成交时间 4 分钟没动", ctl.card_hold(sk))
         was = clock.ms
         clock.ms = NOW + 5 * 3600_000 + 23 * 60_000  # 15:23 KST: the closing auction prints nothing — no halt (1.131.2)
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("110000", quoted=clock.ms - 4 * 60_000)
+        ctl.owner.stocks.live[sk.symbol] = quote("110000", quoted=clock.ms - 4 * 60_000)
         self.assertEqual(ctl.card_hold(sk), "")
         clock.ms = NOW - 56 * 60_000  # 09:04 KST (NOW is 10:00 KST): the first minutes after the open
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("110000", quoted=clock.ms - 4 * 60_000)
+        ctl.owner.stocks.live[sk.symbol] = quote("110000", quoted=clock.ms - 4 * 60_000)
         self.assertEqual(ctl.card_hold(sk), "")
         clock.ms = was
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("110000", quoted=clock.ms - 4 * 60_000, fetched=clock.ms - 120_000)
+        ctl.owner.stocks.live[sk.symbol] = quote("110000", quoted=clock.ms - 4 * 60_000, fetched=clock.ms - 120_000)
         self.assertEqual(ctl.card_hold(sk), "", "the feed itself quiet: nothing judged")
         unitree = next(r for r in m.WINDOW_UPDOWN_MARKETS if r.key == "UNITREE-15M")
-        ctl.owner.updowns["UNITREE-15M"] = types.SimpleNamespace(lead=quote("90", "100", quoted=clock.ms - 4 * 60_000))
+        ctl.owner.stocks.live[unitree.symbol] = quote("90", "100", quoted=clock.ms - 4 * 60_000)
         self.assertEqual(ctl.card_hold(unitree), "", "09:00 Beijing: 宇树 not in session, a still quote is no halt")
         clock.ms = NOW + 4 * 3600_000 + 30_000  # 13:00:30: the lunch break does not count, nor the first minutes after it
-        ctl.owner.updowns["UNITREE-15M"].lead = quote("90", "100", quoted=NOW + 2 * 3600_000 + 29 * 60_000)
+        ctl.owner.stocks.live[unitree.symbol] = quote("90", "100", quoted=NOW + 2 * 3600_000 + 29 * 60_000)
         self.assertEqual(ctl.card_hold(unitree), "")
         clock.ms = NOW + 4 * 3600_000 + 10 * 60_000  # 13:10, the last print 11:29: 11 minutes of trading without one (the break not counted) — a halt
-        ctl.owner.updowns["UNITREE-15M"].lead = quote("90", "100", quoted=NOW + 2 * 3600_000 + 29 * 60_000)
+        ctl.owner.stocks.live[unitree.symbol] = quote("90", "100", quoted=NOW + 2 * 3600_000 + 29 * 60_000)
         self.assertIn("成交时间 11 分钟没动", ctl.card_hold(unitree))
         clock.ms = NOW
-        ctl.owner.updowns["UNITREE-15M"].lead = quote("119", "100")
+        ctl.owner.stocks.live[unitree.symbol] = quote("119", "100")
         self.assertIn("距涨停 120.00", ctl.card_hold(unitree))
         ctl.settings = dataclasses.replace(ctl.settings, limit_gap_pct=0.0)
         self.assertEqual(ctl.card_hold(unitree), "", "PREOPEN_LIMIT_GAP_PCT=0: off")
@@ -3261,8 +3263,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         await self.settle_tasks(ctl)
         self.assertEqual((pair.get("accounted"), ctl.supersedable(pair)), (None, False))
         await self.read_finals(ctl, clock, pair)
-        ctl.owner.updowns["SKHYNIX-15M"].lead = quote("110000")
-        ctl.owner.updowns["UNITREE-15M"].lead = quote("110", "100")
+        ctl.owner.stocks.live[sk.symbol] = quote("110000")
+        ctl.owner.stocks.live[unitree.symbol] = quote("110", "100")
         clock.ms += p.CARD_CHECK_MS
         await ctl.check_cards(clock.ms)
         self.assertEqual((ctl.card_holds, pair["accounted"], ctl.supersedable(pair)), ({}, True, True))

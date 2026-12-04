@@ -176,7 +176,9 @@ async def browser_check():
         await page.click("#fchips button:text-is('仅吃单')")  # 仅挂单 and 仅吃单 exclude each other
         pressed = await page.eval_on_selector_all("#fchips button.on", "els => els.map(e => e.textContent)")
         assert pressed == ["有建议", "仅吃单"], pressed
-        assert await flat() == ["上证指数", "乙", "丁", "甲"], await flat()  # 吃跌 +20.3, 吃涨 +14.1, 吃跌 +9.2, 吃跌 +4.1
+        # 吃涨 +14.1, 吃跌 +9.2, 吃跌 +4.1 — 1.155.10 (B P2-09 / A §4): not 上证指数, whose 吃跌 +20.3 the book cannot fill for the
+        # trade size ($98 of 跌 on its bids: 深度不足) — the filters now leave out what the best chip leaves out
+        assert await flat() == ["乙", "丁", "甲"], await flat()
         await page.click("#h-flat button:text-is('清除筛选')")
         assert not await page.is_visible("#g-flat") and await page.is_visible("#g-index")
         assert await page.evaluate("localStorage.getItem('filt')") == "[]" and await page.input_value("#sortsel") == ""

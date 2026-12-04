@@ -458,7 +458,9 @@ async def run():
     estore = m.Store(":memory:")
     ebot = m.Bot(m.Config.from_env(env), estore, FM(NOW), None)
     assert ebot.config.sim_maker_deep_markets == {"HSI"} and ebot.config.sim_skip == {"BNB"} and ebot.config.sources_off == {"eastmoney"}
-    assert m.CONTROL_CLEARABLE == {"SIM_SKIP", "SOURCES_OFF", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_MAKER_FLOOR_MARKETS"}
+    # (1.155.10, B P1-15: and the pre-open ladders whose "" preset means 跟所有卡一样 / none — saved as "", not the environment's back)
+    assert m.CONTROL_CLEARABLE == {"SIM_SKIP", "SOURCES_OFF", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_MAKER_FLOOR_MARKETS",
+                                   "PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS", *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.PREOPEN_OWN)}
     assert ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "sse"})["ok"] and ebot.config.sim_maker_deep_markets == {"SSE"}
     r = ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": "", "SOURCES_OFF": ""})
     assert r["ok"] and ebot.config.sim_maker_deep_markets == frozenset() and ebot.config.sim_skip == frozenset() and ebot.config.sources_off == frozenset(), r

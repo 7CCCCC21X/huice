@@ -137,8 +137,10 @@ def ctrl_mcsv():
     # what the page's script computes, for both forms of the journal URL, lands on the served samples.csv
     class B:
         def window_csv(self): return "a,b\n1,2\n"
+        def review_scope(self): return __import__("contextlib").nullcontext()  # (1.155.10, B P1-13: samples.csv is cached now — WebServer.cached)
     ws = m.WebServer.__new__(m.WebServer)
     ws.token, ws.bot, ws.pages = TOKEN, B(), {"page": b"p", "journal": b"j", "control": b"c"}
+    ws.cache, ws.built, ws.zips = {}, {}, {}
     for page in ("/p/" + TOKEN + "/journal", "/p/" + TOKEN + "/journal/"):
         assert ws.route("GET", page)[0] == 200
         base_ = re.sub(r"/journal/?$", "", page)

@@ -94,8 +94,8 @@ async def _zhipu_halt_is_held():
     quote = lambda quoted: types.SimpleNamespace(last=_m.D("119"), prev_close=_m.D("100"), quoted_ms=quoted, fetched_ms=clock.ms)
     # 智谱 up 19% on the day (HKEX has no limit: no hold by itself), its quote's own time 4 minutes still in continuous
     # trading while the feed itself is fresh: a halt. 黄金's quote an hour still: no exchange, nothing judged.
-    ctl.owner.updowns = {"ZHIPU-15M": types.SimpleNamespace(lead=quote(clock.ms - 4 * 60_000)),
-                         "XAU-15M": types.SimpleNamespace(lead=quote(clock.ms - 3600_000))}
+    ctl.owner.stocks = types.SimpleNamespace(live={"ZHIPUUSDT": quote(clock.ms - 4 * 60_000),  # (1.155.10: the quote as fetched, R08)
+                                                   "XAUUSDT": quote(clock.ms - 3600_000)})
     ctl.card_checked_ms = 0
     await ctl.check_cards(clock.ms)
     assert "智谱 交易时段里成交时间 4 分钟没动" in ctl.card_holds.get("ZHIPU-15M", ""), f"the halted HK card is not held: {ctl.card_holds}"
@@ -114,7 +114,7 @@ async def _zhipu_halt_is_held():
     assert not [x for x in api.calls if "zhipu" in x], f"held: its next hour's windows are not even asked for ({api.calls})"
     # the quote prints again: the hold lifts
     clock.ms += _p.CARD_CHECK_MS
-    ctl.owner.updowns["ZHIPU-15M"].lead = quote(clock.ms)
+    ctl.owner.stocks.live["ZHIPUUSDT"] = quote(clock.ms)
     await ctl.check_cards(clock.ms)
     assert ctl.card_holds == {}, ctl.card_holds
     for task in ctl.settling.values():

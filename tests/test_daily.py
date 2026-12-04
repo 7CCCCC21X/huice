@@ -286,7 +286,8 @@ async def backtest():
     bot.predict.info[SPEC.slug] = {"outcomes": ["Up", "Down"], "created_ms": 0}
     bot.predict.books["BTC-DAY"] = book(SPEC.slug, [("0.35", "500")], [("0.40", "500")])
     fair = btc.odds(EVENING).fair_up
-    cost = lambda ask: ask + 0.02 * min(ask, 1 - ask)  # Predict's taker fee when the market states none
+    # Predict's taker fee when the market states none — 1.155.10: taken in shares, so a share kept costs the ask plus held_fee
+    cost = lambda ask: ask + m.held_fee(ask, 200)
     bot.shadow_sample(EVENING)
     rows = dict(store.items("shadow:"))
     assert list(rows) == [f"shadow:{SPEC.slug}|up|{EVENING}"], rows  # 涨 at 40¢ is cheap; 跌 at 65¢ (1 − the 35¢ bid) is dear

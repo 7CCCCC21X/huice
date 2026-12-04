@@ -543,11 +543,13 @@ async def browser_check():
         assert await page.locator("#g-ladder .pg .lh").all_inner_texts() == ["目标", "模型", "挂单", "吃单"]
         cells = await page.locator("#g-ladder .pg .paction").evaluate_all(
             "els => els.map(e => [e.className.replace('pcell paction', '').trim(), e.innerText.replace(/\\s+/g, ' ').trim(), e.title])")
+        # (1.155.10: a taker's fee per share kept — 99.6 − 97.5 − 0.0500256¢ = +2.04997¢, shown +2.0¢ where the fee per share
+        # bought left exactly +2.05¢, shown +2.1¢)
         assert [c[:2] for c in cells] == [["", "No 63.8¢ +5.8¢ 低于门槛"], ["", "No 64.8¢ +4.1¢ 低于门槛"],    # $200M: nothing clears 6.7¢ (said on the cell)
                                          ["", "No 93.2¢ +3.2¢ 低于门槛"], ["", "No 94.0¢ +2.3¢ 低于门槛"],    # $500M: 3.2¢ under a 3.24¢ bar
-                                         ["pos", "No 97.4¢ +2.2¢"], ["pos", "No 97.5¢ +2.1¢"],              # $1B: both clear 2¢
+                                         ["pos", "No 97.4¢ +2.2¢"], ["pos", "No 97.5¢ +2.0¢"],              # $1B: both clear 2¢
                                          ["", "No 98.0¢ +1.9¢ 盘口过期"], ["", "No 99.0¢ +0.9¢ 盘口过期"],    # $2B: a stale book
-                                         ["", "No 97.4¢ +2.2¢ 暂不建议"], ["", "No 97.5¢ +2.1¢ 暂不建议"],      # $3B: a prior σ
+                                         ["", "No 97.4¢ +2.2¢ 暂不建议"], ["", "No 97.5¢ +2.0¢ 暂不建议"],      # $3B: a prior σ
                                          ["", "—"], ["", "—"]], cells                                          # $5B: no book
         assert cells[10][2] == cells[11][2] == "Predict 暂无盘口", cells[10:]  # not a points-gate tooltip
         assert cells[0][2] == "挂No @ 63.8¢；净优势 +5.8¢，挂单排队，成交不保证；未过建议门槛 6.7¢（σ ×/÷1.25 的敏感性范围）", cells[0][2]

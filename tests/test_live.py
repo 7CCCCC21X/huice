@@ -110,7 +110,9 @@ async def run():
     pbot.stocks.closes["UNITREEUSDT"] = m.StockMarket.baseline(m.StockTicker("sh", "688836"), sh, "腾讯", dt.date(2026, 9, 24), D("76.50"))
     pbot.anchors["UNITREEUSDT"] = (bj(9, 24, 15, 0), D("10.60"))
     o = pbot.contract_odds("UNITREEUSDT", D("10.20"), bj(9, 28, 15, 10))  # 15:10: today's close not final yet — today's market, from the 09-24 close
-    assert isinstance(o, m.CloseOdds) and o.target == dt.date(2026, 9, 28) and o.ref == D("76.50"), o
+    # 1.155.10 (B P1-08): ...but today's session is over and no trade of the stock's own from its closing auction is there:
+    # not priced from the proxy with a minute of variance left (it was: 100¢ either way, unflagged) — KOSPI's guard
+    assert o == "09-28 已收盘，收盘价还没读到（等待现货行情）；暂不输出概率", o
     assert pbot.contract_odds("UNITREEUSDT", D("10.20"), bj(9, 28, 18, 43)) == "09-28 收盘价待确认（09-28 日 K 未出），暂不输出概率"
     pbot.note_live_close("UNITREEUSDT", cfg.tickers["UNITREEUSDT"], bj(9, 28, 15, 10))  # no live quote at all in the window: the reason is kept
     assert pbot.close_print_why["UNITREEUSDT"] == "等待现货行情"
@@ -184,6 +186,11 @@ async def run():
     assert hbot.card_currency("HK0625USDT") == "HKD" and hbot.card_currency("") == ""  # the web card still names it
     async def all_lag(url, timeout=15, headers=None): return lagging
     m.http_get = all_lag
+    # 1.155.10 (B P1-09): the round before's Sina print (09:48:50), newer and still current, is kept over the lagging one
+    await hbot.stocks.refresh_live(t, force=True)
+    assert hbot.stocks.live["HK0625USDT"].quoted_ms == bj(9, 28, 9, 48, 50), hbot.stocks.live
+    assert hbot.contract_odds("HK0625USDT", D("35.60"), t).effective == D("35.40")  # (the round's own failure still noted)
+    hbot.stocks.live.clear()  # ...none held: the lagging one is not accepted
     await hbot.stocks.refresh_live(t, force=True)
     o = hbot.contract_odds("HK0625USDT", D("35.60"), t)
     assert "现货行情已超 10 分钟未更新" in o.proxy_note and "报价停在 09-28 09:33" in hbot.stocks.live_errors["HK0625USDT"], hbot.stocks.live_errors

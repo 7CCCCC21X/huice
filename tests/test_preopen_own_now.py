@@ -122,8 +122,11 @@ def the_pages_data() -> None:
     assert [r[f"PREOPEN_{stem}_CANCEL_SECONDS"].get("inforce", {}).get("value") for stem in STEMS] == ["30", None, "30", "30", "30", "30"]
     assert r["PREOPEN_BTC15_CANCEL_SECONDS"]["value"] == "45" and r["PREOPEN_ETH15_DEEP_LEVELS"]["inforce"] == {"value": "44x100", "of": ALL}
     assert "inforce" not in r["PREOPEN_BNB5_DEEP_LEVELS"] and r["PREOPEN_BNB5_DEEP_LEVELS"]["value"] == "42x20"
-    # ...the general ladder set back to the environment's (a save of nothing is that): the cards following it say that one again
-    assert bot.control_set({"PREOPEN_LEVELS": ""})["ok"] and rows()["PREOPEN_ETH15_DEEP_LEVELS"]["inforce"] == {"value": "43x160,40x80", "of": ALL}
+    # ...the general ladder set back to the environment's (the restore link: null): the cards following it say that one again
+    assert bot.control_set({"PREOPEN_LEVELS": None})["ok"] and rows()["PREOPEN_ETH15_DEEP_LEVELS"]["inforce"] == {"value": "43x160,40x80", "of": ALL}
+    # 1.155.10 (B P1-15): "" — the preset 只挂第一档 — is saved as itself now, over the environment's ladder (it was dropped, and the
+    # environment's came back): no deeper levels for the cards following it
+    assert bot.control_set({"PREOPEN_LEVELS": ""})["ok"] and rows()["PREOPEN_ETH15_DEEP_LEVELS"]["inforce"] == {"value": "none", "of": ALL}
     bot.store.close()
 
 
@@ -262,14 +265,15 @@ async def browser_check() -> None:
         g = r["groups"]
         assert all(v["wide"][0] <= v["wide"][1] for v in g.values()), (name, {t: v["wide"] for t, v in g.items()})  # no group wider than the page — the general one's 869px on a phone
         # BTC 15-minute's, as the owner's photograph had them (0¢, 0 份, nothing, 0 秒): each says what holds
-        assert g["预挂15"]["now"] == ["当前 49¢" + a, "当前 5 份" + env(5), f"当前 {LONG}" + a, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟" + a], (name, g["预挂15"]["now"])
-        assert g["预挂15"]["bold"] == ["49¢", "5 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟"], (name, g["预挂15"]["bold"])
-        assert g["预挂E15"]["bold"] == g["预挂B5"]["bold"] == ["49¢", "320 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟"], (name, g["预挂E15"]["bold"])
+        # (1.155.10, B P2-14: a value in force says its preset's name as a value of its own does — 1440 分钟（挂满）; none its words)
+        assert g["预挂15"]["now"] == ["当前 49¢" + a, "当前 5 份" + env(5), f"当前 {LONG}" + a, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满）" + a], (name, g["预挂15"]["now"])
+        assert g["预挂15"]["bold"] == ["49¢", "5 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, g["预挂15"]["bold"])
+        assert g["预挂E15"]["bold"] == g["预挂B5"]["bold"] == ["49¢", "320 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, g["预挂E15"]["bold"])
         assert g["预挂E5"]["now"][3] == "当前 60 秒" + env(60) and g["预挂E5"]["bold"][:3] == ["49¢", "320 份", LONG], (name, g["预挂E5"]["now"])
-        assert g["预挂B15"]["now"][:3] == ["当前 49¢" + a, "当前 320 份" + a, "当前 none" + env("none")], (name, g["预挂B15"]["now"])
+        assert g["预挂B15"]["now"][:3] == ["当前 49¢" + a, "当前 320 份" + a, "当前 只挂第一档" + env("none")], (name, g["预挂B15"]["now"])
         # BTC 5-minute's with its whole ladder of 1.154.37 still set: the first level's price and the deeper ones are that ladder's
         w = "（按“整串价格档位”） 默认值"
-        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟" + a], (name, g["预挂5"]["now"])
+        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满：一发布就挂）" + a], (name, g["预挂5"]["now"])
         # the general group's own cards: themselves, as ever — and nothing on the page reads 当前 0 of these any more
         assert not any("跟所有卡一样" in line or "整串价格档位" in line for line in g["预挂"]["now"]) and f"当前 {LONG}" + env(LONG) in g["预挂"]["now"], (name, g["预挂"]["now"])
         # (全部: the forty-two less the four with a value of their own — thirty-six every card's, two the whole ladder's)

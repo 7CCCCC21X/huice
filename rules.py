@@ -50,6 +50,7 @@ import main as core
 LOG = logging.getLogger("rules")
 
 PREFIX = "rule:"              # the records' keys in the store: rule:<window slug>
+PRUNED_KEY = "rulespruned"    # 1.155.10: the real settled windows the KEEP_DAYS cleanup deleted, totalled (not under PREFIX: never a record)
 TICK_S = 1.0                  # the loop's pace
 PLAN_EVERY_MS = 60_000        # the rules' windows of the next day worked out again this often (and at once after a settings change)
 HORIZON_MS = 24 * 3_600_000 + 10 * 60_000  # windows followed this far ahead: Predict lists a window a day before its start
@@ -567,13 +568,15 @@ def day_pnl(recs: dict[str, dict], day: str) -> float:
     return sum(float(r.get("pnl") or 0) for r in recs.values() if r.get("mode") == "on" and r.get("settled_day") == day)
 
 
-def tile_money(recs: dict[str, dict], now_ms: int) -> dict | None:
+def tile_money(recs: dict[str, dict], now_ms: int, pruned: Any = None) -> dict | None:
     """The real windows (mode on) for the review page's tiles (core.Bot.real_more, 1.155.2): ``today`` and ``week`` (the last 7 days)
     by the Beijing day each was settled on (settled_day — the loss stop's day_pnl; the model trader's tiles count by the day
     settled too) and ``total`` (with the settled ones' cost) — settled, wins, losses, ties, pnl — and the windows bought and not
-    settled yet (``open``, their ``open_cost``; a taker leaves nothing ``resting``). None without a real window bought."""
+    settled yet (``open``, their ``open_cost``; a taker leaves nothing ``resting``). None without a real window bought.
+    ``pruned``: the stored total of the windows the KEEP_DAYS cleanup deleted (PRUNED_KEY, fold_pruned), in ``total``."""
     mine = [r for r in recs.values() if r.get("mode") == "on" and filled(r) > DUST]
-    if not mine:
+    gone = pruned if isinstance(pruned, dict) and int(pruned.get("settled") or 0) > 0 else None
+    if not mine and gone is None:
         return None
     today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date()
     week = {(today - dt.timedelta(days=k)).isoformat() for k in range(7)}
@@ -587,9 +590,27 @@ def tile_money(recs: dict[str, dict], now_ms: int) -> dict | None:
         pnls = [float(r["pnl"]) for r in rs]
         return {"settled": len(rs), "wins": sum(1 for x in pnls if x > DUST), "losses": sum(1 for x in pnls if x < -DUST),
                 "ties": sum(1 for x in pnls if abs(x) <= DUST), "pnl": round(sum(pnls), 4)}
+    total = {**line(done), "cost": round(sum(cost(r) for r in done), 4)}
+    if gone is not None:  # 1.155.10 (outside audits, 12-04: A §4 cards): 累计 · 真实 is every window, not the last KEEP_DAYS days'
+        total = {k: round(v + float(gone.get(k) or 0), 4) if k in ("pnl", "cost") else v + int(gone.get(k) or 0) for k, v in total.items()}
     return {"today": line([r for r in done if day(r) == today.isoformat()]), "week": line([r for r in done if day(r) in week]),
-            "total": {**line(done), "cost": round(sum(cost(r) for r in done), 4)},
-            "open": len(held), "open_cost": round(sum(cost(r) for r in held), 4), "resting": 0}
+            "total": total, "open": len(held), "open_cost": round(sum(cost(r) for r in held), 4), "resting": 0}
+
+
+def fold_pruned(kept: Any, gone: list[dict]) -> dict | None:
+    """The running total of the real settled windows the KEEP_DAYS cleanup deleted (PRUNED_KEY: settled, wins, losses, ties, pnl,
+    cost, as tile_money's ``total`` counts them) with ``gone`` added; None when none of ``gone`` counts there (paper, nothing
+    filled). 1.155.10 (outside audits, 12-04: A §4 cards): the cleanup deleted them and the review page's 累计 · 真实 dropped
+    their P&L with them — −$2 one day, −$50 the next, nothing traded."""
+    done = [r for r in gone if r.get("mode") == "on" and filled(r) > DUST and r.get("pnl") is not None]
+    if not done:
+        return None
+    base = kept if isinstance(kept, dict) else {}
+    pnls = [float(r["pnl"]) for r in done]
+    return {"settled": int(base.get("settled") or 0) + len(done), "wins": int(base.get("wins") or 0) + sum(1 for x in pnls if x > DUST),
+            "losses": int(base.get("losses") or 0) + sum(1 for x in pnls if x < -DUST),
+            "ties": int(base.get("ties") or 0) + sum(1 for x in pnls if abs(x) <= DUST),
+            "pnl": round(float(base.get("pnl") or 0) + sum(pnls), 4), "cost": round(float(base.get("cost") or 0) + sum(cost(r) for r in done), 4)}
 
 
 def watch_stats(recs: dict[str, dict], rule: str, mode: str, since_ms: int) -> dict:
@@ -1295,10 +1316,21 @@ class RuleTaker:
             floor = owner.live_loss_floor(cap) if hasattr(owner, "live_loss_floor") else -cap
             if pnl <= floor:
                 return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+            # 1.155.10 (outside audits, 12-04: A R02, the owner's choice): the pre-open mode's day unreadable (its ledger file, the
+            # mode not running) counted 0 in that sum — no order until it reads (LiveBot.preopen_day_hold)
+            hold = getattr(owner, "preopen_day_hold", None)
+            if callable(hold) and (why := hold()):
+                return why
         if not owner.live.ready:
             return f"真实交易未就绪：{getattr(owner.live, 'not_ready_why', '')}"
         if (left := self.cooling()) > 0:
             return f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）"
+        # 1.155.10 (outside audits, 12-04: B P1-05 / A R06 (a)): the model trader's balance gate — a balance never read, or one
+        # whose refresh keeps failing and is older than LIVE_BALANCE_STALE_S, is no ground for an order. The check below skipped
+        # a missing figure and never looked at its age: rule orders went out on no balance, or an hour-old one, through an RPC outage
+        gate = getattr(owner, "live_balance_gate", None)
+        if callable(gate) and (why := gate()):
+            return why
         usd_left = owner.live.usd() if callable(getattr(owner.live, "usd", None)) else None
         if usd_left is not None and usd_left < usd:
             return f"USDT 余额 ${usd_left:,.2f} 不足本单 ${usd:,.2f}"
@@ -1985,7 +2017,10 @@ class RuleTaker:
         old = [key for key, r in self.recs.items()
                if int(r.get("start_ms") or 0) < now - KEEP_DAYS * core.DAY_MS and not in_flight(r) and (r.get("pnl") is not None or filled(r) <= DUST)]
         if old:
-            self.store.delete_keys([PREFIX + key for key in old])
+            # 1.155.10 (outside audits, 12-04: A §4 cards): the real settled ones go into the stored running total (fold_pruned) in the
+            # same transaction as their deletion — the review page's 累计 · 真实 (tile_money) keeps them
+            folded = fold_pruned(self.store.get(PRUNED_KEY), [self.recs[key] for key in old])
+            self.store.replace([PREFIX + key for key in old], [(PRUNED_KEY, folded)] if folded else [])
             for key in old:
                 self.recs.pop(key, None)
 
@@ -2843,11 +2878,13 @@ class RuleTaker:
 
     def spare_client(self) -> Any:
         """The bot's own client when it is another than the taker's, can withdraw orders and is not in a cooldown of its own: the
-        way to Predict while the taker's key cools down (withdraw_cooling)."""
+        way to Predict while the taker's key cools down (withdraw_cooling). 1.155.10 (outside audits, 12-04: B P1-01 c): a
+        cooldown that holds a cancel (live.cancel_cooling) — one only a General answer began does not, as for its own cancels."""
+        import live
         main = self.clients()[1:]
         if not main or not callable(getattr(main[0], "remove_orders", None)):
             return None
-        return None if float(getattr(main[0], "blocked_until", 0.0) or 0.0) > time.monotonic() else main[0]
+        return None if live.cancel_cooling(main[0]) > 0 else main[0]
 
     async def remove_ids(self, ids: list[str], clients: list | None = None) -> dict:
         """POST /orders/remove for ``ids`` on the first of ``clients`` (clients() by default) that answers: its answer; the last
@@ -2967,8 +3004,12 @@ class RuleTaker:
     async def withdraw_cooling(self, order: dict, now: int) -> bool:
         """An order's rest withdrawn on the bot's own client while the taker's key cools down (follow; 1.154.33, CR-08): one that
         may stand on the book (REST_STATES, an id, its removal not confirmed), at most every BLIND_AGAIN_MS after a "nothing to
-        remove" (no read goes with it: the reads are the key's). True when it was asked."""
-        spare = self.spare_client()
+        remove" (no read goes with it: the reads are the key's). True when it was asked. 1.155.10 (outside audits, 12-04: B P1-01
+        c): on the taker's own client where its cooldown does not hold a cancel (one only a General answer of its own began:
+        live.cancel_cooling) — the rest waited on the bot's own then, or out the whole cooldown on a key the two share."""
+        import live
+        own = callable(getattr(self.api, "remove_orders", None)) and live.cancel_cooling(self.api) <= 0
+        spare = self.api if own else self.spare_client()
         if spare is None or order.get("state") not in REST_STATES or not self.rest_due(order, now, BLIND_AGAIN_MS):
             return False
         try:

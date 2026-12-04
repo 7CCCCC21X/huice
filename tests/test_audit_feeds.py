@@ -343,6 +343,12 @@ def feed_etnet_closed_block() -> None:
     sat = ms(26, 18, 30)
     qs = bot.hsi.dated(m.parse_etnet_futures(page, sat, hk), sat)
     assert bot.hsi.futures_problem(qs, sat) == "", bot.hsi.futures_problem(qs, sat)
+    # 1.155.10 (B P1-08): the page the bot has seen unchanged since Saturday is dated by that sighting, not Tuesday's 03:00
+    # end, and turned down for its age at that end
+    seen = bot.hsi.dated(m.parse_etnet_futures(page, now, hk), now)
+    assert seen.quoted_ms == sat and "到 09-29 03:00 收市时已超 10 分钟未更新" in bot.hsi.futures_problem(seen, now), seen
+    bot.hsi.seen.clear()  # ...and a first read of it (a restart): the calendar's end stands — the page's cash index tells its day
+    bot.hsi.unmoved.clear()
     # Friday's page read on Tuesday 08:00: dated Tue 03:00 by the calendar, but its cash index is Friday's
     q = bot.hsi.dated(m.parse_etnet_futures(page, now, hk), now)
     assert q.quoted_ms == ms(29, 3, 0), m.stamp(q.quoted_ms)

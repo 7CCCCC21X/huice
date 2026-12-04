@@ -27,7 +27,7 @@ assert target == dt.date(2026, 9, 28) and abs(frac - 180 / 240) < 1e-9          
 # --- parsers ------------------------------------------------------------------------------------
 tx = ('v_sh000001="1~上证指数~000001~3850.12~3830.00~3835.00~' + "~".join(["0"] * 24) + '~20260930150003~x";').encode("gbk")
 q = m.parse_cn_index("腾讯", tx, 0)
-assert q.last == D("3850.12") and q.prev_close == D("3830.00") and q.open == D("3835.00") and q.quoted_ms == bj(2026, 9, 30, 15, 0), q
+assert q.last == D("3850.12") and q.prev_close == D("3830.00") and q.open == D("3835.00") and q.quoted_ms == bj(2026, 9, 30, 15, 0) + 3000, q  # the seconds kept (1.155.10)
 sina = ('var hq_str_sh000001="上证指数,3835.00,3830.00,3850.12,3860,3820,' + ",".join(["0"] * 24) + ',2026-09-30,15:00:03,00";').encode("gbk")
 qs = m.parse_cn_index("新浪", sina, 0); assert qs.last == D("3850.12") and qs.prev_close == D("3830.00") and qs.quoted_ms == bj(2026, 9, 30, 15, 0) + 3000
 qe = m.parse_cn_index("东方财富", json.dumps({"data": {"f43": 3850.12, "f57": "000001", "f60": 3830.0, "f86": bj(2026, 9, 30, 15, 0) // 1000}}).encode(), 0)

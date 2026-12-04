@@ -184,7 +184,8 @@ async def over_http() -> None:
         web.control_failures.clear()
         status, body = await http(port, p + "/samples.csv?force=1", KEY)
         assert status == 200 and built[mark:] == ["samples"], (status, built[mark:])
-        assert (await http(port, p + "/samples.csv", KEY))[0] == 503, "the key alone forces nothing"
+        # the key alone forces nothing — 1.155.10 (B P1-13): samples.csv is kept CACHE_SECONDS now, the one built a moment ago served
+        assert (await http(port, p + "/samples.csv", KEY))[0] == 200 and built[mark:] == ["samples"], "the key alone forces nothing"
         status, body = await http(port, p + "/data.json?force=1", KEY)
         assert status == 200, "a light body: as ever"
     finally:
@@ -395,8 +396,9 @@ const { chromium } = require('playwright');
   // an export in that time: told why, and where the button is
   await page.evaluate(() => { document.getElementById('exports').open = true; });
   await page.click('#csv');
-  for (let i = 0; i < 100 && !alerts.length; i++) await page.waitForTimeout(100);
-  const firstAlert = alerts.slice();
+  // (1.155.10: told in the page — #jtoast — not by alert(), which some in-app browsers do not show)
+  for (let i = 0; i < 100 && !alerts.length && !(await page.$('#jtoast:not([hidden]) .msg')); i++) await page.waitForTimeout(100);
+  const firstAlert = alerts.slice(), toast = await page.$eval('#jtoast .msg', e => e.textContent).catch(() => '');
   // the button: the list is read with force=1 and built now
   await page.click('#forcebtn');
   await page.waitForFunction(() => /^数据 /.test(document.querySelector('#meta span').textContent), null, { timeout: 15000 });
@@ -412,7 +414,7 @@ const { chromium } = require('playwright');
   await page.click('#forcebtn');
   await page.waitForFunction(() => /还剩约/.test(document.getElementById('meta').textContent), null, { timeout: 15000 });
   const quiet = await page.textContent('#meta');
-  console.log(JSON.stringify({ busy, firstAlert, after, saved, quiet, alerts, errors }));
+  console.log(JSON.stringify({ busy, firstAlert, toast, after, saved, quiet, alerts, errors }));
   await browser.close();
 })().catch(e => { console.log(JSON.stringify({ failed: e.message })); process.exit(2); });
 """
@@ -459,7 +461,7 @@ async def browser_check() -> None:
     result = json.loads(out.decode().strip().splitlines()[-1])
     assert "failed" not in result and not result["errors"], result
     assert "规则吃单正在优先时段" in result["busy"] and "强制刷新" in result["busy"], result
-    assert len(result["firstAlert"]) == 1 and result["firstAlert"][0].startswith("导出失败：规则吃单正在优先时段") and "最上面的“强制刷新”" in result["firstAlert"][0], result
+    assert not result["firstAlert"] and result["toast"].startswith("导出失败：规则吃单正在优先时段") and "最上面的“强制刷新”" in result["toast"], result
     assert result["after"].startswith("数据 ") and "强制刷新" not in result["after"], result  # 1.155.3: fresh, so not offered
     assert result["saved"] == "交易日记.csv" and "csv" in built, (result, built)
     assert "还剩约 9 秒" in result["quiet"] and "强制刷新" in result["quiet"], result

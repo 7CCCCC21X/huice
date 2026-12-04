@@ -389,7 +389,8 @@ async def run():
     live = json.loads(event[len(b"event: live\ndata: "):])
     assert live["server_ms"] == bot.market.now_ms() and live["items"][0]["name"] == "上证指数", live
     assert {"fair_up", "fair_down", "effective", "quote_ms", "move", "proxy_note", "warn"} <= set(live["items"][0]) and "ref_note" not in live["items"][0]
-    assert live["items"][1] == {"name": "宇树 UNITREE", "symbol": "UNITREEUSDT", "missing": "等待行情"} and len(live["items"]) == 2, live["items"]
+    # (1.155.10: each with the market its book block is priced against — none here — tests/test_audit6_pages.py)
+    assert live["items"][1] == {"name": "宇树 UNITREE", "symbol": "UNITREEUSDT", "market_id": "", "missing": "等待行情"} and len(live["items"]) == 2, live["items"]
     assert live["items"][0]["fair_up"] == json.loads(body)["items"][0]["fair_up"] and web.streams == 1
     w.close(); await w.wait_closed()
     st, _, _ = await request(port, b"GET /p/" + b"x" * len(token) + b"/events HTTP/1.1\r\nHost: x\r\n\r\n"); assert st == 404
