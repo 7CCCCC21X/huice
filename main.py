@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.8"
+VERSION = "1.155.9"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -4193,9 +4193,13 @@ class IndexFutures:
                        ("新浪CFD", "https://hq.sinajs.cn/list=hf_HSI", {"Referer": "https://finance.sina.com.cn/"}))
     # 1.145.2: Sina before Tencent — Tencent's Hong Kong index is a delayed feed, 15 minutes behind the clock (905 s, /speed 11-09):
     # spot_problem turned it down every round, a wasted request before Sina's, which moves every second, 1.4 s behind
+    # 1.155.9: Tencent by its realtime code. Plain hkHSI is the delayed one (as plain hkXXXXX is for a stock: StockMarket asks
+    # r_hk00625); r_hkHSI is the same record 1.9 s behind the clock, a second behind Sina's (12-04, the two read side by side
+    # through the morning session). A feed spot_problem refuses every round was no fallback: with Sina down the cash index
+    # came from etnet's page alone (about 8 s behind), and with both down there was none
     SPOT_SOURCES = (("东方财富", EM + "100.HSI", {"Referer": "https://quote.eastmoney.com/"}),
                     ("新浪", "https://hq.sinajs.cn/list=rt_hkHSI", {"Referer": "https://finance.sina.com.cn/"}),
-                    ("腾讯", "https://qt.gtimg.cn/q=hkHSI", {"Referer": "https://gu.qq.com/"}))
+                    ("腾讯", "https://qt.gtimg.cn/q=r_hkHSI", {"Referer": "https://gu.qq.com/"}))
     # Sina's 5-minute bars of the same hf_HSI record the CFD quote comes from: its 16:10 price when no print was recorded
     CFD_FIVE_MINUTES = "https://gu.sina.cn/ft/api/jsonp.php/var%20_HSI_5=/GlobalService.getMink?symbol=HSI&type=5"
     SPOT_SECONDS = 1         # the cash index alone, between the futures page's refreshes, while the cash session runs (1.145.2: 3 s before)
@@ -4844,6 +4848,27 @@ def parse_naver_index(raw: bytes, now_ms: int) -> IndexQuote:
     return IndexQuote(str(item.get("stockName") or "KOSPI"), last, prev, naver_number(item.get("openPrice")),
                       naver_number(item.get("highPrice")), naver_number(item.get("lowPrice")), quoted_ms, "Naver", status,
                       now_ms)
+
+
+def parse_sina_kospi(raw: bytes, now_ms: int) -> IndexQuote:
+    """hq.sinajs.cn/list=znb_KOSPI -> var hq_str_znb_KOSPI="首尔综合指数,5350.6700,-167.60,-3.04,2:27 AM,1759127220,2026-12-04,
+    12:08:30,5619.5100,5518.2700,5682.5500,5350.6700,0": the name, last [1], change [2], % [3], two fields that do not move,
+    the print's date [6] and time [7] (Beijing), open [8], previous close [9], high [10], low [11].
+    The record must agree with itself — last − previous close is the change it prints: a layout that moved (a field put
+    in before the previous close) is refused, not read as another figure's."""
+    match = re.search(r'="([^"]*)"', raw.decode("gbk", errors="ignore"))
+    fields = [field.strip() for field in match.group(1).split(",")] if match else []
+    if len(fields) < 12 or not fields[1]:
+        raise ValueError("新浪 KOSPI 报价为空")
+    last, prev = number(fields[1], "KOSPI"), _opt(fields[9])
+    try:
+        change = D(fields[2])
+    except decimal.InvalidOperation:
+        change = None
+    if not prev or change is None or not change.is_finite() or abs(last - prev - change) > D("0.02"):
+        raise ValueError("新浪 KOSPI 格式异常（现价、昨收、涨跌对不上）")
+    return IndexQuote(fields[0] or "KOSPI", last, prev, _opt(fields[8]), _opt(fields[10]), _opt(fields[11]),
+                      local_ms(" ".join(fields[6:8])), "新浪", fetched_ms=now_ms)
 
 
 def eastmoney_ms(d: dict) -> int:
@@ -5610,13 +5635,20 @@ def dated_ref(daily: dict[dt.date, D], day: dt.date, live: D | None) -> tuple[D 
 
 
 class KospiIndex:
-    """KOSPI composite index: Naver's realtime index feed first, Eastmoney (100.KS11) as fallback."""
+    """KOSPI composite index: Naver's realtime index feed first; in session Sina's (znb_KOSPI) behind it; Eastmoney
+    (100.KS11) last."""
     REFRESH_SECONDS = 60   # between sessions
     SESSION_SECONDS = 1    # while the KRX regular session runs (to 15 minutes after the close) — 1.145.2 (/speed 11-09: Naver moves
     #                        every second, 1.3 s behind the clock, answers in 0.3 s; 10 s before)
+    # 1.155.9: Sina behind Naver. With SOURCES_OFF=eastmoney (the deployment's: Eastmoney refuses an overseas server) Naver was
+    # the card's only price while Seoul trades: a Naver outage and the card stopped for as long as it lasted. Sina's record
+    # is the same index (12-04, side by side: the same values, a print every 10 s — the composite's own pace — first seen 6 s
+    # after its time; Naver's own lag is about a second), so it is the second choice, never the first. In session only: sources()
     SOURCES = (("Naver", "https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI",
                 {"Referer": "https://finance.naver.com/"}),
+               ("新浪", "https://hq.sinajs.cn/list=znb_KOSPI", {"Referer": "https://finance.sina.com.cn/"}),
                ("东方财富", IndexFutures.EM + "100.KS11", {"Referer": "https://quote.eastmoney.com/"}))
+    SESSION_ONLY = "新浪"  # the source sources() leaves out while the regular session is not running
     SOURCES_200 = (("Naver", "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200",
                     {"Referer": "https://finance.naver.com/"}),)
     K200_SECONDS = 5       # KOSPI200 — shown beside Hyperliquid's KR200, no card is taken on it — this often at the most (1.154.32: the
@@ -5644,7 +5676,28 @@ class KospiIndex:
     def parse(source: str, raw: bytes, now_ms: int) -> IndexQuote:
         if source == "Naver":
             return parse_naver_index(raw, now_ms)
+        if source == "新浪":
+            return parse_sina_kospi(raw, now_ms)
         return parse_eastmoney_index(raw, now_ms, "韩国KOSPI")
+
+    def sources(self, now_ms: int) -> tuple:
+        """SOURCES for a read at ``now_ms``: Sina's only inside the regular session — from OPENING_PRINT_GRACE_MS after the
+        open to the close (09:02–15:30 KST; a late day's hours on a late day), the closing auction included.
+        Outside it the card asks the quote which day's close it is and takes its figure for that close (kospi_odds: the
+        CLOSE record stamped at 15:30 or later, the date Naver puts on the last close before the open), rules written
+        to how Naver's record behaves; Sina's was only ever watched while the market traded. A Sina quote read before
+        15:30 carries a time before 15:30, so it never passes for the close either (kospi_odds waits for the dated bar).
+        And not in the first two minutes: a feed's placeholder at the open is told from a print by its own previous
+        close (opening_print_pending), and whether Sina's has turned over by then was not seen."""
+        kst = dt.timezone(dt.timedelta(hours=9))
+        local = dt.datetime.fromtimestamp(now_ms / 1000, kst)
+        day = local.date()
+        if day.weekday() < 5 and day not in self.holidays:
+            start, end = CALENDAR.sessions("kr", day)[0]
+            first = dt.datetime.combine(day, start, kst) + dt.timedelta(milliseconds=OPENING_PRINT_GRACE_MS)
+            if first <= local < dt.datetime.combine(day, end, kst):
+                return self.SOURCES
+        return tuple(source for source in self.SOURCES if source[0] != self.SESSION_ONLY)
 
     def official_close(self, day: dt.date) -> D | None:
         """The dated close of ``day`` from the daily chart (only once that session is final)."""
@@ -5706,7 +5759,7 @@ class KospiIndex:
         self.refreshed = time.monotonic()
 
         async def index() -> None:
-            self.quote, self.error = await self._fetch(self.SOURCES, now_ms, self.quote)
+            self.quote, self.error = await self._fetch(self.sources(now_ms), now_ms, self.quote)
             quote_in(self)  # the card's price: told as it arrives, whatever KOSPI200's answer takes
 
         async def kospi200() -> None:
@@ -21107,7 +21160,7 @@ SPEED_STOP_FAILS = 3       # a source failing this many times running is left al
 
 def speed_rounds(sources: list[tuple]) -> list[list[tuple]]:
     """The sources ((feed, name, url, ...) tuples) in rounds, no website twice in a round: each one is asked once a pace
-    at most — what the bot would do at that cadence — not four times over (Sina serves four of the feeds)."""
+    at most — what the bot would do at that cadence — not five times over (Sina serves five of the feeds; 1.155.9: the KOSPI's too)."""
     rounds: list[list[tuple]] = []
     for source in sources:
         host = SourceHealth.host(source[2])
@@ -32196,8 +32249,8 @@ class Bot:
                                   for name, *_ in f["sources"]]} for f in feeds], len(rounds)
 
     async def cmd_speed(self, req: Request) -> str:
-        """/speed [pace]: the index feeds timed (speed_test) beside the command poll — about two minutes — the report
-        following as its own message, as /diag's does."""
+        """/speed [pace]: the index feeds timed (speed_test) beside the command poll — two to three minutes (a round of
+        SPEED_ROUND_SECONDS per feed Sina serves) — the report following as its own message, as /diag's does."""
         usage = "用法：/speed（每 1 秒查一次）或 /speed 0.5（每 0.5 秒查一次，0.5～5）"
         try:
             pace = float(req.args[0]) if req.args else SPEED_PACE

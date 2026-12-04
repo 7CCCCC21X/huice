@@ -16,10 +16,11 @@ MON = BJ(11, 9, 10, 0)    # Monday 10:00, Beijing: Shanghai, Hong Kong (cash and
 SUN = BJ(11, 8, 16, 15)   # Sunday: nothing trades
 TX_SSE = ('v_sh000001="1~上证指数~000001~3888.37~3936.52~3930~' + "~".join(["0"] * 24) + '~20260924161400~x";').encode("gbk")
 SOURCES = [("上证实时", "腾讯", "https://qt.gtimg.cn/q=sh000001"), ("上证实时", "新浪", "https://hq.sinajs.cn/list=sh000001"),
-           ("A50实时", "新浪CFD", "https://hq.sinajs.cn/list=hf_CHA50CFD"), ("恒指现货", "腾讯", "https://qt.gtimg.cn/q=hkHSI"),
+           ("A50实时", "新浪CFD", "https://hq.sinajs.cn/list=hf_CHA50CFD"), ("恒指现货", "腾讯", "https://qt.gtimg.cn/q=r_hkHSI"),
            ("恒指现货", "新浪", "https://hq.sinajs.cn/list=rt_hkHSI"), ("恒指期货", "etnet", "https://www.etnet.com.hk/www/tc/futures/index.php"),
            ("恒指期货", "新浪CFD", "https://hq.sinajs.cn/list=hf_HSI"),
            ("KOSPI", "Naver", "https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI"),
+           ("KOSPI", "新浪", "https://hq.sinajs.cn/list=znb_KOSPI"),  # 1.155.9: Sina behind Naver while Seoul trades
            ("KOSPI200", "Naver", "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200")]
 
 
@@ -35,11 +36,12 @@ class TG:
 
 
 def unit_checks():
-    # rounds: no website twice in a round — Sina serves four of the feeds, so four rounds; the rest fill the first ones
+    # rounds: no website twice in a round — Sina serves five of the feeds (1.155.9: the KOSPI's too), so five rounds; the rest fill
+    # the first ones
     rounds = m.speed_rounds(SOURCES)
     assert [[f"{f}/{n}" for f, n, _ in r] for r in rounds] == [["上证实时/腾讯", "上证实时/新浪", "恒指期货/etnet", "KOSPI/Naver"],
                                                                ["A50实时/新浪CFD", "恒指现货/腾讯", "KOSPI200/Naver"], ["恒指现货/新浪"],
-                                                               ["恒指期货/新浪CFD"]], rounds
+                                                               ["恒指期货/新浪CFD"], ["KOSPI/新浪"]], rounds
     assert all(len({m.SourceHealth.host(u) for _, _, u in r}) == len(r) for r in rounds)
     # the figures: a source that moves every 3 seconds, asked every second (its quote times carry seconds), one timeout among them
     base = BJ(11, 9, 10, 0) + 1_000
@@ -108,13 +110,21 @@ async def run():
     feeds = bot.speed_feeds(MON)
     assert [(f["feed"], [s[0] for s in f["sources"]], f["now_s"]) for f in feeds] == [  # 1.145.2: the cadences /speed showed, Sina first for Hong Kong
         ("上证实时", ["腾讯", "新浪"], 1), ("A50实时", ["新浪CFD"], 1), ("恒指现货", ["新浪", "腾讯"], 1), ("恒指期货", ["etnet", "新浪CFD"], 2),
-        ("KOSPI", ["Naver"], 1), ("KOSPI200", ["Naver"], 1)], feeds
+        ("KOSPI", ["Naver", "新浪"], 1), ("KOSPI200", ["Naver"], 1)], feeds  # 1.155.9: Sina's KOSPI timed beside Naver's
     opened = {f["feed"]: f["open"] for f in feeds}
     assert opened["上证实时"] and opened["恒指现货"] and opened["恒指期货"] and opened["KOSPI"] and opened["KOSPI200"], opened
     assert not any(f["open"] for f in bot.speed_feeds(SUN))
     last, quoted = feeds[0]["sources"][0][3](TX_SSE)  # 腾讯's own parser, as the feed reads it: the figure and its quote time
     assert (float(last), quoted) == (3888.37, BJ(9, 24, 16, 14)), (last, quoted)
-    assert len(m.speed_rounds([(f["feed"], s[0], s[1]) for f in feeds for s in f["sources"]])) == 4
+    assert len(m.speed_rounds([(f["feed"], s[0], s[1]) for f in feeds for s in f["sources"]])) == 5
+    # 1.155.9: the Hong Kong cash index asks Tencent by its realtime code (plain hkHSI is 15 minutes delayed and was refused
+    # every round), and Sina's KOSPI is read by its own parser: the figure and the time of its print (Beijing time)
+    urls = {(f["feed"], s[0]): s[1] for f in feeds for s in f["sources"]}
+    assert urls[("恒指现货", "腾讯")] == "https://qt.gtimg.cn/q=r_hkHSI" and urls[("KOSPI", "新浪")] == "https://hq.sinajs.cn/list=znb_KOSPI", urls
+    znb = ('var hq_str_znb_KOSPI="首尔综合指数,5350.6700,-167.60,-3.04,2:27 AM,1759127220,2026-12-04,12:08:30,5619.5100,5518.2700,'
+           '5682.5500,5350.6700,0";').encode("gbk")
+    last, quoted = [s for f in feeds if f["feed"] == "KOSPI" for s in f["sources"] if s[0] == "新浪"][0][3](znb)
+    assert (float(last), quoted) == (5350.67, BJ(12, 4, 12, 8, 30)), (last, quoted)
     m.SOURCE_HEALTH.off = frozenset()
 
     # a run: Tencent answers and moves every third answer; Sina refuses (403: left alone at once); the A50 CFD times out (three, then
