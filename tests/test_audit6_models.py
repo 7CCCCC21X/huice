@@ -145,16 +145,20 @@ async def hsi_shut() -> None:
         for at in (bj(2026, 10, 10, 10, 0), bj(2026, 10, 11, 20, 0)):
             odds, _, trades = await hsi_look(bot, at, trade=True)
             assert isinstance(odds, str) and "到 10-10 03:00 收市时已超 10 分钟未更新" in odds and trades == [], (odds, trades)
-        # S3: the day block stands still from 16:22: held in the 16:30-17:15 break (before: bought at 16:30:01)
+        # S3: the day block stands still from 16:22: held in the 16:30-17:00 break (before: bought at 16:30:01)
         bot = hsi_bot(bj(2026, 9, 23, 16, 10), dt.date(2026, 9, 23))
         HSI_FEED["page"] = hsi_day(24640)
         await hsi_look(bot, bj(2026, 9, 23, 16, 21, 58))
         HSI_FEED["page"] = hsi_day(24846)
         await hsi_look(bot, bj(2026, 9, 23, 16, 22))
         stuck = "恒指期货报价停在 09-23 16:22，到 09-23 16:30 收市时已超 3 分钟未更新"
-        for at in (bj(2026, 9, 23, 16, 30, 1), bj(2026, 9, 23, 17, 0)):
+        for at in (bj(2026, 9, 23, 16, 30, 1), bj(2026, 9, 23, 16, 59, 59)):
             odds, hold, trades = await hsi_look(bot, at, trade=True)
             assert isinstance(odds, m.CloseOdds) and odds.warn == odds.stale == hold == stuck and trades == [], (odds, hold, trades)
+        # from 17:00 the night session trades (1.155.11: HKEX opens it at 17:00 since 2026-07-20, not 17:15): a 16:22 print is
+        # refused outright, as in any session
+        odds, hold, trades = await hsi_look(bot, bj(2026, 9, 23, 17, 0), trade=True)
+        assert odds == "恒指期货报价停在 09-23 16:22，已超 10 分钟未更新，暂不输出新概率" and trades == [], (odds, hold, trades)
         # S4 (report B's literal case, no anchor recorded, one source frozen since 15:35): still nothing traded at 16:30:01 —
         # refused now (it was 55 minutes old when the session ended), held as approximate before
         bot = hsi_bot(bj(2026, 9, 23, 16, 10), dt.date(2026, 9, 23), anchor=False)

@@ -303,12 +303,13 @@ async def hsi():
     # no print was recorded at the 16:10 cash close (e.g. a restart): the night's 前收市 (16:30 day close) stands in, labelled
     assert isinstance(o, m.CloseOdds) and f"{o.fair_up * 100:.1f}" == "49.5" and o.target == dt.date(2026, 9, 28) and "日市 16:30 收市（近似" in o.proxy_note, o
     assert o.warn and "24,504" in o.proxy_note, o
-    # between the day close and the night open, still without a 16:10 print: the 16:30 close, approximate → 50/50, no advice
+    # between the day close and the night open (17:00 since 2026-07-20 — 1.155.11; 17:15 before), still without a 16:10 print:
+    # the 16:30 close, approximate → 50/50, no advice
     bot.hsi.quote = m.FuturesQuote("恒指期货(09/2026)日市", D("24527"), D("24691"), None, None, None, bj(2026, 9, 25, 16, 29), "etnet", D("24510.09"), "etnet", D("24760"))
-    o = bot.hsi_odds(bj(2026, 9, 25, 17, 0)); assert abs(o.fair_up - 0.5) < 1e-9 and o.effective == D("24510.09") and o.warn, o
+    o = bot.hsi_odds(bj(2026, 9, 25, 16, 50)); assert abs(o.fair_up - 0.5) < 1e-9 and o.effective == D("24510.09") and o.warn, o
     # with the 16:10 print recorded, the 16:10–16:30 move counts: 24,527 vs 24,410 at the cash close
     bot.store.put("anchor:HSI", [bj(2026, 9, 25, 16, 10), "24410", "16:10 现货收市时", "09/2026", bj(2026, 9, 25, 16, 10)])
-    o = bot.hsi_odds(bj(2026, 9, 25, 17, 0))
+    o = bot.hsi_odds(bj(2026, 9, 25, 16, 50))
     assert abs(float(o.effective) - 24510.09 * 24527 / 24410) < 1e-6 and 0.65 < o.fair_up < 0.72 and not o.warn, o
     bot.store.delete_prefix("anchor:HSI")
     # cash session: live index against yesterday's close, remaining time shrinks

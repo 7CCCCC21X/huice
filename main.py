@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.10"
+VERSION = "1.155.11"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -4226,12 +4226,13 @@ def local_ms(text: str, tz: dt.tzinfo = BEIJING) -> int:
 
 
 def hk_futures_session(now_ms: int, holidays: frozenset = frozenset()) -> str:
-    """HKEX HSI futures: day session 09:15-16:30, after-hours (夜市) 17:15-03:00 next day, HK time.
-    Sessions only start on trading days, so Friday's night ends Saturday 03:00 and weekends are shut.
-    A half day ends the day session at 12:30 and has no night session."""
+    """HKEX HSI futures: day session 09:15-16:30, after-hours (夜市) 17:00-03:00 next day, HK time (17:15 before 2026-07-20:
+    SessionCalendar.hk_futures_night_open). Sessions only start on trading days, so Friday's night ends Saturday 03:00 and
+    weekends are shut. A half day ends the day session at 12:30 and has no night session."""
     moment = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
     local, today = moment.time(), moment.date()
-    if local >= dt.time(17, 15) and hk_trading_day(today, holidays) and not CALENDAR.half_day("hk", today):
+    if (local >= CALENDAR.hk_futures_night_open(today) and hk_trading_day(today, holidays)
+            and not CALENDAR.half_day("hk", today)):
         return "夜市"
     yesterday = today - dt.timedelta(days=1)
     if local < dt.time(3, 0) and hk_trading_day(yesterday, holidays) and not CALENDAR.half_day("hk", yesterday):
@@ -4306,7 +4307,7 @@ HSI_FAMILY_NAMES = {"HSI": "港交所合约", "HSI:cfd": "新浪CFD"}
 
 
 class IndexFutures:
-    """Hang Seng Index futures (main contract, incl. the 17:15-03:00 after-hours session) with the
+    """Hang Seng Index futures (main contract, incl. the 17:00-03:00 after-hours session) with the
     cash index for the 高水/低水 basis. Eastmoney first, Sina as fallback; read-only, best effort."""
     REFRESH_SECONDS = 60   # between sessions
     SESSION_SECONDS = 2    # while the cash index or a futures session trades — 1.145.2 (/speed 11-09: etnet answers in 0.4 s and
@@ -6006,6 +6007,11 @@ SESSIONS = {  # continuous-trading intervals, local time
 }
 HK_HALF_DAY_CLOSE = dt.time(12, 10)      # closing auction 12:00–12:10 on a half day
 HK_HALF_DAY_FUTURES_END = dt.time(12, 30)  # HSI futures day session on a half day
+# 1.155.11: HKEX cut the break between the day (T) and after-hours (T+1) sessions from 45 to 30 minutes from the T+1 session of
+# 2026-07-20 (its notice of 06-25): the night session opens at 17:00, not 17:15. Sina's 5-minute bars of the CFD trade from
+# 17:00 on every day of 11-27..12-04, and on 12-04 at 17:14 etnet's night block already showed tonight's trades (22,295 over
+# the day close 22,253) while the bot, still on 17:15, took it for last night's (dated 03:00) and turned it down
+HK_NIGHT_OPEN, HK_NIGHT_OPEN_BEFORE, HK_NIGHT_OPEN_FROM = dt.time(17, 0), dt.time(17, 15), dt.date(2026, 7, 20)
 KR_LATE_SHIFT = dt.timedelta(hours=1)   # the CSAT day runs one hour late
 
 
@@ -6066,6 +6072,10 @@ class SessionCalendar:
 
     def hk_futures_day_end(self, day: dt.date) -> dt.time:
         return HK_HALF_DAY_FUTURES_END if self.half_day("hk", day) else dt.time(16, 30)
+
+    def hk_futures_night_open(self, day: dt.date) -> dt.time:
+        """When the HSI futures night session (T+1) of ``day`` opens: 17:00, or 17:15 before 2026-07-20."""
+        return HK_NIGHT_OPEN if day >= HK_NIGHT_OPEN_FROM else HK_NIGHT_OPEN_BEFORE
 
     def note(self, market: str, day: dt.date) -> str:
         """'半日市' / '高考日延后 1 小时' for labels, "" on an ordinary day."""
@@ -21923,7 +21933,7 @@ def speed_text(feeds: list[dict], pace: float, seconds: float, now_ms: int, roun
              f"连续失败 {SPEED_STOP_FAILS} 次或被拒（403/429）就停下那个源"]
     if feeds and not any(f["open"] for f in feeds):
         lines.append("⚠️ 现在都休市：只测得出请求耗时和会不会被拒，指数多久一变要开盘时再测（北京时间：KOSPI 8:00–14:30、"
-                     "上证 9:30–15:00、恒指 9:30–16:10、恒指期货夜市 17:15–次日 3:00）")
+                     "上证 9:30–15:00、恒指 9:30–16:10、恒指期货夜市 17:00–次日 3:00）")
     if not feeds:
         lines.append("没有在用的指数数据源（SSE_INDEX、HSI_FUTURES、KOSPI_INDEX 都关着，或者 SOURCES_OFF 关掉了全部源）")
     for f in feeds:

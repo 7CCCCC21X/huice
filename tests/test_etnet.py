@@ -63,10 +63,14 @@ MON = LIVE.replace("24,522 -169 (-0.68%) 高水12", "24,600 +78 (+0.32%) 高水5
 qd = m.parse_etnet_futures(MON.encode("utf-8"), ms(28, 10, 0), hk)
 # the running session's block prints no time: unknown (0), never "now"; IndexFutures dates it by when its values changed
 assert qd.session == "日市" and qd.last == D("24600") and qd.quoted_ms == 0 and qd.fetched_ms == ms(28, 10, 0), qd
-# Friday 17:05, before the night opens: the night block is still Thursday's (前收市 = 09-24 close 24,691)
+# Friday 16:50, before the night opens (17:00 since 1.155.11): the night block is still Thursday's (前收市 = 09-24 close 24,691)
 FRI = LIVE.replace("前收市: 24,522 開市: 24,528", "前收市: 24,691 開市: 24,700")
-qf2 = m.parse_etnet_futures(FRI.encode("utf-8"), ms(25, 17, 5), hk)
+qf2 = m.parse_etnet_futures(FRI.encode("utf-8"), ms(25, 16, 50), hk)
 assert qf2.session == "日市" and qf2.last == D("24522") and qf2.quoted_ms == ms(25, 16, 30), (qf2, m.stamp(qf2.quoted_ms))
+# ... and still so at 17:05 if the page has not shown tonight's block yet: the day block is the session that ended, at 16:30
+# (the night trades by then, so futures_problem turns a 16:30 print down after ten minutes and the CFD stands in)
+qf3 = m.parse_etnet_futures(FRI.encode("utf-8"), ms(25, 17, 5), hk)
+assert qf3.session == "日市" and qf3.quoted_ms == ms(25, 16, 30) and m.hk_futures_session(ms(25, 17, 5), hk) == "夜市", qf3
 # Friday 20:00 during the night: the night block (前收市 = today's day close) is live
 qn2 = m.parse_etnet_futures(LIVE.encode("utf-8"), ms(25, 20, 0), hk)
 assert qn2.session == "夜市" and qn2.quoted_ms == 0 and qn2.fetched_ms == ms(25, 20, 0)
@@ -153,3 +157,49 @@ assert m.session_state("hk", ms(30, 9, 20)) == "未开盘" and m.session_state("
 assert m.session_state("hk", ms(30, 16, 20)) == "已收盘" and m.session_state("kr", ms(30, 14, 30)) == "已收盘"
 assert m.session_state("hk", ms(30, 10, 0), frozenset({dt.date(2026, 9, 30)})) == "休市" and m.session_state("sh", ms(26, 10, 0)) == "休市"
 print("ETNET_PREOPEN_OK")
+
+# --- 1.155.11: the night session opens at 17:00 (HKEX, from the T+1 session of 2026-07-20), not 17:15 -----------------------
+# 12-04 17:14 (the user's /preopen after the 1.155.10 deploy): "现价 22,295（etnet·12-04 03:00）". The night block had traded since
+# 17:00 (前收市 = the day close 22,253); on 17:15 the bot took it for last night's, dated it 03:00, turned it down and priced the
+# card from the Sina CFD, read once a minute. Figures as etnet showed them that day (the day block as printed at 16:30:10)
+def dec(h, mi, s=0): return int(dt.datetime(2026, 12, 4, h, mi, s, tzinfo=m.BEIJING).timestamp() * 1000)
+DEC = """<div><h3>恒生指數期貨(12/2026)</h3><span>日市</span><div>&#9660;22,253 -259 (-1.15%) 低水20</div>
+<div>最高: 22,626 最低: 22,236 前收市: 22,512 開市: 22,490</div><img alt="chart"></div>
+<div><h3>恒生指數期貨(12/2026)</h3><span>夜市</span><div>開市中 &#9650;22,295 +42 (+0.19%) 高水22</div>
+<div>最高: 22,301 最低: 22,250 前收市: 22,253 開市: 22,258</div><img alt="chart"></div>
+<div>未平倉 (到期日：30/12/2026)</div>
+<div>恒生指數現貨 &#9660;22,272.52 -264.10 (-1.17%) 最高: 22,590.36 最低: 22,223.08 前收市: 22,536.62 開市: 22,461.09</div>"""
+for at in (dec(17, 14, 10), dec(17, 0, 30)):
+    qn4 = m.parse_etnet_futures(DEC.encode("utf-8"), at, hk)
+    # tonight's running block: no time on the page (0, dated by the bot's own sightings: IndexFutures.dated), not 03:00
+    assert qn4.session == "夜市" and qn4.last == D("22295") and qn4.quoted_ms == 0 and qn4.ended_ms == 0, (m.stamp(at), qn4)
+# in the 16:30–17:00 break a page still on last night's block (前收市 = the 12-03 close 22,512) gives the day block, at 16:30
+LAST = DEC.replace("開市中 &#9650;22,295 +42 (+0.19%) 高水22", "&#9660;22,425 -87 (-0.39%) 高水152").replace(
+    "最高: 22,301 最低: 22,250 前收市: 22,253 開市: 22,258", "最高: 22,567 最低: 22,370 前收市: 22,512 開市: 22,520")
+qb = m.parse_etnet_futures(LAST.encode("utf-8"), dec(16, 50), hk)
+assert qb.session == "日市" and qb.last == D("22253") and qb.quoted_ms == dec(16, 30), (qb, m.stamp(qb.quoted_ms))
+
+
+async def night_open():
+    cfd = 'var hq_str_hf_HSI="22294.270,,22294,22295,22301,22241,17:13:58,22251.300,22257,0,0,0,2026-12-04,恒生指数期货,1";'.encode("gbk")
+
+    async def fake_get(url, timeout=15, headers=None):
+        if "etnet" in url: return DEC.encode("utf-8")
+        if "hf_HSI" in url: return cfd
+        raise AssertionError("spot must not be fetched separately: " + url)
+    m.http_get = fake_get
+    m.SOURCE_HEALTH.hosts.clear()
+    x = m.IndexFutures(True, hk)
+    now = dec(17, 14, 10)
+    await x.refresh(now)
+    # etnet (the HKEX contract, the first source) stands for the futures; before, it was refused ("报价停在 12-04 03:00，到 12-04
+    # 16:30 收市时已超 10 分钟未更新") and the CFD priced the card
+    assert x.quote.source == "etnet" and x.quote.session == "夜市" and x.quote.quoted_ms == now, (x.quote, x.error, x.skipped)
+    assert not x.error and not x.skipped and not x.futures_problem(x.quote, now), (x.error, x.skipped)
+    line = m.to_html(x.line(now, "cn"))
+    assert line.startswith("📈 <b>恒指期货 夜市</b> <b>22,295</b> → 恒指收盘 <b>22,272.52</b>") and "｜12-04 17:14 etnet" in line, line
+    assert "已收市" not in line and "03:00" not in line, line
+    assert x.cadence(now) == x.SESSION_SECONDS, x.cadence(now)  # read every 2 seconds from 17:00, not once a minute
+    assert set(x.families) == {"HSI", "HSI:cfd"}, x.families  # the CFD family is still read beside it after the cash close
+asyncio.run(night_open())
+print("ETNET_NIGHT_1700_OK")

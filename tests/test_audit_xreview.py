@@ -1489,7 +1489,7 @@ for dispute_case in (dispute_hold_resting, dispute_hold_unsent, dispute_hold_sco
 # book down. The up/down card's own stale-price hold (MOD-WINDOW-STALE-PRICE) withdraws the order instead (SimMarket.price_problem);
 # these two now do too. Real Bot / LiveBot over the stand-ins, the real feed and card code (the etnet page parsed and dated; the
 # NVDA card's fields as Yahoo's reads leave them), the trader's step.
-def sh_at(hour: int, minute: int, second: int = 0) -> int:  # Wednesday 2026-09-23, Beijing time: the night session 17:15–03:00
+def sh_at(hour: int, minute: int, second: int = 0) -> int:  # Wednesday 2026-09-23, Beijing time: the night session 17:00–03:00 (1.155.11)
     return int(dt.datetime(2026, 9, 23, hour, minute, second, tzinfo=m.BEIJING).timestamp() * 1000)
 
 

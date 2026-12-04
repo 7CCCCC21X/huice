@@ -7,6 +7,16 @@ def ms(h, mi, d=18): return int(dt.datetime(2026, 9, d, h, mi, tzinfo=m.BEIJING)
 # session labels (HK time == Beijing time)
 assert m.hk_futures_session(ms(22, 1)) == "夜市" and m.hk_futures_session(ms(2, 30)) == "夜市" and m.hk_futures_session(ms(17, 15)) == "夜市"
 assert m.hk_futures_session(ms(10, 0)) == "日市" and m.hk_futures_session(ms(16, 30)) == "日市" and m.hk_futures_session(ms(16, 45)) == "休市" and m.hk_futures_session(ms(5, 0)) == "休市"
+# 1.155.11: HKEX opens the night session at 17:00 from the T+1 session of 2026-07-20 (the break cut from 45 to 30 minutes);
+# 17:15 before. The bot kept 17:15: from 17:00 to 17:15 it took the trading night for a break — etnet's night block was
+# dated as last night's (03:00) and turned down, and the futures were read once a minute instead of every 2 seconds
+jul = lambda d, h, mi: int(dt.datetime(2026, 7, d, h, mi, tzinfo=m.BEIJING).timestamp() * 1000)
+assert m.hk_futures_session(ms(17, 0)) == "夜市" and m.hk_futures_session(ms(16, 59)) == "休市", "Friday 09-18"
+assert m.hk_futures_session(jul(20, 17, 0)) == "夜市" and m.hk_futures_session(jul(20, 16, 59)) == "休市", "Monday 07-20, the first"
+assert m.hk_futures_session(jul(17, 17, 5)) == "休市" and m.hk_futures_session(jul(17, 17, 15)) == "夜市", "Friday 07-17, the old hours"
+assert m.hk_futures_session(ms(2, 59, 19)) == "夜市" and m.hk_futures_session(ms(3, 0, 19)) == "休市"  # the end is as it was
+assert m.CALENDAR.hk_futures_night_open(dt.date(2026, 12, 4)) == dt.time(17, 0)
+assert m.IndexFutures().cadence(ms(17, 5)) == m.IndexFutures.SESSION_SECONDS and m.IndexFutures().cadence(ms(16, 45)) == m.IndexFutures.REFRESH_SECONDS
 # Eastmoney futures + spot
 now = ms(22, 1)
 em = json.dumps({"rc": 0, "data": {"f43": 24706.0, "f44": 24755.0, "f45": 24610.0, "f46": 24739.0, "f57": "HSI_M", "f58": "恒指主连", "f60": 24736.0, "f86": now // 1000}}).encode()
