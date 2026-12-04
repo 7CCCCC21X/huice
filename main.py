@@ -466,8 +466,20 @@ DEFAULT_HL_INDEX = "KR200=xyz:KR200"
 # has stood whole percents from the others — 07-30 05:00 KST −6.65% against EWY's −0.95%, the open the next morning +0.33%.
 DEFAULT_KOSPI_PROXIES = "xyz:EWY*0.96,xyz:SKHX*0.64"
 KOSPI_PART_NAMES = {"SKHX": "海力士", "SMSN": "三星电子"}  # what the card calls a contract (its coin otherwise)
-KOSPI_PARTS_APART = 0.01  # KR200's own move this far (a log move) from the median: said on the card's face. Hourly since August
-#                           (84 nights): past it on 2 of them, never past 1.5%; May–July, 39 nights (the median is what the card follows)
+KOSPI_PARTS_APART = 0.01  # KR200's own move this far from the median — as the card shows the two: the difference of the two
+#                           percentages — is said on the card's face. Hourly since August (84 nights): past it in one hour, never
+#                           past 1.5%; May–July: on 40 nights of 57 (the median is what the card follows)
+# ... and KOSPI_PROXIES_HOLD percent from it (0 / off = never): nothing is suggested from the card and an order resting on it is
+# withdrawn — which of the two to believe is not known there. The same 141 closes, hourly, the error against the next close
+# (a bootstrap over nights for the difference): 0.5–1% apart the median's 3.57% against KR200's 3.71% and 1–1.5% apart 3.87%
+# against 4.22%, both clear of chance; 1.5% and more apart — 89 hours of 21 nights, all of May–July — 4.09% against 3.99%, the
+# interval −0.69 … +0.85 points (against the next open 2.26% and 2.22%). Not known is not traded on.
+DEFAULT_KOSPI_PROXIES_HOLD = "1.5"
+# ... and for ten minutes after the two were last that far apart: the hold withdraws the order resting on the card, and a
+# difference standing at the line — KR200's book is thin, its middle moves by whole basis points as a quote comes and goes —
+# would otherwise withdraw the order and place it again at every look. Held, an order is withdrawn once; the next one is
+# placed when the three have stood within the line for ten minutes: six withdrawals an hour at the most, whatever they do
+KOSPI_HOLD_LINGER_MS = 600_000
 HL_TICKER_RE = re.compile(r"(?:([A-Za-z0-9_]{1,16}):)?([A-Za-z0-9_.-]{1,24})")
 
 
@@ -575,6 +587,24 @@ def parse_kospi_proxies(spec: str) -> dict[str, tuple[str, str, float]]:
     if len(out) != 2:
         raise wrong
     return out
+
+
+def parse_kospi_hold(value: str) -> float:
+    """KOSPI_PROXIES_HOLD (percent, "1.5") -> how far KR200's move may stand from the median of the three before the KOSPI
+    card holds, as a fraction (0.015); 0 / off -> 0.0 = never. Left empty: the default."""
+    wrong = ValueError("KOSPI_PROXIES_HOLD 应是 0（或 off：不暂停），或 0.5～20 之间的百分数，如 1.5")
+    value = value.strip().lower() or DEFAULT_KOSPI_PROXIES_HOLD
+    if value in {"off", "none", "no", "false"}:
+        return 0.0
+    try:
+        percent_apart = float(value)
+    except ValueError:
+        raise wrong from None
+    if percent_apart == 0:
+        return 0.0
+    if not 0.5 <= percent_apart <= 20:  # (a nan fails this too)
+        raise wrong
+    return percent_apart / 100
 
 
 def kospi_part_key(coin: str) -> str:
@@ -1350,6 +1380,7 @@ class Config:
     kospi_beta: float = 1.0  # KOSPI move per unit of HL KR200 (KOSPI 200 perp) move.
     kospi_beta_dynamic: bool = True  # fit the KR200 → KOSPI coefficient from the bot's own after-hours record (KOSPI_BETA is the prior; 1.117.0)
     kospi_proxies: dict[str, tuple[str, str, float]] = field(default_factory=dict)  # KOSPI_PROXIES (1.155.8): coin -> (dex, coin, scale) beside KR200; {} = KR200 alone
+    kospi_proxies_hold: float = 0.015  # KOSPI_PROXIES_HOLD (1.155.8), as a fraction: KR200 this far from the median — nothing suggested, resting orders withdrawn; 0 = never
     holidays: dict[str, frozenset] = field(default_factory=dict)  # market -> non-trading weekdays
     hk_half_days: frozenset = frozenset()  # HKEX half days (close 12:10, futures 12:30, no night session)
     kr_late_days: frozenset = frozenset()  # KRX days that run one hour late (CSAT day: 10:00–16:30)
@@ -1713,6 +1744,7 @@ class Config:
             kospi_beta=parse_beta(e.get("KOSPI_BETA", "1"), "KOSPI_BETA"),
             kospi_beta_dynamic=e.get("KOSPI_BETA_DYNAMIC", "on").strip().lower() not in {"off", "0", "false", "no"},
             kospi_proxies=parse_kospi_proxies(e.get("KOSPI_PROXIES", DEFAULT_KOSPI_PROXIES)),
+            kospi_proxies_hold=parse_kospi_hold(e.get("KOSPI_PROXIES_HOLD", DEFAULT_KOSPI_PROXIES_HOLD)),
             holidays=holidays,
             hk_half_days=parse_dates(e.get("HK_HALF_DAYS", DEFAULT_SPECIAL_DAYS["HK_HALF"]), "HK_HALF_DAYS"),
             kr_late_days=parse_dates(e.get("KR_LATE_DAYS", DEFAULT_SPECIAL_DAYS["KR_LATE"]), "KR_LATE_DAYS"),
@@ -5916,6 +5948,7 @@ class CloseOdds:
     #                        settle_on_strike, which rebuilds the odds on Predict's own target price, carries both
     remark: str = ""       # 1.155.8: something the reader should know about the price, shown on the card's face — it holds
     #                        nothing back (``warn`` does). KOSPI after hours: KR200 far from the median the card priced from
+    #                        (1% and over; from KOSPI_PROXIES_HOLD on it is a warn and a stale instead: Bot.kospi_odds)
     parts: tuple[tuple[str, float], ...] = ()  # 1.155.8: the proxies the move is the median of — (contract, its log move since its own
     #                        anchor, in the first one's size), KOSPI after hours: KR200, EWY, SKHX; () = one proxy, or none
 
@@ -21855,6 +21888,7 @@ class Bot:
         self.kospi_anchor_note, self.kospi_anchor_error = "", ""
         self.kospi_part_notes: dict[str, str] = {}   # KOSPI_PROXIES: which candle each contract's anchor is (kospi_part_anchors) ...
         self.kospi_part_errors: dict[str, str] = {}  # ... and why one could not be read
+        self.kospi_far_ms = 0  # when KR200 last stood KOSPI_PROXIES_HOLD from the median of the three (kospi_odds: the hold lasts KOSPI_HOLD_LINGER_MS past it)
         self.kospi_part_seen: dict[str, D] = {}      # ... and the price of each the KOSPI card was last looked at for (hl_pushed)
         self.pred_last: dict[str, int] = {}  # index -> ms of the last saved prediction snapshot
         self.pred_prev: dict[str, tuple[int, str, str, float]] = {}  # key -> (ms, target, mode, effective) of that snapshot: the next one's trend (1.120.2)
@@ -25085,20 +25119,38 @@ class Bot:
         move = median([own, *(p.move for p in parts)]) if parts else own
         effective = ref * D(str(math.exp(beta * move)))
         kr200 = f"KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}%"
+        remark = hold = ""
         if parts:
             pct = lambda x: (math.exp(x) - 1) * 100
             proxy_note = (f"HL 三合约中间值 {pct(move):+.3f}%（{kr200}｜{'｜'.join(p.text() for p in parts)}）"
                           f" × {beta_note}（KOSPI200 代理）")
-            remark = ""
-            if abs(own - move) >= KOSPI_PARTS_APART:  # KR200 is not the middle one, and far from it: the card says what it priced from
-                remark = (f"KR200 {pct(own):+.2f}% 离另两个合约远（" + "·".join(f"{p.label} {pct(p.move):+.2f}%" for p in parts)
-                          + f"，已折算）：按中间值 {pct(move):+.2f}% 定价")
+            others = "·".join(f"{p.label} {pct(p.move):+.2f}%" for p in parts)
+            # how far KR200 stands from the median, as the card shows the two: the difference of the two percentages
+            # (not of the logs — "−1.49% 与 +0.00% 相差 1.5% 以上" would read as a mistake)
+            limit, apart = self.config.kospi_proxies_hold, abs(pct(own) - pct(move)) / 100
+            if limit and apart >= limit:
+                # KR200 is not the middle one and stands so far from it that which to believe is not known
+                # (DEFAULT_KOSPI_PROXIES_HOLD): the estimate stays on the card with the reason, nothing is suggested from it,
+                # and an order resting on it is withdrawn (stale → SimMarket.price_problem) — as with a target price 5% off
+                # the reference (settle_on_strike). KR200 an outlier, the median is the nearer of the other two: it is this
+                # far from both
+                self.kospi_far_ms = now_ms
+                hold = f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）相差 {limit * 100:g}% 以上，不知道该信哪个"
+            elif limit and now_ms - self.kospi_far_ms < KOSPI_HOLD_LINGER_MS:
+                # ... and until they have stood within it for ten minutes (KOSPI_HOLD_LINGER_MS: an order is not withdrawn
+                # and placed again at every look while the difference stands at the line)
+                hold = (f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）{hhmm(self.kospi_far_ms)} 还相差 {limit * 100:g}% 以上，"
+                        f"等回到 {limit * 100:g}% 以内满 {KOSPI_HOLD_LINGER_MS // 60_000} 分钟")
+            elif apart >= KOSPI_PARTS_APART:  # ... and far from it: the card says what it priced from
+                remark = f"KR200 {pct(own):+.2f}% 离另两个合约远（{others}，已折算）：按中间值 {pct(move):+.2f}% 定价"
         else:
             proxy_note = f"HL {kr200} × {beta_note}（KOSPI200 代理）" + (f"｜{alone}" if alone else "")
-            remark = ""
         odds = close_odds("KOSPI", ref, effective, sigma, remaining, target, D("0.01"), ref_note, proxy_note,
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
-        return dataclasses.replace(odds, remark=remark, parts=(("KR200", own), *((p.name, p.move) for p in parts))) if parts else odds
+        if not parts:
+            return odds
+        return dataclasses.replace(odds, remark=remark, warn=hold or odds.warn, stale=hold or odds.stale,
+                                   parts=(("KR200", own), *((p.name, p.move) for p in parts)))
 
     @staticmethod
     def odds_row(odds: CloseOdds | str | None, label: str = "") -> str:
@@ -31996,7 +32048,7 @@ class Bot:
             if isinstance(odds, CloseOdds):
                 via = ("｜按三合约中间值" if odds.parts else "｜" + odds.proxy_note.rsplit("｜", 1)[-1] if "暂只按 KR200" in odds.proxy_note else "")
                 lines.append(f"  KOSPI 概率：涨 {odds.fair_up * 100:.1f}¢（有效 {fmt(odds.effective.quantize(D('0.01')))}）{via}"
-                             + (f"｜ℹ️ {odds.remark}" if odds.remark else ""))
+                             + (f"｜ℹ️ {odds.remark}" if odds.remark else "") + (f"｜⚠️ {odds.warn}" if odds.warn else ""))
             elif odds is not None:
                 lines.append(f"  KOSPI 概率：暂缺——{odds}")
         if self.config.hsi_futures and (self.hsi.quote or self.hsi.error):

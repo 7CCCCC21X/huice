@@ -2,12 +2,14 @@
 EWY, SK Hynix — each against its own anchor, the latter two in KR200's size: KOSPI_PROXIES), not from KR200's alone.
 
 KR200 trades about $1m a day and on a violent night has stood whole percents from the others (07-30 05:00 KST: −6.65% against
-EWY's −0.95%; the open the next morning +0.33%). Checked here: the median itself and what the card says of it; KR200 far from
-it said on the card's face, holding nothing back; a contract missing (no quote, an old one, no anchor) → KR200 alone, said,
-never a pause; KOSPI_PROXIES=off → the card as it was; each contract's anchor from its own candles, kept across restarts,
-never another market's or another close's — the last close's in the hour before the open; a pushed price of either contract
-looks at the KOSPI card; the snapshot and /calib's export keep each contract's move; the trade's evidence lists them; the page
-shows the remark.
+EWY's −0.95%; the open the next morning +0.33%). Checked here: the median itself and what the card says of it; KR200 1% from
+it said on the card's face, holding nothing back; KR200 1.5% from it (KOSPI_PROXIES_HOLD) — which to believe is not known:
+nothing suggested, the order resting on the card withdrawn, and so for ten minutes after, so that a difference standing at
+the line does not withdraw and place the order at every look; a contract missing (no quote, an old one, no anchor) → KR200
+alone, said, never a pause; KOSPI_PROXIES=off → the card as it was; each contract's anchor from its own candles, kept across
+restarts, never another market's or another close's — the last close's in the hour before the open; a pushed price of either
+contract looks at the KOSPI card; the snapshot and /calib's export keep each contract's move; the trade's evidence lists
+them; the page shows the remark and the hold.
 
 Run: python tests/test_kospi_parts.py
 """
@@ -94,6 +96,17 @@ def settings() -> None:
         except ValueError as error:
             assert "KOSPI_PROXIES" in str(error), (bad, error)
     assert set(night().hl.tickers) == {"SKHYNIXUSDT", "KR200", EWY, SKHX} and set(night(KOSPI_PROXIES="off").hl.tickers) == {"SKHYNIXUSDT", "KR200"}
+    # KOSPI_PROXIES_HOLD: percent; 0 / off = never
+    hold = lambda value: m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "KOSPI_PROXIES_HOLD": value}).kospi_proxies_hold
+    assert cfg.kospi_proxies_hold == 0.015 and hold("") == 0.015 and hold(" 1.5 ") == 0.015, cfg.kospi_proxies_hold
+    assert hold("0") == 0.0 and hold("0.0") == 0.0 and hold(" OFF ") == 0.0 and hold("none") == 0.0
+    assert hold("3") == 0.03 and hold("0.5") == 0.005 and hold("20") == 0.2
+    for bad in ("0.4", "20.5", "-1", "abc", "nan", "inf", "1.5%", "1,5"):
+        try:
+            hold(bad)
+            raise AssertionError(bad)
+        except ValueError as error:
+            assert str(error) == "KOSPI_PROXIES_HOLD 应是 0（或 off：不暂停），或 0.5～20 之间的百分数，如 1.5", (bad, error)
 
 
 def the_median() -> None:
@@ -116,16 +129,20 @@ def the_median() -> None:
     assert o.proxy_note.startswith("HL 三合约中间值 -0.960%（KR200 中间价 980 / 收盘时刻 1,000 → -2.000%｜EWY 148.5 / 150 → -1.000% × 0.96 = -0.960%｜"), o.proxy_note
     assert not o.warn and not o.stale, "said, and nothing held back: the card trades on the median"
     assert "ℹ️ KR200 -2.00% 离另两个合约远" in "\n".join(o.detail()) and "⚠️" not in "\n".join(o.detail())
-    # SK Hynix the middle one, the other side: KR200 +3%, EWY +0.5% × 0.96, SK Hynix +1.2% × 0.64
-    three(bot, "1030", "150.75", "1012")
+    # SK Hynix the middle one, the other side: KR200 +1.8%, EWY +0.31% × 0.96, SK Hynix +1.2% × 0.64
+    three(bot, "1018", "150.47", "1012")
     o = bot.kospi_odds(NOW)
-    assert abs(o.move - 0.64 * math.log(1.012)) < 1e-12 and o.remark.startswith("KR200 +3.00% 离另两个合约远（EWY +0.48%·海力士 +0.77%，已折算）：按中间值 +0.77%"), (o.move, o.remark)
-    # just under 1% from the median: priced from it, nothing said (the three always differ a little)
-    three(bot, "990.5", "150", "1000")  # KR200 −0.955%, the others flat: the median 0
+    assert abs(o.move - 0.64 * math.log(1.012)) < 1e-12 and o.remark == "KR200 +1.80% 离另两个合约远（EWY +0.30%·海力士 +0.77%，已折算）：按中间值 +0.77% 定价", (o.move, o.remark)
+    assert not o.warn and not o.stale, o
+    # just under 1% from the median — as the card shows the two, the difference of the two percentages: priced from it,
+    # nothing said (the three always differ a little)
+    three(bot, "990.04", "150", "1000")  # KR200 −0.996% (as a log move −1.001%), the others flat: the median 0
     o = bot.kospi_odds(NOW)
     assert abs(o.move) < 1e-12 and o.effective == D("5000") and o.remark == "" and o.parts, o
-    three(bot, "990", "150", "1000")  # KR200 −1.005%: over the line
-    assert bot.kospi_odds(NOW).remark.startswith("KR200 -1.00% 离另两个合约远（EWY +0.00%·海力士 +0.00%，已折算）：按中间值 +0.00%")
+    three(bot, "989.9", "150", "1000")  # KR200 −1.01%: over the line
+    assert bot.kospi_odds(NOW).remark.startswith("KR200 -1.01% 离另两个合约远（EWY +0.00%·海力士 +0.00%，已折算）：按中间值 +0.00%")
+    three(bot, "1010.04", "150", "1000")  # ... and above: +1.004% (as a log move +0.999%)
+    assert bot.kospi_odds(NOW).remark.startswith("KR200 +1.00% 离另两个合约远（EWY +0.00%·海力士 +0.00%，已折算）：按中间值 +0.00%")
     # the line is KR200 against the median, not against either of the others: KR200 −0.50%, SK Hynix −0.60% (the middle one), EWY
     # −2.0% — 1.5% from KR200, and nothing to say: the card stands a tenth of a percent from where KR200 alone would put it
     three(bot, "995", "146.9", "990.6")
@@ -151,15 +168,139 @@ def the_median() -> None:
 
 
 def the_night_it_is_for() -> None:
-    """07-30's figures: KR200 −6.65%, EWY −0.95%, SK Hynix −1.81% — the card no longer follows KR200 down."""
-    bot, alone = night(), night(KOSPI_PROXIES="off")
-    for b in (bot, alone):
+    """07-30's figures: KR200 −6.65%, EWY −0.95%, SK Hynix −1.81% — the card no longer follows KR200 down; and 5.5% apart,
+    which of the two to believe is not known: the card holds (KOSPI_PROXIES_HOLD; 0 = it trades on the median)."""
+    bot, free, alone = night(), night(KOSPI_PROXIES_HOLD="0"), night(KOSPI_PROXIES="off")
+    for b in (bot, free, alone):
         three(b, "933.5", "148.575", "981.9")
-    o, was = bot.kospi_odds(NOW), alone.kospi_odds(NOW)
+    o, was = free.kospi_odds(NOW), alone.kospi_odds(NOW)
     assert abs(o.move - 0.64 * math.log(0.9819)) < 1e-12 and abs(was.move - math.log(0.9335)) < 1e-12, (o.move, was.move)
     assert f"{o.fair_up * 100:.1f}" == "27.9" and f"{was.fair_up * 100:.1f}" == "4.3", (o.fair_up, was.fair_up)  # 涨 27.9¢ where KR200 alone said 4.3¢ (the open the next morning: +0.33%)
     assert o.remark == "KR200 -6.65% 离另两个合约远（EWY -0.91%·海力士 -1.16%，已折算）：按中间值 -1.16% 定价", o.remark
+    assert not o.warn and not o.stale, o
     assert was.remark == "" and was.parts == () and was.proxy_note == "HL KR200 中间价 933.5 / 收盘时刻 1,000 → -6.650% × β 1（KOSPI_BETA 固定）（KOSPI200 代理）", was.proxy_note
+    assert not was.warn and not was.stale, "KR200 alone has nothing to stand apart from: as before 1.155.8"
+    held = bot.kospi_odds(NOW)  # the default: the same estimate, shown, with the reason — and nothing suggested from it
+    assert held.warn == "KR200 -6.65% 与另两个合约（EWY -0.91%·海力士 -1.16%，已折算）相差 1.5% 以上，不知道该信哪个", held.warn
+    assert held.stale == held.warn and held.remark == "", "held and withdrawn; the remark's place is the hold's"
+    assert held.move == o.move and held.fair_up == o.fair_up and held.effective == o.effective and held.parts == o.parts and held.proxy_note == o.proxy_note
+    text = "\n".join(held.detail())
+    assert "⚠️ KR200 -6.65% 与另两个合约" in text and "ℹ️" not in text, text
+
+
+def held() -> None:
+    """KOSPI_PROXIES_HOLD (1.5%): KR200 that far from the median of the three — measured as the remark's line is — holds the
+    card; for ten minutes after the two were last that far apart it holds still."""
+    def at(kr200, ewy="150", skhx="1000", **env):
+        bot = night(**env)
+        three(bot, kr200, ewy, skhx)
+        return bot.kospi_odds(NOW)
+    # the line, either side of it and either way (the others flat: the median 0) — as the card shows the two, the
+    # difference of the two percentages
+    o = at("985.1")  # −1.49% (as a log move −1.501%)
+    assert not o.warn and not o.stale and o.remark.startswith("KR200 -1.49% 离另两个合约远"), o
+    o = at("984.9")  # −1.51%
+    assert o.warn == "KR200 -1.51% 与另两个合约（EWY +0.00%·海力士 +0.00%，已折算）相差 1.5% 以上，不知道该信哪个" and o.stale == o.warn and o.remark == "", o
+    o = at("1014.9")  # +1.49%
+    assert not o.warn and not o.stale and o.remark.startswith("KR200 +1.49% 离另两个合约远"), o
+    o = at("1015.1")  # +1.51% (as a log move +1.499%)
+    assert o.warn.startswith("KR200 +1.51% 与另两个合约（EWY +0.00%·海力士 +0.00%，已折算）相差 1.5% 以上") and o.stale == o.warn and o.remark == "", o
+    # against the median, not against the far one of the other two: KR200 +1.19%, EWY flat (the middle one), SK Hynix −0.97%
+    o = at("1012", "150", "985")
+    assert not o.warn and not o.stale and o.remark.startswith("KR200 +1.20% 离另两个合约远（EWY +0.00%·海力士 -0.96%，已折算）：按中间值 +0.00%"), o
+    assert not at("995", "146.9", "990.6").warn, "KR200 the near one of a wide three: nothing to hold for"
+    # the setting: never, or another line
+    for value in ("0", "off"):
+        o = at("933.5", "148.575", "981.9", KOSPI_PROXIES_HOLD=value)
+        assert not o.warn and not o.stale and o.remark, (value, o)
+    o = at("975", KOSPI_PROXIES_HOLD="3")  # −2.53%
+    assert not o.warn and o.remark, o
+    o = at("968", KOSPI_PROXIES_HOLD="2.5")  # −3.25%
+    assert o.warn == "KR200 -3.20% 与另两个合约（EWY +0.00%·海力士 +0.00%，已折算）相差 2.5% 以上，不知道该信哪个" and o.stale == o.warn, o.warn
+    # a contract missing: KR200 alone, as before 1.155.8 — there is nothing to stand apart from, and no pause: not in the
+    # ten minutes after the three were last seen that far apart either (the card does not hang on the other two's feed)
+    bot = night(); three(bot, "933.5", "148.575", "981.9")
+    assert bot.kospi_odds(NOW).warn and bot.kospi_far_ms == NOW
+    del bot.hl.quotes[EWY]
+    o = bot.kospi_odds(NOW + 60_000)
+    assert not o.warn and not o.stale and o.parts == () and o.proxy_note.endswith("｜EWY 没有报价：暂只按 KR200"), o
+    # ten minutes: the hold withdraws the resting order, and a difference standing at the line would withdraw it and place it
+    # again at every look. Back within the line the card holds until the three have stood there ten minutes
+    minute = 60_000
+
+    def look(bot, now, kr200, ewy="150", skhx="1000"):
+        three(bot, kr200, ewy, skhx, now=now)
+        return bot.kospi_odds(now)
+    bot = night()
+    assert look(bot, NOW, "985.2").warn == "" and bot.kospi_far_ms == 0, "never yet that far apart: nothing lingers"
+    assert look(bot, NOW + minute, "984").warn.endswith("相差 1.5% 以上，不知道该信哪个") and bot.kospi_far_ms == NOW + minute
+    o = look(bot, NOW + 2 * minute, "989")  # back to 1.1% apart
+    assert o.warn == (f"KR200 -1.10% 与另两个合约（EWY +0.00%·海力士 +0.00%，已折算）{m.hhmm(NOW + minute)} 还相差 1.5% 以上，"
+                      "等回到 1.5% 以内满 10 分钟"), o.warn
+    assert o.stale == o.warn and o.remark == "" and abs(o.move) < 1e-12 and o.parts, "held as it was, the estimate shown"
+    o = look(bot, NOW + 5 * minute, "1000")  # the three alike: still within the ten minutes
+    assert "还相差 1.5% 以上" in o.warn and o.stale == o.warn, o.warn
+    assert look(bot, NOW + 11 * minute - 1, "989").warn and bot.kospi_far_ms == NOW + minute, "the last millisecond of the ten minutes"
+    o = look(bot, NOW + 11 * minute, "989")  # ten minutes within the line: the card is its own again
+    assert not o.warn and not o.stale and o.remark.startswith("KR200 -1.10% 离另两个合约远"), o
+    # each look that finds them that far apart starts the ten minutes again
+    assert look(bot, NOW + 12 * minute, "984").warn and look(bot, NOW + 15 * minute, "983").warn and bot.kospi_far_ms == NOW + 15 * minute
+    assert look(bot, NOW + 24 * minute, "989").warn and not look(bot, NOW + 25 * minute, "989").warn
+    # switched off, nothing is remembered and nothing lingers
+    bot = night(KOSPI_PROXIES_HOLD="0")
+    assert not look(bot, NOW, "933.5").warn and bot.kospi_far_ms == 0 and not look(bot, NOW + minute, "989").warn
+
+
+async def held_orders() -> None:
+    """What the hold does to the trader: nothing opened on the card, the order resting on it withdrawn — and placed again
+    once the hold is over. With the hold off the card trades on the median."""
+    def predict_night(**env):
+        bot = night(PREDICT="on", **env)
+        three(bot, "933.5", "148.575", "981.9")
+        return bot
+
+    def book(bot, now, asks):
+        slug = m.predict_slug(bot.config.predict_slugs["KOSPI"], dt.date(2026, 11, 27))
+        bot.predict.books["KOSPI"] = m.PredictBook("KOSPI", slug, "999", "KOSPI", ((D("0.08"), D("500")),), tuple((D(p), D("500")) for p in asks), now)
+        return next(x for x in bot.sim_markets(now) if x.key == "KOSPI")
+    cheap = ("0.10", "0.12", "0.20", "0.40", "0.60")  # 涨 offered at 10¢ where the median says 27.9¢
+    bot = predict_night()
+    mk = book(bot, NOW, cheap)
+    assert mk.hold == "KR200 -6.65% 与另两个合约（EWY -0.91%·海力士 -1.16%，已折算）相差 1.5% 以上，不知道该信哪个" and mk.price_problem == mk.hold, mk
+    assert abs(mk.fair_up - 0.2794) < 0.0001, "the estimate is still the median's, shown"
+    await (await bot.sim_decide(NOW))
+    assert not bot.sim_trades(), bot.sim_trades()
+    free = predict_night(KOSPI_PROXIES_HOLD="0")
+    mk = book(free, NOW, cheap)
+    assert mk.hold == "" and mk.price_problem == "", mk
+    await (await free.sim_decide(NOW))
+    bought = list(free.sim_trades().values())
+    assert len(bought) == 1 and bought[0]["side"] == "up" and not bought[0]["maker"] and bought[0]["shares"] == 300, bought
+    # an order resting on the card when the three part: withdrawn, the hold its reason
+    bot = predict_night(SIM_WAYS="maker", SIM_MAKER_SESSION="off", SIM_MAKER_POINTS="off")
+    three(bot, "990", "148.5", "990")  # the three alike enough (KR200 −1.0%, the median −0.96%)
+    book(bot, NOW, ("0.30", "0.32", "0.40", "0.60"))
+    await (await bot.sim_decide(NOW))
+    resting = {tid: t for tid, t in bot.sim_trades().items() if t.get("maker") and not t.get("withdrawn")}
+    assert len(resting) >= 1 and all(t["status"] == "resting" for t in resting.values()), bot.sim_trades()
+    later = NOW + 5_000
+    bot.market.now = later
+    three(bot, "933.5", "148.5", "990", now=later)  # KR200 falls away from the other two
+    mk = book(bot, later, ("0.30", "0.32", "0.40", "0.60"))
+    for trade in resting.values():
+        assert bot.sim_requote_reason(trade, mk, later) == f"{mk.hold}，撤单" and "相差 1.5% 以上" in mk.hold, bot.sim_requote_reason(trade, mk, later)
+    await (await bot.sim_decide(later))
+    after = bot.sim_trades()
+    assert after and all(t["status"] == "cancelled" and t["withdrawn"]["why"].endswith("相差 1.5% 以上，不知道该信哪个，撤单") for t in after.values()), after
+    # back together: held for the ten minutes — nothing placed — then quoted again
+    for minutes, placed in ((1, False), (9, False), (11, True)):
+        now = later + minutes * 60_000
+        bot.market.now = now
+        three(bot, "990", "148.5", "990", now=now)
+        mk = book(bot, now, ("0.30", "0.32", "0.40", "0.60"))
+        assert bool(mk.hold) == (not placed) and bool(mk.price_problem) == (not placed), (minutes, mk.hold)
+        await (await bot.sim_decide(now))
+        assert any(t["status"] == "resting" for t in bot.sim_trades().values()) == placed, (minutes, bot.sim_trades())
 
 
 def one_missing() -> None:
@@ -343,7 +484,7 @@ async def pushed() -> None:
 def kept() -> None:
     """The snapshot keeps each contract's move beside the median; /calib's export gives them a column; the trade's
     evidence lists the three contracts; the page's numbers carry the remark; Predict's target price keeps both."""
-    bot = night()
+    bot = night(KOSPI_PROXIES_HOLD="0")
     three(bot, "933.5", "148.575", "981.9")
     bot.record_predictions(NOW)
     snaps = [v for _, v in bot.store.items("pred:KOSPI:")]
@@ -377,11 +518,29 @@ def kept() -> None:
     assert bot.odds_numbers("KOSPI", "KOSPI", bot.kospi_odds(NOW))["quote_ms"] == NOW - 300_000, "the oldest of the three it priced from"
     assert alone.odds_numbers("KOSPI", "KOSPI", alone.kospi_odds(NOW))["quote_ms"] == NOW - 20_000
     # measured against Predict's own target price the remark and the parts go along (settle_on_strike rebuilds the odds)
-    pbot = night(PREDICT="on"); three(pbot, "933.5", "148.575", "981.9")
+    pbot = night(PREDICT="on", KOSPI_PROXIES_HOLD="0"); three(pbot, "933.5", "148.575", "981.9")
     raw = pbot.kospi_odds(NOW)
     pbot.predict.strikes[m.predict_slug(pbot.config.predict_slugs["KOSPI"], raw.target)] = (D("5010"), time.monotonic())
     shown = pbot.settle_on_strike("KOSPI", raw)
     assert shown.ref == D("5010") and shown.remark == raw.remark and shown.parts == raw.parts and shown.remark, shown
+    assert not shown.warn and not shown.stale, shown
+    # held (the default): the record says so — the snapshot keeps the reason, the estimate and each contract's move (which
+    # of the two was the nearer can be scored later; β's fit passes a held snapshot by: proxy_beta), the numbers and the
+    # evidence carry the hold in place of the remark, and Predict's own target price does not lift it
+    hbot = night(PREDICT="on"); three(hbot, "933.5", "148.575", "981.9")
+    hbot.record_predictions(NOW)
+    snap = [v for _, v in hbot.store.items("pred:KOSPI:")][0]
+    assert snap["warn"] == "KR200 -6.65% 与另两个合约（EWY -0.91%·海力士 -1.16%，已折算）相差 1.5% 以上，不知道该信哪个", snap
+    assert list(snap["parts"]) == ["KR200", "EWY", "SKHX"] and abs(snap["move"] - 0.64 * math.log(0.9819)) < 1e-12, snap
+    raw = hbot.kospi_odds(NOW)
+    numbers = hbot.odds_numbers("KOSPI", "KOSPI", raw)
+    assert numbers["warn"] == snap["warn"] and numbers["remark"] == "" and numbers["source"] == "代理估算", numbers
+    ev = hbot.close_evidence("KOSPI", raw, NOW)
+    assert ev["basis"]["warn"] == snap["warn"] and "remark" not in ev["basis"] and len(ev["sources"]) == 4, ev["basis"]
+    hbot.predict.strikes[m.predict_slug(hbot.config.predict_slugs["KOSPI"], raw.target)] = (D("5010"), time.monotonic())
+    shown = hbot.settle_on_strike("KOSPI", raw)
+    assert shown.ref == D("5010") and shown.warn == raw.warn and shown.stale == raw.stale and shown.parts == raw.parts and shown.remark == "", shown
+    assert "｜按三合约中间值｜⚠️ KR200 -6.65% 与另两个合约" in "\n".join(hbot.diag_state(NOW))
     # /diag: each contract's quote, anchor and move; which proxy the card priced from
     quote(bot, "SKHX", "981.9")
     diag = "\n".join(bot.diag_state(NOW))
@@ -433,6 +592,12 @@ async def page() -> None:
         state["odds"] = m.dataclasses.replace(odds, remark="")
         await tab.reload(); await tab.wait_for_selector("#g-index .card")
         assert "ℹ️" not in await tab.inner_text("#g-index")
+        why = "KR200 -6.65% 与另两个合约（EWY -0.91%·海力士 -1.16%，已折算）相差 1.5% 以上，不知道该信哪个"
+        state["odds"] = m.dataclasses.replace(odds, remark="", warn=why, stale=why)  # held: the reason where the remark was
+        await tab.reload(); await tab.wait_for_selector("#g-index .card")
+        text = await tab.inner_text("#g-index")
+        assert "⚠️ " + why in text and "ℹ️" not in text, text
+        assert await tab.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         await browser.close()
     await web.stop()
 
@@ -441,6 +606,8 @@ async def run() -> None:
     settings()
     the_median()
     the_night_it_is_for()
+    held()
+    await held_orders()
     one_missing()
     switched_off()
     in_session()
