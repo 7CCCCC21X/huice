@@ -740,8 +740,8 @@ async def maker_expiry():
         _, got = await looked(at)
         assert got == {"挂": END + maker, "吃": END + taker}, (before, {k: v - END for k, v in got.items()})
         assert all(at // 1000 + 130 <= exp < L.FAR_FUTURE for exp in got.values()) and got["吃"] <= at // 1000 + 300, (before, got)
-    # ...and an order only goes out before the end (live_send_block, unchanged): so with over a minute left, as the pre-open mode
-    # asks of its own orders (SEND_MIN_LEFT_MS); at the end and after it nothing is decided at all
+    # ...and an order only goes out before the end (live_send_block, unchanged): so with over a minute left (the pre-open mode
+    # asks two minutes and a second of its own orders, SEND_MIN_LEFT_MS, 1.155.13); at the end and after it nothing is decided at all
     late = bot.sim_open(card(CLOSE - 50_000), "up", CLOSE - 50_000, maker=m.BookEdge("涨", True, 0.55, 0.15, 300.0, 0.15), shares=100)
     assert late["live"]["want"]["expires"] == END + 80 and bot.live_send_block(late, {}, CLOSE - 1) == "" and "已到结束时间" in bot.live_send_block(late, {}, CLOSE)
     for at in (CLOSE, CLOSE + 5_000):

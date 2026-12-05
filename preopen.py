@@ -148,7 +148,10 @@ REFUSAL_PLACED_MIN = 20
 REFUSAL_ONE_SIDE = 0.05
 SKIP_RETRY_MS = 60_000    # a listed window that is no candidate (a missing field, a fee, a status) is asked again this often, not every poll
 MONITOR_MS = 5_000        # an active pair's orders are looked at this often (monitor_pair), the first look 10 s after the placement
-SEND_MIN_LEFT_MS = 60_000  # an order is not sent with less than this left to its expiry
+# an order is not sent with less than this left to its expiry (1.155.13: Predict's two minutes and a second over them — HTTP 400 "expiry
+# is too soon (minimum 2 minutes from now)", rules.py 1.154.52 — where a minute was: one sent with 60–120 s left was refused, one of its
+# level's attempts spent. The entry cut-off keeps a window back well before this, core.PREOPEN_MIN_LIFE_S: entry_cutoff)
+SEND_MIN_LEFT_MS = 121_000
 DUPLICATE_WORDS = ("already exist", "already placed", "duplicate", "exists")  # Predict has the order: not a refusal
 REFUSED_STATUSES = {"REJECTED", "INVALIDATED", "FAILED"}  # an order's record ending so with nothing filled: Predict's deferred refusal
 # 1.154.65 — a level Predict refused is quoted again this long after the refusal, while its window starts this far ahead or more (and
@@ -977,8 +980,8 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
         if not rolling.on_grid(start):
             return "链接里的时间不在场次边界上"
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
-        if start - now_ms < timed.entry_seconds * 1000:
-            return "已开始或不足 3 分钟" if timed.entry_seconds == 180 else f"已开始或不足 {timed.entry_seconds} 秒"
+        if start - now_ms < timed.entry_cutoff * 1000:  # (1.155.13: or its signed expiry and Predict's two minutes, where further)
+            return "已开始或不足 3 分钟" if timed.entry_cutoff == 180 else f"已开始或不足 {timed.entry_cutoff} 秒"
         if start - now_ms > timed.ahead_minutes * 60_000:
             return f"开始还在 {timed.ahead_minutes} 分钟之外（之后再扫）"
         holidays = config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()
@@ -1152,7 +1155,7 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
             continue
         holidays = config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
-        start = rolling.first_start(now_ms + timed.entry_seconds * 1000)
+        start = rolling.first_start(now_ms + timed.entry_cutoff * 1000)
         while start <= now_ms + timed.ahead_minutes * 60_000:
             if (rolling.exists(start, holidays) and not market_shut(rolling, start) and not session_opening(rolling, start, holidays, quiet_ms)
                     and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)):  # (1.154.86: btc)
@@ -2246,7 +2249,7 @@ def own_lines(settings: Settings) -> str:
             continue
         timed = settings.timing(key)
         if timed is not settings:
-            out += (f"{name}自己的时间：开场前 {timed.cancel_seconds} 秒撤单、{timed.expiry_seconds} 秒签名到期，不足 {timed.entry_seconds} 秒不再新挂，"
+            out += (f"{name}自己的时间：开场前 {timed.cancel_seconds} 秒撤单、{timed.expiry_seconds} 秒签名到期，{entry_words(timed)}，"
                     + ("挂 24 小时内已发布的全部场次" if timed.ahead_minutes >= 1440 else f"只挂 {timed.ahead_minutes} 分钟内开始的场次") + "\n")
         if ladder := settings.own_of(key).levels:
             out += f"{name}自己的档位：两边各 {'、'.join(f'{core.cents(float(lp))}×{float(ls):g} 份' for lp, ls in ladder)}\n"
@@ -2259,6 +2262,15 @@ def levels_text(settings: Settings) -> str:
     if len(settings.levels) > 1 and settings.deep_ahead_minutes < settings.ahead_minutes:
         text += f"（第 2 档起只挂 {settings.deep_ahead_minutes} 分钟内开始的场次）"
     return text
+
+
+def entry_words(timed: Settings) -> str:
+    """1.155.13: the entry cut-off as the status says it — the one in force (entry_cutoff), and why where Predict's two minutes
+    keep it further than PREOPEN_ENTRY_SECONDS (a card's own: timing) says."""
+    cutoff = timed.entry_cutoff
+    if cutoff == timed.entry_seconds:
+        return f"不足 {cutoff} 秒不再新挂"
+    return f"不足 {cutoff} 秒不再新挂（设的 {timed.entry_seconds} 秒离签名到期不到 2 分钟，Predict 不收，按签名到期前 {core.PREOPEN_MIN_LIFE_S} 秒算）"
 
 
 def pair_quote(pair: dict) -> tuple[float, float]:
@@ -3432,7 +3444,7 @@ async def probe(api: Any, config: Any, settings: Settings, now_ms: int, hours: f
     a card is listed under the slug the bot expects. Bounded (PROBE_PER_CARD a card, two reads at a time, PROBE_BUDGET_S)."""
     hm = lambda ms: when(ms, now_ms)
     lines = [f"开盘前预挂探测（只读；设置：{'、'.join(sorted(settings.markets)) or '没选卡'}，{levels_text(settings)}，"
-             f"提前 {settings.ahead_minutes} 分钟内，不足 {settings.entry_seconds} 秒不挂；只看 {hours:g} 小时内、每张卡最近 {PROBE_PER_CARD} 场）"]
+             f"提前 {settings.ahead_minutes} 分钟内，不足 {settings.entry_cutoff} 秒不挂；只看 {hours:g} 小时内、每张卡最近 {PROBE_PER_CARD} 场）"]
     per_card: dict[str, int] = {}
     picked = []
     for rolling, start in window_starts(now_ms, config, dataclasses.replace(settings, ahead_minutes=max(3, int(hours * 60)))):
@@ -4772,12 +4784,12 @@ class Controller:
         # window was taken as a candidate — before the waits on an order's way: the allowance's read, the sign-in, the account
         # lock, a token of the key's pace. A window looked at 181 s before its start went out at 178, or — a slow read, a key
         # at its limit — up to the cancel time's own gate above. Judged again here, as the bytes are about to leave
-        if int(pair["start_ms"]) - self.now() < self.settings.timing(str(pair.get("key") or "")).entry_seconds * 1000:
+        if int(pair["start_ms"]) - self.now() < self.settings.timing(str(pair.get("key") or "")).entry_cutoff * 1000:
             return "已过新挂的截止时间（等授权、登录或排队时过了），不再发送"
         if (why := self.card_holds.get(str(pair.get("key") or ""))) and pair["start_ms"] - self.now() <= CARD_HOLD_NEAR_MS:
             return why
         if pair["expires"] * 1000 - self.now() < SEND_MIN_LEFT_MS:
-            return "距订单到期不足一分钟，不再发送"
+            return "距订单签名到期不足 2 分钟（Predict 不收），不再发送"
         if self.now() - self.account_at > self.account_stale_ms():
             return "账户快照过期，不再发送"
         if self.settings.max_open_usd and self.risk() > self.settings.max_open_usd + 1e-9:  # (this mode's own cap, 1.132.1; the pair is reserved by now)
@@ -5275,7 +5287,7 @@ class Controller:
         1.131.6, a withdrawal that was not its doing is free). Accounted means every order verified and nothing filled."""
         if pair["phase"] == "active" or not pair.get("accounted"):
             return False
-        if pair["start_ms"] - self.now() < self.settings.timing(str(pair.get("key") or "")).entry_seconds * 1000:
+        if pair["start_ms"] - self.now() < self.settings.timing(str(pair.get("key") or "")).entry_cutoff * 1000:
             return False
         if refused_pair(pair) and not self.refused_retry_due(pair):
             return False  # Predict's refusal, outright or deferred (monitor_pair): quoted again once refused_retry_due (1.154.65)
@@ -6794,7 +6806,7 @@ class Controller:
         """The held candidates whose wait is over go back on the queue (the soonest first); one whose window is too close
         to its start is dropped, as the discovery would not take it either."""
         for slug, (at, c) in list(self.parked.items()):
-            if c["start_ms"] - self.now() < self.settings.timing(str(c.get("key") or "")).entry_seconds * 1000:
+            if c["start_ms"] - self.now() < self.settings.timing(str(c.get("key") or "")).entry_cutoff * 1000:
                 del self.parked[slug]
                 self.queued.discard(slug)
             elif self.now() >= at:
@@ -7647,7 +7659,7 @@ class Controller:
                 latest[k] = p
         spent, refused, again = [], [], []
         for k, p in latest.items():
-            cutoff = self.now() + self.settings.timing(str(p.get("key") or "")).entry_seconds * 1000  # (1.152.0: BTC 5-minute's own)
+            cutoff = self.now() + self.settings.timing(str(p.get("key") or "")).entry_cutoff * 1000  # (1.152.0: BTC 5-minute's own)
             if p["phase"] == "active" or not p.get("accounted") or int(p.get("start_ms") or 0) <= cutoff:
                 continue
             if refused_pair(p):
@@ -7742,7 +7754,7 @@ class Controller:
                 f"扫描 {self.settings.poll:g} 秒，"
                 + ("挂 24 小时内已发布的全部场次" if self.settings.ahead_minutes >= 1440 else f"只挂 {self.settings.ahead_minutes} 分钟内开始的场次") + "\n"
                 f"撤单：开场前 {self.settings.cancel_seconds} 秒发出，之后到开场前 {self.settings.expiry_seconds} 秒到期为止每 {SPRINT_MS // 1000} 秒催一次；"
-                f"不足 {self.settings.entry_seconds} 秒不再新挂"
+                f"{entry_words(self.settings)}"
                 + f"；股票卡开盘、午后头 {quiet} 分钟内开始的场次不挂"
                 + (f"；{shut_cards['cme']}休市（{SHUT_TEXT['cme']}）期间的场次不挂" + f"、重开后头 {quiet} 分钟内开始的也不挂"
                    + (f"（北京时间 {when(cme_next[0], self.now())}–{when(cme_next[1], cme_next[0])}）" if cme_next else "") if shut_cards["cme"] else "")

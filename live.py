@@ -413,9 +413,10 @@ def order_expiry(end_ms: int | None, now_ms: int) -> int:
     兜底). The grace keeps an order good for its market's whole life whatever the clocks (this bot's, the chain's): the
     withdrawal at the end comes first, the expiry is what is left when that fails. The floor replaces the old fallback
     to FAR_FUTURE (an expiry under two minutes away meant no expiry at all — with the grace above, every order decided
-    in a market's last minute): an order decided that late is valid two minutes. Nothing is sent at or after the end
-    (live_send_block), so an order has over a minute left when it goes out — what the pre-open mode asks of its own
-    (SEND_MIN_LEFT_MS)."""
+    in a market's last minute): an order decided that late is valid ORDER_MIN_SECONDS — Predict's two minutes and ten
+    seconds for its way there. Nothing is sent at or after the end (live_send_block), so an order has over a minute left
+    when it goes out. (The pre-open mode sends none with under two minutes and a second left to its expiry:
+    SEND_MIN_LEFT_MS, 1.155.13.)"""
     if not end_ms:
         return FAR_FUTURE
     return max(int(end_ms) // 1000 + ORDER_END_GRACE_SECONDS, int(now_ms) // 1000 + ORDER_MIN_SECONDS)

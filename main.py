@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.12"
+VERSION = "1.155.13"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -712,6 +712,19 @@ PREOPEN_MAX_LEVELS = 16  # PREOPEN_LEVELS: the first level and up to fifteen dee
 #                          1.154.96, the owner: "然后最高8档，为什么会有这个限制" — 8 was this code's own room, not Predict's: 16 now. A level more is two
 #                          orders more on every window it is quoted on, and its money in the market's bids, which PREOPEN_BALANCE_CAP keeps under the balance)
 PREOPEN_NO_DEEP = frozenset({"none", "无", "不挂"})  # PREOPEN_BTC5_DEEP_LEVELS: no deeper level at all — BTC 5-minute quotes its first alone (1.154.56)
+# 1.155.13 (the owner, at BTC 5-minute's cancel time on the control page: "这个撤单时间 如果要设置成开始前3秒 设置不了 优化下"): the signed
+# expiry may be as near the start as a second (was 5) and the cancel a second before it (was 5 more) — 3 s and 2, or 2 and 1. The
+# expiry is what holds at the start whatever the cancel does: a time signed into the order, past which Predict matches it no more;
+# a cancel that goes out later changes nothing (in_sprint ends there). Not 0: an order signed to the start's own second could
+# still be matched within it
+PREOPEN_EXPIRY_MIN = 1  # PREOPEN_EXPIRY_SECONDS (and each card's own) at least this...
+PREOPEN_CANCEL_GAP = 1  # ...and the cancel time at least this much more
+# ...and Predict takes no order whose signed expiry is under two minutes away: HTTP 400 "expiry is too soon (minimum 2 minutes from
+# now)" (rules.py PREDICT_MIN_LIFE_MS, 1.154.52). A window is not quoted nearer its start than its signed expiry and this — the two
+# minutes and 5 s over them (the way to Predict, this clock and Predict's) — whatever PREOPEN_ENTRY_SECONDS says nearer
+# (PreopenSettings.entry_cutoff): an order sent there was refused, one of its level's attempts spent (90 and 120, the page's presets
+# of the entry cut-off, were such: a level quoted again in a window's last two minutes)
+PREOPEN_MIN_LIFE_S = 125
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
 # name, its group on the control page). Each the same seven: the first level's price and shares, the deeper levels, the cancel
@@ -745,6 +758,26 @@ class PreopenOwn:
 
 
 PREOPEN_NOTHING_OWN = PreopenOwn()
+
+
+def preopen_timing_problem(cancel: int, expiry: int, entry: int) -> str:
+    """1.155.13: what is wrong with a cancel time, signed expiry and entry cut-off as they stand together ("" = nothing), in the
+    control page's names and said so that one sees which to save first: the page saves one setting at a time, each checked
+    against the others in force — the owner's cancel time of 3 under an expiry of 5 was refused in one sentence about every
+    pre-open bound (cut at 280 characters by clean_error), the way out nowhere in it."""
+    least = PREOPEN_EXPIRY_MIN + PREOPEN_CANCEL_GAP
+    if not PREOPEN_EXPIRY_MIN <= expiry <= 600:
+        return f"“签名开场前几秒到期”要 {PREOPEN_EXPIRY_MIN}～600 秒，现在是 {expiry}"
+    if not least <= cancel <= 900:
+        return f"“开场前几秒撤单”要 {least}～900 秒，现在是 {cancel}"
+    if cancel < expiry + PREOPEN_CANCEL_GAP:
+        return (f"“开场前几秒撤单”要比“签名开场前几秒到期”至少多 {PREOPEN_CANCEL_GAP} 秒（先撤单、后到期），现在撤单 {cancel}、到期 {expiry}。"
+                f"想撤得更晚：先把签名到期改成 {cancel - PREOPEN_CANCEL_GAP} 或更小并保存，再保存撤单；"
+                f"想让签名到期更早：先把撤单改成 {expiry + PREOPEN_CANCEL_GAP} 或更大并保存，再保存签名到期")
+    if not cancel + 60 <= entry <= 3600:
+        return (f"“距开场不足几秒不再新挂”要比撤单至少多 60 秒、至多 3600；现在是撤单 {cancel}、到期 {expiry}、新挂截止 {entry} 秒"
+                + (f"——要这个撤单时间，先把新挂截止改成 {cancel + 60} 或更大并保存" if entry < cancel + 60 else ""))
+    return ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -808,6 +841,12 @@ class PreopenSettings:
     btc5_shares = property(lambda self: self.own_of("BTC-5M").shares)                  # PREOPEN_BTC5_SHARES
     btc5_deep = property(lambda self: self.own_of("BTC-5M").deep)                      # PREOPEN_BTC5_DEEP_LEVELS
     btc5_whole = property(lambda self: self.own_of("BTC-5M").whole)                    # PREOPEN_BTC5_LEVELS
+
+    @property
+    def entry_cutoff(self) -> int:
+        """1.155.13: how near its start a window is still quoted, in seconds — PREOPEN_ENTRY_SECONDS (a card's own: timing), or
+        its signed expiry and Predict's two minutes (PREOPEN_MIN_LIFE_S) where that is further: an order sent nearer is refused."""
+        return max(self.entry_seconds, self.expiry_seconds + PREOPEN_MIN_LIFE_S)
 
     @property
     def side_usd(self) -> float:
@@ -950,20 +989,22 @@ class PreopenSettings:
             raise ValueError(f"PREOPEN_LEVELS 连第一档至多 {PREOPEN_MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、每边不少于 ${PREOPEN_MIN_SIDE_USD:g}，价格要比第一档低、逐档递减；"
                              "PREOPEN_DEEP_AHEAD_MINUTES 3～PREOPEN_AHEAD_MINUTES（0 = 和第一档一样）")
         if (not 1 <= poll <= 60 or not 0 <= cap <= 1_000_000 or not 1 <= cents <= 50 or not 1 <= shares <= 500
-                or not 3 <= ahead <= 1440 or not markets <= keys or float(price * shares) < PREOPEN_MIN_SIDE_USD
-                or not 5 <= expiry <= 600 or not expiry + 5 <= cancel <= 900 or not cancel + 60 <= entry <= 3600):
+                or not 3 <= ahead <= 1440 or not markets <= keys or float(price * shares) < PREOPEN_MIN_SIDE_USD):
             raise ValueError("PREOPEN_POLL_SECONDS 1～60、PREOPEN_MAX_OPEN_USD 0～1000000（0 = 不限）、PREOPEN_PRICE_CENTS 1～50、PREOPEN_SHARES 1～500（每边不少于 "
-                             f"Predict 最小订单 ${PREOPEN_MIN_SIDE_USD:g}）、PREOPEN_AHEAD_MINUTES 3～1440、PREOPEN_MARKETS 只能是 {'、'.join(sorted(keys))}、all 或 none；"
-                             "PREOPEN_EXPIRY_SECONDS 5～600，PREOPEN_CANCEL_SECONDS 至少比它大 5 秒、至多 900，PREOPEN_ENTRY_SECONDS 至少比撤单时间大 60 秒、至多 3600")
+                             f"Predict 最小订单 ${PREOPEN_MIN_SIDE_USD:g}）、PREOPEN_AHEAD_MINUTES 3～1440、PREOPEN_MARKETS 只能是 {'、'.join(sorted(keys))}、all 或 none")
+        if why := preopen_timing_problem(cancel, expiry, entry):  # 1.155.13: its own words, the way out in them (was a clause of the above)
+            raise ValueError(f"所有卡的预挂时间（PREOPEN_CANCEL / EXPIRY / ENTRY_SECONDS）：{why}")
         own = []
         for key, stem, name, _ in PREOPEN_OWN:  # 1.152.0's timing of BTC 5-minute's; 1.154.75 ETH 5- and 15-minute's alike
             t = [int_of(f"PREOPEN_{stem}_{part}", "0", True) for part in ("CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")]
             o_cancel, o_expiry, o_entry, o_ahead = (mine or general for mine, general in zip(t, (cancel, expiry, entry, ahead)))
-            if (min(t) < 0 or not 5 <= o_expiry <= 600 or not o_expiry + 5 <= o_cancel <= 900 or not o_cancel + 60 <= o_entry <= 3600
-                    or not 3 <= o_ahead <= 1440):
-                raise ValueError(f"{name}自己的预挂时间（PREOPEN_{stem}_*，0 = 跟所有卡一样，按合起来的值算）：签名到期 5～600 秒，撤单至少比到期早 5 秒、至多 900，"
-                                 f"新挂截止至少比撤单早 60 秒、至多 3600，只挂 3～1440 分钟内开始的场次；现在是撤单 {o_cancel}、到期 {o_expiry}、新挂截止 {o_entry} 秒、"
-                                 f"{o_ahead} 分钟")
+            head = f"{name}自己的预挂时间（PREOPEN_{stem}_*，0 = 跟所有卡一样，按合起来的值算）："
+            if min(t) < 0:
+                raise ValueError(f"{head}不能是负数，现在是撤单 {t[0]}、到期 {t[1]}、新挂截止 {t[2]} 秒、{t[3]} 分钟")
+            if why := preopen_timing_problem(o_cancel, o_expiry, o_entry):  # (1.155.13: as every card's, in the same words)
+                raise ValueError(head + why)
+            if not 3 <= o_ahead <= 1440:
+                raise ValueError(f"{head}只挂 3～1440 分钟内开始的场次，现在是 {o_ahead} 分钟")
             mine, o_cents, o_shares, o_deep, whole = own_ladders[key]
             rung = lambda rungs: tuple((D(c) / 100, D(n)) for c, n in rungs)
             item = PreopenOwn(*t, levels=rung(mine), price=D(o_cents) / 100, shares=D(o_shares), deep=None if o_deep is None else rung(o_deep), whole=rung(whole))
@@ -1122,11 +1163,12 @@ def preopen_own_keys(stem: str, name: str, since: str = "1.154.75") -> tuple[tup
             (f"PREOPEN_{stem}_SHARES", f"{name}：第一档每边份数", f"{only}；0 = 跟所有卡一样（上面的“预挂每边份数”）。1～500，每边不少于 $1。改了只撤、重挂{name}第一档的单"),
             (f"PREOPEN_{stem}_DEEP_LEVELS", f"{name}：更深的价格档位", f"{only}；第 2 档起，价格x份数、逗号分隔、价格逐档递减，如 43x40,40x80。留空 = 跟所有卡一样"
              f"（上面的“更深的价格档位”）；none = {name}只挂第一档。改了只撤、重挂{name}有变化的那几档"),
-            (f"PREOPEN_{stem}_CANCEL_SECONDS", f"{name}：开场前几秒撤单", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的到期多 5 秒、至多 900；"
+            (f"PREOPEN_{stem}_CANCEL_SECONDS", f"{name}：开场前几秒撤单", f"{only}；0 = 跟上面所有卡的一样。2～900，至少比它自己的签名到期多 1 秒——要撤得比现在的签名到期还晚，先把下面{name}的签名到期改小保存，再改这里（1.155.13）；"
              f"调到 60 秒以上时“距开场不足几秒不再新挂”要比它多 60 秒（所有卡的默认是 180）。改了不撤已挂的单：它们按新的撤单时间、或自己签的到期时间（哪个早按哪个）离场"),
-            (f"PREOPEN_{stem}_EXPIRY_SECONDS", f"{name}：签名开场前几秒到期", f"{only}；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合。"
-             f"改小不撤已挂的单；改大会把{name}已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
-            (f"PREOPEN_{stem}_ENTRY_SECONDS", f"{name}：距开场不足几秒不再新挂", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600"),
+            (f"PREOPEN_{stem}_EXPIRY_SECONDS", f"{name}：签名开场前几秒到期", f"{only}；0 = 跟上面所有卡的一样。1～600，至少比它自己的撤单少 1 秒（1.155.13）：撤单发不出去时的兜底，到期后不再撮合。"
+             f"改小不撤已挂的单（已挂的按原来签的时间到期，新挂的才按新值）；改大会把{name}已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
+            (f"PREOPEN_{stem}_ENTRY_SECONDS", f"{name}：距开场不足几秒不再新挂", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600；"
+             f"最晚在签名到期前 125 秒新挂（Predict 不收不足 2 分钟的单），填得更近也按这个算（1.155.13）"),
             (f"PREOPEN_{stem}_AHEAD_MINUTES", f"{name}：只挂几分钟内开始的场次", f"{only}；0 = 跟上面所有卡的一样。3～1440；1440 = 挂满：Predict 发布的场次全部挂上"))
 
 
@@ -1137,8 +1179,8 @@ def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
             f"PREOPEN_{stem}_SHARES": {"kind": "number", "group": group, "presets": ["0", "3", "10", "20", "30", "50"], "unit": "份", "zero": same},
             f"PREOPEN_{stem}_DEEP_LEVELS": {"kind": "text", "group": group, "presets": ["", "none", "43x40", "43x80,40x80"], "unit": "", "empty": same,
                                             "captions": {"none": "只挂第一档"}},
-            f"PREOPEN_{stem}_CANCEL_SECONDS": {"kind": "number", "group": group, "presets": ["0", "20", "30", "60", "120"], "unit": "秒", "zero": same},
-            f"PREOPEN_{stem}_EXPIRY_SECONDS": {"kind": "number", "group": group, "presets": ["0", "5", "10", "15", "30"], "unit": "秒", "zero": same},
+            f"PREOPEN_{stem}_CANCEL_SECONDS": {"kind": "number", "group": group, "presets": ["0", "3", "10", "20", "30", "60", "120"], "unit": "秒", "zero": same},
+            f"PREOPEN_{stem}_EXPIRY_SECONDS": {"kind": "number", "group": group, "presets": ["0", "1", "2", "5", "10", "15", "30"], "unit": "秒", "zero": same},
             f"PREOPEN_{stem}_ENTRY_SECONDS": {"kind": "number", "group": group, "presets": ["0", "180", "240", "300"], "unit": "秒", "zero": same},
             f"PREOPEN_{stem}_AHEAD_MINUTES": {"kind": "number", "group": group, "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": same,
                                               "captions": {"1440": "挂满"}}}
@@ -1300,22 +1342,26 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_OPEN_QUIET_MINUTES", "开盘后几分钟内开始的场次不挂", "15～120：海力士、宇树、智谱每个交易时段（开盘、午后）开始后，黄金、原油休市后重新开盘（纽约时间 18:00，周末和节假日之后也算）后，美股卡 09:30 开盘后，这么多分钟内开始的场次不挂。集合竞价的参考价（韩交所 08:30 起、港交所 09:00 起、上交所 09:15 起）、午休和休市期间的消息在指数动之前就已公开，这几场的方向不是五五开，49¢ 的买单正好给知道方向的人接。1.151.1 起开盘后第一场（15 分钟）固定不挂，这里只能再加长，填 0 也按 15 算；默认 15"),
     ("PREOPEN_LIMIT_GAP_PCT", "股票卡距涨跌停不足几 % 时不挂", "0～20：海力士、宇树（智谱在港交所没有涨跌停，只看临停）的交易所现价离当日涨停或跌停（按前收盘价算：科创板 ±20%、韩交所 ±30%）不到这么多时不新挂、撤掉已挂的；交易时段里成交时间 3 分钟没动（临停、VI）同样处理；0 = 不管（默认 2）"),
     ("PREOPEN_AHEAD_MINUTES", "只挂几分钟内开始的场次", "3～1440：默认 1440 = 24 小时内已发布的全部场次，发布一场挂一场、最近的先；想少占资金就调小"),
-    ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "至少比到期多 5 秒、至多 900：撤单发出后到到期前每 2 秒催一次（默认 20）。改了不撤已挂的单：它们在新的撤单时间、"
+    ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "2～900，至少比“签名开场前几秒到期”多 1 秒（默认 20）：到点发出撤单，之后到到期前每 2 秒催一次。"
+     "要撤得比现在的签名到期还晚（比如开场前 3 秒），先把签名到期改成 2 或 1 保存，再改这里（1.155.13）。改了不撤已挂的单：它们在新的撤单时间、"
      "或自己签名的到期时间（哪个早按哪个）离场"),
-    ("PREOPEN_EXPIRY_SECONDS", "签名开场前几秒到期", "5～600：撤单发不出去时的兜底，到期后不再撮合（默认 10）。到期时间签在订单里、改不了："
-     "把它改小（更靠近开场）不撤已挂的单，它们按原来签的时间到期，新挂的才按新值（1.154.54）；把它改大（离开场更远）会把已挂的单全部撤掉重签重挂——"
+    ("PREOPEN_EXPIRY_SECONDS", "签名开场前几秒到期", "1～600，至少比撤单少 1 秒（1.155.13）：撤单发不出去时的兜底，到期后不再撮合（默认 10）。到期时间签在订单里、改不了："
+     "把它改小（更靠近开场）不撤已挂的单，它们按原来签的时间到期，新挂的才按新值（1.154.54；已挂好的场次开场过去后才全是新值，挂满时约一天）；把它改大（离开场更远）会把已挂的单全部撤掉重签重挂——"
      "排队位置会丢，一天的场次全部挂回要几个小时（/preopen 的“撤后待核对”写着进度）；“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
-    ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单时间多 60 秒、至多 3600（默认 180）"),
+    ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单时间多 60 秒、至多 3600（默认 180）。Predict 不收签名到期离下单不足 2 分钟的单，"
+     "所以最晚在签名到期前 125 秒新挂，这里填得更近也按这个算（1.155.13）"),
     ("PREOPEN_BTC5_PRICE_CENTS", "BTC 5 分钟：第一档价格（¢）", "只管 BTC 5 分钟卡（1.154.56）；0 = 跟所有卡一样（上面的“预挂价格”）。1～50：BTC 5 分钟每场两边的第一档按这个价挂；"
      "要比它后面的档位高——后面的档默认跟所有卡的一样，第一档调低到不比它们高时，把下面“更深的价格档位”也单独填上。改了只撤、重挂 BTC 5 分钟第一档的单（几分钟，离开场近的先回来），别的卡不动"),
     ("PREOPEN_BTC5_SHARES", "BTC 5 分钟：第一档每边份数", "只管 BTC 5 分钟卡（1.154.56）；0 = 跟所有卡一样（上面的“预挂每边份数”）。1～500，每边不少于 $1。改了只撤、重挂 BTC 5 分钟第一档的单"),
     ("PREOPEN_BTC5_DEEP_LEVELS", "BTC 5 分钟：更深的价格档位", "只管 BTC 5 分钟卡（1.154.56）；第 2 档起，价格x份数、逗号分隔、价格逐档递减，如 43x40,40x80。留空 = 跟所有卡一样（上面的“更深的价格档位”）；"
      "none = BTC 5 分钟只挂第一档。改了只撤、重挂 BTC 5 分钟有变化的那几档"),
-    ("PREOPEN_BTC5_CANCEL_SECONDS", "BTC 5 分钟：开场前几秒撤单", "只管 BTC 5 分钟卡（1.152.0）；0 = 跟上面所有卡的一样。至少比它自己的到期多 5 秒、至多 900。"
+    ("PREOPEN_BTC5_CANCEL_SECONDS", "BTC 5 分钟：开场前几秒撤单", "只管 BTC 5 分钟卡（1.152.0）；0 = 跟上面所有卡的一样。2～900，至少比它自己的签名到期多 1 秒："
+     "要撤得比现在的签名到期还晚（比如开场前 3 秒），先把下面“BTC 5 分钟：签名开场前几秒到期”改成 2 或 1 保存，再改这里（1.155.13）。"
      "改了不撤已挂的单：它们按新的撤单时间、或自己签的到期时间（哪个早按哪个）离场"),
-    ("PREOPEN_BTC5_EXPIRY_SECONDS", "BTC 5 分钟：签名开场前几秒到期", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合。"
-     "改小不撤已挂的单；改大会把 BTC 5 分钟已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
-    ("PREOPEN_BTC5_ENTRY_SECONDS", "BTC 5 分钟：距开场不足几秒不再新挂", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600"),
+    ("PREOPEN_BTC5_EXPIRY_SECONDS", "BTC 5 分钟：签名开场前几秒到期", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。1～600，至少比它自己的撤单少 1 秒（1.155.13）：撤单发不出去时的兜底，到期后不再撮合。"
+     "改小不撤已挂的单：已挂的按原来签的时间到期，新挂的才按新值（已挂好的场次开场过去后才全是新值，挂满时约一天）；改大会把 BTC 5 分钟已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
+    ("PREOPEN_BTC5_ENTRY_SECONDS", "BTC 5 分钟：距开场不足几秒不再新挂", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600；"
+     "最晚在签名到期前 125 秒新挂（Predict 不收不足 2 分钟的单），填得更近也按这个算（1.155.13）"),
     ("PREOPEN_BTC5_AHEAD_MINUTES", "BTC 5 分钟：只挂几分钟内开始的场次", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。1440 = 挂满：Predict 发布的场次全部挂上，"
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
@@ -14908,17 +14954,17 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_LIMIT_GAP_PCT": {"kind": "number", "group": "预挂", "presets": ["0", "1", "2", "3", "5"], "unit": "%", "zero": "不管涨跌停"},
     "PREOPEN_OPEN_QUIET_MINUTES": {"kind": "number", "group": "预挂", "presets": ["15", "30", "60"], "unit": "分钟", "zero": "按 15 算（第一场固定不挂）"},
     "PREOPEN_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["60", "120", "240", "720", "1440"], "unit": "分钟", "captions": {"1440": "挂满"}},
-    "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["10", "15", "20", "30", "60"], "unit": "秒"},
-    "PREOPEN_EXPIRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["5", "10", "15", "30"], "unit": "秒"},
-    "PREOPEN_ENTRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["90", "120", "180", "300"], "unit": "秒"},
+    "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["3", "5", "10", "15", "20", "30", "60"], "unit": "秒"},  # (1.155.13: 3, 5)
+    "PREOPEN_EXPIRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["1", "2", "5", "10", "15", "30"], "unit": "秒"},
+    "PREOPEN_ENTRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["150", "180", "240", "300"], "unit": "秒"},  # (1.155.13: 90, 120 nearer than Predict takes)
     # 1.154.56: BTC 5-minute's own settings in a group of their own on the page (预挂5), its first level by itself at the head of it
     "PREOPEN_BTC5_PRICE_CENTS": {"kind": "number", "group": "预挂5", "presets": ["0", "45", "46", "47", "48", "49"], "unit": "¢", "zero": "跟所有卡一样"},
     "PREOPEN_BTC5_SHARES": {"kind": "number", "group": "预挂5", "presets": ["0", "10", "20", "30", "50", "100"], "unit": "份", "zero": "跟所有卡一样"},
     "PREOPEN_BTC5_DEEP_LEVELS": {"kind": "text", "group": "预挂5", "presets": ["", "none", "43x40", "43x80,40x80", "43x160,40x160,37x160"], "unit": "",
                                  "empty": "跟所有卡一样", "captions": {"none": "只挂第一档"}},
-    "PREOPEN_BTC5_CANCEL_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "10", "15", "20", "30"], "unit": "秒", "zero": "跟所有卡一样"},
-    "PREOPEN_BTC5_EXPIRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "5", "10", "15"], "unit": "秒", "zero": "跟所有卡一样"},
-    "PREOPEN_BTC5_ENTRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "90", "120", "180", "300"], "unit": "秒", "zero": "跟所有卡一样"},
+    "PREOPEN_BTC5_CANCEL_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "3", "5", "10", "15", "20", "30"], "unit": "秒", "zero": "跟所有卡一样"},
+    "PREOPEN_BTC5_EXPIRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "1", "2", "5", "10", "15"], "unit": "秒", "zero": "跟所有卡一样"},
+    "PREOPEN_BTC5_ENTRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "150", "180", "240", "300"], "unit": "秒", "zero": "跟所有卡一样"},
     "PREOPEN_BTC5_AHEAD_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": "跟所有卡一样",
                                    "captions": {"1440": "挂满：一发布就挂"}},  # 1.152.2: every listed window, each placed the moment it is listed
     **preopen_own_forms("ETH5", "预挂E5"), **preopen_own_forms("ETH15", "预挂E15"),  # 1.154.75: ETH 5- and 15-minute's own, each a group

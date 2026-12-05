@@ -381,13 +381,25 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         c = p.candidate(market(), NOW, ctl.owner.config, ctl.settings)
         self.assertEqual((c["cancel_ms"], c["expires"]), (c["start_ms"] - 20_000, c["start_ms"] // 1000 - 10))
         await self.finish(ctl)
-        ctl, api, clock = controller(PREOPEN_CANCEL_SECONDS="12", PREOPEN_EXPIRY_SECONDS="6", PREOPEN_ENTRY_SECONDS="120")
+        ctl, api, clock = controller(PREOPEN_CANCEL_SECONDS="12", PREOPEN_EXPIRY_SECONDS="6", PREOPEN_ENTRY_SECONDS="150")
         c = p.candidate(market(), NOW, ctl.owner.config, ctl.settings)
         self.assertEqual((c["cancel_ms"], c["expires"]), (c["start_ms"] - 12_000, c["start_ms"] // 1000 - 6))
-        self.assertEqual(p.candidate_problem(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 119_000, ctl.owner.config, ctl.settings), "已开始或不足 120 秒")  # 1.152.0: the cut-off in force (was "3 分钟" whatever it was)
-        self.assertIsNotNone(p.candidate(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 121_000, ctl.owner.config, ctl.settings))
+        self.assertEqual(p.candidate_problem(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 149_000, ctl.owner.config, ctl.settings), "已开始或不足 150 秒")  # 1.152.0: the cut-off in force (was "3 分钟" whatever it was)
+        self.assertIsNotNone(p.candidate(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 151_000, ctl.owner.config, ctl.settings))
         await self.finish(ctl)
-        for bad in ({"PREOPEN_EXPIRY_SECONDS": "4"}, {"PREOPEN_CANCEL_SECONDS": "14"}, {"PREOPEN_ENTRY_SECONDS": "79"}, {"PREOPEN_CANCEL_SECONDS": "901", "PREOPEN_ENTRY_SECONDS": "3600"}):
+        # 1.155.13: a cut-off nearer than the signed expiry and Predict's two minutes (125 s with the spare) is kept that far back
+        ctl, api, clock = controller(PREOPEN_CANCEL_SECONDS="12", PREOPEN_EXPIRY_SECONDS="6", PREOPEN_ENTRY_SECONDS="120")
+        self.assertEqual((ctl.settings.entry_seconds, ctl.settings.entry_cutoff), (120, 131))
+        self.assertEqual(p.candidate_problem(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 130_000, ctl.owner.config, ctl.settings), "已开始或不足 131 秒")
+        self.assertIsNotNone(p.candidate(market(at=NOW + 15 * 60_000), NOW + 15 * 60_000 - 132_000, ctl.owner.config, ctl.settings))
+        await self.finish(ctl)
+        # 1.155.13: a cancel 3 s and a signed expiry 2 s before the start (10 and 5 were the least)
+        ctl, api, clock = controller(PREOPEN_CANCEL_SECONDS="3", PREOPEN_EXPIRY_SECONDS="2")
+        c = p.candidate(market(), NOW, ctl.owner.config, ctl.settings)
+        self.assertEqual((c["cancel_ms"], c["expires"]), (c["start_ms"] - 3_000, c["start_ms"] // 1000 - 2))
+        await self.finish(ctl)
+        for bad in ({"PREOPEN_EXPIRY_SECONDS": "0"}, {"PREOPEN_CANCEL_SECONDS": "10"}, {"PREOPEN_CANCEL_SECONDS": "3", "PREOPEN_EXPIRY_SECONDS": "3"},
+                    {"PREOPEN_CANCEL_SECONDS": "1", "PREOPEN_EXPIRY_SECONDS": "1"}, {"PREOPEN_ENTRY_SECONDS": "79"}, {"PREOPEN_CANCEL_SECONDS": "901", "PREOPEN_ENTRY_SECONDS": "3600"}):
             with self.assertRaises(ValueError):
                 controller(**bad)
 
@@ -431,7 +443,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
     async def test_expiry_rechecked_after_auth_delay(self):
         ctl, api, clock = controller()
         c = p.candidate(market(), NOW, ctl.owner.config, ctl.settings)
-        async def slow_auth(): clock.ms = c["start_ms"] - 65_000  # under a minute to the expiry (start − 10 s): not sent
+        async def slow_auth(): clock.ms = c["start_ms"] - 65_000  # past the entry cut-off, under two minutes to the expiry (start − 10 s): not sent
         api.auth = slow_auth
         await ctl.place_pair(c)
         self.assertEqual(api.sent, [])
@@ -1960,11 +1972,12 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         of them withdraws BTC 5-minute's resting pairs at the takeover (signed otherwise) and leaves the others; the combination
         is checked as the general one is; the control page carries the four."""
         env = {"PREOPEN_MARKETS": "btc5,btc,eth5", "PREOPEN_AHEAD_MINUTES": "120", "PREOPEN_BTC5_CANCEL_SECONDS": "10", "PREOPEN_BTC5_EXPIRY_SECONDS": "5",
-               "PREOPEN_BTC5_ENTRY_SECONDS": "70", "PREOPEN_BTC5_AHEAD_MINUTES": "30"}
+               "PREOPEN_BTC5_ENTRY_SECONDS": "150", "PREOPEN_BTC5_AHEAD_MINUTES": "30"}  # (1.155.13: was 70 — under Predict's two minutes to its 5 s
+        # expiry, kept at 130 now: test_preopen_short_timing)
         ctl, api, clock = controller(**env)
         s = ctl.settings
         b5 = s.timing("BTC-5M")
-        self.assertEqual((b5.cancel_seconds, b5.expiry_seconds, b5.entry_seconds, b5.ahead_minutes), (10, 5, 70, 30))
+        self.assertEqual((b5.cancel_seconds, b5.expiry_seconds, b5.entry_seconds, b5.ahead_minutes), (10, 5, 150, 30))
         self.assertIs(s.timing("BTC-15M"), s)
         self.assertIs(s.timing("ETH-5M"), s, "ETH 5-minute keeps the general timing")
         starts = p.window_starts(NOW, ctl.owner.config, s)
@@ -1976,10 +1989,10 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((c5["start_ms"] - c5["cancel_ms"], c5["start_ms"] // 1000 - c5["expires"]), (10_000, 5))
         self.assertEqual((c15["start_ms"] - c15["cancel_ms"], c15["start_ms"] // 1000 - c15["expires"]), (20_000, 10))
         self.assertEqual(p.candidate_problem(market(at=NOW + 35 * 60_000, mid=9, minutes=5), NOW, ctl.owner.config, s), "开始还在 30 分钟之外（之后再扫）")
-        self.assertEqual(p.candidate_problem(market(at=NOW + 5 * 60_000, mid=10, minutes=5), NOW + 4 * 60_000, ctl.owner.config, s), "已开始或不足 70 秒")
-        self.assertEqual(p.candidate_problem(market(at=NOW + 5 * 60_000, mid=10, minutes=5), NOW + 3 * 60_000, ctl.owner.config, s), "", "120 s ahead: BTC 5-minute takes it")
+        self.assertEqual(p.candidate_problem(market(at=NOW + 5 * 60_000, mid=10, minutes=5), NOW + 4 * 60_000, ctl.owner.config, s), "已开始或不足 150 秒")
+        self.assertEqual(p.candidate_problem(market(at=NOW + 5 * 60_000, mid=10, minutes=5), NOW + 5 * 60_000 - 160_000, ctl.owner.config, s), "", "160 s ahead: BTC 5-minute takes it")
         self.assertEqual(p.candidate_problem(market(at=NOW + 15 * 60_000, mid=11), NOW + 13 * 60_000, ctl.owner.config, s), "已开始或不足 3 分钟", "BTC 15-minute: the general 180 s")
-        self.assertIn("BTC 5 分钟自己的时间：开场前 10 秒撤单、5 秒签名到期，不足 70 秒不再新挂，只挂 30 分钟内开始的场次", ctl.status())
+        self.assertIn("BTC 5 分钟自己的时间：开场前 10 秒撤单、5 秒签名到期，不足 150 秒不再新挂，只挂 30 分钟内开始的场次", ctl.status())
         await self.finish(ctl)
         plain, _, _ = controller(PREOPEN_MARKETS="btc5")
         self.assertIs(plain.settings.timing("BTC-5M"), plain.settings)
@@ -2017,7 +2030,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             await self.finish(third)
         # the combination is checked as the general one is (0 = the general one, counted in)
         base = {"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_15M": "on", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64}
-        for bad in ({"PREOPEN_BTC5_CANCEL_SECONDS": "12"}, {"PREOPEN_BTC5_EXPIRY_SECONDS": "3"}, {"PREOPEN_BTC5_AHEAD_MINUTES": "2000"},
+        for bad in ({"PREOPEN_BTC5_CANCEL_SECONDS": "10"}, {"PREOPEN_BTC5_EXPIRY_SECONDS": "20"}, {"PREOPEN_BTC5_AHEAD_MINUTES": "2000"},  # (1.155.13: 12 and 3 fit now)
                     {"PREOPEN_BTC5_CANCEL_SECONDS": "10", "PREOPEN_BTC5_EXPIRY_SECONDS": "5", "PREOPEN_BTC5_ENTRY_SECONDS": "60"}, {"PREOPEN_BTC5_ENTRY_SECONDS": "-1"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m.Config.from_env({**base, **bad})
