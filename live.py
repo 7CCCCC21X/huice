@@ -7666,6 +7666,10 @@ class LiveBot(core.Bot):
                 held = getattr(self.preopen, "withdrawing", None) if self.preopen_active() else None
                 if held is not None and (why := held()):  # its own loss check is not lifted by this command (PREOPEN.md): said, not changed
                     lifted += f"。开盘前预挂模式仍不挂单：{why}"
+            elif (why := str(getattr(getattr(self, "preopen", None), "loss_stop", lambda: "")() or "")) and self.preopen_active():
+                # 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) — not lifted by this command either; said, with
+                # how it is lifted (the page's 恢复 is this command: the owner pressing it would else read nothing of the mode staying off)
+                lifted = f"；开盘前预挂模式仍不挂单：{why}"
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
             return await self.live_cancel_command(words, now_ms)
@@ -7805,7 +7809,10 @@ class LiveBot(core.Bot):
         held = self.__dict__.get("preopen_page_held")
         now = time.monotonic()
         if held is None or held[0] is not self.preopen or now - held[1] >= self.PREOPEN_PAGE_SECONDS:
-            held = self.__dict__["preopen_page_held"] = (self.preopen, now, {"status": self.preopen.status(), "reserved_usd": self.preopen.risk()})
+            block = {"status": self.preopen.status(), "reserved_usd": self.preopen.risk()}
+            if why := str(getattr(self.preopen, "loss_stop", lambda: "")() or ""):
+                block["loss_stop"] = why  # 1.155.12: why its own loss line holds it (left out while it does not)
+            held = self.__dict__["preopen_page_held"] = (self.preopen, now, block)
         return dict(held[2])
 
     async def control_action(self, data: dict) -> dict:

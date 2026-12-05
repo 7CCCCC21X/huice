@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.11"
+VERSION = "1.155.12"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1346,6 +1346,10 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "该设多少：在 Telegram 发 /preopen 测速（1.154.58），机器人自己一档一档往上试，把这把 Key 的实际上限和建议值发给你——"
      "节拍要比上限低 20 左右，因为撤单可以预支名额、一分钟里最多会多出 16 次。平时单都挂着、这把 Key 没用满，调它看不出区别。没有专用 Key 时这一项不起作用"),
     ("PREOPEN_MAX_OPEN_USD", "预挂资金上限（$）", "0～1000000，0 = 不限（默认）：本模式自己的预留上限，和原策略的持仓+挂单上限各算各的（Predict 不锁定挂单资金，成交时才扣款；余额够一场双边就挂）；设了上限时每场双边预留价格 × 份数 × 2，撤掉且没成交的场次立即释放，/preopen 会算出把已发布的全部挂上需要多少"),
+    ("PREOPEN_MAX_DAILY_LOSS_USD", "预挂当日止损线（$）", "0 = 不设（默认）。只算预挂自己北京时间当天已结算的盈亏：亏到这条线，预挂的挂单全部撤掉、当天不再新挂；"
+     "原策略和规则吃单照常。停了以后，后面的场次结算赚回来也不会自己恢复。想当天恢复：把这条线改大（要比原来的线大，也要比今天预挂已亏的数大）或改成 0，"
+     "保存后马上恢复；不改的话北京时间 0 点自动恢复。点“恢复”或 /live resume 不解除它。风控里的“当日已结算亏损停机线”照旧把预挂算进三部分的合计，"
+     "两条线哪条先到就按哪条停（1.155.12）"),
     # 1.153.0: 规则吃单 (rules.py) — the gold / oil windows the backtest found mispriced (README「规则吃单」)
     ("RULE_TAKER", "规则吃单", "黄金、原油 15 分钟的几个固定时段，开场前吃：Predict 撮合开启后到开场前 15 秒（最后 130 秒的单见下面“开场前最后 2 分钟也吃”；关掉它就到开场前 130 秒为止），盘口一出现规则价以内的指定方向就立即买"
      "（盘口变化由推送送来，不等下一次读）；黄金休市 4 档、开盘第一档另设了盘中价格时，开场后规则方向领先也接着吃（1.154.14）。off 关；paper 只记录不下单：按当时盘口记下会买到多少、按 Predict 的结果结算，先看几天再开；"
@@ -1604,6 +1608,9 @@ class Config:
     #                                    so the model trader's orders and sync never queue behind the book reads (1.154.5); unset: PREDICT_API_KEY
     live_max_open_usd: float = 500.0   # LIVE_MAX_OPEN_USD: filled positions plus resting orders, at cost
     live_max_daily_loss_usd: float = 200.0  # LIVE_MAX_DAILY_LOSS_USD: realised loss per Beijing day that stops new orders; 0 = no limit
+    preopen_max_daily_loss_usd: float = 0.0  # PREOPEN_MAX_DAILY_LOSS_USD (1.155.12): the pre-open mode's own realised loss per Beijing day that stops
+    #                                    that mode alone (preopen.Controller.loss_stop); 0 = none. A top-level setting, read at use: saving it
+    #                                    restarts no controller (a PREOPEN_* setting of PreopenSettings would: LiveBot.preopen_apply)
     live_auto_redeem: bool = True      # LIVE_AUTO_REDEEM: redeem resolved positions for USDT on-chain
     live_redeem_min_usd: float = 0.0   # LIVE_REDEEM_MIN_USD: a resolved winner worth less than this is left unredeemed (its gas saved),
     #                                    unmarked — redeemed once the setting is lowered or cleared; 0 = every winner (1.150.0)
@@ -1841,6 +1848,7 @@ class Config:
             rule_api_key=str(e.get("RULE_API_KEY", "")).strip(),
             live_max_open_usd=parse_bounded(e, "LIVE_MAX_OPEN_USD", "500", 1, 100_000_000),
             live_max_daily_loss_usd=parse_bounded(e, "LIVE_MAX_DAILY_LOSS_USD", "200", 0, 100_000_000),
+            preopen_max_daily_loss_usd=parse_bounded(e, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")),
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
@@ -14921,6 +14929,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_APP_GENERAL_PER_MIN": {"kind": "number", "group": "预挂", "presets": ["0", "1000", "5000", "6000"], "unit": "次/分钟", "zero": "不填"},
     "PREOPEN_RATE_PER_MIN": {"kind": "number", "group": "预挂", "presets": ["0", "220", "240", "260", "280", "300"], "unit": "次/分钟", "zero": "跟所有 Key 一样"},  # 1.154.57
     "PREOPEN_MAX_OPEN_USD": {"kind": "number", "group": "预挂", "presets": ["0", "1000", "5000", "7000", "20000"], "unit": "$", "zero": "不限"},
+    "PREOPEN_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "预挂", "presets": ["0", "50", "100", "200", "300", "500"], "unit": "$", "zero": "不设"},  # 1.155.12
     "RULE_TAKER": {"kind": "choice", "group": "规则", "options": [["off", "off 关"], ["paper", "paper 只记录不下单"], ["on", "on 真实吃单（需要 LIVE=on）"]]},
     "RULE_GOLD_SHUT_CENTS": {"kind": "number", "group": "规则", "presets": ["0", "55", "58", "60", "65"], "unit": "¢", "zero": "不做"},
     "RULE_GOLD_SHUT_LIVE_CENTS": {"kind": "number", "group": "规则", "presets": ["0", "60", "70", "80", "90"], "unit": "¢", "zero": "盘中不做"},
@@ -20910,7 +20919,10 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
   // the day's stop counts the pre-open mode's and the rule taker's P&L with the model trader's (1.125.0, 1.153.0): that sum, and
   // its parts when another is non-zero (dayParts: they add up to it)
   const day=dayParts(L);
-  box.append(...kvRow("今日","已结算盈亏 "+money(day.total)+(day.parts.length?"（"+day.parts.map(([k,v])=>k+" "+money(v)).join(" + ")+"）":"")+(L.caps.daily_loss?"，亏损上限 "+cap(L.caps.daily_loss)+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限"),tonePnl(day.total)));
+  // 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) after the day's stop of all three, and whether it holds the mode now
+  const pline=Number((data.settings.find(x=>x.key==="PREOPEN_MAX_DAILY_LOSS_USD")||{}).value)||0,pstop=(pre&&pre.loss_stop)||"";
+  box.append(...kvRow("今日","已结算盈亏 "+money(day.total)+(day.parts.length?"（"+day.parts.map(([k,v])=>k+" "+money(v)).join(" + ")+"）":"")+(L.caps.daily_loss?"，亏损上限 "+cap(L.caps.daily_loss)+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限")
+    +(pre&&(pline||pstop)?"；预挂当日止损线 "+(pline?cap(pline):"不设")+(pstop?"（已触发，预挂今天不再挂：改大这条线或改成 0 就恢复）":""):""),tonePnl(day.total)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   if(L.synced_at)box.append(...kvRow("订单同步",L.synced_at,toneSync(L.sync_age_s)));
   // C06: the unrecorded orders this bot withdrew in the last day (/live says so too; never shown here). The ones still open are
@@ -20999,11 +21011,13 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
     +"——要再亏满一个 LIVE_MAX_DAILY_LOSS_USD（$"+cap+"）才会再次停机":"现在不设亏损上限（LIVE_MAX_DAILY_LOSS_USD=0），解除后不再按亏损停机")+"。不解除的话，它到明天 0 点（北京时间）自动解除");
   if(L.preopen_paused)lines.push("· 开盘前预挂的手动暂停（撤单、紧急停止或 /preopen pause 时暂停的）：预挂会重新挂单");
   if(!lines.length)return "";
+  const pstop=data.preopen&&data.preopen.loss_stop;  // 1.155.12: not lifted by this — said before the owner presses it
   return "点“恢复”会同时解除：\n"+lines.join("\n")+"\n\n之后满足条件的建议会重新在 Predict 真实下单"+(L.mode==="on"?"":"（现在是 LIVE="+L.mode+"，不开新仓）")+"。"
+    +(pstop?"\n\n开盘前预挂不会因此恢复——"+pstop+"。":"")
     +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
-  const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。",true);return}$("toast").hidden=true;
+  const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":""),true);return}$("toast").hidden=true;
   if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
 // the page is scrolled (the bar's own figures are renderBar's; this button is put after them)
@@ -32145,6 +32159,7 @@ class Bot:
                                                else ",".join(f"{float(p) * 100:g}x{float(s):g}" for p, s in c.preopen.btc5_deep)),
                   **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
+                  "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),
                   "PREOPEN_APP_TRADING_PER_MIN": str(c.preopen.app_trading), "PREOPEN_APP_GENERAL_PER_MIN": str(c.preopen.app_general),
                   "PREOPEN_EXCLUSIVE": flag(c.preopen.exclusive), "PREOPEN_APP_AUTO": flag(c.preopen.app_auto), "PREDICT_RATE_AUTO": flag(c.predict_rate_auto),
                   "RULE_TAKER": c.rules.mode, "RULE_MAX_DAY_USD": plain(c.rules.max_day_usd), **{name: str(c.rules.price(key)) for key, name in RULE_SETTING_KEYS.items()},

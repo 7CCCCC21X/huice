@@ -178,6 +178,7 @@ DEAD_WITHDRAW_S = 30     # a crashed controller's withdrawal from an operator's 
 BULK_REFUSED_MAX = 2     # a pair whose batch withdrawal stopped on a refusal of the request this often goes to the per-pair path (an id of its own Predict will not take)
 FINALS_WAIT_MS = 30 * 60_000  # winding down: once nothing can rest, the withdrawn orders' final fills are read this long at most (the rest at the next start)
 MAY_REST = {"open", "placing", "unknown", "prepared"}  # order states that may be on the book: sent, or being sent, for all we know
+LOSS_STOP_KEY = "loss_stop"  # 1.155.12: the ledger's settings row holding the day this mode's own loss line tripped (Controller.keep_loss)
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
 FULL_SCAN_MS = 60_000  # a full scan (up to MISS_STOP unlisted per card) this often; between them each card's first unlisted window alone is asked every poll
@@ -1191,6 +1192,12 @@ def settle_wait_text(pair: dict, now_ms: int) -> str:
 
 def hms(ms: int) -> str:
     return dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S")
+
+
+def usd_short(x: float) -> str:
+    """An amount as a loss line is typed (1.155.12): $105, $105.37, $1,000 — no ".00"."""
+    text = f"{x:,.2f}"
+    return "$" + (text[:-3] if text.endswith(".00") else text)
 
 
 def when(ms: int, now_ms: int) -> str:
@@ -3477,6 +3484,8 @@ class Controller:
         self.stuck_checked_ms = 0
         self.stop = asyncio.Event()  # this mode's own stop (the page switching it off, a settings change): its run() withdraws the orders on the way out
         self.manual_pause = self.ledger.pause()
+        kept_loss = self.ledger.kept(LOSS_STOP_KEY)  # 1.155.12: this mode's own loss line tripped today and not lifted (loss_today): a restart keeps it
+        self.loss_rec: dict = dict(kept_loss) if isinstance(kept_loss, dict) else {}
         self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
         self.archive(self.now())
         self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
@@ -4163,7 +4172,8 @@ class Controller:
 
     def withdrawing(self) -> str:
         """An operator's stop, which withdraws the resting pairs: the mode switched off (winding down, 1.141.0) or paused, real
-        trading off, paused or killed, the day's loss cap reached. Not the process or the mode stopping (on_stop decides
+        trading off, paused or killed, the day's loss cap reached, this mode's own loss line reached (1.155.12, loss_stop).
+        Not the process or the mode stopping (on_stop decides
         what stays on the book), and not the account not verified yet at a start (1.128.3: that withdrew every pair just
         taken over, and re-quoted them)."""
         c = self.owner.config
@@ -4175,10 +4185,11 @@ class Controller:
             return "真实交易未开启"
         if reason := self.owner.live_paused() or self.owner.live_killed():
             return reason
-        cap = c.live_max_daily_loss_usd
-        if cap and self.daily_pnl() + self.owner.live_daily_pnl(self.owner.sim_trades(), self.now()) + float(getattr(self.owner, "rules_pnl", lambda: 0.0)()) <= -cap:  # the rule taker's day too (1.153.0)
+        cap, line = c.live_max_daily_loss_usd, self.loss_line()
+        mine = self.daily_pnl() if cap or line else 0.0  # (summed once for both: it walks the day's records)
+        if cap and mine + self.owner.live_daily_pnl(self.owner.sim_trades(), self.now()) + float(getattr(self.owner, "rules_pnl", lambda: 0.0)()) <= -cap:  # the rule taker's day too (1.153.0)
             return "已达到今日真实亏损上限"
-        return ""
+        return self.loss_stop(mine) if line else ""  # 1.155.12: this mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD)
 
     def blocked(self) -> str:
         """Why nothing new goes out: stopping, an operator's stop (withdrawing), or the account not verified yet."""
@@ -4187,6 +4198,91 @@ class Controller:
         if why := self.withdrawing():
             return why
         return "账户未就绪" if not self.owner.live.ready else ""
+
+    # --- 1.155.12: this mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD; the owner: "预挂的加个止损线") ----------------------------
+    def loss_line(self) -> float:
+        """PREOPEN_MAX_DAILY_LOSS_USD: this mode's own loss line, 0 = none. A top-level setting read at use: saving it on the control
+        page restarts no controller (LiveBot.preopen_apply restarts one on any change of PreopenSettings) — raised or set to 0,
+        it lifts the stop at the cancellation loop's next pass (check_loss_stop)."""
+        return float(getattr(self.owner.config, "preopen_max_daily_loss_usd", 0) or 0)
+
+    def beijing_day(self) -> str:
+        return dt.datetime.fromtimestamp(self.now() / 1000, core.BEIJING).date().isoformat()  # (daily_pnl's day)
+
+    def loss_today(self) -> dict | None:
+        """Today's trip of the loss line (Beijing day) as check_loss_stop kept it; None for none — never tripped, lifted, or an
+        earlier day's (the day's end lifts it: today's P&L starts again at nothing)."""
+        rec = self.loss_rec
+        return rec if rec and rec.get("day") == self.beijing_day() else None
+
+    def loss_stop(self, pnl: float | None = None) -> str:
+        """Why this mode is stopped by its own loss line, "" when it is not. Today's settled P&L of this mode alone (daily_pnl;
+        ``pnl`` when the caller has summed it) at or under −line stops it: withdrawing says so, so every resting pair is withdrawn
+        (due — a free withdrawal, quoted again once the stop lifts) and nothing new goes out. The model trader and the rule taker
+        are not stopped by it: the day's stop of all three together (LIVE_MAX_DAILY_LOSS_USD) is apart and as before.
+
+        Once tripped it holds for the rest of the Beijing day — a later win taking the figure back over the line, a restart, the
+        page's 恢复 or /live resume do not lift it (check_loss_stop keeps the trip in the ledger). The line raised past both the
+        one it tripped at and the day's loss, or set to 0, lifts it at once: the owner's way back the same day ("触及到止损 想手动
+        恢复 直接修改止损金额会恢复吗" — for the day's stop of all three it took the resume as well). A line lowered under the trip's
+        keeps it stopped."""
+        line = self.loss_line()
+        if not line:
+            return ""
+        pnl = self.daily_pnl() if pnl is None else pnl
+        rec = self.loss_today()
+        tripped = float(rec.get("line") or 0) if rec else 0.0
+        if pnl > -line and line > tripped:
+            return ""
+        import live
+        how = f"把“预挂当日止损线”改到大于 {usd_short(max(tripped, -pnl))} 或改成 0 就恢复，不改的话北京时间 0 点自动恢复"
+        if pnl > -line:  # tripped earlier today, the day back over the line since: held all the same
+            at = dt.datetime.fromtimestamp(int(rec.get("at") or 0) / 1000, core.BEIJING).strftime("%H:%M")
+            return (f"预挂止损：今天 {at} 预挂已结算亏到 {live.money(float(rec.get('pnl') or 0))}，到了预挂当日止损线 {usd_short(tripped)}，"
+                    f"今天不再挂（现在 {live.money(pnl)}）；{how}")
+        return f"预挂止损：预挂今日已结算 {live.money(pnl)}，到了预挂当日止损线 {usd_short(line)}，今天不再挂；{how}"
+
+    def check_loss_stop(self, now: int) -> None:
+        """The loss line's trip kept and its lift done — each told to the owner — from the cancellation loop, twice a second
+        (loss_stop judges by the kept trip meanwhile). Tripped — the day at or under −line, and no trip kept today at this line or
+        a higher one: kept with the line, the day's figure and the time (keep_loss). A trip kept today and the line now 0, or
+        raised past the line it tripped at with the day above the new one: lifted. An earlier day's is no longer today's."""
+        rec, line = self.loss_today(), self.loss_line()
+        if rec is None and not line:
+            return
+        pnl = self.daily_pnl()
+        import live
+        if rec is not None and (not line or (line > float(rec.get("line") or 0) and pnl > -line)):
+            self.keep_loss({})
+            self.notify("▶️ 开盘前预挂：预挂止损已解除——" + ("预挂当日止损线改成了 0（不设）" if not line else f"预挂当日止损线改成了 {usd_short(line)}")
+                        + f"，今天预挂已结算 {live.money(pnl)}；恢复挂单，撤掉的场次还没到“距开场不足几秒不再新挂”的会重新挂"
+                        + (f"。预挂今天再亏到 {live.money(-line)} 会再停" if line else ""), key=f"preopen:loss:lift:{now}")
+            rec = None
+        if line and pnl <= -line and (rec is None or line > float(rec.get("line") or 0)):
+            self.keep_loss({"day": self.beijing_day(), "line": line, "pnl": round(pnl, 6), "at": now})
+            self.notify(f"🛑 开盘前预挂：预挂今日已结算 {live.money(pnl)}，到了预挂当日止损线 {usd_short(line)}——预挂的挂单全部撤掉、今天不再挂"
+                        "（撤单以 Predict 的确认为准；已成交的等结果照常结算）。原策略和规则吃单照常。"
+                        f"想今天恢复：把控制台“预挂当日止损线”改到大于 {usd_short(-pnl)}（今天预挂已亏的数）或改成 0，保存后马上恢复；"
+                        "不改的话北京时间 0 点自动恢复（点“恢复”或 /live resume 不解除它）。", key=f"preopen:loss:stop:{now}")
+
+    def keep_loss(self, rec: dict) -> None:
+        """The loss line's trip as it now stands ({} = none), in memory and in the ledger's settings (Ledger.kept): a restart
+        finds it. A write that fails (a full disk) is said; this run holds the stop by the copy in memory all the same."""
+        self.loss_rec = dict(rec)
+        try:
+            self.ledger.kept(LOSS_STOP_KEY, self.loss_rec)
+        except Exception as error:
+            self.error = f"预挂止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}"
+
+    def loss_text(self) -> str:
+        """/preopen's line of the day's loss stops (1.155.12): this mode's settled P&L today against its own line, and the day's
+        stop of all three (LIVE_MAX_DAILY_LOSS_USD) it is counted in."""
+        import live
+        line, cap, pnl = self.loss_line(), float(getattr(self.owner.config, "live_max_daily_loss_usd", 0) or 0), self.daily_pnl()
+        own = ((f"预挂当日止损线 {usd_short(line)}" + ("（已触发：今天不再挂）" if self.loss_stop(pnl) else f"（预挂再亏 ${pnl + line:,.2f} 就停预挂）"))
+               if line else "没设预挂当日止损线（控制台预挂一组“预挂当日止损线”）")
+        return (f"\n止损：预挂今日已结算 {live.money(pnl)}；{own}；"
+                + (f"总停机线 {usd_short(cap)}（风控里的“当日已结算亏损停机线”，原策略＋预挂＋规则吃单合计）" if cap else "总停机线不设"))
 
     def hold(self) -> str:
         """Why no new pair goes out right now, for the status line: the pause (blocked), the account snapshot not read yet
@@ -7349,6 +7445,7 @@ class Controller:
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
                 self.stuck_checked_ms = now
                 self.check_stuck(now)
+            self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
             due = self.due(now)
             if due:
                 active = [p for p in due if p["phase"] == "active"]
@@ -7671,6 +7768,7 @@ class Controller:
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
                 + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
+                + self.loss_text()
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
                 + self.room_line()
                 + self.finals_line()
