@@ -7936,7 +7936,9 @@ PREDICT_META_KEEP_SECONDS = 86400  # FEED-CACHE-GROWTH: a market no card follows
 PREDICT_REWARD_SECONDS = 60    # price-ladder reward metadata is refreshed every minute
 PREDICT_REWARD_STALE_SECONDS = 120  # allows the normal refresh to finish across a 60-second alert confirmation
 PREDICT_POINTS_STALE_SECONDS = 3 * PREDICT_META_SECONDS  # other markets' points (read with the fee) are shown this long
-PREDICT_STRIKE_SECONDS = 300   # a known target price is re-read this often (the site may correct it)
+PREDICT_STRIKE_SECONDS = 300   # a known target price is looked at again this often — and kept as it is: the read that could change it was
+                               # GraphQL's alone (gone in 1.155.15; refused since 2026-11, and never made with PREDICT_GRAPHQL=off). A
+                               # figure Predict corrects is taken at a restart, with the card's next slug, or by /market
 PREDICT_MISS_SECONDS = 60      # an unknown slug is looked up again after this long (new markets show up within a minute)
 PREDICT_STRIKE_EAGER_SECONDS = 5  # a missing start price is asked for again this soon when asked eagerly (a window just started: Bot.updown_strike)
 PREDICT_LIST_SECONDS = 600     # a category's market list is read again this often: levels and deadlines Predict adds later
@@ -8098,6 +8100,14 @@ def predict_markets(data: Any) -> list[dict]:
                 walk(value, depth + 1)
     walk(data)
     return list({m["id"]: m for m in found}.values())
+
+
+def category_record(data: Any) -> bool:
+    """Whether a REST answer to /categories/<slug> is a category's record at all — with markets in it or with none: a JSON
+    object that carries the category under "data" (as Predict sends it) and does not say success: false. Anything else under
+    HTTP 200 — an error in an envelope, null, a list, a string — says nothing of the category: a read that failed, not "not
+    listed" (PredictFeed.find, /diag's probe; the review of 1.155.15)."""
+    return isinstance(data, dict) and data.get("success") is not False and isinstance(data.get("data"), dict) and bool(data["data"])
 
 
 @dataclass(frozen=True)
@@ -8630,7 +8640,7 @@ class PredictFeed:
         (t0, n0), (t1, n1) = self.rate_samples[0], self.rate_samples[-1]
         return (n1 - n0) / (t1 - t0) if t1 - t0 >= 5 else None
 
-    async def fetch(self, url: str, payload: dict | None = None, ahead: bool = False) -> Any:
+    async def fetch(self, url: str, ahead: bool = False) -> Any:
         """One Predict request, at most PREDICT_PARALLEL at a time; a 429 (or any retry_after) pauses them all. 1.154.21: a
         REST read goes out on the rule taker's key while that one is idle and has a token to spare (lent_key); refused there
         before anything was read — that key's limit, a 401 / 403 — it is asked once more on the feed's own key, and nothing
@@ -8644,13 +8654,13 @@ class PredictFeed:
         lent = self.lent_key() if rest and not ahead else ""
         if lent:
             try:
-                return await self.fetch_with(url, payload, lent)
+                return await self.fetch_with(url, lent)
             except LentBack:
                 pass  # (1.154.47: the key was taken back while this read waited for its token there: on the feed's own)
             except RemoteError as error:
                 if not self.lent_refusal(error, lent):
                     raise
-        return await self.fetch_with(url, payload, self.api_key(), ahead)
+        return await self.fetch_with(url, self.api_key(), ahead)
 
     def lent_refusal(self, error: RemoteError, key: str) -> bool:
         """Whether a read's failure on the borrowed key is that key's refusal of it (fetch): its limit — the rule taker's
@@ -8668,8 +8678,10 @@ class PredictFeed:
                 return True
         return False
 
-    async def fetch_with(self, url: str, payload: dict | None, key: str, ahead: bool = False) -> Any:
-        """fetch, with ``key`` in x-api-key (the feed's own, or the borrowed one): the key's budget, the gate, the request."""
+    async def fetch_with(self, url: str, key: str, ahead: bool = False) -> Any:
+        """fetch, with ``key`` in x-api-key (the feed's own, or the borrowed one): the key's budget, the gate, the request.
+        (1.155.15: a GET alone — the payload was the GraphQL request's. ``rest`` stays: the key goes to Predict's REST host and
+        to no other, whatever address a caller hands in.)"""
         rest = url.startswith(PREDICT_REST)
         if rest:
             # the key's budget, shared with the trading clients (1.154.0) unless the feed has its own (1.154.5); behind their reads
@@ -8694,7 +8706,7 @@ class PredictFeed:
                 if not self.rate_samples or time.monotonic() - self.rate_samples[-1][0] >= 1:
                     self.rate()  # sampled as the reads go, so /diag has a minute of them
             try:
-                raw = await predict_blocking(_http_get, url, payload, SOURCE_TIMEOUT, ({"x-api-key": key} if key else {}) if rest else {})
+                raw = await predict_blocking(_http_get, url, None, SOURCE_TIMEOUT, ({"x-api-key": key} if key else {}) if rest else {})
             except RemoteError as error:
                 if (error.retry_after or "429" in str(error)) and key == self.api_key():  # (the borrowed key's limit is not this feed's: lent_refusal)
                     self.blocked_until = max(self.blocked_until, time.monotonic() + max(error.retry_after, PREDICT_BACKOFF_SECONDS))
@@ -8753,17 +8765,23 @@ class PredictFeed:
         return found
 
     async def find(self, slug: str) -> list[dict]:
-        """slug -> the markets of its REST category (/categories/<slug>, every one of them: 1.83.0). [] = not listed (HTTP
-        404); any other failure raises, and is not cached as "not listed" (1.154.76, an outside audit, P1-15: REST's 500 or
-        timeout read as "not listed" — cached as such for PREDICT_MISS_SECONDS, the market missing from the step)."""
+        """slug -> the markets of its REST category (/categories/<slug>, every one of them: 1.83.0). [] = not listed: HTTP
+        404, or the category's record with no market in it. Any other failure raises, and is not cached as "not listed"
+        (1.154.76, an outside audit, P1-15: REST's 500 or timeout read as "not listed" — cached as such for
+        PREDICT_MISS_SECONDS, the market missing from the step) — an answer under HTTP 200 that is no category's record among
+        them (category_record; the review of 1.155.15: an error in an envelope, null or a list read as "not listed" once the
+        GraphQL lookup's own failure no longer stood beside it)."""
         try:
             raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
         except (RemoteError, TimeoutError, OSError) as error:
             if "HTTP 404" in str(error):
                 return []  # REST answered "no such category"
-            raise RemoteError(clean_error(error)) from None
+            raise RemoteError(clean_error(error) or type(error).__name__) from None  # (a bare timeout has no words of its own)
+        found = predict_markets(raw)
+        if not found and not category_record(raw):
+            raise RemoteError("Predict 的类别应答里没有类别记录")
         self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
-        return predict_markets(raw)
+        return found
 
     async def orderbook(self, market: dict) -> tuple[tuple, tuple, str]:
         # 1.154.5: Predict's path takes the market's integer id — anything else is answered 400 ("failed to parse path `param0`
@@ -21999,6 +22017,7 @@ class WebServer:
 
 DIAG_TIMEOUT = 12      # seconds per probe
 DIAG_PARALLEL = 4      # probes in flight at once (gentle on free feeds that drop bursts)
+DIAG_PREDICT_BOOKS = 3  # Predict's probe: the books asked for at most, one after another, while each answers "no book" (HTTP 404)
 
 
 @dataclass(frozen=True)
@@ -22473,7 +22492,7 @@ COMMANDS: tuple[Command, ...] = (
             "不写卡 = 全部卡合计；15分 = 所有 15 分钟卡；范围：今天、昨天、7d、30d、14天、2026-11-20 2026-11-25（默认 7 天）"),
     Command("markout", "成交后市场走向（文字）：全部 / 挂单 / 吃单，15 分钟市场再按下单时离结束的分钟数和窗口开始的整点分组", "海力士 挂",
             "筛选词和 /journal 一样；1 / 5 / 30 分钟后盘口中间价 − 成交价、模型公平价的变化，持续为负 = 挂单被信息领先的对手吃掉"),
-    Command("market", "看 Predict 对一张卡当前市场的说法：市场号、类别类型、结果名称、状态、起点价（startPrice）、详情里和价格有关的字段，以及卡片定价用的起点", "btc15分涨跌"),
+    Command("market", "看 Predict 对一张卡当前市场的说法：市场号、结果名称、状态、起点价（startPrice）、详情里和价格有关的字段，以及卡片定价用的起点", "btc15分涨跌"),
     Command("sim", "模拟交易：净优势 ≥10¢ 时买 100 份，看长期是赚还是亏（只记账，不下单）"),
     Command("live", "真实交易（LIVE=on）：钱包、余额、真实订单、持仓与风控；暂停/恢复/撤单/领取；fills 把账户持仓和记录逐项核对", "pause|resume|cancel all|redeem|redeem check|redeem forget 市场号|check|fills",
             "LIVE=on 时模拟交易的每个决定都会在 Predict 真实下单；/live pause 停止开新仓，/live resume 恢复"),
@@ -33020,44 +33039,76 @@ class Bot:
             # 1.155.15 (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found", and with the GraphQL probe's
             # 403 beside it "🚨 整组全部失败：Predict" — while 24 books were being pushed): the probe read the first book the feed
             # ever stored, whichever market that was, and a market with no book now (ended, or not yet matching: the feed
-            # itself takes that 404 for an answer, absent_at) failed it. Now the book the feed read or was pushed last, of the
-            # markets it does not hold absent
-            known = max((book for key, book in self.predict.books.items() if key not in self.predict.absent_at),
-                        key=lambda book: book.fetched_ms, default=None)
+            # itself takes that 404 for an answer, absent_at) failed it. Now the books the feed read or was pushed last, of the
+            # markets it does not hold absent: the freshest first — of those stamped together (a heartbeat restarts every live
+            # book's age at once, PredictStream.touch: by max() that was the first stored again) the one stored last — and a
+            # market that answers "no book" all the same (ended since the feed's last look: the feed learns that at its own
+            # next read, as late as PREDICT_PUSH_CHECK_SECONDS on) passes the probe on to the next, DIAG_PREDICT_BOOKS of them
+            # at most (the review of this release)
+            fresh = sorted(reversed([book for key, book in self.predict.books.items() if key not in self.predict.absent_at]),
+                           key=lambda book: int(book.fetched_ms or 0), reverse=True)[:DIAG_PREDICT_BOOKS]
             followed = next(iter(self.predict.slugs.values()), "")
-            if known is None and followed:
-                # ...and with no book to read (none yet: the first round since a start; or every market's held absent), the
-                # category of a market followed — the request the feed finds its markets with — so that Predict is probed all
-                # the same (the GraphQL probe was that until 1.155.15). "Not listed" (HTTP 404) is Predict answering
-                async def read_category(slug: str = followed) -> Any:
+            seen: dict[str, Any] = {"book": None, "gone": []}  # what read_books settled on, for check_books
+
+            def ahead(url: str) -> Any:
+                # (1.154.25: ahead of the key's queue — the feed's reads wait last of all there, and with the key at its pace the
+                # probe timed out unsent: "Predict 整组全部失败" while every book was being pushed and orders went through. The
+                # category's read goes the same way — the review of 1.155.15: queued as a feed's read it was never sent either)
+                fetch = self.predict.fetch
+                return fetch(url, ahead=True) if "ahead" in inspect.signature(fetch).parameters else fetch(url)  # (a stand-in's fetch may not take it)
+
+            async def read_category() -> Any:
+                # the category of a market followed — the request the feed finds its markets with: with no book to read (none
+                # yet: the first round since a start; every market's held absent; none of those asked had one) Predict is probed
+                # all the same (the GraphQL probe was that until 1.155.15). "Not listed" (HTTP 404) is Predict answering: None
+                try:
+                    return await ahead(f"{PREDICT_REST}/categories/{urllib.parse.quote(followed)}")
+                except RemoteError as error:
+                    if "HTTP 404" not in str(error):
+                        raise
+                    return None
+
+            def check_category(data: Any) -> str:
+                if data is None:
+                    return f"{followed}：Predict 有应答（这个市场还没上线）"
+                if found := predict_markets(data):
+                    return f"{followed}：{len(found)} 个市场"
+                if category_record(data):  # (as find() reads it: the category's record, no market in it yet)
+                    return f"{followed}：Predict 有应答（类别里还没有市场）"
+                raise ValueError("类别应答里没有类别记录")
+
+            async def read_books() -> Any:
+                seen["book"], seen["gone"] = None, []
+                for book in fresh:
                     try:
-                        return await self.predict.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+                        data = await ahead(f"{PREDICT_REST}/markets/{urllib.parse.quote(str(book.market_id))}/orderbook")
                     except RemoteError as error:
                         if "HTTP 404" not in str(error):
                             raise
-                        return None
+                        seen["gone"].append(book)  # an answer, and of this market alone: the next one says how Predict is
+                        continue
+                    seen["book"] = book
+                    return data
+                if not followed:
+                    raise RemoteError(f"试的 {len(seen['gone'])} 个市场，Predict 都答没有盘口（HTTP 404）")
+                return await read_category()  # none of them had a book: Predict answered each time — and what it says of a category
 
-                def check_category(data: Any, slug: str = followed) -> str:
-                    if data is None:
-                        return f"{slug}：Predict 有应答（这个市场还没上线）"
-                    if not (found := predict_markets(data)):
-                        raise ValueError("类别里没有市场记录")
-                    return f"{slug}：{len(found)} 个市场"
+            def check_books(data: Any) -> str:
+                known = seen["book"]
+                if known is None:
+                    gone = "、".join(f"{b.key} {b.market_id}" for b in seen["gone"])
+                    return f"试的 {len(seen['gone'])} 个市场（{gone}）Predict 都答没有盘口（HTTP 404，多半刚结束）；{check_category(data)}"
+                book = data.get("data", data) if isinstance(data, dict) else {}
+                if not isinstance(book, dict) or ("bids" not in book and "asks" not in book):
+                    raise ValueError("订单簿格式异常")
+                bids, asks = book.get("bids") or [], book.get("asks") or []
+                top = lambda rows: f"{float(rows[0][0]) * 100:.1f}¢×{float(rows[0][1]):g}" if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) >= 2 else "无"
+                return f"{known.key} 市场 {known.market_id}：买1 {top(bids)}｜卖1 {top(asks)}"
+
+            if fresh:
+                probes.append(("Predict", "REST 订单簿", read_books, check_books))
+            elif followed:
                 probes.append(("Predict", "REST 类别", read_category, check_category))
-            if known is not None:
-                def check_book(data: Any, mid: str = str(known.market_id), key: str = known.key) -> str:
-                    book = data.get("data", data) if isinstance(data, dict) else {}
-                    if not isinstance(book, dict) or ("bids" not in book and "asks" not in book):
-                        raise ValueError("订单簿格式异常")
-                    bids, asks = book.get("bids") or [], book.get("asks") or []
-                    top = lambda rows: f"{float(rows[0][0]) * 100:.1f}¢×{float(rows[0][1]):g}" if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) >= 2 else "无"
-                    return f"{key} 市场 {mid}：买1 {top(bids)}｜卖1 {top(asks)}"
-                # (1.154.25: ahead of the key's queue — the feed's reads wait last of all there, and with the key at its pace the
-                # probe timed out unsent: "Predict 整组全部失败" while every book was being pushed and orders went through)
-                def read_book(mid: str = str(known.market_id)) -> Any:
-                    url, fetch = f"{PREDICT_REST}/markets/{urllib.parse.quote(mid)}/orderbook", self.predict.fetch
-                    return fetch(url, ahead=True) if "ahead" in inspect.signature(fetch).parameters else fetch(url)  # (a stand-in's fetch may not take it)
-                probes.append(("Predict", "REST 订单簿", read_book, check_book))
 
         for name, url in FxRates.SOURCES:
             def check_fx(data: Any) -> str:

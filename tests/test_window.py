@@ -638,6 +638,9 @@ async def run():
                                  "Predict 起点价（startPrice）：100,000.5000",
                                  "卡片：起点 K 线 100,000.0000；定价用的起点 100,000.5000（Predict 起点价）；两者差 +0.001%"], said
     assert (await bbot.cmd_market(m.Request("/market", [], 1, 0, 42))).startswith("用法：/market ") and "没有名字含" in await bbot.cmd_market(m.Request("/market", ["没有这个"], 1, 0, 42))
+    # ...and /help's line for it names what it shows (the review of 1.155.15: it still listed the category's type)
+    about = next(c for c in m.COMMANDS if c.name == "market").help_line()
+    assert "类别类型" not in about and "类别类型" not in m.HELP and "GraphQL" not in m.HELP and "起点价" in about, about
     # 1.154.26: a missing start price is asked for every 5 s after the window's start only where the figure may come (REST
     # gave one for the kind within a day — or the kind has not been asked a minute's worth yet); a kind found to
     # give none, every STRIKE_UNSEEN_SECONDS — 11-18: GraphQL refused and the REST records carrying none, twenty-odd cards'

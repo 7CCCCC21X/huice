@@ -472,11 +472,14 @@ async def rest_lookup():
     calls = []
     answers = {"x-slug": {"data": {"markets": [{"id": "9", "conditionId": "0x9", "title": "X", "question": "X?"}]}},
                "bare": {"success": True, "data": {"id": 5, "slug": "bare", "title": "Bare", "markets": []}},
-               "down": m.RemoteError("HTTP 500: 接口请求失败"), "slow": TimeoutError(), "cut": OSError("connection reset")}
+               "down": m.RemoteError("HTTP 500: 接口请求失败"), "slow": TimeoutError(), "cut": OSError("connection reset"),
+               # under HTTP 200 and no category's record: an error in an envelope, null, a list, words, an empty record
+               "refused": {"success": False, "message": "boom"}, "null": None, "list": [], "words": "maintenance",
+               "hollow": {"success": True, "data": {}}, "nodata": {"success": True}, "denied": {"success": False, "data": {"message": "no"}}}
 
-    async def fetch(url, payload=None):
+    async def fetch(url, ahead=False):
         calls.append(url)
-        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
+        assert "graphql" not in url, f"no GraphQL request: {url}"
         answer = answers.get(url.rsplit("/", 1)[-1], m.RemoteError("HTTP 404: 接口请求失败"))
         if isinstance(answer, Exception):
             raise answer
@@ -492,15 +495,33 @@ async def rest_lookup():
     # while GraphQL was asked and refused, its error stood beside this answer and the lookup raised — an error on the card,
     # asked again each round. Not seen from Predict: 12-08, 478 windows probed — 278 listed, each with its market; 200 answered 404.)
     assert await feed.find("bare") == [] and await feed.resolve("bare") is None and feed.markets["bare"][0] is None
-    for slug, words in (("down", "HTTP 500"), ("slow", ""), ("cut", "")):
+    assert m.category_record(answers["bare"]) and m.category_record(answers["x-slug"]) and "bare" in feed.category_raw
+    # ...and only that: an answer under HTTP 200 that is no category's record says nothing of the category — a read that
+    # failed, as a 500 is (the review of 1.155.15: with the GraphQL lookup's failure no longer beside it, an error in an
+    # envelope read as "not listed", cached a minute). A failure with no words of its own keeps its kind for the card
+    record = "Predict 的类别应答里没有类别记录"
+    for slug, words in (("down", "HTTP 500: 接口请求失败"), ("slow", "TimeoutError"), ("cut", "connection reset"), ("refused", record),
+                        ("null", record), ("list", record), ("words", record), ("hollow", record), ("nodata", record), ("denied", record)):
+        assert not m.category_record(answers[slug]), slug
         try:
             await feed.find(slug); assert False, slug
         except m.RemoteError as error:
-            assert words in str(error), (slug, error)
+            assert str(error) == words, (slug, error)
         try:
             await feed.resolve(slug); assert False, slug
         except m.RemoteError:
             assert slug not in feed.markets, "a failure is not cached as a miss: asked again at the next step"
+        assert slug not in feed.category_raw, slug  # (nor kept for the start price)
+    # a list held and due again: the answer that is no record keeps the list and is asked again in a minute, as any failed
+    # read (resolve_all) — the category's record with no market in it keeps it for the list's whole time
+    held = await feed.resolve_all("x-slug")
+    assert [mk["id"] for mk in held] == ["9"]
+    for answer, again in (({"success": False, "message": "boom"}, m.PREDICT_MISS_SECONDS), (answers["bare"], m.PREDICT_LIST_SECONDS)):
+        feed.market_lists["x-slug"] = (held, time.monotonic() - m.PREDICT_LIST_SECONDS - 1)
+        answers["x-slug"] = answer
+        assert await feed.resolve_all("x-slug") == held
+        left = feed.market_lists["x-slug"][1] + m.PREDICT_LIST_SECONDS - time.monotonic()
+        assert abs(left - again) < 5, (answer, left)
     # the target price in the market's details, under whichever name
     assert m.market_start_price({"startPrice": "96.62"}) == D("96.62") and m.market_start_price({"marketData": {"startPrice": 96.62}}) == D("96.62")
     assert m.market_start_price({"priceToBeat": "0"}) is None and m.market_start_price({}) is None and m.market_start_price({"targetPrice": "x"}) is None

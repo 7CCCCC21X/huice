@@ -50,27 +50,36 @@ class TG:
 
 
 async def predict_probe(cfg):
-    """1.155.15: /diag's probe of Predict reads a market that has a book — the one the feed read or was pushed last, never one
-    it holds absent (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found" on the first book ever stored,
-    "🚨 整组全部失败：Predict" with every book being pushed) — and, with no book to read, the category of a market followed."""
+    """1.155.15: /diag's probe of Predict reads a market that has a book — of the books the feed read or was pushed last, never
+    one it holds absent (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found" on the first book ever
+    stored, "🚨 整组全部失败：Predict" with every book being pushed) — and, with no book to read, the category of a market
+    followed. The review of the release: books stamped together are asked the last stored first; a market that answers "no
+    book" passes the probe on to the next, three at most, then to the category; every read goes ahead of the key's queue; a
+    category's record with no market in it is Predict answering, an answer that is no record is not."""
     bot = m.Bot(cfg, m.Store(":memory:"), FM(cfg), TG())
-    asked = []
+    asked, gone = [], {"11", "33"}
 
-    async def fetch(url, payload=None, ahead=False):
+    async def fetch(url, ahead=False):
         asked.append((url, ahead))
-        assert payload is None and "graphql" not in url, url
-        if url.endswith("/markets/11/orderbook") or url.endswith("/markets/33/orderbook"):
-            raise m.RemoteError("HTTP 404: Orderbook not found")  # the ended market, the one not matching yet
+        assert "graphql" not in url, url
+        if url.endswith("/orderbook") and url.rsplit("/", 2)[-2] in gone:
+            raise m.RemoteError("HTTP 404: Orderbook not found")  # an ended market, one not matching yet
         if url.endswith("/markets/22/orderbook"):
             return {"data": {"bids": [["0.48", "120"]], "asks": [["0.52", "80"]]}}
+        if url.endswith("/markets/44/orderbook"):
+            raise m.RemoteError("HTTP 502: 接口请求失败")
         if url.endswith("/categories/later-slug"):
             raise m.RemoteError("HTTP 404: 接口请求失败")
         if url.endswith("/categories/live-slug"):
             return {"data": {"id": 9, "markets": [{"id": "22", "conditionId": "0x22", "title": "t", "question": "q"}]}}
         if url.endswith("/categories/down-slug"):
             raise m.RemoteError("HTTP 502: 接口请求失败")
+        if url.endswith("/categories/bare-slug"):
+            return {"success": True, "data": {"id": 9, "slug": "bare-slug", "markets": []}}
         if url.endswith("/categories/odd-slug"):
             return {"data": {"id": 9}}
+        if url.endswith("/categories/junk-slug"):
+            return {"success": False, "message": "boom"}
         raise AssertionError(url)
 
     bot.predict.fetch = fetch
@@ -89,24 +98,65 @@ async def predict_probe(cfg):
     got = await probe()
     assert got.ok and got.name == "REST 订单簿" and got.detail == "LIVE 市场 22：买1 48.0¢×120｜卖1 52.0¢×80", got
     assert asked == [(m.PREDICT_REST + "/markets/22/orderbook", True)], asked  # (ahead of the key's queue, 1.154.25)
-    # the latest read is of a market the feed holds absent (404 answered: asked again in 5 minutes): not that one
+    # the latest read is of a market the feed holds absent (404 answered: asked again PREDICT_ABSENT_SECONDS on): not that one
     bot.predict.books["MID"] = book("MID", "33", NOW - 1_000)
     bot.predict.absent_at["MID"] = time.monotonic()
     asked.clear()
     got = await probe()
     assert got.ok and "LIVE 市场 22" in got.detail and asked == [(m.PREDICT_REST + "/markets/22/orderbook", True)], (got, asked)
-    # ...what the probe did before: the first stored, whichever market — the 404 the owner saw
-    old = next(iter(bot.predict.books.values()))
-    assert old.market_id == "11"
-    # no book to read at all: the category of a market followed — listed, not listed (an answer: Predict is up), refused, odd
-    bot.predict.books = {"MID": book("MID", "33", NOW - 1_000)}  # (held absent)
+    bot.predict.absent_at.clear()
+    order = lambda *mids: [(f"{m.PREDICT_REST}/markets/{mid}/orderbook", True) for mid in mids]
+    # books stamped together (a heartbeat restarts every live book's age at once): the one stored last is asked — by max() it
+    # was the first stored again, the ended market's
+    bot.predict.books = {"OLD": book("OLD", "11", NOW), "LIVE": book("LIVE", "22", NOW)}
+    asked.clear()
+    got = await probe()
+    assert got.ok and "LIVE 市场 22" in got.detail and asked == order("22"), (got, asked)
+    # the freshest book's market answers "no book" (ended since the feed's last look, not held absent yet): an answer about
+    # that market — the next one is asked, and Predict is not said to have failed
+    bot.predict.books = {"LIVE": book("LIVE", "22", NOW - 5_000), "MID": book("MID", "33", NOW - 1_000)}
+    asked.clear()
+    got = await probe()
+    assert got.ok and got.detail == "LIVE 市场 22：买1 48.0¢×120｜卖1 52.0¢×80" and asked == order("33", "22"), (got, asked)
+    # ...any other failure is Predict's own: said at once, no other market asked
+    bot.predict.books = {"LIVE": book("LIVE", "22", NOW - 5_000), "BAD": book("BAD", "44", NOW - 1_000)}
+    asked.clear()
+    got = await probe()
+    assert not got.ok and got.detail == "请求失败：HTTP 502: 接口请求失败" and asked == order("44"), (got, asked)
+    # none of the markets asked has a book — three at most (DIAG_PREDICT_BOOKS), the fourth is not asked: Predict answered each
+    # time, and the category of a market followed is read behind them; the line says both
+    gone |= {"66", "77"}
+    bot.predict.books = {"A": book("A", "11", NOW - 4_000), "B": book("B", "33", NOW - 3_000), "C": book("C", "66", NOW - 2_000), "E": book("E", "77", NOW - 1_000)}
+    bot.predict.slugs = {"LIVE": "live-slug"}
+    asked.clear()
+    row = predict_of()[0]
+    got = await m.run_probe(*row)
+    assert m.DIAG_PREDICT_BOOKS == 3 and asked == order("77", "66", "33") + [(m.PREDICT_REST + "/categories/live-slug", True)], asked
+    assert got.ok and got.name == "REST 订单簿", got
+    assert got.detail == "试的 3 个市场（E 77、C 66、B 33）Predict 都答没有盘口（HTTP 404，多半刚结束）；live-slug：1 个市场", got.detail
+    assert (await m.run_probe(*row)).detail == got.detail  # (the same probe run again starts afresh: nothing is carried over)
+    bot.predict.slugs = {"X": "down-slug"}  # ...and Predict not answering there is the failure it is
+    got = await probe()
+    assert not got.ok and got.detail == "请求失败：HTTP 502: 接口请求失败", got
+    bot.predict.slugs = {"X": "junk-slug"}
+    got = await probe()
+    assert not got.ok and got.detail.startswith("内容异常：类别应答里没有类别记录"), got
+    bot.predict.slugs = {}  # (no market followed to ask of: the three answers are all there is)
+    got = await probe()
+    assert not got.ok and got.detail == "请求失败：试的 3 个市场，Predict 都答没有盘口（HTTP 404）", got
+    # no book to read at all: the category of a market followed — listed, not listed and listed with no market yet (answers:
+    # Predict is up), refused, and an answer that is no category's record. Ahead of the key's queue as the book's read is
+    # (queued as a feed's read, with the key at its pace it timed out unsent: the review of 1.155.15)
+    bot.predict.books = {"MID": book("MID", "33", NOW - 1_000)}
+    bot.predict.absent_at["MID"] = time.monotonic()  # (held absent)
     for slug, ok, said in (("live-slug", True, "live-slug：1 个市场"), ("later-slug", True, "later-slug：Predict 有应答（这个市场还没上线）"),
-                           ("down-slug", False, "请求失败：HTTP 502: 接口请求失败"), ("odd-slug", False, "内容异常：类别里没有市场记录")):
+                           ("bare-slug", True, "bare-slug：Predict 有应答（类别里还没有市场）"), ("odd-slug", True, "odd-slug：Predict 有应答（类别里还没有市场）"),
+                           ("down-slug", False, "请求失败：HTTP 502: 接口请求失败"), ("junk-slug", False, "内容异常：类别应答里没有类别记录｜返回：")):
         bot.predict.slugs = {"X": slug}
         asked.clear()
         got = await probe()
         assert got.name == "REST 类别" and got.ok is ok and got.detail.startswith(said), (slug, got)
-        assert asked == [(m.PREDICT_REST + "/categories/" + slug, False)], asked
+        assert asked == [(m.PREDICT_REST + "/categories/" + slug, True)], asked
     bot.predict.books = {}
     bot.predict.slugs = {"X": "live-slug"}
     assert (await probe()).detail == "live-slug：1 个市场"
