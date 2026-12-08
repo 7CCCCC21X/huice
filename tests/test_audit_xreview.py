@@ -900,7 +900,8 @@ async def place_success_after_end():
     cancel_sent=0 — a second removal, its "noop" turning cancel_confirmed False and, with a single-order read that no longer knows
     a removed order, the confirmed cancel "unknown" (the side blocked for minutes, a false ❓ alert); a taker's attempt failed
     twice; a record ended by its market's result tracked "open" again; a 📤 notice after the order's end. A record ended WITHOUT
-    its order found (an unknown one released before the answer came) is still tracked and reserved by the answer, as before."""
+    its order found (an unknown one released before the answer came) learns from the answer that Predict has the order: withdrawn
+    by its id (1.155.14, an outside audit, 12-07: D5 — it was tracked "open" under a record whose status stayed "cancelled")."""
     mkt = lambda fair, at: hsi(fair, [("0.55", "300")], [("0.58", "400")], at)
     removals = lambda fake, oid: sum(1 for c in fake.calls if c == ("remove", [oid]))
     UP = "1011"  # the Up outcome's token: the order held in flight is the Up side's
@@ -1001,8 +1002,9 @@ async def place_success_after_end():
     assert any(e["what"].startswith(f"已下单 #{oid}") for e in t["live"]["events"]) and not any(c[0] == "remove" for c in bot.live.api.calls)
 
     # control: a record ended WITHOUT its order found — "unknown" (the hash read came before Predict had the order), then released
-    # by an operator — learns from the answer that Predict has the order: tracked and reserved by the id, as before (never left
-    # resting untracked)
+    # by an operator — learns from the answer that Predict has the order: withdrawn by the id (never left resting untracked).
+    # 1.155.14 (an outside audit, 12-07: D5): it was tracked "open" and reserved with its status left "cancelled" — its slot free
+    # for a fresh order beside it, and passed by the withdrawals that take resting records (the loss stop, LIVE=off)
     bot = make_bot(SIM_WAYS="maker", SIM_MAKER_EXIT_CENTS="5")
     world["markets"] = [mkt(0.70, NOW)]
     await bot.live_prepare(); await bot.live_prefetch(NOW)
@@ -1026,9 +1028,11 @@ async def place_success_after_end():
     assert bot.live_release_command([tid.lower()], at).startswith("已释放")
     assert t["live"]["state"] == "done" and bot.live_reserved(t) == 0, t["live"]
     answer.set()
-    await lane
+    await lane  # (the pass then sends the cancels it finds unsent: sim_express_after)
     oid = t["live"].get("order_id")
-    assert t["live"]["state"] == "open" and oid in fake.open and bot.live_reserved(t) > 0, t["live"]
+    assert oid and t["live"]["state"] == "done" and t["live"]["final"] == "cancelled" and oid not in fake.open, t["live"]
+    assert removals(fake, oid) == 1 and bot.live_reserved(t) == 0 and t["status"] == "cancelled", (fake.calls, t["status"])
+    assert any(e["what"].endswith("这笔记录已按状态未知释放：随即撤单") for e in t["live"]["events"]), t["live"]["events"][-4:]
 
 
 asyncio.run(place_success_after_end())

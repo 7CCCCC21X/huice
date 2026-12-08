@@ -1,5 +1,8 @@
 # Real trading (LIVE=on, live.py) signs Predict.fun orders and BNB-chain transactions with eth-account.
 # Everything else is the Python standard library; Docker supplies Python 3.12.
+# The image installs requirements.lock.txt: these two and everything under them, pinned with their hashes (1.155.14).
+# After changing a line here, regenerate it with Python 3.12 (pip-tools):
+#   pip-compile --generate-hashes --no-emit-index-url --output-file=requirements.lock.txt --strip-extras requirements.txt
 eth-account==0.14.0
 # Predict's WebSocket (PREDICT_WS=on, main.py PredictStream): the hot markets' books pushed as they change.
 websockets==15.0.1

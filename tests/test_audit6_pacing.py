@@ -556,13 +556,13 @@ def keepalive() -> None:
             except m.RemoteError as error:
                 assert str(error) == "HTTP 302: 重定向没有跟随（去向不是 http/https 网址）", (where, error)
         assert handed == [], handed
-        # ...plain http still the urllib way (credentials dropped: tests/test_http.py)
+        # ...plain http refused too (1.155.14, outside audit E5: it went the urllib way, in clear — tests/test_http.py)
         SCRIPT[host] = [Answer(301, b"", {"Location": "http://plain.example.test/x"})]
         try:
             HTTP_GET(f"https://{host}/y"); raise AssertionError("no error")
         except m.RemoteError as error:
-            assert str(error) == "网络错误 (OSError)", error
-        assert handed == ["http://plain.example.test/x"], handed
+            assert str(error) == "HTTP 301: 重定向没有跟随（从 https 降为 http）", error
+        assert handed == [], handed
     finally:
         m.HTTPS_CONNECTION, urllib.request.getproxies, urllib.request.urlopen = real_conn, real_proxies, real_urlopen
         m._POOL.clear()

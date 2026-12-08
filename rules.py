@@ -133,6 +133,11 @@ LIFE_WORD = "距订单到期不足 2 分钟"  # before_send's word for it
 # long as the signature lasts can be taken at the rule's price in the window's first two minutes — the window's size at most.
 TAIL_LIFE_S = (PREDICT_MIN_LIFE_MS + LIFE_SPARE_MS) // 1000  # 125
 TAIL_AGAIN_MS = 1_000
+# 1.155.14 (an outside audit, 12-07: B2): ...and that withdrawal no longer waits for the tick. follow runs at the tick's end, after
+# every window's look and send, and one look's read that hung there (tomorrow's window of the same time is probed for its listing
+# every PROBE_FAST_S through exactly these two minutes; a read's timeout is 12 s) kept the rest on the book into the window. Each
+# such order answered with an id has a guard of its own beside the tick (tail_guard), looking at it every TAIL_GUARD_S
+TAIL_GUARD_S = 0.1
 FILL_READ_MS = 1_500          # an order is read this long after its answer; what has not filled then is withdrawn
 LATE_FILL_MS = 60_000         # an order off the book is final only by a read this long after it left: an earlier one may not show its
 #                               last matches yet (the pre-open mode's LATE_FILL_MS; 1.153.3 — the first read after the cancel ended it,
@@ -549,12 +554,18 @@ def spent_on(recs: dict[str, dict], day: str, mode: str) -> float:
 
 def known_orders(recs: dict[str, dict], now_ms: int) -> tuple[set[str], set[str]]:
     """The real orders' ids and hashes of the last two days: the bot's checks of the account's open orders take them as its own
-    (1.153.3: a rule order caught on the list was announced as one nobody here placed)."""
+    (1.153.3: a rule order caught on the list was announced as one nobody here placed). 1.155.14 (an outside audit, 12-07: B4):
+    not one given up as never placed (NEVER_PLACED: refused, never sent, a 409 whose reads by hash never found it) while its
+    signature lasts — nothing here follows or withdraws it, so one on the account all the same is nobody's: told as such and
+    swept off this bot's markets (LiveBot.live_note_unknown, live_orphan_sweep). Taken for the taker's own, it rested there
+    unmanaged to its signed expiry (hours, for an order of the makers' moment). Past it, it takes nothing: still known."""
     ids, hashes, since = set(), set(), now_ms - 2 * core.DAY_MS
     for rec in recs.values():
         if rec.get("mode") != "on" or int(rec.get("start_ms") or 0) < since:
             continue
         for o in rec.get("orders") or []:
+            if o.get("state") in NEVER_PLACED and int(o.get("expires") or 0) * 1000 > now_ms:
+                continue
             if o.get("id"):
                 ids.add(str(o["id"]))
             for key in ("hash", "api_hash"):  # (1.154.33, R07: Predict's own hash too, where it gave one of its own — RuleTaker.send)
@@ -1215,6 +1226,8 @@ class RuleTaker:
         self.running = False               # the loop runs (run): only then is a pushed book looked at on the spot
         self.first_ticks = 0               # ticks begun by a pushed book in the turn that brought it (status)
         self.first_tasks: set = set()      # ...those still waiting for something (an order's answer): ended with the taker
+        self.tail_tasks: set = set()       # 1.155.14 (B2): the guards of orders of the start's last two minutes (tail_guard): ended with the taker
+        self.withdrawing: set[str] = set()  # ...and the order ids whose withdrawal is under way (withdraw_rest: one at a time an order)
         self.index_looks = 0               # looks at a window in its course that the index's arrival brought (priced, 1.154.24)
         self.index_late = 0                # ...and the indexes that came too old for one (INDEX_FRESH_MS: a clock apart from Binance's, a stalled socket)
         self.first_tick = False            # the tick under way was begun by a pushed book or an index (tick_first): what can wait is left to the loop's own
@@ -1426,10 +1439,15 @@ class RuleTaker:
         """The day's settled P&L the loss stop goes by — the model trader's, the pre-open mode's, the rules' own. A sum over the
         model trader's and the pre-open mode's records (12,800 and 39,000 on 11-17): 1.154.13 summed it once a tick; 1.154.15
         after the tick's looks (turn), so an order's own checks — the tick's gate, the order's, the one right before its bytes go
-        out — find it summed: up to PNL_FRESH_MS old, summed here only when older."""
+        out — find it summed: up to PNL_FRESH_MS old, summed here only when older or no longer of what it was summed over
+        (pnl_mark: the day, the model trader's settlements)."""
         now = self.now()
-        if self.pnl_at[0] and 0 <= now - self.pnl_at[0] <= PNL_FRESH_MS and self.pnl_of[:1] == (day_of(now),):
-            return self.pnl_at[1]  # (of today: yesterday's sum is not the new day's figure, however young — 1.154.26)
+        # (1.154.26: of today — yesterday's sum is not the new day's figure, however young. 1.155.14 (an outside audit, 12-07: B1):
+        # and of the model trader's settlements as they stand — only the day was compared here, so a loss it settled within
+        # PNL_FRESH_MS of the last sum was in no check of the next tick's orders, the tick's own sum coming after them (turn):
+        # an order could go out past the day's stop. Summed here then, once: the sum carries the mark it was made at)
+        if self.pnl_at[0] and 0 <= now - self.pnl_at[0] <= PNL_FRESH_MS and self.pnl_of == self.pnl_mark(now):
+            return self.pnl_at[1]
         return self.sum_pnl(now)
 
     def pnl_mark(self, now: int) -> tuple:
@@ -1437,7 +1455,9 @@ class RuleTaker:
         settlements (LiveBot.sim_settle bumps it). The sum was made again a second after the last one, whatever had been
         settled in between — and a window this taker settled itself (settle runs after the tick's sum) was not in the figure
         the next tick's orders were judged by. Summed again as soon as either moved, and right after a settlement of its own
-        — at a tick's end both, never on an order's way (turn, settle: the sum walks the day's records of all three)."""
+        — at a tick's end both (turn, settle: the sum walks the day's records of all three); 1.155.14 (an outside audit, 12-07:
+        B1): and on an order's way when the model trader settled since that sum (day_pnl_now) — the one sum the tick's end
+        would have made, made before the order instead of after it."""
         return day_of(now), getattr(self.owner, "__dict__", {}).get("live_pnl_epoch", 0)
 
     def sum_pnl(self, now: int) -> float:
@@ -1476,7 +1496,7 @@ class RuleTaker:
             if self.gc_off:  # (never left off)
                 self.gc_off = False
                 core.GC_WATCH.release()
-            side = [t for t in (streaming, lagging, self.warming, self.verifying, *self.rush_tasks, *self.first_tasks) if t is not None]
+            side = [t for t in (streaming, lagging, self.warming, self.verifying, *self.rush_tasks, *self.first_tasks, *self.tail_tasks) if t is not None]
             for task in side:
                 task.cancel()
             try:
@@ -1718,7 +1738,7 @@ class RuleTaker:
                 self.verify_tick()
             if self.settings.mode == "on" and self.owner.config.live_max_daily_loss_usd and (
                     self.now() - self.pnl_at[0] >= 1_000 or self.pnl_of != self.pnl_mark(self.now())):
-                self.sum_pnl(self.now())  # for the next ticks' orders: summed here, not on an order's way (day_pnl_now)
+                self.sum_pnl(self.now())  # for the next ticks' orders: summed here, not on an order's way (day_pnl_now: there only after a settlement since)
         self.stream.want({str(w["market"]["id"]) for w in self.track.values() if w["market"] is not None})
         await self.follow()
         await self.settle()
@@ -2662,6 +2682,7 @@ class RuleTaker:
             self.sending.pop(order["hash"], None)
             self.decided.pop(order["hash"], None)
             order["answered_wall"] = int(time.time() * 1000)
+        read_ms = int(order.get("next_ms") or 0)  # (its first read: FILL_READ_MS after the answer, for an order answered with an id)
         asked = bool(order.pop("cancel_asked", False))
         if order["state"] == "open" and order.get("id") and (self.halted() or asked):
             # 1.154.26: real trading was stopped while the request was out (the emergency stop, a pause, the mode): its rest is
@@ -2670,6 +2691,13 @@ class RuleTaker:
             # way (withdraw_all: cancel_asked), the taker going on — it was left to its own course, withdrawn 1.5 s later
             await self.withdraw_one(order)
         self.save(rec)
+        if order.get("tail") and self.running and order["state"] in REST_STATES and order.get("id") and not order.get("removed"):
+            # 1.155.14 (an outside audit, 12-07: B2): an order of the start's last two minutes — its rest withdrawn from the moment
+            # of its first read whatever the tick is waiting for (tail_guard). While the loop runs: its end withdraws what is
+            # left (withdraw_all) and ends the guards (run)
+            guard = asyncio.create_task(self.tail_guard(rec, order, read_ms), name="rules-tail-guard")
+            self.tail_tasks.add(guard)
+            guard.add_done_callback(self.tail_tasks.discard)
         w["word"] = ("盘中 " if order.get("live") else "") + {
             "open": f"已下单：{rule.word} ≤{int(limit * 100)}¢ × {take:g} 份", "unknown": f"下单结果未知（{order.get('error')}），按哈希核对"}.get(
             order["state"], f"没下成：{order.get('error') or order['state']}")
@@ -2977,14 +3005,58 @@ class RuleTaker:
         It was taken for one: an order Predict answered so while it still stood (one a moment old, as withdraw_one has it) was
         ended LATE_FILL_MS on though its reads showed it open, never asked again — the window's shares freed beside it (a second
         order for them) and its later fills booked nowhere. Now its next read decides: ended or filled, it goes the way of any
-        order off the book; still open, it is asked again (NOOP_AGAIN_MS on)."""
-        oid = str(order["id"])
-        result = await self.remove_ids([oid], clients)
+        order off the book; still open, it is asked again (NOOP_AGAIN_MS on). 1.155.14 (an outside audit, 12-07: B2): asked
+        beside the tick too (tail_guard) — one withdrawal of an order at a time (another under way: its answer decides, the
+        order read again a second on), and Predict's answer taken only for the order as it was asked for: one a read found
+        filled or off the book meanwhile (final, closing), or whose removal another's answer brought, is left as that made it."""
+        oid, asked = str(order["id"]), order.get("state")
+        if oid in self.withdrawing:
+            order["next_ms"] = max(int(order.get("next_ms") or 0), now + FOLLOW_EVERY_MS)
+            return
+        self.withdrawing.add(oid)
+        try:
+            result = await self.remove_ids([oid], clients)
+        finally:
+            self.withdrawing.discard(oid)
+        if order.get("removed") or (order.get("state") != asked and order.get("state") not in REST_STATES):
+            return
         if oid in {str(i) for i in (result.get("removed") or [])}:
             order.update(removed=now, left_ms=now)
         elif oid in {str(i) for i in (result.get("noop") or [])}:
             order.update(noop_ms=now, noops=int(order.get("noops") or 0) + 1)  # (noop_wait: the next ask waits longer each time)
         order.update(state="cancelling", next_ms=now + FOLLOW_EVERY_MS)
+
+    async def tail_guard(self, rec: dict, order: dict, due: int) -> None:
+        """1.155.14 (an outside audit, 12-07: B2): an order of the start's last two minutes answered with an id (send) — its rest
+        asked to be withdrawn at ``due`` (its first read, FILL_READ_MS after the answer) and every TAIL_AGAIN_MS after (rest_due:
+        as long after a "nothing to remove") while it may still stand on the book: its signature lasting (tail_out), its state
+        one that may rest, its removal not confirmed. Beside the tick, not in it: follow, which did this alone, runs at the
+        tick's end, and a look's read that hung kept the rest on the book into the window. The same withdrawal as follow's
+        (withdraw_rest — never two of one order at once, and whatever its read found meanwhile stands); a failure is noted on
+        the order and asked again, nothing raised: the taker goes on whatever becomes of its guard. Ended with the order's
+        rest, its signature, or the loop (run)."""
+        try:
+            while True:
+                now = self.now()
+                if not (self.tail_out(order, now) and order.get("state") in REST_STATES and order.get("id") and not order.get("removed")):
+                    return
+                if now >= due and self.rest_due(order, now, TAIL_AGAIN_MS):
+                    try:
+                        await self.withdraw_rest(order, now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        text = core.clean_error(error) or type(error).__name__
+                        if order.get("error") != text:  # (logged once a cause: it is asked every TAIL_AGAIN_MS)
+                            LOG.warning("规则吃单：%s 开场前最后 2 分钟的单撤单失败（%s），每 %g 秒再撤", rec.get("name") or rec.get("slug"), text, TAIL_AGAIN_MS / 1000)
+                        order["error"] = text
+                    self.save(rec)
+                    due = now + TAIL_AGAIN_MS
+                await asyncio.sleep(TAIL_GUARD_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # (its order is still follow's, as every order is)
+            self.note(f"{rec.get('name') or rec.get('slug')}：开场前最后 2 分钟那张单的撤单守护出错（{core.clean_error(error) or type(error).__name__}），交回每轮跟进")
 
     async def withdraw_unread(self, order: dict, now: int) -> None:
         """1.154.33 (an outside review, R07): an order with an id whose read failed or found nothing (Predict's record lagging, a

@@ -488,10 +488,21 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctl.due(clock.ms + p.RETRY_MS - 1), [])
         self.assertEqual([x["slug"] for x in ctl.due(pair["retry_ms"])], [c["slug"]])
         tries = pair["tries"]
-        for _ in range(4):
+        # 1.155.14 (an independent re-check of A2): the backoff books no try past the cancel time while the order may rest — it
+        # jumped the last stretch (a quarter, a half, one minute on: from before the cancel time to past the start) — and in the
+        # last stretch the removal is asked every SPRINT_MS (in_sprint); past the signed expiry it doubles to RETRY_MAX_MS as before
+        expiry, gaps = pair["expires"] * 1000, []
+        for _ in range(100):
             clock.ms = pair["retry_ms"]
             ctl.bookkeep(pair); ctl.launch_reconcile(pair)
             await self.settle_tasks(ctl)
+            gaps.append((clock.ms, pair["retry_ms"] - clock.ms))
+            if sum(1 for at, _ in gaps if at >= expiry) >= 5:
+                break
+        cancel = pair["cancel_ms"]
+        self.assertTrue(all(at + gap <= cancel for at, gap in gaps if at < cancel), gaps)
+        self.assertIn(cancel, [at for at, _ in gaps])  # asked at its cancel time
+        self.assertTrue(all(gap == p.SPRINT_MS for at, gap in gaps if cancel <= at < expiry), gaps)
         self.assertGreater(api.removed.count("2"), asked)
         self.assertEqual(pair["retry_ms"] - clock.ms, p.RETRY_MAX_MS)  # capped
         self.assertGreater(pair["tries"], tries)
@@ -1154,7 +1165,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             db = {"STATE_DB": str(Path(folder) / "state.sqlite3")}
             at = et(17, 15, 6)  # Friday 11-06 17:15 ET: 21 hours after the suite's NOW
             ctl, api, clock = controller([market("xau", at=at, mid=51)], PREOPEN_MARKETS="xau", PREOPEN_AHEAD_MINUTES="1440", **db)
-            with patch.object(p, "market_shut", lambda rolling, start: ""):
+            with patch.object(p, "market_shut", lambda rolling, start, settings=None: ""):  # (1.155.14: the settings too)
                 c = p.candidate(market("xau", at=at, mid=51), NOW, ctl.owner.config, ctl.settings)
                 await ctl.place_pair(c)
             self.assertEqual(ctl.ledger.rows[c["slug"]]["phase"], "active")
@@ -1848,7 +1859,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
                                   (et(11, 27, 12, 45), False, False), (et(11, 27, 13), True, False), (et(11, 30, 9, 30), False, True)):
             self.assertEqual((bool(p.market_shut(nvda, at)), p.session_opening(nvda, at, frozenset(), quiet)), (shut, opening), m.et_clock(at))
         self.assertEqual(p.market_shut(nvda, et(11, 26, 12)), "英伟达休市（美股常规交易时段以外：纽约时间 09:30–16:00 以外、周末、美国假日，半日市 13:00 后）")
-        us, _, _ = controller(PREOPEN_MARKETS="nvda,msft", PREOPEN_OPEN_QUIET_MINUTES="15")
+        us, _, _ = controller(PREOPEN_MARKETS="nvda,msft", PREOPEN_OPEN_QUIET_MINUTES="15", PREOPEN_US_HOURS="regular")  # (1.155.14: 23h the default now — tests/test_us23.py)
         self.assertIn("英伟达、微软只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历），开盘后头 15 分钟的不挂", us.status())
         await self.finish(us)
 
