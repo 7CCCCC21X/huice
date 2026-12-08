@@ -197,11 +197,10 @@ async def run():
     markets = [("11", "$200M", "Yes"), ("12", "$300M", "No"), ("13", "$500M", "Yes"), ("14", "$1B", "Yes"), ("15", "Other", "Yes")]
 
     async def fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                return {"data": {"category": {"id": "90", "__typename": "MultiCategory"} if v["id"] == NIU.slug else None}}
-            return {"data": {"markets": {"edges": [{"node": {"id": i, "conditionId": "0x" + i, "title": t, "question": t}} for i, t, _ in markets]}}}
+        if "/categories/" in url:  # (REST alone, 1.155.15: the category's record holds its markets; another slug is not listed)
+            if not url.endswith("/categories/" + NIU.slug):
+                raise m.RemoteError("HTTP 404: 接口请求失败")
+            return {"data": {"id": 90, "markets": [{"id": i, "conditionId": "0x" + i, "title": t, "question": t} for i, t, _ in markets]}}
         for i, t, first in markets:
             if url.endswith(f"/markets/{i}"):
                 names = [first, "No" if first == "Yes" else "Yes"]

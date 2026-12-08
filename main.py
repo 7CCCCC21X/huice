@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.14"
+VERSION = "1.155.15"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1559,7 +1559,6 @@ class Config:
     predict: bool = True     # Fetch the matching Predict.fun up/down orderbooks and compare them with the model.
     predict_slugs: dict[str, str] = field(default_factory=dict)  # HSI/KOSPI/SSE/symbol -> Predict slug stem
     predict_api_key: str = field(default="", repr=False)  # Optional x-api-key for api.predict.fun (REST orderbook).
-    predict_graphql: bool = True  # PREDICT_GRAPHQL: ask graphql.predict.fun at all (the category lookup, the start price); off = REST alone (1.112.0)
     predict_poll: int = 10   # seconds between orderbook refreshes (PREDICT_POLL_SECONDS)
     predict_ws: bool = True  # PREDICT_WS: Predict's WebSocket beside the REST rounds, the hot markets' books pushed as they change (PredictStream); off = REST only
     predict_cold_poll: int = 30  # ...for the markets nothing is near on (PREDICT_COLD_POLL_SECONDS; under PREDICT_STALE_MS; 1.94.1: 30, was 60)
@@ -1829,7 +1828,6 @@ class Config:
             predict=e.get("PREDICT", "on").strip().lower() not in {"off", "0", "false", "no"},
             predict_slugs=parse_predict_slugs(e.get("PREDICT_SLUGS", DEFAULT_PREDICT_SLUGS)),
             predict_api_key=e.get("PREDICT_API_KEY", "").strip(),
-            predict_graphql=not off(e.get("PREDICT_GRAPHQL", "on")),
             predict_poll=bounded_int(e, "PREDICT_POLL_SECONDS", 10, 1, 3600),
             predict_ws=e.get("PREDICT_WS", "on").strip().lower() not in {"off", "0", "false", "no"},
             predict_cold_poll=bounded_int(e, "PREDICT_COLD_POLL_SECONDS", 30, 3, 80),
@@ -7067,7 +7065,6 @@ class VolBook:
 # --- Predict.fun orderbook vs model ---------------------------------------------------------------
 # Each daily "X up or down on <date>" market has one orderbook, quoted for 涨 (Up) on a 0–1 scale.
 # Buying 跌 at p is the same as selling 涨 at 1 − p, so for 跌 the prices are 1 − 卖1 (maker) / 1 − 买1 (taker).
-PREDICT_GRAPHQL = "https://graphql.predict.fun/graphql"
 PREDICT_REST = "https://api.predict.fun/v1"
 PREDICT_SITE = "https://predict.fun/zh-cn/market/"
 PREDICT_ITEMS = (("HSI", "恒生指数", "hk"), ("KOSPI", "KOSPI", "kr"), ("SSE", "上证指数", "sh"))
@@ -7943,8 +7940,6 @@ PREDICT_STRIKE_SECONDS = 300   # a known target price is re-read this often (the
 PREDICT_MISS_SECONDS = 60      # an unknown slug is looked up again after this long (new markets show up within a minute)
 PREDICT_STRIKE_EAGER_SECONDS = 5  # a missing start price is asked for again this soon when asked eagerly (a window just started: Bot.updown_strike)
 PREDICT_LIST_SECONDS = 600     # a category's market list is read again this often: levels and deadlines Predict adds later
-PREDICT_GRAPHQL_PAUSE_SECONDS = 1800  # after a 403 from the GraphQL endpoint (a region it does not serve) it is left alone this long: REST carries on
-PREDICT_MARKETS_PAGE = 20      # markets per GraphQL page: a category answering this many may hold more (the REST category is read too)
 PREDICT_DEPTH = 20            # levels kept per side: a fill for the trade size is judged on these (a book "too thin" at
 #                               5 levels was often only cut off there), the page and the evidence show the top of them
 PREDICT_SHOW_DEPTH = 10       # levels sent to the page per side (it recomputes the edges for the viewer's trade size)
@@ -8084,7 +8079,7 @@ def json_price_fields(data: Any, limit: int = 20) -> list[str]:
 
 
 def predict_markets(data: Any) -> list[dict]:
-    """Market records ({id, conditionId, title}) anywhere in a GraphQL / REST answer."""
+    """Market records ({id, conditionId, title}) anywhere in a REST answer."""
     found: list[dict] = []
 
     def walk(node: Any, depth: int = 0) -> None:
@@ -8517,7 +8512,13 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
 
 
 class PredictFeed:
-    """Resolves each day's Predict.fun slug to its market and polls the orderbook (GraphQL + REST, read-only)."""
+    """Resolves each day's Predict.fun slug to its market and polls the orderbook (REST, read-only).
+
+    1.155.15 (the owner, 12-09, of /diag's "GraphQL：HTTP 403": "这个功能不能用了 可以删除"): the GraphQL lookups are gone — the
+    category's type and first page of markets, the start price by the type's marketData — with their switch (PREDICT_GRAPHQL),
+    the half-hour pause after a 403 and /diag's probe. Predict retired graphql.predict.fun in 2026-11 (HTTP 403 from every
+    region tried); since then every answer had come from REST, after one refused request a lookup each half hour. What is
+    left is what PREDICT_GRAPHQL=off ran (1.112.0): the category's REST record for the markets and the start price."""
 
     def __init__(self, config: Config):
         self.config = config
@@ -8527,14 +8528,10 @@ class PredictFeed:
         self.books: dict[str, PredictBook] = {}                  # item key -> latest book
         self.errors: dict[str, str] = {}
         self.slugs: dict[str, str] = {}                          # item key -> slug currently followed
-        self.types: dict[str, str] = {}                          # slug -> GraphQL category type
         self.strikes: dict[str, tuple[D | None, float]] = {}     # slug -> (target price shown on the site, when)
-        self.no_strike: set[str] = set()                         # category types without marketData.startPrice
         self.category_raw: dict[str, tuple[Any, float]] = {}    # slug -> (the REST category answer, when): the start price may sit in it (1.112.0)
         self.strike_seen: dict[str, float] = {}                 # slug stem -> when REST last gave a start price for a market of the kind (strike_possible)
         self.strike_tried: dict[str, int] = {}                  # ...and the reads asked eagerly since that found none (strike_unlikely, 1.154.26)
-        self.graphql_until = 0.0                                 # monotonic: after a 403 from GraphQL, no GraphQL request before this
-        self.graphql_error = ""                                  # the refusal
         self.info: dict[str, dict] = {}                          # slug -> {"outcomes": [...], "created_ms": int}
         self.want_info: set[str] = set()                         # slugs whose outcome names / creation time matter
         self.market_lists: dict[str, tuple[list[dict] | None, float]] = {}  # slug -> every market of the category
@@ -8710,32 +8707,10 @@ class PredictFeed:
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise RemoteError("Predict 接口未返回有效 JSON") from None
 
-    async def graphql(self, query: str, variables: dict) -> Any:
-        """A GraphQL query; refused outright (403: a region the endpoint does not serve, 1.104.1) it is not asked again for
-        PREDICT_GRAPHQL_PAUSE_SECONDS — the market lists come from REST meanwhile, as they did after each refusal, without
-        the refused request first."""
-        if not self.config.predict_graphql:
-            raise RemoteError("Predict GraphQL 已关闭（PREDICT_GRAPHQL=off）")
-        left = self.graphql_until - time.monotonic()
-        if left > 0:
-            raise RemoteError(f"Predict GraphQL 已暂停（{self.graphql_error}；{int(left) + 1} 秒后再试）")
-        try:
-            data = await self.fetch(PREDICT_GRAPHQL, {"query": query, "variables": variables})
-        except RemoteError as error:
-            if "403" in str(error):
-                self.graphql_until, self.graphql_error = time.monotonic() + PREDICT_GRAPHQL_PAUSE_SECONDS, "HTTP 403"
-            raise
-        if isinstance(data, dict) and data.get("errors"):
-            raise RemoteError("Predict GraphQL 错误：" + clean_error(json.dumps(data["errors"], ensure_ascii=False))[:120])
-        return data.get("data") if isinstance(data, dict) else None
-
     def strike_possible(self, slug: str) -> bool:
-        """Whether a start price can come for this slug at all: its category type is known (GraphQL answered the lookup) and
-        has the field, and GraphQL is not paused (1.111.1: in a region the endpoint refuses, the type is never learnt and
-        the market's REST details carry no price — a card waiting for the figure would wait for nothing)."""
-        kind = self.types.get(slug, "")
-        via_graphql = self.config.predict_graphql and bool(kind) and kind not in self.no_strike and self.graphql_until - time.monotonic() <= 0
-        return via_graphql or time.monotonic() - self.strike_seen.get(slug.rsplit("-", 1)[0], -1e18) < 86_400  # REST gave one lately: it comes
+        """Whether a start price can come for this slug at all: REST gave one for a market of its kind within a day (1.111.1:
+        where the records carry no price, a card waiting for the figure would wait for nothing)."""
+        return time.monotonic() - self.strike_seen.get(slug.rsplit("-", 1)[0], -1e18) < 86_400
 
     STRIKE_TRIES = 12  # eager reads of a kind's start price with none found (a minute of them) before the kind is taken for one that has none
 
@@ -8744,15 +8719,6 @@ class PredictFeed:
         and STRIKE_TRIES eager reads since the start, or since the last one found, found none. Not merely "none seen yet": after
         a restart nothing has been seen for any kind, and the first window's figure is asked for as eagerly as ever."""
         return not self.strike_possible(slug) and self.__dict__.get("strike_tried", {}).get(slug.rsplit("-", 1)[0], 0) >= self.STRIKE_TRIES
-
-    def graphql_note(self) -> str:
-        """The pause (or the switch), for /diag: "" while GraphQL is asked."""
-        if not self.config.predict_graphql:
-            return "GraphQL 已关闭（PREDICT_GRAPHQL=off）：市场列表和起点价都走 REST"
-        left = self.graphql_until - time.monotonic()
-        if left <= 0:
-            return ""
-        return (f"GraphQL 已暂停（{self.graphql_error}，{int(left) // 60 + 1} 分钟后再试；市场列表走 REST，目标价只在市场详情里带有时才核对）")
 
     async def resolve(self, slug: str) -> dict | None:
         """slug -> its (first) market; see find()."""
@@ -8787,47 +8753,17 @@ class PredictFeed:
         return found
 
     async def find(self, slug: str) -> list[dict]:
-        """slug -> markets via GraphQL category(id: slug) → markets(categoryId); REST /categories/<slug> as fallback.
-        [] = not listed; network trouble raises (and is not cached as "not listed")."""
-        found: list[dict] = []
-        errors = []  # only failures that leave the answer unknown; "no such category" is an answer
-        if self.config.predict_graphql:  # (off: REST alone, 1.112.0 — Predict retired the endpoint for some regions, then for all)
-            try:
-                data = await self.graphql("query($id: ID!) { category(id: $id) { id __typename } }", {"id": slug})
-                category = (data or {}).get("category") or {}
-                if re.fullmatch(r"[A-Za-z_]\w*", str(category.get("__typename") or "")):
-                    self.types[slug] = category["__typename"]
-                if category.get("id") is not None:
-                    data = await self.graphql(
-                        f"query($f: MarketFilterInput!) {{ markets(filter: $f, pagination: {{ first: {PREDICT_MARKETS_PAGE} }}) "
-                        "{ edges { node { id conditionId title question } } } }", {"f": {"categoryId": str(category["id"])}})
-                    found = predict_markets(data)
-            except (RemoteError, TimeoutError, OSError) as error:
-                errors.append(clean_error(error))
-        if not found or len(found) >= PREDICT_MARKETS_PAGE:
-            # nothing from GraphQL — or a full page, which may be the first of several (1.83.0: a category's markets past
-            # the twentieth were never seen): the REST category, its markets added to the page's
-            try:
-                raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
-                self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
-                rest = predict_markets(raw)
-                merged = {m["id"]: m for m in found}
-                for market in rest:
-                    merged.setdefault(market["id"], market)
-                found = list(merged.values())
-            except (RemoteError, TimeoutError, OSError) as error:
-                if found:
-                    pass  # the GraphQL page stands
-                elif "HTTP 404" in str(error):
-                    errors.clear()  # REST answered "no such category" (404)
-                elif errors or not self.config.predict_graphql:
-                    # neither answered. 1.154.76 (an outside audit, P1-15): with GraphQL off REST is the only word, and its 500 or
-                    # timeout read as "not listed" — cached as such (PREDICT_MISS_SECONDS), the market missing from the step
-                    errors.append(clean_error(error))
-                # (else GraphQL answered "no such category": that stands)
-        if not found and errors:
-            raise RemoteError("；".join(errors))  # network trouble: not cached as "not listed"
-        return found
+        """slug -> the markets of its REST category (/categories/<slug>, every one of them: 1.83.0). [] = not listed (HTTP
+        404); any other failure raises, and is not cached as "not listed" (1.154.76, an outside audit, P1-15: REST's 500 or
+        timeout read as "not listed" — cached as such for PREDICT_MISS_SECONDS, the market missing from the step)."""
+        try:
+            raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+        except (RemoteError, TimeoutError, OSError) as error:
+            if "HTTP 404" in str(error):
+                return []  # REST answered "no such category"
+            raise RemoteError(clean_error(error)) from None
+        self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
+        return predict_markets(raw)
 
     async def orderbook(self, market: dict) -> tuple[tuple, tuple, str]:
         # 1.154.5: Predict's path takes the market's integer id — anything else is answered 400 ("failed to parse path `param0`
@@ -8853,38 +8789,18 @@ class PredictFeed:
         raise RemoteError(last or "订单簿获取失败")
 
     async def strike(self, slug: str, market_id: str, eager: bool = False) -> D | None:
-        """The market's target price (目标价 / price to beat: the close it settles against), from GraphQL
-        category.marketData.startPrice. Best effort: None when the category type has no such field. ``eager`` (1.110.1: a
-        window that just started, whose figure appears seconds after): a missing one is asked for again after
+        """The market's target price (目标价 / price to beat: the close it settles against), from the category's REST record
+        (marketData.startPrice, 1.112.0), else the market's details. Best effort: None when neither carries one. ``eager``
+        (1.110.1: a window that just started, whose figure appears seconds after): a missing one is asked for again after
         PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too."""
         cached = self.strikes.get(slug)
         miss = PREDICT_STRIKE_EAGER_SECONDS if eager else PREDICT_MISS_SECONDS
         if cached and time.monotonic() - cached[1] < (PREDICT_STRIKE_SECONDS if cached[0] is not None else miss):
             return cached[0]
-        kind = self.types.get(slug, "")
         value = cached[0] if cached else None
-        if kind and kind not in self.no_strike:
-            try:
-                data = await self.graphql(f"query($id: ID!) {{ category(id: $id) {{ ... on {kind} "
-                                          "{ marketData { marketId startPrice } } } }", {"id": slug})
-                rows = ((data or {}).get("category") or {}).get("marketData") or []
-                rows = [r for r in rows if isinstance(r, dict) and r.get("startPrice") not in (None, "", 0)]
-                # (1.154.99: a lone row named for another market is that market's figure, not this one's)
-                row = next((r for r in rows if str(r.get("marketId")) == market_id),
-                           rows[0] if len(rows) == 1 and not rows[0].get("marketId") else None)
-                if row:
-                    value = D(str(row["startPrice"]))
-                    value = value if value > 0 else None
-            except RemoteError as error:
-                if "Cannot query field" in str(error) or "Unknown type" in str(error):
-                    self.no_strike.add(kind)  # schema answer: never ask this type again
-            except (TimeoutError, OSError, ValueError, TypeError, decimal.InvalidOperation):
-                pass
-        via_graphql = self.config.predict_graphql and bool(kind) and kind not in self.no_strike and self.graphql_until - time.monotonic() <= 0
-        if value is None and not via_graphql:
-            # the category's REST record (1.112.0: GraphQL retired — the figure Predict's page shows must come from REST): kept
-            # from the lookup, read when missing, and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly.
-            # (Where GraphQL still answers for the type, it is the source: no REST read beside it.)
+        if value is None:
+            # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read when missing,
+            # and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly
             raw = self.category_raw.get(slug)
             if raw is None or (eager and time.monotonic() - raw[1] >= PREDICT_STRIKE_EAGER_SECONDS):
                 with contextlib.suppress(Exception):  # best effort, as the details read below
@@ -9303,7 +9219,7 @@ class PredictFeed:
         # FEED-CACHE-GROWTH: category_raw too (strike() reads it only for the current slug and re-reads it when missing;
         # /market writes it afresh right before reading it). A 5/15-minute window card gets a new slug every window, so
         # without this the whole REST category answer of every past window stayed for the life of the process.
-        for table in (self.markets, self.market_lists, self.strikes, self.types, self.info, self.category_raw):
+        for table in (self.markets, self.market_lists, self.strikes, self.info, self.category_raw):
             for slug in [s for s in table if s not in keep]:
                 table.pop(slug, None)
         now = time.monotonic()
@@ -25115,7 +25031,7 @@ class Bot:
         return (slug, k) if slug else ("", f"{names[0]} 现在没有对应的 Predict 市场")
 
     async def cmd_market(self, req: Request) -> Any:
-        """/market <卡片名 | slug>: what Predict says about a card's current market (1.110.1) — its id, category type,
+        """/market <卡片名 | slug>: what Predict says about a card's current market (1.110.1) — its id,
         outcomes, status, the start price (startPrice) and the price-like fields its details carry, and the line the
         card prices on — for checking a new market type's figures against the card."""
         if not req.args:
@@ -25134,8 +25050,7 @@ class Bot:
         if market is None:
             return "\n".join(lines + [f"Predict 上没有这个市场（{slug}）"])
         mid = str(market["id"])
-        kind = self.predict.types.get(slug) or "未知"
-        lines.append(f"市场 #{mid}：{market.get('title') or market.get('question') or ''}；类别类型 {kind}")
+        lines.append(f"市场 #{mid}：{market.get('title') or market.get('question') or ''}")
         try:
             details = await self.predict.market_details(mid)
             self.predict.market_meta[mid] = (details, time.monotonic())
@@ -25155,7 +25070,6 @@ class Bot:
             lines.append("类别 REST 里和价格有关的字段：" + ("、".join(found[:12]) + ("…" if len(found) > 12 else "") if found else "没有"))
         except Exception as error:
             lines.append(f"类别 REST 读取失败：{clean_error(error) or type(error).__name__}")
-        lines.append(self.predict.graphql_note() or "GraphQL 可用")
         self.predict.strikes.pop(slug, None)  # asked afresh
         try:
             strike = await self.predict.strike(slug, mid, eager=True)
@@ -25163,7 +25077,7 @@ class Bot:
             strike = None
             lines.append(f"起点价查询失败：{clean_error(error) or type(error).__name__}")
         lines.append(f"Predict 起点价（startPrice）：{strike:,.4f}" if strike is not None
-                     else "Predict 起点价（startPrice）：没有" + (f"（类型 {kind} 没有这个字段）" if kind in self.predict.no_strike else ""))
+                     else "Predict 起点价（startPrice）：没有")
         mkt = self.updowns.get(key) if key else next((u for u in self.updowns.values() if u.spec.slug == slug), None)
         if isinstance(mkt, IndexUpDownMarket) and mkt.spec.slug == slug:
             mkt.strike = strike
@@ -26649,7 +26563,7 @@ class Bot:
             if (index and not hold and not odds.settled and mkt.STRIKE_WAIT_MS and now_ms < mkt.spec.start_ms + 60_000 + mkt.STRIKE_WAIT_MS
                     and self.predict.strike_possible(mkt.spec.slug)):
                 # 1.110.0: a spot window's line is the settlement source's own figure, which Predict relays: waited for a while —
-                # when it can come at all (1.111.1: GraphQL refused, the type unknown: the candle is the line, at once)
+                # when it can come at all (1.111.1: where REST gives none for the kind, the candle is the line, at once)
                 return f"等 Predict 公布这个窗口的起点价（最多 {mkt.STRIKE_WAIT_MS // 1000} 秒）", ""
             return hold, ""
         # (percent: in %) the daily close is the very number Predict shows; an index window's start is Chainlink's report at
@@ -33102,8 +33016,34 @@ class Bot:
                 return "、".join(f"{c} {fmt(found[c].mark)}" for c in coins)
             probes.append(("Hyperliquid", f"dex {dex or '主市场'}", lambda payload=payload: http_json(Hyperliquid.URL, payload), check_hl))
 
-        if self.config.predict:  # Predict itself: one orderbook (the first market known) and the GraphQL endpoint, timed
-            known = next(iter(self.predict.books.values()), None)
+        if self.config.predict:  # Predict itself: one orderbook, timed
+            # 1.155.15 (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found", and with the GraphQL probe's
+            # 403 beside it "🚨 整组全部失败：Predict" — while 24 books were being pushed): the probe read the first book the feed
+            # ever stored, whichever market that was, and a market with no book now (ended, or not yet matching: the feed
+            # itself takes that 404 for an answer, absent_at) failed it. Now the book the feed read or was pushed last, of the
+            # markets it does not hold absent
+            known = max((book for key, book in self.predict.books.items() if key not in self.predict.absent_at),
+                        key=lambda book: book.fetched_ms, default=None)
+            followed = next(iter(self.predict.slugs.values()), "")
+            if known is None and followed:
+                # ...and with no book to read (none yet: the first round since a start; or every market's held absent), the
+                # category of a market followed — the request the feed finds its markets with — so that Predict is probed all
+                # the same (the GraphQL probe was that until 1.155.15). "Not listed" (HTTP 404) is Predict answering
+                async def read_category(slug: str = followed) -> Any:
+                    try:
+                        return await self.predict.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+                    except RemoteError as error:
+                        if "HTTP 404" not in str(error):
+                            raise
+                        return None
+
+                def check_category(data: Any, slug: str = followed) -> str:
+                    if data is None:
+                        return f"{slug}：Predict 有应答（这个市场还没上线）"
+                    if not (found := predict_markets(data)):
+                        raise ValueError("类别里没有市场记录")
+                    return f"{slug}：{len(found)} 个市场"
+                probes.append(("Predict", "REST 类别", read_category, check_category))
             if known is not None:
                 def check_book(data: Any, mid: str = str(known.market_id), key: str = known.key) -> str:
                     book = data.get("data", data) if isinstance(data, dict) else {}
@@ -33118,13 +33058,6 @@ class Bot:
                     url, fetch = f"{PREDICT_REST}/markets/{urllib.parse.quote(mid)}/orderbook", self.predict.fetch
                     return fetch(url, ahead=True) if "ahead" in inspect.signature(fetch).parameters else fetch(url)  # (a stand-in's fetch may not take it)
                 probes.append(("Predict", "REST 订单簿", read_book, check_book))
-
-            def check_gql(data: Any) -> str:
-                if not isinstance(data, dict) or "data" not in data:
-                    raise ValueError("GraphQL 格式异常")
-                return "GraphQL 正常"
-            if self.config.predict_graphql:  # (PREDICT_GRAPHQL=off: not asked, not probed)
-                probes.append(("Predict", "GraphQL", lambda: self.predict.fetch(PREDICT_GRAPHQL, {"query": "{ __typename }", "variables": {}}), check_gql))
 
         for name, url in FxRates.SOURCES:
             def check_fx(data: Any) -> str:
@@ -33307,8 +33240,6 @@ class Bot:
                     with contextlib.suppress(Exception):  # (a note: never the reason /diag has no feed line)
                         if note := self.follow_note(self.market.now_ms()):
                             detail += "｜" + note
-                    if note := self.predict.graphql_note():
-                        detail += "｜" + note
                 lines.append(f"  {mark} {name}：{what}｜上次用时 {state['ms'] / 1000:.1f}s｜共 {state['runs']} 轮{busy}{detail}{err}")
                 requotes = getattr(self, "live_requote_lines", None)
                 if name == "模拟交易" and requotes:  # 1.154.49: the re-quotes of the last minutes, by reason and by slot — what the keys' budget goes on
@@ -34034,8 +33965,8 @@ class Bot:
         start = mkt.spec.start_ms + 60_000
         if value is None and self.config.predict and start <= now_ms < start + self.STRIKE_EAGER_MS:
             market = (self.predict.markets.get(slug) or (None,))[0]
-            # 1.154.26: every 5 s only where the figure may come (GraphQL answering for the kind, REST gave one within a day — or
-            # the kind has not been asked a minute's worth yet: strike_unlikely). 11-18 20:55: GraphQL refused (403) and the REST
+            # 1.154.26: every 5 s only where the figure may come (REST gave one for the kind within a day — or the kind has
+            # not been asked a minute's worth yet: strike_unlikely). 11-18 20:55: GraphQL refused (403, since removed) and the REST
             # records carrying none, twenty-odd cards read their market's details — and their category — every 5 s for three
             # minutes after each quarter hour: 48 of the 118 reads a minute the feed made on a key at its pace (a round of
             # books took 23 s behind them). Three reads a window keep finding out

@@ -49,6 +49,75 @@ class TG:
     async def send(self, chat, thread, text, reply_markup=None, parse_mode=None): self.sent.append(text)
 
 
+async def predict_probe(cfg):
+    """1.155.15: /diag's probe of Predict reads a market that has a book — the one the feed read or was pushed last, never one
+    it holds absent (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found" on the first book ever stored,
+    "🚨 整组全部失败：Predict" with every book being pushed) — and, with no book to read, the category of a market followed."""
+    bot = m.Bot(cfg, m.Store(":memory:"), FM(cfg), TG())
+    asked = []
+
+    async def fetch(url, payload=None, ahead=False):
+        asked.append((url, ahead))
+        assert payload is None and "graphql" not in url, url
+        if url.endswith("/markets/11/orderbook") or url.endswith("/markets/33/orderbook"):
+            raise m.RemoteError("HTTP 404: Orderbook not found")  # the ended market, the one not matching yet
+        if url.endswith("/markets/22/orderbook"):
+            return {"data": {"bids": [["0.48", "120"]], "asks": [["0.52", "80"]]}}
+        if url.endswith("/categories/later-slug"):
+            raise m.RemoteError("HTTP 404: 接口请求失败")
+        if url.endswith("/categories/live-slug"):
+            return {"data": {"id": 9, "markets": [{"id": "22", "conditionId": "0x22", "title": "t", "question": "q"}]}}
+        if url.endswith("/categories/down-slug"):
+            raise m.RemoteError("HTTP 502: 接口请求失败")
+        if url.endswith("/categories/odd-slug"):
+            return {"data": {"id": 9}}
+        raise AssertionError(url)
+
+    bot.predict.fetch = fetch
+    book = lambda key, mid, at: m.PredictBook(key, key + "-slug", mid, key, ((D("0.48"), D("120")),), ((D("0.52"), D("80")),), at, None)
+    predict_of = lambda: [p for p in bot.diag_probes(NOW) if p[0] == "Predict"]
+
+    async def probe():
+        rows = predict_of()
+        assert len(rows) == 1, rows
+        return await m.run_probe(*rows[0])
+
+    assert predict_of() == []  # nothing followed, no book: nothing to ask (the first seconds after a start)
+    # the first book ever stored is an ended market's (still in the table); the last one read is live: that one is probed
+    bot.predict.books = {"OLD": book("OLD", "11", NOW - 600_000), "LIVE": book("LIVE", "22", NOW - 2_000), "MID": book("MID", "33", NOW - 30_000)}
+    bot.predict.slugs = {"OLD": "old-slug", "LIVE": "live-slug", "MID": "mid-slug"}
+    got = await probe()
+    assert got.ok and got.name == "REST 订单簿" and got.detail == "LIVE 市场 22：买1 48.0¢×120｜卖1 52.0¢×80", got
+    assert asked == [(m.PREDICT_REST + "/markets/22/orderbook", True)], asked  # (ahead of the key's queue, 1.154.25)
+    # the latest read is of a market the feed holds absent (404 answered: asked again in 5 minutes): not that one
+    bot.predict.books["MID"] = book("MID", "33", NOW - 1_000)
+    bot.predict.absent_at["MID"] = time.monotonic()
+    asked.clear()
+    got = await probe()
+    assert got.ok and "LIVE 市场 22" in got.detail and asked == [(m.PREDICT_REST + "/markets/22/orderbook", True)], (got, asked)
+    # ...what the probe did before: the first stored, whichever market — the 404 the owner saw
+    old = next(iter(bot.predict.books.values()))
+    assert old.market_id == "11"
+    # no book to read at all: the category of a market followed — listed, not listed (an answer: Predict is up), refused, odd
+    bot.predict.books = {"MID": book("MID", "33", NOW - 1_000)}  # (held absent)
+    for slug, ok, said in (("live-slug", True, "live-slug：1 个市场"), ("later-slug", True, "later-slug：Predict 有应答（这个市场还没上线）"),
+                           ("down-slug", False, "请求失败：HTTP 502: 接口请求失败"), ("odd-slug", False, "内容异常：类别里没有市场记录")):
+        bot.predict.slugs = {"X": slug}
+        asked.clear()
+        got = await probe()
+        assert got.name == "REST 类别" and got.ok is ok and got.detail.startswith(said), (slug, got)
+        assert asked == [(m.PREDICT_REST + "/categories/" + slug, False)], asked
+    bot.predict.books = {}
+    bot.predict.slugs = {"X": "live-slug"}
+    assert (await probe()).detail == "live-slug：1 个市场"
+    # PREDICT=off: Predict is not probed at all
+    off = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "SYMBOLS": "UNITREEUSDT", "PREDICT": "off"}),
+                m.Store(":memory:"), FM(cfg), TG())
+    off.predict.books, off.predict.slugs = {"LIVE": book("LIVE", "22", NOW)}, {"LIVE": "live-slug"}
+    assert not [p for p in off.diag_probes(NOW) if p[0] == "Predict"]
+    print("PREDICT_PROBE_OK")
+
+
 async def run():
     m.http_get = fake_get
     async def no_json(*a, **k): raise m.RemoteError("网络错误 (URLError: [Errno -2] Name or service not known)")
@@ -62,13 +131,15 @@ async def run():
     results = await bot.diagnose()
     by = {(r.group, r.name.split(" ")[0]): r for r in results}
     groups = {r.group for r in results}
-    assert groups == {"币安", "币安推送", "交易所收盘·UNITREE", "上证实时", "上证日K", "A50实时", "A50锚点", "Hyperliquid", "汇率", "Predict"}, groups  # 1.112.3: no 美股触及 group; 1.146.0: NVIDIA 先触 160/210 read Yahoo (美股先触·NVDA) — taken off in 1.154.10
+    # (1.112.3: no 美股触及 group; 1.146.0: NVIDIA 先触 160/210 read Yahoo (美股先触·NVDA) — taken off in 1.154.10. 1.155.15: no
+    # Predict group here — the GraphQL probe is gone with the lookups, and with no market followed yet there is nothing to read)
+    assert groups == {"币安", "币安推送", "交易所收盘·UNITREE", "上证实时", "上证日K", "A50实时", "A50锚点", "Hyperliquid", "汇率"}, groups
     # the stream probes (1.89.2): the futures server in use, spot's main host, spot's data host; offline no connection is made
     streams = [r for r in results if r.group == "币安推送"]
     assert [r.name for r in streams] == ["合约 fstream.binance.com/market", "现货主站 stream.binance.com", "现货数据站 data-stream.binance.vision"], [r.name for r in streams]
     assert all(not r.ok and r.detail.startswith("请求失败：") for r in streams), streams
-    gql = by[("Predict", "GraphQL")]  # Predict itself is probed (1.61.0): offline it fails like any other request; no book yet, so no orderbook probe
-    assert not gql.ok and gql.detail.startswith("请求失败：") and ("Predict", "REST") not in by, gql
+    assert not [r for r in results if "GraphQL" in r.name]  # 1.155.15: the retired endpoint is not probed (nor asked: test_predict)
+    await predict_probe(cfg)
     assert not [r for r in results if r.group.startswith("美股触及")], groups  # STRC 触及 $100 is over (1.112.3): nothing to probe
 
     assert by[("币安", "服务器时间")].ok and "+1.2 秒" in by[("币安", "服务器时间")].detail
@@ -92,7 +163,7 @@ async def run():
 
     # report: groups that lost every source are called out first
     text = m.Bot.diag_text(results, bot.diag_state(NOW), "T")
-    assert "🚨 整组全部失败（该数据当前拿不到）：币安推送、交易所收盘·UNITREE、Hyperliquid、Predict、汇率" in text, text  # (offline here: Yahoo too)
+    assert "🚨 整组全部失败（该数据当前拿不到）：币安推送、交易所收盘·UNITREE、Hyperliquid、汇率" in text, text  # (offline here: Yahoo too)
     partial = [l for l in text.splitlines() if l.startswith("⚠️ 其余失败的源")][0]
     assert partial == ("⚠️ 其余失败的源（同组有别的源顶上）：上证实时·新浪、上证实时·东方财富、上证日K·东方财富日K、"
                        "上证日K·新浪日K、上证日K·Yahoo日K、"

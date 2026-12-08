@@ -182,11 +182,8 @@ async def run():
     asked: list[str] = []          # orderbook requests made
 
     async def fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                return {"data": {"category": {"id": "90", "__typename": "MultiCategory"}}}
-            return {"data": {"markets": {"edges": [{"node": {"id": i, "conditionId": "0x" + i, "title": t, "question": t}} for i, t in markets]}}}
+        if "/categories/" in url:  # (REST alone, 1.155.15: the category's record holds its markets)
+            return {"data": {"id": 90, "markets": [{"id": i, "conditionId": "0x" + i, "title": t, "question": t} for i, t in markets]}}
         for i, _ in markets:
             if url.endswith(f"/markets/{i}"):
                 return {"data": {"id": i, "status": statuses.get(i, "OPEN"), "outcomes": [{"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}]}}
@@ -255,10 +252,8 @@ async def run():
     many = m.PredictFeed(cfg); many.ladder_keys.add("NIULAI")
     flight = {"now": 0, "max": 0}
     async def slow_fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            if "id" in payload["variables"]:
-                return {"data": {"category": {"id": "90", "__typename": "MultiCategory"}}}
-            return {"data": {"markets": {"edges": [{"node": {"id": str(i), "conditionId": f"0x{i}", "title": f"${i}00M", "question": ""}} for i in range(1, 13)]}}}
+        if "/categories/" in url:
+            return {"data": {"id": 90, "markets": [{"id": str(i), "conditionId": f"0x{i}", "title": f"${i}00M", "question": ""} for i in range(1, 13)]}}
         if url.endswith("/orderbook"):
             flight["now"] += 1; flight["max"] = max(flight["max"], flight["now"])
             await asyncio.sleep(0.01)

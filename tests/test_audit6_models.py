@@ -1062,7 +1062,7 @@ def calib_by_day() -> None:
 # --- B P3-03: strike_seen kept within a day; a spot window's pushed trade wakes its card only when it moved it -----------------
 
 async def feed_tables() -> None:
-    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "PREDICT_GRAPHQL": "off"}))
+    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}))
 
     async def nothing(url, payload=None):
         raise m.RemoteError("HTTP 404: not found", 0)

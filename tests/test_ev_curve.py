@@ -80,6 +80,98 @@ rows = [{"slug": "w1", "key": "BTC5", "name": "BTC 5 分钟 12-02 10:55", "start
 waiting = P.ev_pending(rows)
 assert len(waiting) == 1 and waiting[0]["at"] == bj(12, 2, 10, 55) and waiting[0]["day"] == "2026-12-02", waiting  # a fill, not accounted
 
+# --- 1.155.15: the hourly check makes a quote only for the records that hold a fill ---------------------------------------------------
+# (the owner's /diag, 12-09 00:27: the event loop held 1602 ms in preopen.quote_made ← quote_of ← ev_bets — every record's quote
+# made, twice, for the few in a hundred that had filled.) The bets and the pending windows are the very ones the whole ledger's
+# quotes gave; a record without a fill costs no quote.
+def old_bets(rows):  # ev_bets and ev_pending as they read the ledger until 1.155.15: every sent record's quote
+    windows, waiting = {}, {}
+    for pair in rows:
+        if not any(o.get("state") not in P.NEVER_PLACED for o in (pair.get("orders") or {}).values()):
+            continue
+        q = P.quote_made(pair)
+        if q["pending"] and q["window"] not in waiting and q.get("start_ms"):
+            day = dt.datetime.fromtimestamp(int(q["start_ms"]) / 1000, m.BEIJING).date().isoformat()
+            waiting[q["window"]] = {"at": int(q["start_ms"]), "day": day, "event": m.ev_event(pair.get("market_id"), f"preopen:{q['window']}")}
+        if not q["settled"]:
+            continue
+        kept = {side: (q[f"filled_{side}"], q["side_pnl"][side]) for side in ("up", "down") if q[f"filled_{side}"] > 0 and q["side_pnl"][side] is not None}
+        if not kept:
+            continue
+        w = windows.setdefault(q["window"], {"q": q, "up": 0.0, "down": 0.0, "ev": 0.0, "pnl": 0.0, "cost": 0.0, "mid": pair.get("market_id")})
+        for side, (f, x) in kept.items():
+            w[side] += f
+            w["ev"] += (0.5 - q["price"]) * f
+            w["pnl"] += x
+            w["cost"] += q["price"] * f
+    out = []
+    for w in windows.values():
+        filled = w["up"] + w["down"]
+        bet = m.ev_bet(w["q"]["start_ms"], "预挂", w["q"]["card"], w["cost"] / filled, filled, 0.5, w["ev"], w["pnl"],
+                       m.ev_event(w["mid"], f"preopen:{w['q']['window']}"), 1 if w["up"] >= w["down"] else -1)
+        bet["var"] = (w["up"] - w["down"]) ** 2 * 0.25
+        out.append(bet)
+    return out, list(waiting.values())
+
+
+def ledger(rng, n):
+    rows = []
+    for i in range(n):
+        start = bj(12, 1, 0) + (i // 6) * 300_000
+        fill = lambda: rng.choice([0, 0, 0, 0, 0, 0, 0, 0, None, "", 10, 20.0, "5"])  # (a fill kept as a number, a text, or not at all)
+        up, down = fill(), fill()
+        accounted = rng.choice([True, True, True, False, None, 1, 0])
+        state = rng.choice(["cancelled", "cancelled", "open", "not_sent", "rejected"])  # (NEVER_PLACED among them: a record never sent)
+        result = rng.choice(["up", "down", "split", "", None, "odd"])
+        price = rng.choice([0.49, 0.48, 0.47])
+        rows.append({"key": "BTC-5M", "slug": f"btc-updown-5m-{start // 1000}" + ("" if i % 6 == 0 else f"#{i % 6}"), "name": "BTC 5分涨跌 12-01 00:00",
+                     "market_id": rng.choice([str(1000 + i // 6), "", None]), "start_ms": rng.choice([start, start, start, 0]),
+                     "created_ms": start - 3_600_000, "phase": rng.choice(["done", "closing", "active"]), "accounted": accounted,
+                     "price": price, "shares": 20.0, "attempt": 0, "result": result, "pnl": rng.choice([0.0, 5.1, -4.9, None]),
+                     "orders": rng.choice([{"up": {"state": state, "filled": up, "fill_ms": start - 60_000}, "down": {"state": state, "filled": down}},
+                                           {"up": {"state": state, "filled": up}}, {"down": {"state": "cancelled", "filled": down}}, {}, None])})
+    return rows
+
+
+assert {"not_sent", "rejected"} <= set(P.NEVER_PLACED), P.NEVER_PLACED
+made, real_made = [0], P.quote_made
+
+
+def counted(pair):
+    made[0] += 1
+    return real_made(pair)
+
+
+for seed in range(40):
+    rows = ledger(random.Random(seed), 300)
+    want_bets, want_pending = old_bets(rows)
+    sent = [r for r in rows if any(o.get("state") not in P.NEVER_PLACED for o in (r.get("orders") or {}).values())]
+    with_fill = [r for r in sent if P.has_fill(r)]
+    assert all(P.has_fill(r) == (real_made(r)["filled"] > 0) for r in rows), seed  # (has_fill: quote_made's own count)
+    P.quote_made = counted
+    try:
+        made[0] = 0
+        assert P.ev_bets(rows) == want_bets, seed
+        bets_made = made[0]
+        made[0] = 0
+        assert P.ev_pending(rows) == want_pending, seed
+        pending_made = made[0]
+    finally:
+        P.quote_made = real_made
+    assert bets_made == sum(1 for r in with_fill if r.get("accounted")) and pending_made == sum(1 for r in with_fill if not r.get("accounted")), seed
+    assert bets_made + pending_made == len(with_fill) < len(sent) / 2, (seed, len(with_fill), len(sent))  # one quote a record with a fill, none for the rest
+    if seed == 0:
+        assert want_bets and want_pending, (len(want_bets), len(want_pending))  # (the ledgers do hold both)
+# ...and the check itself: no quote for a ledger that holds no fill, whatever its size
+P.quote_made = counted
+try:
+    made[0] = 0
+    idle = [{"slug": f"w{i}", "key": "BTC-5M", "start_ms": bj(12, 2, 10), "accounted": True,
+             "orders": {"up": {"state": "cancelled", "filled": 0}, "down": {"state": "cancelled"}}} for i in range(500)]
+    assert P.ev_bets(idle) == [] and P.ev_pending(idle) == [] and made[0] == 0, made
+finally:
+    P.quote_made = real_made
+
 # --- the page --------------------------------------------------------------------------------------------------------------------
 page = m.JOURNAL_PAGE
 for want in ("function evCurve(", "运气范围（模型 ±2σ）", "曲线每个点的数字", 'data-r="today">今天', 'data-r="yesterday">昨天', "结论：实际比模型",

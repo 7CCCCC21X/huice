@@ -1285,7 +1285,7 @@ async def category_market(api: Any, slug: str) -> dict | None:
     """A window's market, by its category (GET /categories/<slug>: the read the bot's feed has always used for these
     markets), and then its details (GET /markets/<id>) unless the category's own market object carries every field the
     order needs (listing_complete); the slug put on it, ``_from`` saying which; None when the category is not listed (404).
-    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs, as GraphQL does."""
+    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs."""
     try:
         answer = await api.call("GET", f"/categories/{core.urllib.parse.quote(slug)}")
     except core.RemoteError as error:
@@ -2571,6 +2571,18 @@ def ev_line(qs: list[dict]) -> dict:
                     "pnl": round(sum(w["excess_pnl"] for w in one), 4)}}
 
 
+def has_fill(pair: dict) -> bool:
+    """Whether a record holds a fill at all, counted as quote_made counts it (its ``filled`` > 0), without making the quote.
+    1.155.15 (the owner's /diag, 12-09 00:27: "主循环最长卡 1602 ms：preopen.quote_made ← quote_of ← ev_bets"): the hourly EV check
+    (core.Bot.sim_ev_check, on the event loop, outside a build of the review page: no quote is kept there, quotes_kept) made
+    every record's quote, twice — ev_bets, then ev_pending — to use the few in a hundred that had filled: 0.9 s at 60,000
+    records where measured, 1.6 s where the bot runs, and nothing placed or withdrawn meanwhile (a cancel due 2 s before a
+    window's start waits it out). Both want the records with a fill alone: the others are left out before their quote is made
+    (60 ms at 60,000) — the bets and the pending windows the very same."""
+    orders = pair.get("orders") or {}
+    return float((orders.get("up") or {}).get("filled") or 0) + float((orders.get("down") or {}).get("filled") or 0) > 0
+
+
 def ev_bets(rows: list[dict]) -> list[dict]:
     """The mode's settled fills as bets for the review page's 模型 EV 对实际盈亏 (core.sim_ev_timeline, 1.140.0): each accounted
     pair (one window) is one bet at the pair's price over its filled sides — EV = (0.5 − price) × the shares filled, P&L the
@@ -2593,6 +2605,8 @@ def ev_bets(rows: list[dict]) -> list[dict]:
     for pair in rows:
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
+        if not pair.get("accounted") or not has_fill(pair):
+            continue  # (not settled — quote_of: accounted with a fill — said without making the quote: has_fill)
         q = quote_of(pair)
         if not q["settled"]:
             continue
@@ -2625,6 +2639,8 @@ def ev_pending(rows: list[dict]) -> list[dict]:
     for pair in rows:
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
+        if pair.get("accounted") or not has_fill(pair):
+            continue  # (not pending — quote_of: a fill, not accounted — said without making the quote: has_fill)
         q = quote_of(pair)
         if q["pending"] and q["window"] not in out and q.get("start_ms"):
             day = dt.datetime.fromtimestamp(int(q["start_ms"]) / 1000, core.BEIJING).date().isoformat()

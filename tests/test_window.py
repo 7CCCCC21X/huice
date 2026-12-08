@@ -600,7 +600,7 @@ async def run():
     # spot window waits up to 60 s for it before suggesting anything, and a figure 0.1% off holds the card instead
     # 1.112.2: no card waits for the figure by default (the candle has matched it to half a tick; the figure replaces the line the
     # moment it comes, line_used); the wait itself stays (STRIKE_WAIT_MS) and applies only where a figure can come — REST gave
-    # one for this card's kind lately, or GraphQL (retired) knows the category type
+    # one for this card's kind lately (1.155.15: that alone — the GraphQL lookup that also knew a category's type is gone)
     assert card.STRIKE_WAIT_MS == 0 and btc.STRIKE_WAIT_MS == 0 and m.SpotWindowMarket.STRIKE_WAIT_MS == 0
     assert bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 6_000) == ("", "") and not bbot.predict.strike_possible(bspec.slug)
     bbot.predict.strike_seen["btc-updown-15m"] = time.monotonic()
@@ -609,11 +609,7 @@ async def run():
     assert bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 6_000) == ("等 Predict 公布这个窗口的起点价（最多 20 秒）", "") and bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 21_000) == ("", "")
     bbot.predict.strike_seen["btc-updown-15m"] = time.monotonic() - 90_000  # a day without one: not expected any more
     assert bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 6_000) == ("", "") and not bbot.predict.strike_possible(bspec.slug)
-    bbot.predict.types[bspec.slug] = "CryptoUpDownCategory"  # GraphQL would know the type (where it still answers)
-    assert bbot.predict.strike_possible(bspec.slug) and bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 6_000)[0].startswith("等 Predict 公布")
-    bbot.predict.graphql_until = time.monotonic() + 600  # paused after a 403: no wait either
-    assert bbot.updown_hold(btc, btc.odds(T0 + 6_000), T0 + 6_000) == ("", "") and not bbot.predict.strike_possible(bspec.slug)
-    bbot.predict.graphql_until = 0.0
+    assert not hasattr(bbot.predict, "types") and not hasattr(bbot.predict, "graphql_until")  # 1.155.15: nothing else can say a figure will come
     btc.STRIKE_WAIT_MS = 0
     bbot.predict.strikes[bspec.slug] = (D("100000.50"), 0.0)
     btc.times["price"] = -1e9
@@ -634,17 +630,16 @@ async def run():
     async def fake_strike(slug, mid, eager=False): return D("100000.50")
     async def fake_fetch(url, payload=None): return {"id": "c", "slug": bspec.slug, "markets": [{"id": "55", "marketData": {"marketId": "55", "startPrice": "100000.5"}}]}
     bbot.predict.resolve, bbot.predict.market_details, bbot.predict.strike, bbot.predict.fetch = fake_resolve, fake_details, fake_strike, fake_fetch
-    bbot.predict.types[bspec.slug] = "CryptoUpDownCategory"
     said = await bbot.cmd_market(m.Request("/market", ["btc15分涨跌"], 1, 0, 42))
-    assert said.split("\n") == [f"🔎 {bspec.slug}（BTC-15M）", "市场 #55：BTC 涨或跌 15分；类别类型 CryptoUpDownCategory",
+    assert said.split("\n") == [f"🔎 {bspec.slug}（BTC-15M）", "市场 #55：BTC 涨或跌 15分",  # (1.155.15: no category type, no GraphQL line — both were GraphQL's)
                                  f"结果名称 Up、Down；状态 OPEN / TRADING；创建 {m.stamp(T0 - 900_000, seconds=False)}；手续费 200 bps",
                                  "详情里和价格有关的字段：startPrice=100000.5",
-                                 "类别 REST 里和价格有关的字段：markets[0].marketData.startPrice=100000.5", "GraphQL 可用",  # 1.112.0
+                                 "类别 REST 里和价格有关的字段：markets[0].marketData.startPrice=100000.5",  # 1.112.0
                                  "Predict 起点价（startPrice）：100,000.5000",
                                  "卡片：起点 K 线 100,000.0000；定价用的起点 100,000.5000（Predict 起点价）；两者差 +0.001%"], said
     assert (await bbot.cmd_market(m.Request("/market", [], 1, 0, 42))).startswith("用法：/market ") and "没有名字含" in await bbot.cmd_market(m.Request("/market", ["没有这个"], 1, 0, 42))
-    # 1.154.26: a missing start price is asked for every 5 s after the window's start only where the figure may come (GraphQL
-    # answering for the kind, REST gave one within a day — or the kind has not been asked a minute's worth yet); a kind found to
+    # 1.154.26: a missing start price is asked for every 5 s after the window's start only where the figure may come (REST
+    # gave one for the kind within a day — or the kind has not been asked a minute's worth yet); a kind found to
     # give none, every STRIKE_UNSEEN_SECONDS — 11-18: GraphQL refused and the REST records carrying none, twenty-odd cards'
     # details were read every 5 s for three minutes after each quarter hour
     asked = []
@@ -673,7 +668,7 @@ async def run():
     # restart nothing has been seen for any kind, and the first window's figure is asked for as eagerly as ever
     import types
     feed = m.PredictFeed.__new__(m.PredictFeed)
-    feed.config, feed.types, feed.no_strike, feed.graphql_until = types.SimpleNamespace(predict_graphql=False), {}, set(), 0.0
+    feed.config = types.SimpleNamespace()
     feed.strike_seen, feed.strike_tried, feed.strikes, feed.category_raw, feed.market_meta = {}, {}, {}, {}, {}
     answers = {"price": None}
     async def details(market_id):

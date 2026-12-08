@@ -73,19 +73,15 @@ async def run():
     targets = bot.predict_targets(now_ms)
     assert targets["SSE"] == want["SSE"] and targets["HSI"] == want["HSI"] and targets["KOSPI"] == want["KOSPI"], targets
     assert targets["UNITREEUSDT"] == want["UNITREEUSDT"] and targets["CXMTUSDT"] == want["CXMTUSDT"] and "SKHYNIXUSDT" not in targets
-    # fake Predict: SSE resolves through GraphQL, CXMT only through REST /categories, UNITREE is not listed, HSI network down
+    # fake Predict (REST alone, 1.155.15: the GraphQL lookup that came first is gone): SSE and CXMT are listed in /categories,
+    # UNITREE is not listed, HSI network down
     calls = []
     async def fetch(url, payload=None):
-        calls.append((url, payload and payload["variables"]))
+        calls.append((url, payload))
         assert bot.predict.headers() == {"x-api-key": "k123"}
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                if v["id"] == want["HSI"]:
-                    raise m.RemoteError("网络错误 (URLError)")
-                return {"data": {"category": {"id": "55"} if v["id"] == want["SSE"] else None}}
-            assert v == {"f": {"categoryId": "55"}}
-            return {"data": {"markets": {"edges": [{"node": {"id": "901", "conditionId": "0xc", "title": "SSE up?", "question": "q"}}]}}}
+        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
+        if url.endswith("/categories/" + want["SSE"]):
+            return {"success": True, "data": {"id": 55, "slug": want["SSE"], "markets": [{"id": 901, "conditionId": "0xc", "title": "SSE up?", "question": "q"}]}}
         if url.endswith("/categories/" + want["CXMTUSDT"]):
             return {"success": True, "data": {"id": 3, "slug": want["CXMTUSDT"], "markets": [{"id": 902, "conditionId": "0xd", "title": "CXMT up?"}]}}
         if url.endswith("/categories/" + want["HSI"]):
@@ -134,7 +130,7 @@ async def run():
     n = len(calls); bot.predict.refreshed = -1e9
     await bot.predict.refresh(targets, hot={"SSE"})
     assert any(u.endswith("/markets/901/orderbook") for u, _ in calls[n:]) and not any(u.endswith("/markets/902/orderbook") for u, _ in calls[n:]), calls[n:]
-    assert any(want["HSI"] in str(v) for _, v in calls[n:]), "HSI (no book) is still asked every round"
+    assert any(want["HSI"] in u for u, _ in calls[n:]), "HSI (no book) is still asked every round"
     info = bot.predict.round_info  # the round's size and its slowest key, for /diag (1.67.0)
     assert info["keys"] >= 4 and info["rows"] == 0 and info["slowest"][0] in targets and info["ms"] >= 0, info
     bot.predict.key_refreshed["CXMTUSDT"] -= 61; n = len(calls); bot.predict.refreshed = -1e9
@@ -155,47 +151,45 @@ async def run():
         m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "PREDICT_COLD_POLL_SECONDS": "500"}); raise AssertionError("over PREDICT_STALE_MS")
     except ValueError as error:
         assert "3～80" in str(error)
-    # target price (目标价): GraphQL marketData.startPrice on the category's own type
+    # target price (目标价): marketData.startPrice in the category's REST record (1.112.0) — kept from the lookup, no request of
+    # its own (1.155.15: the GraphQL query by the category's type, which came first where it answered, is gone)
     feed = m.PredictFeed(cfg)
     ks = "kospi-composite-index-up-or-down-on-september-29-2026"
     asked = []
-    async def gql(url, payload=None):
-        asked.append(payload["query"])
-        if "__typename" in payload["query"]:
-            return {"data": {"category": {"id": "77", "__typename": "StockUpDownCategory"}}}
-        if "... on StockUpDownCategory" in payload["query"]:
-            return {"data": {"category": {"marketData": [{"marketId": "990", "startPrice": 6910.89}]}}}
-        if "markets(" in payload["query"]:
-            return {"data": {"markets": {"edges": [{"node": {"id": "990", "conditionId": "0xe", "title": "KOSPI up?"}}]}}}
-        raise AssertionError(payload)
-    feed.fetch = gql
+    async def rest(url, payload=None):
+        asked.append(url)
+        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
+        if url.endswith(f"/categories/{ks}"):
+            return {"data": {"id": 77, "slug": ks, "markets": [{"id": "990", "conditionId": "0xe", "title": "KOSPI up?",
+                                                              "marketData": {"marketId": "990", "startPrice": 6910.89}}]}}
+        raise AssertionError(url)
+    feed.fetch = rest
     market = await feed.resolve(ks)
-    assert market["id"] == "990" and feed.types[ks] == "StockUpDownCategory"
+    assert market["id"] == "990"
     assert await feed.strike(ks, "990") == D("6910.89") and await feed.strike(ks, "990") == D("6910.89")
-    assert sum("startPrice" in q for q in asked) == 1, "cached for a while"
-    async def no_field(url, payload=None):
-        raise m.RemoteError('Predict GraphQL 错误：[{"message": "Cannot query field \\"marketData\\" on type \\"X\\""}]')
-    other = "x-up-or-down-on-september-29-2026"
-    feed.types[other] = "X"; feed.fetch = no_field
-    assert await feed.strike(other, "1") is None and "X" in feed.no_strike
+    assert asked == [f"{m.PREDICT_REST}/categories/{ks}"], asked  # the lookup's own answer: nothing more asked, and cached for a while
     # 1.110.1: asked eagerly (a window just started), a missing figure is asked for again after 5 s, not a minute, and the
     # market's details are read afresh for it (the figure may sit there under another name)
     w = "btc-updown-15m-1793871000"
-    feed.types[w] = "CryptoUpDownCategory"; shown = [None]; hits = []
+    shown = [None]; hits = []
+    cat, det = f"{m.PREDICT_REST}/categories/{w}", f"{m.PREDICT_REST}/markets/5"
     async def late(url, payload=None):
-        hits.append(url if payload is None else "gql")
-        if payload is None:  # REST details
-            return {"id": "5", "outcomes": [{"name": "Up", "indexSet": 1}, {"name": "Down", "indexSet": 2}], "status": "OPEN", "priceToBeat": shown[0]}
-        return {"data": {"category": {"marketData": [{"marketId": "5", "startPrice": None}]}}}
+        hits.append(url)
+        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
+        if url == cat:
+            return {"id": "c5", "slug": w, "markets": [{"id": "5", "conditionId": "0xa", "title": "BTC Up or Down", "marketData": {"marketId": "5", "startPrice": None}}]}
+        return {"id": "5", "outcomes": [{"name": "Up", "indexSet": 1}, {"name": "Down", "indexSet": 2}], "status": "OPEN", "priceToBeat": shown[0]}  # REST details
     feed.fetch = late
-    assert await feed.strike(w, "5") is None and await feed.strike(w, "5") is None and hits == ["gql"]  # a miss, cached a minute (GraphQL answers for the type: no REST category read beside it, 1.112.0)
-    assert await feed.strike(w, "5", eager=True) is None and hits == ["gql"]  # within 5 s of the miss: not asked again
-    feed.strikes[w] = (None, time.monotonic() - 6)
-    assert await feed.strike(w, "5", eager=True) is None and hits[1:] == ["gql", f"{m.PREDICT_REST}/markets/5"]  # asked again, the details read too
+    assert await feed.strike(w, "5") is None and await feed.strike(w, "5") is None and hits == [cat]  # a miss, cached a minute
+    assert await feed.strike(w, "5", eager=True) is None and hits == [cat]  # within 5 s of the miss: not asked again
+    feed.strikes[w] = (None, time.monotonic() - 6); feed.category_raw[w] = (feed.category_raw[w][0], time.monotonic() - 6)
+    assert await feed.strike(w, "5", eager=True) is None and hits[1:] == [cat, det]  # asked again, the details read too
     shown[0] = "80300.5"; feed.strikes[w] = (None, time.monotonic() - 6); feed.market_meta.pop("5", None)
     assert await feed.strike(w, "5", eager=True) == D("80300.5") and feed.market_meta["5"][0]["price_fields"] == {"priceToBeat": "80300.5"}
-    # 1.112.0: GraphQL retired (PREDICT_GRAPHQL=off): the markets and the start price come from the REST category alone
-    rcfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "SYMBOLS": "UNITREEUSDT", "PREDICT_GRAPHQL": "off"})
+    # 1.112.0: the markets and the start price come from the REST category alone (PREDICT_GRAPHQL=off then; since 1.155.15 the
+    # only way — the variable, still set in a deployment, is read by nothing)
+    rcfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "SYMBOLS": "UNITREEUSDT", "PREDICT_GRAPHQL": "on"})
+    assert not hasattr(rcfg, "predict_graphql")
     rfeed = m.PredictFeed(rcfg)
     rslug, rhits, rprice = "btc-updown-15m-1793873700", [], [None]
     async def rest_only(url, payload=None):
@@ -208,12 +202,11 @@ async def run():
             return {"id": "7", "outcomes": [{"name": "Up", "indexSet": 1}, {"name": "Down", "indexSet": 2}], "status": "OPEN", "boostStartsAt": "2026-11-05T10:15:00.000Z"}
         raise AssertionError(url)
     rfeed.fetch = rest_only
-    assert (await rfeed.resolve(rslug))["id"] == "7" and rhits == [f"{m.PREDICT_REST}/categories/{rslug}"] and rslug not in rfeed.types
+    assert (await rfeed.resolve(rslug))["id"] == "7" and rhits == [f"{m.PREDICT_REST}/categories/{rslug}"]
     assert await rfeed.strike(rslug, "7") is None and not rfeed.strike_possible(rslug)  # no figure yet (the window has not started)
     rprice[0] = "80297.93"; rfeed.strikes[rslug] = (None, time.monotonic() - 6)
     rfeed.category_raw[rslug] = (rfeed.category_raw[rslug][0], time.monotonic() - 6)  # the copy from the lookup is old: read afresh when asked eagerly
     assert await rfeed.strike(rslug, "7", eager=True) == D("80297.93") and rfeed.strike_possible(rslug) and "btc-updown-15m" in rfeed.strike_seen
-    assert rfeed.graphql_note() == "GraphQL 已关闭（PREDICT_GRAPHQL=off）：市场列表和起点价都走 REST"
     assert m.json_start_price({"marketData": [{"marketId": "5", "startPrice": 1}, {"marketId": "6", "startPrice": 2}]}, "6") == D("2")
     assert m.json_start_price({"a": {"priceToBeat": "3"}}, "9") == D("3") and m.json_start_price({"a": {"priceToBeat": "3"}, "b": {"startPrice": 4}}, "9") is None
     assert m.json_price_fields({"id": "c", "markets": [{"id": "7", "marketData": {"startPrice": 1, "volume": 2}}]}) == ["markets[0].marketData.startPrice=1"]
@@ -360,38 +353,34 @@ asyncio.run(run())
 
 
 async def market_lists():
-    """1.83.0: a category of more than a page of markets is read whole (a full GraphQL page brings the REST category's
-    markets beside it), and a category's list is read again every PREDICT_LIST_SECONDS — a level or a deadline added later
-    shows up, the known markets kept beside the new ones; a failed re-read keeps the list."""
+    """1.83.0: a category of more than twenty markets is read whole (the REST category holds them all; a GraphQL page, asked
+    first until 1.155.15, held twenty), and a category's list is read again every PREDICT_LIST_SECONDS — a level or a deadline
+    added later shows up, the known markets kept beside the new ones; a failed re-read keeps the list."""
     feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}))
-    node = lambda i: {"node": {"id": str(i), "conditionId": f"0x{i}", "title": f"${i}k", "question": f"q{i}"}}
-    world = {"graph": [node(i) for i in range(1, 21)], "rest": [{"id": i, "conditionId": f"0x{i}", "title": f"${i}k"} for i in range(1, 26)], "down": False}
+    rows = lambda ids: [{"id": i, "conditionId": f"0x{i}", "title": f"${i}k", "question": f"q{i}"} for i in ids]
+    world = {"rest": rows(range(1, 26)), "down": False}
     calls = []
     async def fetch(url, payload=None):
         calls.append(url)
+        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
         if world["down"]:
             raise m.RemoteError("网络错误 (TimeoutError)")
-        if url == m.PREDICT_GRAPHQL:
-            if "id" in payload["variables"]:
-                return {"data": {"category": {"id": "7", "__typename": "MultiCategory"}}}
-            assert f"first: {m.PREDICT_MARKETS_PAGE}" in payload["query"]
-            return {"data": {"markets": {"edges": world["graph"]}}}
         if url.endswith("/categories/ladder"):
             return {"success": True, "data": {"id": 7, "markets": world["rest"]}}
         raise AssertionError(url)
     feed.fetch = fetch
     found = await feed.resolve_all("ladder")
-    assert [x["id"] for x in found] == [str(i) for i in range(1, 26)] and found[0]["question"] == "q1", found[:2]  # the page's own records first
-    assert sum(u.endswith("/categories/ladder") for u in calls) == 1
+    assert [x["id"] for x in found] == [str(i) for i in range(1, 26)] and found[0]["question"] == "q1", found[:2]
+    assert calls == [m.PREDICT_REST + "/categories/ladder"], calls  # one request a lookup
     calls.clear()
-    world["graph"] = [node(i) for i in range(1, 6)]  # under a page: GraphQL alone, no REST read
+    world["rest"] = rows(range(1, 6))
     feed.market_lists.clear()
-    assert len(await feed.resolve_all("ladder")) == 5 and not any(u.endswith("/categories/ladder") for u in calls)
-    world["graph"] = [node(i) for i in range(1, 7)]  # a level added: seen at the next read, not before
+    assert len(await feed.resolve_all("ladder")) == 5 and calls == [m.PREDICT_REST + "/categories/ladder"], calls
+    world["rest"] = rows(range(1, 7))  # a level added: seen at the next read, not before
     assert len(await feed.resolve_all("ladder")) == 5  # within PREDICT_LIST_SECONDS: the list read last
     feed.market_lists["ladder"] = (feed.market_lists["ladder"][0], m.time.monotonic() - m.PREDICT_LIST_SECONDS - 1)
     assert [x["id"] for x in await feed.resolve_all("ladder")] == [str(i) for i in range(1, 7)]
-    world["graph"] = [node(i) for i in range(2, 7)]  # one dropped from the answer: kept (its book says what became of it)
+    world["rest"] = rows(range(2, 7))  # one dropped from the answer: kept (its book says what became of it)
     feed.market_lists["ladder"] = (feed.market_lists["ladder"][0], m.time.monotonic() - m.PREDICT_LIST_SECONDS - 1)
     assert sorted(int(x["id"]) for x in await feed.resolve_all("ladder")) == [1, 2, 3, 4, 5, 6]
     world["down"] = True  # a failed re-read: the list stands, asked again in a minute
@@ -417,14 +406,10 @@ async def book_order():
     plan = {"slow": set(), "fail": set(), "ask": {}}  # market id -> the ask its next book answers with
     seen = []
     async def fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                return {"data": {"category": {"id": v["id"]}}}
-            cid = v["f"]["categoryId"]
+        if "/categories/" in url:
+            cid = url.rsplit("/", 1)[-1]
             ids = ["L1", "L2"] if cid == "ladder" else ["m-" + cid]
-            return {"data": {"markets": {"edges": [{"node": {"id": i, "conditionId": "0x" + i, "title": {"L1": "$200M", "L2": "$300M"}.get(i, cid),
-                                                              "question": ""}} for i in ids]}}}
+            return {"data": {"markets": [{"id": i, "conditionId": "0x" + i, "title": {"L1": "$200M", "L2": "$300M"}.get(i, cid), "question": ""} for i in ids]}}
         if url.endswith("/orderbook"):
             mid = url.rsplit("/", 2)[-2]
             ask, slow, fail = plan["ask"].get(mid, "0.58"), mid in plan["slow"], mid in plan["fail"]
@@ -477,39 +462,53 @@ async def book_order():
 asyncio.run(book_order())
 
 
-async def graphql_pause():
-    """1.104.1: a 403 from the GraphQL endpoint (a region it does not serve) pauses it for half an hour — the market list
-    comes from REST meanwhile, as it did after each refusal, without the refused request first — and the target price is
-    read from the market's details when they carry one."""
+async def rest_lookup():
+    """1.155.15 (the owner, 12-09, of /diag's "GraphQL：HTTP 403": "这个功能不能用了 可以删除"): the market list comes from the
+    REST category alone, one request a lookup — no GraphQL request, refused or not (1.104.1 paused it half an hour after each
+    403 and asked again). A category Predict does not have (404) is "not listed"; any other failure raises, so it is not
+    cached as a miss (1.154.76). The target price is read from the market's details when they carry one."""
     feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}))
+    assert not hasattr(m, "PREDICT_GRAPHQL") and not hasattr(feed, "graphql") and not hasattr(feed, "graphql_note") and not hasattr(feed.config, "predict_graphql")
     calls = []
+    answers = {"x-slug": {"data": {"markets": [{"id": "9", "conditionId": "0x9", "title": "X", "question": "X?"}]}},
+               "bare": {"success": True, "data": {"id": 5, "slug": "bare", "title": "Bare", "markets": []}},
+               "down": m.RemoteError("HTTP 500: 接口请求失败"), "slow": TimeoutError(), "cut": OSError("connection reset")}
 
     async def fetch(url, payload=None):
         calls.append(url)
-        if url == m.PREDICT_GRAPHQL:
-            raise m.RemoteError("HTTP 403: 访问被拒绝；请核对权限与服务地区")
-        if url.endswith("/categories/x-slug"):
-            return {"data": {"markets": [{"id": "9", "conditionId": "0x9", "title": "X", "question": "X?"}]}}
-        raise AssertionError(url)
+        assert payload is None and "graphql" not in url, f"no GraphQL request: {url}"
+        answer = answers.get(url.rsplit("/", 1)[-1], m.RemoteError("HTTP 404: 接口请求失败"))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
     feed.fetch = fetch
     found = await feed.find("x-slug")
-    assert [mk["id"] for mk in found] == ["9"] and calls == [m.PREDICT_GRAPHQL, m.PREDICT_REST + "/categories/x-slug"], calls
-    assert feed.graphql_until > time.monotonic() and feed.graphql_note().startswith("GraphQL 已暂停（HTTP 403，30 分钟后再试"), feed.graphql_note()
-    assert [mk["id"] for mk in await feed.find("x-slug")] == ["9"] and calls[2:] == [m.PREDICT_REST + "/categories/x-slug"]  # paused: REST alone
-    try:
-        await feed.graphql("query { x }", {}); assert False
-    except m.RemoteError as error:
-        assert "已暂停" in str(error) and len(calls) == 3
-    feed.graphql_until = 0.0
-    assert feed.graphql_note() == ""
+    assert [mk["id"] for mk in found] == ["9"] and calls == [m.PREDICT_REST + "/categories/x-slug"], calls
+    assert "x-slug" in feed.category_raw, "kept: the start price may sit in it"
+    assert await feed.find("nope") == [] and "nope" not in feed.category_raw and calls[1:] == [m.PREDICT_REST + "/categories/nope"]  # 404: an answer
+    assert await feed.resolve("nope") is None and feed.markets["nope"][0] is None  # ...cached as "not listed"
+    # a category Predict answers with no market in it: "not listed" too, asked again in PREDICT_MISS_SECONDS — as the pre-open
+    # mode's own lookup reads it (preopen.category_market) and as PREDICT_GRAPHQL=off did. (The one case the removal changes:
+    # while GraphQL was asked and refused, its error stood beside this answer and the lookup raised — an error on the card,
+    # asked again each round. Not seen from Predict: 12-08, 478 windows probed — 278 listed, each with its market; 200 answered 404.)
+    assert await feed.find("bare") == [] and await feed.resolve("bare") is None and feed.markets["bare"][0] is None
+    for slug, words in (("down", "HTTP 500"), ("slow", ""), ("cut", "")):
+        try:
+            await feed.find(slug); assert False, slug
+        except m.RemoteError as error:
+            assert words in str(error), (slug, error)
+        try:
+            await feed.resolve(slug); assert False, slug
+        except m.RemoteError:
+            assert slug not in feed.markets, "a failure is not cached as a miss: asked again at the next step"
     # the target price in the market's details, under whichever name
     assert m.market_start_price({"startPrice": "96.62"}) == D("96.62") and m.market_start_price({"marketData": {"startPrice": 96.62}}) == D("96.62")
     assert m.market_start_price({"priceToBeat": "0"}) is None and m.market_start_price({}) is None and m.market_start_price({"targetPrice": "x"}) is None
     assert m.market_start_price([1]) is None and m.market_start_price({"metadata": {"referencePrice": "1,234"}}) is None
     feed.market_meta["9"] = ({"start_price": D("96.62")}, time.monotonic())
     assert await feed.strike("x-slug", "9") == D("96.62") and feed.strikes["x-slug"][0] == D("96.62")
-    print("GRAPHQL_PAUSE_OK")
+    print("REST_LOOKUP_OK")
 
 
-asyncio.run(graphql_pause())
+asyncio.run(rest_lookup())
 print("PREDICT_OK")
