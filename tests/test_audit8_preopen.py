@@ -288,9 +288,89 @@ class LossLineLatch(unittest.IsolatedAsyncioTestCase):
             await T.PreopenTests.finish(None, ctl)
 
 
+async def until(cond, seconds: float = 3.0) -> bool:
+    for _ in range(int(seconds / 0.01)):
+        if cond():
+            return True
+        await asyncio.sleep(0.01)
+    return bool(cond())
+
+
+class Batches(unittest.IsolatedAsyncioTestCase):
+    """P2-05: the batch withdrawals' hold counted; a window in its last stretch withdrawn whatever batch holds it; a halt's leftovers
+    sent in batches at once."""
+
+    async def asyncSetUp(self):
+        self.ctl, self.api, self.clock = T.controller()
+
+    async def asyncTearDown(self):
+        self.ctl.stop.set()
+        await T.PreopenTests.finish(None, self.ctl)
+
+    async def test_two_withdrawals_over_one_pair(self):
+        ctl, api = self.ctl, self.api
+        pair = (await T.PreopenTests.book_of(self, ctl, api, 1))[0]
+        gate, calls, plain = asyncio.Event(), {"n": 0}, api.remove_orders
+
+        async def remove(ids):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await gate.wait()
+            return await plain(ids)
+        api.remove_orders = remove
+        slow = asyncio.create_task(ctl.remove_pairs([pair], patient=False))
+        self.assertTrue(await until(lambda: calls["n"] == 1))
+        await ctl.remove_pairs([pair], patient=False)  # a second one over the same pair, done first
+        self.assertIn(pair["slug"], ctl.bulk_slugs, "still held by the first, under way")
+        gate.set()
+        await slow
+        self.assertNotIn(pair["slug"], ctl.bulk_slugs)
+
+    async def run_loop(self, cond, seconds=2.0):
+        loop = asyncio.create_task(self.ctl.cancellation_loop())
+        try:
+            return await until(cond, seconds)
+        finally:
+            self.ctl.stop.set()
+            await asyncio.wait_for(asyncio.gather(loop, return_exceptions=True), 5)
+
+    async def test_the_last_stretch_whatever_batch_holds_it(self):
+        ctl, api, clock = self.ctl, self.api, self.clock
+        pair = (await T.PreopenTests.book_of(self, ctl, api, 1))[0]
+        pair.update(phase="closing", reason="到时撤单或真实交易暂停", retry_ms=0, cancel_ms=clock.ms - 1000)
+        ctl.ledger.save(pair)
+        self.assertTrue(ctl.in_sprint(pair))
+        ctl.bulk_slugs[pair["slug"]] += 1  # a batch beside the loop holds it — waiting out its key's cooldown
+        ids = set(P.removable_ids(pair))
+        self.assertTrue(await self.run_loop(lambda: ids <= set(api.removed)), "withdrawn in its last stretch all the same")
+
+    async def test_a_halts_leftovers_go_in_batches_at_once(self):
+        ctl, api, clock = self.ctl, self.api, self.clock
+        pair = (await T.PreopenTests.book_of(self, ctl, api, 1))[0]
+        pair.update(phase="closing", reason="停牌", retry_ms=clock.ms + 3_600_000)  # (withdrawn by the hold; its own retry an hour on)
+        ctl.ledger.save(pair)
+        ids = set(P.removable_ids(pair))
+        told = {"n": 0}
+
+        async def check_cards(now_ms):
+            told["n"] += 1
+            return ([pair], set(ids)) if told["n"] == 1 else ([], set())
+        ctl.check_cards = check_cards
+        batches, plain = [], ctl.remove_pairs
+
+        async def remove_pairs(pairs, patient=None, deadline_s=None):
+            if patient:
+                batches.append([p["slug"] for p in pairs])
+            return await plain(pairs, patient=patient, deadline_s=deadline_s)
+        ctl.remove_pairs = remove_pairs
+        self.assertTrue(await self.run_loop(lambda: ids <= set(api.removed)), "the rate limit's leftovers sent at once, not at the pair's retry")
+        # ...in batches, which wait a cooldown out — not each by its own reconcile, failing in the cooldown and waiting its retry
+        self.assertIn([pair["slug"]], batches)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)

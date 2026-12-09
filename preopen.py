@@ -3766,7 +3766,10 @@ class Controller:
         # the withdrawn pairs' final reads (launch_reconcile) have their own two: thousands of them never starve the monitors and settlements (1.141.0);
         # 1.154.60: as many as the reads' pace carries where Predict's limits are given (fast_verify)
         self.reconcile_gate = asyncio.Semaphore(self.fast_verify())
-        self.bulk_slugs: set[str] = set()  # pairs a batch withdrawal holds: the loop leaves them to it (1.141.0)
+        # pairs a batch withdrawal holds: the loop leaves them to it (1.141.0). 1.155.18 (the sixth outside audit, P2-05): counted — two
+        # withdrawals over the same pair (a big one beside the loop, a halt's, an operator's) each hold it; the first to end took it off
+        # for the other, still under way (a set): the loop sent its removals again beside it
+        self.bulk_slugs: collections.Counter = collections.Counter()
         self.bulk_task: asyncio.Task | None = None  # the closing pairs' withdrawal in batches (a settings change: many at once), beside the loop
         self.bulk_progress: dict = {}  # the batch withdrawal under way (live.remove_in_batches), for the status
         self.bulk_last: dict = {}  # ...and the last one's figures
@@ -4840,11 +4843,15 @@ class Controller:
                 return now_ms - seg_open >= 5 * 60_000 and local.time() < core.closing_auction_start(rolling.exchange, local.date())
         return False
 
-    async def check_cards(self, now_ms: int) -> None:
+    async def check_cards(self, now_ms: int) -> tuple[list, set] | None:
         """The stock cards' holds (card_hold), every CARD_CHECK_MS: a card held has its resting pairs withdrawn (quoted again
-        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile."""
+        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile. 1.155.18 (the sixth
+        outside audit, P2-05): (the pairs withdrawn, the ids a rate limit left unsent) — the cancellation loop sends those as it
+        sends what its own withdrawal left (pressed: in batches, at once); they waited their pair's retry, 15 s on and more."""
+        withdrawn: list = []
+        left: set = set()
         if now_ms - self.card_checked_ms < CARD_CHECK_MS:
-            return
+            return withdrawn, left
         self.card_checked_ms = now_ms
         for rolling in core.preopen_cards():
             # Audit PRE-ZHIPU-HALT: a card is passed over only when it has no exchange (the round-the-clock cards: nothing to
@@ -4860,9 +4867,12 @@ class Controller:
                 active = [p for p in self.ledger.rows.values() if p["phase"] == "active" and p.get("key") == rolling.key
                           and p["start_ms"] - now_ms <= CARD_HOLD_NEAR_MS]  # the next hour's windows: a day's quotes are not thrown away over a halt
                 if active:
-                    await self.cancel_many(active, why, free=True, patient=False)  # (1.155.14, A2: inside the loop's turn — one try each, as there)
+                    got = await self.cancel_many(active, why, free=True, patient=False)  # (1.155.14, A2: inside the loop's turn — one try each, as there)
+                    withdrawn += active
+                    left |= set((got or {}).get("left") or ())
             else:
                 self.card_holds.pop(rolling.key, None)
+        return withdrawn, left
 
     def before_send(self, body: dict) -> str:
         # 1.154.85 (an outside audit, 11-28): the first key's cooldown refuses an order only while none of the mode's further keys is
@@ -6253,9 +6263,10 @@ class Controller:
                 self.ended(order, pair)
             elif self.gave_up(pair):  # a record Predict still shows open past the give-up: its signature expired long ago, nothing more can fill
                 order.update(state="final", note="开始后 15 分钟记录仍不是终态，签名早已过期：按已知成交记账")
-            elif order["state"] == "removed" and self.now() >= self.final_read_ms(order, pair) and str(row.get("status") or "").upper() == "OPEN":
-                # 1.155.18 (the sixth outside audit, P2-01): Predict confirmed its removal, yet its record still shows it on the book
-                # LATE_FILL_MS on — an order that "removed" (terminal) kept from every withdrawal: this mode's (cancel_pair,
+            elif (order["state"] == "removed" and int(order.get("gone_ms") or 0) and self.now() >= int(order["gone_ms"]) + LATE_FILL_MS
+                  and str(row.get("status") or "").upper() == "OPEN"):
+                # 1.155.18 (the sixth outside audit, P2-01): Predict confirmed its removal (gone_ms: when), yet its record still shows it
+                # on the book LATE_FILL_MS on — an order that "removed" (terminal) kept from every withdrawal: this mode's (cancel_pair,
                 # withdraw_all, the cancel time's), /live cancel account (following) and the orphan sweep (known) alike, resting
                 # into its window's start. Back among the orders on the book, withdrawn again by the pass now under way (or at
                 # once by the next one: recancel)
@@ -6701,7 +6712,7 @@ class Controller:
                 LOG.warning("开盘前预挂：撤单确认后保存 %d 条记录失败（%s），接着撤", len(touched), why)
                 self.error = f"撤单确认后记录写不进数据库（{why}）：接着撤，改为不写记录直接撤（下次启动时按 Predict 核对）"
         slugs = {p["slug"] for p in pairs}
-        self.bulk_slugs |= slugs
+        self.bulk_slugs.update(slugs)
         limit = self.remove_limit()
         result: dict = {"removed": [], "noop": [], "unanswered": [], "failed": [], "left": [], "errors": [], "requests": 0, "limited": 0, "seconds": 0.0}
         # (1.155.14, A2: and a big one the cancellation loop now sends one try each — the status says it, as when it went patient)
@@ -6715,7 +6726,10 @@ class Controller:
                     deadline=time.monotonic() + deadline_s if deadline_s else None, stop=self.owner.stopping.is_set,
                     on_answer=answered, progress=progress, now_ms=self.now)
         finally:
-            self.bulk_slugs -= slugs
+            self.bulk_slugs.subtract(slugs)
+            for slug in slugs:
+                if self.bulk_slugs[slug] <= 0:
+                    del self.bulk_slugs[slug]
             save = getattr(self.owner, "live_remove_saved", None)
             if callable(save):
                 with contextlib.suppress(Exception):
@@ -7725,7 +7739,8 @@ class Controller:
                 self.rate_samples.append((now, calls))
             self.note_speed(now)
             self.fast_watch()
-            await self.check_cards(now)
+            carded = await self.check_cards(now)
+            card_pairs, card_left = carded if carded else ([], set())
             self.note_cooldown()
             yielding = self.yielding() > 0  # 1.154.23: the housekeeping after the rule taker's seconds (the cancels at their time go on)
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
@@ -7733,9 +7748,11 @@ class Controller:
                 self.check_stuck(now)
             self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
             due = self.due(now)
+            if card_left:  # (1.155.18, P2-05: a halt's withdrawal a rate limit left in part — taken on below, as this turn's own)
+                due += [p for p in card_pairs if p not in due and p["phase"] != "active" and p["slug"] not in self.cancelling]
             if due:
                 active = [p for p in due if p["phase"] == "active"]
-                left: set = set()  # (1.155.14: the ids this turn's own withdrawal could not send — a rate limit)
+                left: set = set(card_left)  # (1.155.14: the ids this turn's own withdrawal could not send — a rate limit)
                 if active:
                     # 1.155.14 (an outside audit, 12-07: A2): one try each (patient=False), however many are due. More than BULK_MIN_IDS
                     # went patient here, awaited by this loop: a cooldown waited out, a failed batch tried again and split, with no
@@ -7744,10 +7761,12 @@ class Controller:
                     # its last stretch every SPRINT_MS (sprint, below), the rest in batches beside this loop (bulk_task) or each
                     # by its own reconcile (remove_pairs, book_due)
                     withdrawn = await self.cancel_many(active, "到时撤单或真实交易暂停", free=True, patient=False)
-                    left = set(withdrawn.get("left") or ())
+                    left |= set(withdrawn.get("left") or ())
                 # 1.141.1: a window in its last stretch (past its cancel time, before its signed expiry) with an order still out is
                 # removed from here, one try every SPRINT_MS — never queued behind the final reads a big withdrawal left
-                sprint = [p for p in due if p["phase"] != "active" and p["slug"] not in self.bulk_slugs and self.in_sprint(p) and removable_ids(p)]
+                # (1.155.18, the sixth outside audit, P2-05: a batch's hold included — a window past its cancel time in a batch that waits out
+                # its key's cooldown, or sends its turn last, stood on the book into its start meanwhile; a removal sent twice is a noop)
+                sprint = [p for p in due if p["phase"] != "active" and self.in_sprint(p) and removable_ids(p)]
                 if sprint:
                     await self.remove_pairs(sprint, patient=False)
                 done = {p["slug"] for p in sprint}

@@ -173,7 +173,7 @@ class Audit7PreopenATests(unittest.IsolatedAsyncioTestCase):
             served = await until(lambda: last <= set(api.removed), 1.0)
             self.assertTrue(served, f"the last-stretch pair's removal waited behind the big batches: {[(round(t, 2), len(ids)) for t, ids in sent]}")
             self.assertTrue(await until(lambda: set(big) <= set(api.removed), 10.0), "every id of the big withdrawal removed")
-            self.assertEqual((ctl.bulk_slugs, on_book(api)), (set(), []))
+            self.assertEqual((set(ctl.bulk_slugs), on_book(api)), (set(), []))
         finally:
             ctl.stop.set()
             await asyncio.wait_for(asyncio.gather(loop, return_exceptions=True), 5)
