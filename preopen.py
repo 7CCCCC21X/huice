@@ -7942,8 +7942,8 @@ class Controller:
                         raise job.exception()
             finally:
                 bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
-                                          *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks)
-                        if task is not None]  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
+                                          *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks, self.more_warm)
+                        if task is not None]  # (1.155.18, the sixth outside audit, P2-12: the further keys' sign-ins too — more_warm ran on past the pools)  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
                 for job in [*stops, *jobs, *bulk]:
                     job.cancel()
                 await asyncio.gather(*stops, *jobs, *bulk, return_exceptions=True)

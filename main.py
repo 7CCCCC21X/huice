@@ -341,6 +341,15 @@ DEFAULT_TICKERS = "UNITREEUSDT=sh:688836,HK0625USDT=hk:00625:same,CXMTUSDT=sh:68
 NOTICE_GRACE_SECONDS = 30  # a data fault must last this long before subscribers hear of it (one failed request is not an outage)
 WATCHDOG_SECONDS = 600     # the sampling loop not starting a cycle for this long means it is stuck: the process exits, Railway restarts it
 SHUTDOWN_GRACE_SECONDS = 8  # at shutdown, how long messages already on their way may take to finish
+# 1.155.18 (the sixth outside audit, P2-12): the whole stop inside Railway's drain (railway.json: drainingSeconds 45) — the messages
+# (8 s), the orders on their way (15 s), the rule taker and the pre-open mode (10 s / 20 s side by side), the page (5 s) one after the
+# other could take 48 s before the store's last writes (its flush and close after run(): up to 15 s more), and a SIGKILL there loses
+# what was still queued. Each step gets what is left of this budget; then the store's queued writes are committed within
+# SHUTDOWN_FLUSH_SECONDS, before run() returns — asyncio.run then waits for the I/O threads (an HTTP read up to its own timeout),
+# and main()'s own close of the store came only after that
+SHUTDOWN_BUDGET_SECONDS = 30.0
+SHUTDOWN_BESIDE_SECONDS = 12.0  # ...of which the rule taker's and the pre-open mode's stop is kept at least this much (their records saved)
+SHUTDOWN_FLUSH_SECONDS = 8.0
 REFERENCE_TICK = 1        # seconds between checks in each reference task (each feed has its own cadence; stock quotes run at 1 s)
 REFERENCE_TIMEOUT = 300   # one reference refresh may take this long before it is abandoned
 EXCHANGE_BASE_HOLD_DAYS = 30  # safety cap for a held exchange-close baseline; National Day / Chuseok fit easily
@@ -21747,13 +21756,14 @@ class WebServer:
     async def drain(self, writer: asyncio.StreamWriter) -> None:
         await asyncio.wait_for(writer.drain(), self.DRAIN_SECONDS)
 
-    async def stop(self) -> None:
+    async def stop(self, seconds: float | None = None) -> None:
         if self.server:
             self.server.close()
             with contextlib.suppress(Exception):
                 # 1.154.76 (an outside audit, P1-11): bounded — since Python 3.12 this waits for every open connection, and an event
-                # stream to a stalled viewer stood in its drain without end; the shutdown past Railway's 45 s drain is a SIGKILL
-                await asyncio.wait_for(self.server.wait_closed(), self.STOP_SECONDS)
+                # stream to a stalled viewer stood in its drain without end; the shutdown past Railway's 45 s drain is a SIGKILL.
+                # (1.155.18, P2-12: or what is left of the stop's budget, when less)
+                await asyncio.wait_for(self.server.wait_closed(), self.STOP_SECONDS if seconds is None else min(self.STOP_SECONDS, seconds))
 
     def route(self, method: str, path: str, query: str = "") -> tuple[int, str, bytes]:
         if method not in {"GET", "HEAD"}:
@@ -23292,13 +23302,13 @@ class Bot:
         self.deliveries[key] = asyncio.create_task(guarded(), name=f"deliver:{key}")
         return True
 
-    async def stop_beside(self) -> None:
+    async def stop_beside(self, until: float | None = None) -> None:
         """At the end of run(): what a subclass runs beside the loops, stopped before the pools and the store's threads go
-        (the real trader's rule taker and pre-open mode: LiveBot.stop_beside). Nothing here."""
+        (the real trader's rule taker and pre-open mode: LiveBot.stop_beside), by ``until`` (time.monotonic()) when given. Nothing here."""
 
-    async def drain_orders(self) -> None:
+    async def drain_orders(self, until: float | None = None) -> None:
         """At shutdown, after the deliveries: the real trader waits for the orders and cancels on their way
-        (LiveBot.drain_orders); nothing to wait for on paper."""
+        (LiveBot.drain_orders), by ``until`` (time.monotonic()) when given; nothing to wait for on paper."""
         return None
 
     async def drain_deliveries(self) -> None:
@@ -34810,13 +34820,17 @@ class Bot:
         finally:
             self.stopping.set()
             stopper.cancel()
+            end = time.monotonic() + SHUTDOWN_BUDGET_SECONDS  # (1.155.18, P2-12: the whole stop's budget)
+            left = lambda reserve=0.0: max(0.0, end - reserve - time.monotonic())
             # Railway drains for 45 seconds: give the messages already on their way a moment to finish (Telegram may
             # have taken them, and only then is their state recorded), then stop everything else.
             pending = [task for task in self.deliveries.values() if not task.done()]
             if pending:
-                await asyncio.wait(pending, timeout=SHUTDOWN_GRACE_SECONDS)
+                await asyncio.wait(pending, timeout=min(SHUTDOWN_GRACE_SECONDS, left(SHUTDOWN_BESIDE_SECONDS)))
             with contextlib.suppress(Exception):
-                await self.drain_orders()  # the orders and cancels on their way are answered before their tasks are cancelled (1.104.10)
+                # the orders and cancels on their way are answered before their tasks are cancelled (1.104.10) — within the budget,
+                # what the rule taker's and the pre-open mode's stop needs kept back
+                await self.drain_orders(time.monotonic() + max(left(SHUTDOWN_BESIDE_SECONDS), 0.5))
             for task in [*tasks, *pending]:
                 task.cancel()
             await asyncio.gather(*tasks, *pending, stopper, return_exceptions=True)
@@ -34831,7 +34845,7 @@ class Bot:
             # them: the rule taker's and the pre-open mode's last requests found the pool shut ("cannot schedule new futures
             # after shutdown"), their last writes the store's threads gone
             with contextlib.suppress(Exception):
-                await self.stop_beside()
+                await self.stop_beside(time.monotonic() + max(left(1.0), 1.0))  # (1.155.18, P2-12: by the budget's end, a second kept for the page)
             predict_pools_close()  # (1.154.76: the references dropped too — a later request makes a fresh pool, not "after shutdown")
             store_wait_close()
             if self.reference_pool:
@@ -34840,8 +34854,12 @@ class Bot:
                 if pool is not None:
                     pool.shutdown(wait=False, cancel_futures=True)
             if self.web:
-                await self.web.stop()
-            LOG.info("Stopped safely (exit %s)", exit_code)
+                await self.web.stop(max(left(), 0.5))
+            # (1.155.18, P2-12: the store's queued writes committed now — see SHUTDOWN_FLUSH_SECONDS)
+            with contextlib.suppress(Exception):
+                if not self.store.flush(SHUTDOWN_FLUSH_SECONDS):
+                    LOG.warning("停止时数据库还有写入 %.0f 秒内没写完：%s", SHUTDOWN_FLUSH_SECONDS, self.store.write_error or "写入线程未应答")
+            LOG.info("Stopped safely (exit %s; the stop took %.1f s)", exit_code, SHUTDOWN_BUDGET_SECONDS - left())
         return exit_code
 
 

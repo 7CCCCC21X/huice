@@ -3710,7 +3710,7 @@ class LiveBot(core.Bot):
         finally:
             self.live_placing.discard(tid)
 
-    async def drain_orders(self) -> None:
+    async def drain_orders(self, until: float | None = None) -> None:
         """At shutdown (a redeploy): the placements and cancels in flight are given LIVE_DRAIN_SECONDS to be answered
         before their tasks are cancelled, and nothing new goes out meanwhile (live_place_pending). 1.104.10: the 16:46
         redeploy on 11-04 cut five placements off mid-request; each record was left "placing" with a hash Predict never
@@ -3718,10 +3718,12 @@ class LiveBot(core.Bot):
         api = getattr(self.live, "api", None)
         inflight = lambda: len(self.live_placing) + int(getattr(api, "writes_inflight", 0) or 0)
         started = time.monotonic()
-        while inflight() and time.monotonic() - started < self.LIVE_DRAIN_SECONDS:
+        # (1.155.18, the sixth outside audit, P2-12: ``until`` — the process's stop has a budget, Bot.run's — when sooner)
+        end = started + self.LIVE_DRAIN_SECONDS if until is None else min(started + self.LIVE_DRAIN_SECONDS, until)
+        while inflight() and time.monotonic() < end:
             await asyncio.sleep(0.05)
         if inflight():
-            LOG.warning("停止时仍有 %d 个下单/撤单请求等了 %d 秒没有应答：重启后按哈希找回", inflight(), self.LIVE_DRAIN_SECONDS)
+            LOG.warning("停止时仍有 %d 个下单/撤单请求等了 %.0f 秒没有应答：重启后按哈希找回", inflight(), time.monotonic() - started)
         elif time.monotonic() - started >= 0.05:
             LOG.info("停止前等在途的下单/撤单请求应答：%.1f 秒", time.monotonic() - started)
 
@@ -8791,7 +8793,7 @@ class LiveBot(core.Bot):
         """Whether a /live cancel all|account (or the emergency stop's) left something it could not withdraw (1.154.76, an outside audit,
         P1-1): the model trader's part said so, the pre-open mode's withdrawal (its own line, not its status) or the rule taker's did,
         or the pause could not be written. The page's 撤单 read the reply's first line alone: green while the others had failed."""
-        lines = self.live_cancel_lines
+        lines = getattr(self, "live_cancel_lines", None) or {}  # (the request's own; a stand-in with none: the reply's lines alone)
         # 1.154.85 (an outside audit, 11-28, N01): the pre-open line's 结果未知 too — an order whose answer went missing, its id
         # never known (withdraw_all names it so now): it may rest, and the stop was green over it
         return (text.startswith(("❌", "未就绪")) or any(w in str(lines.get("preopen") or "") for w in ("没撤成", "结果未知"))
@@ -9741,7 +9743,7 @@ class LiveBot(core.Bot):
         self.preopen_retry_due = due
         self.preopen_retry_task = asyncio.get_running_loop().create_task(again(), name="preopen-retry")
 
-    async def preopen_stop(self, why: str, keep: bool = False) -> None:
+    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0) -> None:
         """The mode stopped: its own stop set, its task waited for. Its run() withdraws its orders on the way out unless
         ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over."""
         preopen, task = self.preopen, self.preopen_task
@@ -9750,7 +9752,7 @@ class LiveBot(core.Bot):
         preopen.keep_on_stop = keep
         preopen.stop.set()
         if task is not None:
-            await asyncio.wait([task], timeout=20)
+            await asyncio.wait([task], timeout=timeout)
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -10111,7 +10113,7 @@ class LiveBot(core.Bot):
         finally:
             await self.stop_beside()  # (Bot.run's end has run it already — before its pools went — unless the run ended before that)
 
-    async def stop_beside(self) -> None:
+    async def stop_beside(self, until: float | None = None) -> None:
         """What runs beside the loops, stopped: the lent key's sign-in, the archive's counts, the rule taker, the pre-open mode
         (its orders stay on the book: the signed expiry is the backstop, the next process takes them over), the fills reads
         and the redeem round (their marks stay: the next process reads and looks up what they left).
@@ -10130,7 +10132,18 @@ class LiveBot(core.Bot):
         side = [t for t in (*list(getattr(self, "live_fill_tasks", ())), getattr(self, "live_redeem_task", None)) if t is not None and not t.done()]
         for task in side:
             task.cancel()
-        await asyncio.gather(self.rules_stop(), self.preopen_stop("进程停止", keep=True), *side, return_exceptions=True)
+        # (1.155.18, the sixth outside audit, P2-12: each within what is left of the process's stop — Bot.run's budget — when less
+        # than its own 10 s / 20 s)
+        within = (lambda own: own) if until is None else (lambda own: max(0.5, min(own, until - time.monotonic())))
+        await asyncio.gather(self.rules_stop(within(10.0)), self.preopen_stop("进程停止", keep=True, timeout=within(20.0)), *side,
+                             return_exceptions=True)
+
+    def loose_tasks(self) -> list[asyncio.Task]:
+        """Bot.loose_tasks, and the real trader's own (1.155.18, the sixth outside audit, P2-12): the account's chain reads
+        (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
+        none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end."""
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task")]
+        return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
     # --- 规则吃单 (rules.py, 1.153.0) ------------------------------------------------------------------------------------------
     def rules_start(self) -> None:
@@ -10141,12 +10154,12 @@ class LiveBot(core.Bot):
         self.rules = RuleTaker(self)
         self.rules_task = asyncio.create_task(self.rules.run(), name="rules")
 
-    async def rules_stop(self) -> None:
+    async def rules_stop(self, timeout: float = 10.0) -> None:
         taker, task = self.rules, self.rules_task
         if taker is None or task is None:
             return
         taker.stop.set()
-        await asyncio.wait([task], timeout=10)
+        await asyncio.wait([task], timeout=timeout)
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)

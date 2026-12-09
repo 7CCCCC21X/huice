@@ -587,9 +587,23 @@ class OneWallet(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超过 LIVE_MAX_ORDER_USD 5U，不再发送", ctl.error)
 
 
+class WayOut(unittest.IsolatedAsyncioTestCase):
+    """P2-12: the further keys' sign-ins (more_warm) are cancelled with the controller's other tasks on its way out."""
+
+    async def test_the_further_keys_warm_up_is_cancelled(self):
+        ctl, api, clock = T.controller()
+        warm = ctl.more_warm = asyncio.create_task(asyncio.sleep(3600))
+        ctl.stop.set()
+        try:
+            await asyncio.wait_for(ctl.run(), 10)
+        finally:
+            ctl.ledger.close()
+        self.assertTrue(warm.cancelled(), warm)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet, WayOut):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)

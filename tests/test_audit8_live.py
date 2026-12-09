@@ -437,7 +437,40 @@ async def the_wallet_is_one() -> None:
     print("P2_10_THE_WALLET_IS_ONE_OK")
 
 
+# --- P2-12 -------------------------------------------------------------------------------------------------------------------------
+async def the_stop_inside_its_budget() -> None:
+    """P2-12: the process's stop inside Railway's drain — its steps by one budget (the orders' drain, the rule taker's and the
+    pre-open mode's stop each within what is left), the store's writes committed before run() returns (test_refloop); the real
+    trader's own tasks that ran on past the HTTP pools cancelled with the loops (loose_tasks)."""
+    import json as _json
+    drain = _json.loads((ROOT / "railway.json").read_text(encoding="utf-8"))["deploy"]["drainingSeconds"]
+    # (5 s kept for asyncio.run's own end and main()'s close of a store with nothing left to write)
+    assert m.SHUTDOWN_BUDGET_SECONDS + m.SHUTDOWN_FLUSH_SECONDS + 5 <= drain, (m.SHUTDOWN_BUDGET_SECONDS, m.SHUTDOWN_FLUSH_SECONDS, drain)
+    bot = make_bot()
+    bot.live_placing.add("stuck")  # an order whose answer never comes
+    started = time.monotonic()
+    await bot.drain_orders(time.monotonic() + 0.3)
+    assert 0.25 <= time.monotonic() - started < 2, time.monotonic() - started  # (LIVE_DRAIN_SECONDS, 15 s, before)
+    bot.live_placing.discard("stuck")
+    bot.preopen = types.SimpleNamespace(keep_on_stop=False, stop=asyncio.Event(), ledger=types.SimpleNamespace(close=lambda: None))
+    bot.preopen_task = asyncio.create_task(asyncio.sleep(3600))  # a pre-open mode and a rule taker that do not end
+    bot.rules, bot.rules_task = types.SimpleNamespace(stop=asyncio.Event(), recs={}), asyncio.create_task(asyncio.sleep(3600))
+    started = time.monotonic()
+    await bot.stop_beside(time.monotonic() + 0.6)
+    assert time.monotonic() - started < 3 and bot.preopen is None and bot.rules_task is None, time.monotonic() - started  # (20 s / 10 s)
+    names = ("live_account_task", "preopen_retry_task", "live_redeem_loop_task")
+    for name in names:
+        setattr(bot, name, asyncio.create_task(asyncio.sleep(3600)))
+    loose = bot.loose_tasks()
+    assert all(getattr(bot, name) in loose for name in names), loose
+    for task in loose:
+        task.cancel()
+    await asyncio.gather(*loose, return_exceptions=True)
+    print("P2_12_STOP_IN_BUDGET_OK")
+
+
 async def run() -> None:
+    await the_stop_inside_its_budget()
     await the_wallet_is_one()
     await an_unknown_still_readable_holds_the_release()
     await a_fill_read_after_the_positions()
