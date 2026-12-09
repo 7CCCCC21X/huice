@@ -228,8 +228,7 @@ async def cooldowns_and_cancels() -> None:
             await api.orders("OPEN"); raise AssertionError("not held")
         except m.RemoteError as error:
             assert "限流冷却中" in str(error)
-        # ...an order's 429 (下单撤单: the cancels' own bucket) holds it, nothing sent — and so does a cooldown shared from another
-        # client on the key (preopen.safe_api: one blocked_until; its own General answer did not begin it — 1.154.33 【18】 kept)
+        # ...an order's 429 (下单撤单: the cancels' own bucket) holds it, nothing sent
         api = client()
         refuse.add("/orders")
         try:
@@ -239,13 +238,27 @@ async def cooldowns_and_cancels() -> None:
         sent.clear()
         out = await batch(api, False)
         assert out["left"] == ["55"] and sent == [] and L.cancel_cooling(api) > 15, (out, sent)
+        # a cooldown shared from another client on the key (preopen.safe_api: one blocked_until): 1.155.18 (the sixth outside audit,
+        # P1-01) — the kind of answer that began it is shared too, so a market's 429 there holds no cancel here either (it held
+        # them all, 1.154.33 【18】 kept: the kind was the other client's alone)
         shared = client()
         sibling = client(shared)
         try:
             await shared.market("7"); raise AssertionError("no 429")
         except m.RemoteError:
             pass
-        assert L.cancel_cooling(shared) <= 0 < L.cancel_cooling(sibling)
+        assert L.cancel_cooling(shared) <= 0 and L.cancel_cooling(sibling) <= 0 and sibling.blocked_until - time.monotonic() > 15
+        sent.clear()
+        out = await batch(sibling, False)
+        assert out["removed"] == ["55"] and sent == ["/orders/remove"], (out, sent)
+        # ...while an order's 429 on the other client holds it here as there
+        shared = client()
+        sibling = client(shared)
+        try:
+            await shared.create_order({"data": {"order": {"hash": "0xh"}}}); raise AssertionError("no 429")
+        except m.RemoteError:
+            pass
+        assert L.cancel_cooling(sibling) > 15 and L.cancel_cooling(shared) > 15
         sent.clear()
         out = await batch(sibling, False)
         assert out["left"] == ["55"] and sent == [], (out, sent)

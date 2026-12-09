@@ -286,7 +286,7 @@ async def p1_11_stop_order() -> None:
     await bot.stop_beside()  # (a second call — run()'s own end — finds nothing left to stop)
     src = (ROOT / "main.py").read_text(encoding="utf-8")
     run_end = src[src.index("            await asyncio.gather(*tasks, *pending, stopper, return_exceptions=True)"):]
-    assert run_end.index("await self.stop_beside()") < run_end.index("predict_pools_close()") < run_end.index("store_wait_close()")
+    assert run_end.index("await self.stop_beside(") < run_end.index("predict_pools_close()") < run_end.index("store_wait_close()")
     # a viewer that stopped reading: its write waits DRAIN_SECONDS, never for ever
     web = m.WebServer.__new__(m.WebServer)
     web.DRAIN_SECONDS = 0.2

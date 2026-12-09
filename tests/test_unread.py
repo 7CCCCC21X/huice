@@ -115,24 +115,33 @@ async def a_mark_run_out_is_closed():
     st["fills_pending"] = at = OLD()
     st["fills_reread_at"] = NOW + 60_000  # (a read that had not been Predict's last word, its next one set — never made)
     bot.sim_save([(tid, t)])
-    assert tid in index.open and m.trade_open(t) and not m.fills_pending(st) and bot.live_reserved(t) == 0.0, "run out: it holds nothing — and is open all the same"
+    # 1.155.18 (the sixth outside audit, P2-09): run out, it is read no more (fills_mark_live) — but still held, until it is closed and
+    # the positions check has looked at its outcome (it held nothing from its tenth minute: the slot quoted again on shares the account
+    # may hold)
+    assert tid in index.open and m.trade_open(t) and not m.fills_mark_live(st) and m.fills_pending(st) and abs(bot.live_reserved(t) - 55.0) < 1e-9
     updated, events, exposure = m.trade_updated(t), copy.deepcopy(st["events"]), bot.live_exposure(bot.sim_trades())
     held = m.side_held(bot.sim_trades(), t["market"], "up")
+    bot.live_fills_tried[oid] = NOW  # (this process asked for its fills once already: the run-out mark is closed, not read again)
     # a read of it still on its way: left alone (its end takes the mark off itself, or sets the next read)
     bot.live_fills_reading.add(oid)
     bot.live_fills_reread(NOW + 2_000)
     assert st.get("fills_pending") == at and tid in index.open
     bot.live_fills_reading.discard(oid)
-    # the step's look: the mark off, said on the record, saved — no longer open; nothing read
+    # the step's look: the mark off, said on the record, saved; nothing read — held still, till the positions check (this step's)
     bot.live_fills_reread(NOW + 2_000)
     assert "fills_pending" not in st and "fills_reread_at" not in st and st["fills_unread"] == at and not bot.live_fill_tasks, st
-    assert tid not in index.open and not m.trade_open(t) and bot.live_fills_closed == 1
+    assert tid in index.open and m.trade_open(t) and bot.live_fills_closed == 1 and abs(bot.live_reserved(t) - 55.0) < 1e-9
+    late = NOW + 20_000  # (past LIVE_LATE_FILLS_GRACE_MS after its end on the bot's clock: the check takes it among the ended orders)
     assert bot.store.get(f"sim:{tid}")["live"].get("fills_unread") == at and "fills_pending" not in bot.store.get(f"sim:{tid}")["live"], "saved"
     # its own times as they were (the minute's positions check goes by them: which ended order is the newest), its events too
     assert m.trade_updated(t) == updated and st["events"] == events and bot.live_updated(tid, t) == updated
-    # and every figure the caps go by, to the last digit
+    # and every figure the caps go by, to the last digit, till then
     assert bot.live_exposure(bot.sim_trades()) == exposure and m.side_held(bot.sim_trades(), t["market"], "up") == held
-    assert not m.sim_open_order(t) and bot.live_reserved(t) == 0.0
+    assert bot.live_late_checked < 0, "the positions check that lets it go is due at once (live_sync runs it right after)"
+    await bot.live_late_fills(late)
+    assert st["fills_unread_checked"] == late and bot.store.get(f"sim:{tid}")["live"].get("fills_unread_checked") == late
+    assert tid not in index.open and not m.trade_open(t) and not m.sim_open_order(t) and bot.live_reserved(t) == 0.0, "no longer open, nothing held"
+    assert abs(bot.live_exposure(bot.sim_trades()) - (exposure - 55.0)) < 1e-9
     bot.live_fills_reread(NOW + 3_000)
     assert bot.live_fills_closed == 1, "once"
     # a position (shares filled before the cancel, read; a later mark run out): the mark off, the position open as ever
@@ -140,7 +149,9 @@ async def a_mark_run_out_is_closed():
     t.update(status="filled", shares=40.0)
     t["live"]["fills_pending"] = OLD()
     bot.sim_save([(tid, t)])
+    bot.live_fills_tried[oid] = NOW
     bot.live_fills_reread(NOW + 2_000)
+    await bot.live_late_fills(NOW + 20_000)  # (1.155.18: its positions check)
     assert "fills_pending" not in t["live"] and m.trade_open(t) and tid in bot.sim_kept().open and abs(bot.live_reserved(t) - 22.0) < 1e-9
     print("A_MARK_RUN_OUT_IS_CLOSED_OK")
 
@@ -158,7 +169,9 @@ async def thousands_are_closed_a_few_hundred_a_step():
     bot.sim_save(rows)
     t["live"]["fills_pending"] = stale
     bot.sim_save([(tid, t)])
-    assert len(index.open) == opened + 600 and all(bot.live_reserved(r) == 0.0 for _, r in rows)
+    # (1.155.18, P2-09: run out, each is held still — till it is closed and the positions check has looked)
+    assert len(index.open) == opened + 600 and all(abs(bot.live_reserved(r) - 55.0) < 1e-9 for _, r in rows)
+    bot.live_fills_tried.update({str(r["live"]["order_id"]): NOW for _, r in [*rows, (tid, t)]})  # (asked for once by this process already)
     trades = bot.sim_trades()
     exposure, group = bot.live_exposure(trades), bot.sim_window_open_usd(trades, "HSI")
     fit = bot.live_fit_shares(trades, 0.55)
@@ -167,9 +180,13 @@ async def thousands_are_closed_a_few_hundred_a_step():
         bot.live_fills_reread(NOW + 2_000 * (n + 1))
         left.append(sum(1 for _, r in bot.sim_trades().items() if (r.get("live") or {}).get("fills_pending")))
     assert 100 <= a_step <= 300 and left == [max(0, 601 - a_step * (n + 1)) for n in range(8)] and left[-1] == 0 and bot.live_fills_closed == 601, left
-    assert len(index.open) == opened - 1 and not bot.live_fill_tasks, "none of them read: nothing reads a mark run out — and none open"
+    assert not bot.live_fill_tasks, "none of them read: nothing reads a mark run out"
     trades = bot.sim_trades()
-    assert (bot.live_exposure(trades), bot.sim_window_open_usd(trades, "HSI"), bot.live_fit_shares(trades, 0.55)) == (exposure, group, fit), "the same figures"
+    assert (bot.live_exposure(trades), bot.sim_window_open_usd(trades, "HSI"), bot.live_fit_shares(trades, 0.55)) == (exposure, group, fit), "the same figures, till the check"
+    assert index.drift() == [], "the index and the records in step"
+    # the positions check (the step's own, due at once): every one of them looked at, closed in one save — none open, nothing held
+    await bot.live_late_fills(NOW + 20_000)
+    assert len(index.open) == opened - 1 and all(bot.live_reserved(r) == 0.0 for r in bot.sim_trades().values() if (r.get("live") or {}).get("fills_unread"))
     assert index.drift() == [], "the index and the records in step"
     print("THOUSANDS_ARE_CLOSED_A_FEW_HUNDRED_A_STEP_OK")
 

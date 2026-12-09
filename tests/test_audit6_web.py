@@ -158,7 +158,7 @@ async def control_page_only() -> None:
     # a wrong key in the page's own request is counted as before
     assert await post("wrong-key-123456", "Content-Type: application/json\r\n") == (403, {"ok": False, "message": "口令错误"}) and web.control_failures
     # (the console page sends that type: the one POST of the three pages)
-    assert m.CONTROL_PAGE.count('method:"POST",headers:{"Content-Type":"application/json"}') == 1
+    assert m.CONTROL_PAGE.count('method:"POST",headers:{"Content-Type":"application/json",...trustHead()}') == 1  # (1.155.18: the trust mark)
     print("CONTROL_PAGE_ONLY_OK")
 
 

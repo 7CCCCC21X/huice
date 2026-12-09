@@ -172,7 +172,8 @@ async def secrets_kept_out() -> None:
         m.LOG.setLevel(level)
     assert len(lines) == 2 and all("relay.example.test:8443" in x for x in lines), lines
     assert not [x for x in lines if "RELAYKEY" in x or "QUERYKEY" in x or "PASSW0RD" in x], lines
-    assert stream.host() == "relay.example.test:8443" and stream.address() == url.partition("?")[0], "/diag keeps the address (the owner's chat)"
+    # (1.155.18, the sixth outside audit, P2-14: /diag too — a relay's address with its path cut to the endpoint, no account in it)
+    assert stream.host() == "relay.example.test:8443" and stream.address() == "wss://relay.example.test:8443/…/stream", stream.address()
     print("SECRETS_KEPT_OUT_OK")
 
 

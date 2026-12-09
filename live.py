@@ -41,6 +41,7 @@ import datetime as dt
 import decimal
 import json
 import math
+import os
 import random
 import re
 import time
@@ -390,7 +391,7 @@ def order_word(kind: str, value: Any) -> bytes:
 def build_order(wallet: Wallet, token_id: str, maker_amount: int, taker_amount: int, fee_bps: int, expiration: int,
                 salt: int | None = None) -> dict:
     """An unsigned BUY order as the exchange reads it (every uint as a decimal string, as the SDKs send them)."""
-    return {"salt": str(random.SystemRandom().randint(0, MAX_SALT) if salt is None else salt),
+    return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else salt),  # (1.155.18, P3-07: under MAX_SALT, as the SDKs)
             "maker": wallet.maker, "signer": wallet.maker, "taker": ZERO_ADDRESS, "tokenId": str(token_id),
             "makerAmount": str(maker_amount), "takerAmount": str(taker_amount), "expiration": str(int(expiration)),
             "nonce": "0", "feeRateBps": str(int(fee_bps)), "side": 0, "signatureType": 0}
@@ -786,6 +787,14 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
 # the order again; PredictApi.send runs it inside the slot, right before the request is handed to the transport, as the pre-open
 # mode's safe_api does with its before_send. Unset (every other caller) nothing changes.
 ORDER_SEND_CHECK: contextvars.ContextVar[Any] = contextvars.ContextVar("order_send_check", default=None)
+# 1.155.18 (the sixth outside audit, P2-02): the records a pass over the orders (live_sync_orders) did not get to read — LiveBot.live_unread_now,
+# that pass's own set: one set on the bot, it was emptied by a second pass beside it (/live cancel beside the step) and grown for good by
+# the express lane's blind cancels, which no pass emptied
+LIVE_UNREAD: contextvars.ContextVar = contextvars.ContextVar("live_unread", default=None)
+# 1.155.18 (the sixth outside audit, P2-11): what a /live cancel all|account (or the emergency stop) said of its parts — the request's own
+# (LiveBot.live_cancel_lines). One dict on the bot, a second stop or cancel beside the first (the page's, Telegram's) emptied it
+# while the first waited for its pause to be written: the first's pre-open "没撤成" gone, its reply a green ok
+LIVE_CANCEL_LINES: contextvars.ContextVar = contextvars.ContextVar("live_cancel_lines", default=None)
 
 
 class SendRefused(core.RemoteError):
@@ -843,14 +852,29 @@ class PredictApi:
         cancel's answer began, or a longer one shared from another client on the key, holds it as before: Predict refuses a
         cancel there too until its minute is over — and one refused begins this client's Trading cooldown. 1.155.10 (outside
         audits, 12-04: B P1-01 e): an order read's 429 holds it no more than a General one (its own group, 订单: send). New
-        orders and reads wait out every cooldown, as ever."""
+        orders and reads wait out every cooldown, as ever. 1.155.18 (the sixth outside audit, P1-01): which kind of answer began
+        a cooldown is shared along with the cooldown itself (bucket_until / note_bucket) — a client that shares its
+        blocked_until with others on the key (preopen.safe_api, LentApi, preopen.KeyLending) knew its own kinds alone, so a
+        read's 429 on one of them (the pre-open mode's snapshot, its re-reads; a borrowed key's reads) held every sibling's
+        cancels for the whole cooldown: the cancel client's, the batch withdrawals', the rule taker's. A Trading 429 on any of
+        them still holds all of them."""
         now = time.monotonic()
         left = self.blocked_until - now
-        apart = max(float(self.__dict__.get("general_until", 0.0) or 0.0), float(self.__dict__.get("orders_until", 0.0) or 0.0))
-        if (left > 0 and method == "POST" and path == "/orders/remove" and float(self.__dict__.get("trade_until", 0.0) or 0.0) <= now
+        apart = max(self.bucket_until("general_until"), self.bucket_until("orders_until"))
+        if (left > 0 and method == "POST" and path == "/orders/remove" and self.bucket_until("trade_until") <= now
                 and self.blocked_until <= apart):
             return 0.0
         return left
+
+    def bucket_until(self, kind: str) -> float:
+        """When a cooldown of one kind ends (monotonic): "trade_until" (an order's or a cancel's 429), "general_until" (any
+        other request's), "orders_until" (an order read's) — the kinds of answer that began this client's cooldown (cooling).
+        A client that shares its blocked_until shares these too (1.155.18: preopen.safe_api, LentApi, preopen.KeyLending)."""
+        return float(self.__dict__.get(kind, 0.0) or 0.0)
+
+    def note_bucket(self, kind: str, until: float) -> None:
+        """A cooldown of ``kind`` until ``until`` (send: a 429, or an answer's retry-after)."""
+        self.__dict__[kind] = max(float(self.__dict__.get(kind, 0.0) or 0.0), until)
 
     async def call(self, method: str, path: str, payload: dict | None = None, timeout: int = API_TIMEOUT, priority: bool = False) -> Any:
         """One request under the gate (PARALLEL in flight at most). A read takes a slot of the reads' own gate first
@@ -916,7 +940,7 @@ class PredictApi:
                     # apart from the orders' and cancels', 1.154.97 — 12-01 4,000 a minute beside 320 a second) — it held the cancels as
                     # an order's or a cancel's would
                     kind = "orders_until"
-                self.__dict__[kind] = max(float(self.__dict__.get(kind, 0.0) or 0.0), until)
+                self.note_bucket(kind, until)  # (1.155.18, P1-01: shared where the cooldown is — safe_api, LentApi)
                 if http_status(error) == 429:
                     self.limited.append(time.monotonic())
                     core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
@@ -975,12 +999,15 @@ class PredictApi:
         if self.wallet is None:
             raise core.RemoteError("没有签名钱包，无法登录 Predict")
         try:
-            data = await self.call("GET", "/auth/message")
+            # 1.155.18 (the sixth outside audit, P2-13): with the orders' and cancels' priority — past the reads' own gate. A sign-in is what
+            # every request of the client waits for once its token is gone (a 401: ensure_auth), an emergency stop's cancel among them;
+            # behind three slow reads holding the reads' slots (an account snapshot's pages) it waited up to their timeout first
+            data = await self.call("GET", "/auth/message", priority=True)
             message = str(((data or {}).get("data") or {}).get("message") or "")
             if not message:
                 raise core.RemoteError("登录消息格式异常（应答字段：" + answer_shape(data) + "）")
             answer = await self.call("POST", "/auth", {"signer": self.wallet.maker, "signature": self.wallet.sign_text(message),
-                                                      "message": message})
+                                                      "message": message}, priority=True)
             token = str(((answer or {}).get("data") or {}).get("token") or "")
             if not token:
                 raise core.RemoteError("登录未返回 token（应答字段：" + answer_shape(answer) + "）")  # never the answer itself: a token under another name would be logged
@@ -1234,6 +1261,16 @@ class LentApi(PredictApi):
         self.__dict__["_blocked_until"] = value
         if value > float(getattr(self.lending, "blocked_until", 0.0) or 0.0):
             self.lending.blocked_until = value
+
+    def bucket_until(self, kind: str) -> float:
+        """...and which kind of answer began it, the lender's too (1.155.18, P1-01: PredictApi.cooling)."""
+        own, other = super().bucket_until(kind), getattr(self.lending, "bucket_until", None)
+        return max(own, float(other(kind) or 0.0)) if callable(other) else own
+
+    def note_bucket(self, kind: str, until: float) -> None:
+        super().note_bucket(kind, until)
+        if callable(note := getattr(self.lending, "note_bucket", None)):
+            note(kind, until)
 
 
 class ReadRelief:
@@ -1494,8 +1531,8 @@ def rpc_error_text(error: Any) -> str:
     insufficient funds…) read as before. Never raises (only isinstance tests): an exception that is not a RemoteError here
     would turn a five-minute retry into an hour's."""
     if not isinstance(error, dict):
-        return core.brief_error(str(error), 120)
-    text = str(error.get("message") or (f"code {error['code']}" if error.get("code") is not None else "?"))
+        return core.brief_error(core.redact_secrets(str(error)), 120)  # (1.155.18, P3-10: kept out here too, whoever shows it)
+    text = core.redact_secrets(str(error.get("message") or (f"code {error['code']}" if error.get("code") is not None else "?")))
     data = error.get("data")
     if isinstance(data, dict):  # (some clients nest it: {"data": "0x…"})
         data = data.get("data")
@@ -1774,7 +1811,10 @@ class Chain:
                 raise
             return Sent(str(answer), gas_price) if answer else tx_hash  # (a node answering null: the hash of what it was given)
 
-    RECEIPT_POLL_SECONDS = 3.0  # the receipt is asked for this often while a sent transaction is awaited (Chain.wait)
+    # the receipt is asked for this often while a sent transaction is awaited (Chain.wait). 1.155.18 (sixth outside audit P3-14):
+    # 2.5, not 3 — every JSON-RPC call is a POST, and a POST reuses only a connection used within KEEPALIVE_POST_IDLE_SECONDS (3):
+    # a poll every 3 seconds found its connection just past that each time and paid a new TCP + TLS handshake for every read
+    RECEIPT_POLL_SECONDS = 2.5
 
     async def wait(self, tx_hash: str, timeout: float = 120.0) -> dict:
         """The receipt once mined; RemoteError when it reverted, TxPending when it did not come in time."""
@@ -1782,7 +1822,7 @@ class Chain:
         # no JSON, a JSON-RPC error answer: every JSON-RPC call is a POST, which the HTTP layer never repeats — ended the wait,
         # and the redeem of a transaction that had been sent (and was mined a block later) was booked as failed: no mark, no
         # 💵 line, a 没领成 alert and an hour's back-off (then, while Predict still listed the row, a second redeem that paid
-        # nothing). A failed poll says nothing about the transaction: polled again, to the same deadline (at most 40 reads, no
+        # nothing). A failed poll says nothing about the transaction: polled again, to the same deadline (at most 48 reads, no
         # transaction); after a 429 not sooner than the node asked. A revert still ends the wait at once; the deadline is
         # still TxPending (never "not sent": the transaction may still be mined), now saying why the receipt was not read.
         deadline = time.monotonic() + timeout
@@ -1946,6 +1986,10 @@ class Chain:
         Chain.send's, told the hash before broadcast."""
         condition = bytes.fromhex(condition_id.removeprefix("0x"))
         target = self.redeem_target(neg_risk, yield_bearing)
+        if neg_risk and index_set not in (1, 2):
+            # 1.155.18 (the sixth outside audit, P3-04): the adapter's amounts are by outcome — any other number read as the second one's
+            # (the amounts [0, amount]): a record's index set gone wrong redeemed the wrong side. Nothing is sent
+            raise TxNotSent(f"多结果市场的结果编号 {index_set} 不是 1 或 2，领取交易没有发出")
         if neg_risk:
             amounts = [amount, 0] if index_set == 1 else [0, amount]
             try:
@@ -2437,10 +2481,10 @@ class LiveBot(core.Bot):
         self.live_resync_since = 0  # (1.155.14, an independent re-check) the first step whose list read got through: the hold's bound (LIVE_RESYNC_MAX_MS)
         self.live_resync_tried_at = 0  # (a third re-check) ...the last such step, and the time counted towards the bound up to it:
         self.live_resync_tried_ms = 0  # from one such step to the next, LIVE_TRACK_READ_MS at the most (a record's read is tried that often)
+        self.live_fills_tried: dict[str, int] = {}  # (1.155.18, P2-09) order id -> when this process last asked for a confirmed cancel's fills (live_fills_reread)
         # (1.155.14, a second re-check) the records whose read failed in this pass although the handler caught the error itself
         # (live_reconcile, live_cancel past the grace; live_recheck before the expiry backstop) or left the order to another
-        # path (live_cancel): not looked at, for the hold above (live_sync_orders' one)
-        self.live_unread_now: set[str] = set()
+        # path (live_cancel): not looked at, for the hold above (live_sync_orders' one). 1.155.18: live_unread_now, each pass's own
         self.live_auth_tried = -1e9  # monotonic time of the last sign-in renewal tried ahead of the token's expiry
         self.live_place_ms = 0       # the last step's placement time (sim_after_decide), for the phases
         self.preopen = None  # the pre-open quoting mode's controller while it runs (preopen_apply: PREOPEN_15M, on the page or in the environment)
@@ -2705,8 +2749,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < notional - 1e-9:
-            return self.live_spent_why(usd, spent, notional)
+        if usd is not None and sum(spent := self.live_spent_all(trades)) > 1e-9 and usd - sum(spent) < notional - 1e-9:
+            return self.live_spent_why(usd, spent[0], notional, spent[1])
         info = self.live.markets.get(str(mk.book.market_id))
         if info is None:
             self.live_wanted.add(str(mk.book.market_id))
@@ -2799,7 +2843,8 @@ class LiveBot(core.Bot):
                     continue
                 status = t.get("status")
                 if (status != "filled" and status != "resting" and (status != "cancelled" or not t.get("shares"))
-                        and st.get("state") not in PLACING and not st.get("fills_pending")):
+                        and st.get("state") not in PLACING and not st.get("fills_pending")
+                        and not (st.get("fills_unread") and not st.get("fills_unread_checked"))):  # (1.155.18, P2-09: core.fills_pending)
                     continue  # live_reserved: nothing held (no shares counted, nothing that may still fill)
                 yield self.live_reserved(t)
         total = sum(held())  # (the built-in sum, as before: it carries the rounding along, and a 0.0 left out changes nothing of it)
@@ -2815,10 +2860,10 @@ class LiveBot(core.Bot):
         room = min(c.live_max_order_usd, c.live_max_open_usd - self.live_exposure(trades))  # 1.132.1: the pre-open's reservation is its own cap's
         usd = self.live.usd()
         if usd is not None:
-            room = min(room, usd - self.live_spent_since_read(trades))
+            room = min(room, usd - sum(self.live_spent_all(trades)))  # (1.155.18, P2-10: every strategy's fills since the read)
         return room / price if room >= MIN_ORDER_USD - 1e-9 else 0.0
 
-    def live_spent_since_read(self, trades: dict[str, dict]) -> float:
+    def live_spent_since_read(self, trades: dict[str, dict], since_wall_ms: float | None = None) -> float:
         """USDT this trader's own fills recorded since the balance read began took (shares × what a share cost, the fee aside).
         1.155.10 (outside audits, 12-04: B P1-05 / A R06 (d)): the balance is the chain's, read every minute; a fill spends its
         USDT at once, and the next decision was sized on the figure from before it — $30 read, $29 bought, the next order sized
@@ -2828,10 +2873,12 @@ class LiveBot(core.Bot):
         record kept (12,800 on 11-17) was what 1.154.20 / 1.154.22 took off that way. A record holding a fill of the last
         minute is open — filled and not yet settled and confirmed (trade_open) — but for a market Predict resolved and the
         bot confirmed within that minute: left out then, as before this release (the order sized on the balance read)."""
-        b = self.live.balance
-        if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
-            return 0.0
-        since = self.market.now_ms() - max(time.time() - float(b[2]), 0.0) * 1000  # the read's start on the bot's clock
+        if since_wall_ms is None:  # (1.155.18: the read's start unless told — live_spent_besides asks from the pre-open snapshot's)
+            b = self.live.balance
+            if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
+                return 0.0
+            since_wall_ms = float(b[2]) * 1000
+        since = self.market.now_ms() - max(time.time() * 1000 - since_wall_ms, 0.0)  # the read's start on the bot's clock
         out = 0.0
         for _, t in core.trades_open(trades):
             if t.get("filled") is None or not isinstance(t.get("live"), dict):
@@ -2843,9 +2890,38 @@ class LiveBot(core.Bot):
                 out += float(f.get("shares") or 0) * unit
         return out
 
+    def live_spent_besides(self, engine: str, since_wall_ms: float | None = None) -> float:
+        """1.155.18 (the sixth outside audit, P2-10): USDT the fills of the strategies other than ``engine`` ("model", "rules",
+        "preopen") took since ``since_wall_ms`` (the wall clock's ms; the balance read's start when not given). The wallet is one,
+        its balance the chain's — read once a minute here, with each account snapshot by the pre-open mode — and each strategy
+        took its own fills since the read off it (live_spent_since_read, RuleTaker.pending_usd), none the others': the model
+        trader's $90 filled a moment ago, the rule taker sized its $90 on the $100 read before it (Predict refused it: 余额不足),
+        or the pre-open mode its levels (their bids past the balance invalidated). A part that cannot answer counts nothing."""
+        if since_wall_ms is None:
+            b = self.live.balance
+            if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
+                return 0.0
+            since_wall_ms = float(b[2]) * 1000
+        out = 0.0
+        if engine != "model":
+            with contextlib.suppress(Exception):
+                out += self.live_spent_since_read(self.sim_trades(), since_wall_ms)
+        for name in ("rules", "preopen"):
+            part = getattr(self, name, None)
+            if name != engine and part is not None and callable(spent := getattr(part, "spent_since", None)):
+                with contextlib.suppress(Exception):
+                    out += float(spent(since_wall_ms))
+        return out
+
+    def live_spent_all(self, trades: dict[str, dict]) -> tuple[float, float]:
+        """(this trader's own fills since the balance read, the other strategies' since it — live_spent_besides): what the balance
+        read does not show yet (1.155.18, P2-10)."""
+        return self.live_spent_since_read(trades), self.live_spent_besides("model")
+
     @staticmethod
-    def live_spent_why(usd: float, spent: float, notional: float) -> str:
-        return f"USDT 余额 ${usd:,.2f}，读到之后本策略又成交了 ${spent:,.2f}，剩下的 ${max(usd - spent, 0.0):,.2f} 不足本单 ${notional:,.2f}"
+    def live_spent_why(usd: float, spent: float, notional: float, others: float = 0.0) -> str:
+        parts = ([f"本策略又成交了 ${spent:,.2f}"] if spent > 1e-9 else []) + ([f"其他策略又成交了 ${others:,.2f}"] if others > 1e-9 else [])
+        return (f"USDT 余额 ${usd:,.2f}，读到之后{'、'.join(parts)}，剩下的 ${max(usd - spent - others, 0.0):,.2f} 不足本单 ${notional:,.2f}")
 
     def live_fit_why(self, trades: dict[str, dict], price: float) -> str:
         """Why not even a share fits the real-trading limits at ``price``: the exposure limit (LIVE_MAX_OPEN_USD less the
@@ -2860,8 +2936,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f} 不够一份"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
-            return f"USDT 余额 ${usd:,.2f}，读到之后本策略又成交了 ${spent:,.2f}，剩下的不够一份"
+        if usd is not None and (spent := sum(self.live_spent_all(trades))) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
+            return f"USDT 余额 ${usd:,.2f}，读到之后又成交了 ${spent:,.2f}，剩下的不够一份"
         if c.live_max_order_usd < MIN_ORDER_USD - 1e-9:
             return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g} 不够一份"
         return ""
@@ -3057,6 +3133,11 @@ class LiveBot(core.Bot):
             # first by that round (1.150.0, RDM-SOON-NO-TARGET)
             self.live_redeem_soon(str((st.get("want") or {}).get("market_id") or trade.get("market_id") or ""))
         if isinstance(st, dict) and st.get("state") in {"pending", "placing", "open", "unknown"} and trade["status"] in {"expired", "settled"}:
+            if st.get("state") == "unknown" and str(st.get("order_id") or "") not in self.live_cancels:
+                # 1.155.18 (the sixth outside audit, P2-08): as sim_withdraw (D4) — an order of unknown state may carry the removal that
+                # made it so; cancelling with that cancel_sent, its new removal waited LIVE_CANCEL_RETRY_MS: an order on a market whose
+                # result is in rested up to 30 s more
+                st["cancel_sent"], st["cancel_confirmed"] = 0, False
             st["state"], st["cancel_why"] = "cancelling", "市场已出结果"
             st["events"].append({"at": now_ms, "what": "撤单：市场已出结果"})
 
@@ -3501,6 +3582,11 @@ class LiveBot(core.Bot):
             return hold
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"
+        if gate := self.live_balance_gate():
+            # 1.155.18 (the sixth outside audit, P2-10): judged when the order was decided (live_room), not at the send — a balance whose
+            # refresh had failed went past LIVE_BALANCE_STALE_S while the order waited (a cooldown, a sign-in), and a figure never
+            # read skipped the balance checks below altogether
+            return gate
         decided = self.live_decided(trade, now_ms)
         if now_ms - decided > self.LIVE_DECISION_MAX_MS:
             return f"决定已过时（{(now_ms - decided) // 1000} 秒前的盘口），不下单"
@@ -3515,8 +3601,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < notional - 1e-9:
-            return self.live_spent_why(usd, spent, notional)
+        if usd is not None and sum(spent := self.live_spent_all(trades)) > 1e-9 and usd - sum(spent) < notional - 1e-9:
+            return self.live_spent_why(usd, spent[0], notional, spent[1])
         return ""
 
     @staticmethod
@@ -3566,13 +3652,17 @@ class LiveBot(core.Bot):
         if not self.sim_in_scope(mk) or self.config.sim_ways == ("taker" if trade.get("maker") else "maker"):
             # 1.122.0: SIM_MARKETS / SIM_SKIP / SIM_WAYS changed since the decision: it is not this strategy's order any more
             return f"策略范围已变（SIM_MARKETS / SIM_SKIP / SIM_WAYS），{age // 1000} 秒前的{word}决定作废", False
+        if mk.hold:
+            # 1.155.18 (the sixth outside audit, P2-04): a resting order's decision too. Not sent yet, it is a new order, and no new order
+            # is decided on a card that holds its suggestion (sim_maker_gate); judged as a resting one (below), a held card's order
+            # "stands" (sim_requote_reason: its fair price in doubt) — so a bid decided before the hold and held back by a cooldown went
+            # out into it: a target price that disagrees, an A50 an hour old, a title the card cannot read, 15¢ over the fair price
+            return f"卡片暂不建议（{mk.hold}），{age // 1000} 秒前的{word}决定作废", False
         if trade.get("maker"):
             # 1.110.0: a resting order decided a while ago (held by a cooldown, a sign-in) is judged on the book now, as a
             # taker is — the rules that would withdraw or re-quote it resting apply before it goes out
             why = self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
             return (f"盘口变了：{why}，{age // 1000} 秒前的挂单决定作废", False) if why else ("", False)
-        if mk.hold:
-            return f"卡片暂不建议（{mk.hold}），{age // 1000} 秒前的吃单决定作废", False
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
         # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower
         cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK), self.live_unit_cap(trade)
@@ -3631,7 +3721,7 @@ class LiveBot(core.Bot):
         finally:
             self.live_placing.discard(tid)
 
-    async def drain_orders(self) -> None:
+    async def drain_orders(self, until: float | None = None) -> None:
         """At shutdown (a redeploy): the placements and cancels in flight are given LIVE_DRAIN_SECONDS to be answered
         before their tasks are cancelled, and nothing new goes out meanwhile (live_place_pending). 1.104.10: the 16:46
         redeploy on 11-04 cut five placements off mid-request; each record was left "placing" with a hash Predict never
@@ -3639,10 +3729,12 @@ class LiveBot(core.Bot):
         api = getattr(self.live, "api", None)
         inflight = lambda: len(self.live_placing) + int(getattr(api, "writes_inflight", 0) or 0)
         started = time.monotonic()
-        while inflight() and time.monotonic() - started < self.LIVE_DRAIN_SECONDS:
+        # (1.155.18, the sixth outside audit, P2-12: ``until`` — the process's stop has a budget, Bot.run's — when sooner)
+        end = started + self.LIVE_DRAIN_SECONDS if until is None else min(started + self.LIVE_DRAIN_SECONDS, until)
+        while inflight() and time.monotonic() < end:
             await asyncio.sleep(0.05)
         if inflight():
-            LOG.warning("停止时仍有 %d 个下单/撤单请求等了 %d 秒没有应答：重启后按哈希找回", inflight(), self.LIVE_DRAIN_SECONDS)
+            LOG.warning("停止时仍有 %d 个下单/撤单请求等了 %.0f 秒没有应答：重启后按哈希找回", inflight(), time.monotonic() - started)
         elif time.monotonic() - started >= 0.05:
             LOG.info("停止前等在途的下单/撤单请求应答：%.1f 秒", time.monotonic() - started)
 
@@ -3824,6 +3916,12 @@ class LiveBot(core.Bot):
                 if why := self.live_send_block(trade, self.sim_trades(), at):
                     return why
                 refusal.clear()
+                if hold := self.live_send_hold(at):
+                    # 1.155.18 (the sixth outside audit, P2-10): ...and what holds every new order back for a while — the account's orders
+                    # unread too long, the restart's read-back not done — as live_place_pending judged it before the slot's wait: the
+                    # order waits (pending), as it would have there
+                    refusal.update(why=hold, wait=True)
+                    return hold
                 try:
                     return self.live_slot_recheck(trade, want, at, gated_at, refusal)
                 except Exception as error:  # (the review of the fix: never an error here — that reads as "result unknown" for an order not sent)
@@ -4074,6 +4172,26 @@ class LiveBot(core.Bot):
             left.add(new_tid)
         return new_tid
 
+    @property
+    def live_cancel_lines(self) -> dict:
+        """What the cancel command under way said of its parts (live_cancel_failed): that request's own (LIVE_CANCEL_LINES, 1.155.18)."""
+        got = LIVE_CANCEL_LINES.get()
+        if got is None:
+            got = {}
+            LIVE_CANCEL_LINES.set(got)
+        return got
+
+    @live_cancel_lines.setter
+    def live_cancel_lines(self, value: dict) -> None:
+        LIVE_CANCEL_LINES.set(value)
+
+    @property
+    def live_unread_now(self) -> set[str]:
+        """The records the pass over the orders under way has not read (its handlers add them; live_sync_orders' one reads it):
+        that pass's own set (LIVE_UNREAD, 1.155.18 — P2-02) — outside such a pass (the express lane's blind cancels) one thrown away."""
+        got = LIVE_UNREAD.get()
+        return got if got is not None else set()
+
     def live_save(self, tid: str, trade: dict) -> None:
         """A record a pass over the orders changed (live_sync_orders, live_cancel_blind; 1.150.0: live_late_fills and its
         helpers, XR-LATEFILL-STALE-KEY), saved where it lives: under the key the pass holds — or, moved to tid#n since the
@@ -4094,9 +4212,43 @@ class LiveBot(core.Bot):
             self.sim_save([(moved, trade)])
 
     # --- reading back: fills, cancels, the final state of each order ---------------------------------------------------
+    LIVE_PRUNE_SECONDS = 3600  # the trader's memory of things past (live_prune_memory) gone through this often
+    LIVE_MARKET_KEEP_SECONDS = 2 * 86_400  # a market's details not read again this long are let go (LiveTrader.market reads them anew)
+
+    def live_prune_memory(self) -> int:
+        """1.155.18 (the sixth outside audit, P2-16): what the trader keeps of things past, let go once it says nothing more — every
+        LIVE_PRUNE_SECONDS from the sync: a redeem's failure past its retry hour (live_redeem_failed; its error with it), a notice's
+        pace past its own (live_noted), a market's details not read again for LIVE_MARKET_KEEP_SECONDS (LiveTrader.markets: read anew
+        when asked). Each grew without end on a process up for weeks — a key a position, a notice, a market (the 15-minute windows'
+        alone: a hundred a card a day). How many entries went."""
+        now = time.monotonic()
+        if now - getattr(self, "live_pruned_at", -1e18) < self.LIVE_PRUNE_SECONDS:
+            return 0
+        self.live_pruned_at = now
+        gone = 0
+        failed = self.live_redeem_failed
+        for key in [k for k, at in failed.items() if now - at > self.LIVE_REDEEM_RETRY_SECONDS]:
+            failed.pop(key, None)
+            gone += 1
+        errors, untold = self.__dict__.get("live_redeem_errors") or {}, self.__dict__.get("live_redeem_untold") or {}
+        for key in [k for k in errors if k not in failed and k not in untold]:
+            errors.pop(key, None)
+            gone += 1
+        pace = max([self.LIVE_NOTE_SECONDS, *self.LIVE_NOTE_EVERY.values()])
+        for key in [k for k, at in self.live_noted.items() if now - at > pace]:
+            self.live_noted.pop(key, None)
+            gone += 1
+        markets = getattr(self.live, "markets", None)
+        if isinstance(markets, dict):
+            for key in [k for k, info in markets.items() if now - float(getattr(info, "at", now) or now) > self.LIVE_MARKET_KEEP_SECONDS]:
+                markets.pop(key, None)
+                gone += 1
+        return gone
+
     async def live_sync(self, now_ms: int) -> None:
         trades = self.sim_trades()
         self.live_check_kill(trades, now_ms)  # first, and never behind the open-order read: a list that cannot be read must not keep the switch from tripping
+        self.live_prune_memory()  # (1.155.18, P2-16: once an hour)
         active = {tid: t for tid, t in core.trades_open(trades) if isinstance(t.get("live"), dict) and t["live"].get("state") in PLACING  # (1.154.22: the open records alone)
                   and t["live"].get("state") != "pending"}
         if active and not self.live.ready:
@@ -4104,10 +4256,15 @@ class LiveBot(core.Bot):
         if not self.live.signed_in:
             return  # 1.150.0: the sign-in is enough (LiveTrader.signed_in): the on-chain account check holds new orders, never these reads and cancels
         await self.live_renew_auth()
+        self.live_test_sweep(now_ms)  # (1.155.18, P3-07: a test's order left resting, looked up beside the sync)
+        # 1.155.18 (the sixth outside audit, P2-02): ...and the ones whose confirmed cancel's fills are still to read (fills_pending: read
+        # beside the step, live_fills_reread). Only the records on their way were taken: a start that found the downtime's cancels
+        # confirmed and their fills unread let new orders out at its first sync, before those fills — the day's loss above all — were in
+        unread = {tid for tid, t in core.trades_open(trades) if isinstance(t.get("live"), dict) and core.fills_pending(t["live"])}
         if self.live_resync_left is None:
-            self.live_resync_left = set(active)  # 1.155.14 (D1): the first sync since the start takes the records it finds on their way
+            self.live_resync_left = set(active) | unread  # 1.155.14 (D1): the first sync since the start takes the records it finds on their way
         else:
-            self.live_resync_left.intersection_update(active)  # (one ended meanwhile, by another path: nothing of it left to read back)
+            self.live_resync_left.intersection_update(set(active) | unread)  # (one ended meanwhile, by another path: nothing of it left to read back)
         if active or now_ms - self.live_list_at_ms >= self.LIVE_IDLE_LIST_MS:
             cancelling = [tid for tid, t in active.items() if t["live"].get("state") == "cancelling"]
             await self.live_sync_orders(active, now_ms)  # with nothing in flight the list is still read now and then: orders this bot did not place
@@ -4125,6 +4282,14 @@ class LiveBot(core.Bot):
                     self.live_resync_tried_ms += max(0, min(now_ms - self.live_resync_tried_at, self.LIVE_TRACK_READ_MS))
                 self.live_resync_tried_at = now_ms
             await self.live_requote_freed(cancelling, now_ms)  # the slots the confirmed cancels freed: quoted again now (once ready), not next step
+        elif self.live_resync_left:
+            # (1.155.18, P2-02) only confirmed cancels' fills left to read (no list read for them): their reads beside the step are the
+            # tries the bound counts
+            if not self.live_resync_since:
+                self.live_resync_since = now_ms
+            else:
+                self.live_resync_tried_ms += max(0, min(now_ms - self.live_resync_tried_at, self.LIVE_TRACK_READ_MS))
+            self.live_resync_tried_at = now_ms
         self.live_fills_reread(now_ms)  # 1.154.33 (R02): the confirmed cancels whose fills read was not Predict's last word, read again beside the step
         if (not self.live_resynced and self.live_resync_left and self.live_resync_since
                 and self.live_resync_tried_ms >= self.LIVE_RESYNC_MAX_MS):
@@ -4532,11 +4697,15 @@ class LiveBot(core.Bot):
                 st["last_error"] = core.clean_error(error) or type(error).__name__
                 self.live_note_error(f"{trade['item']} {trade['label']} 订单同步失败：{st['last_error']}")
             self.live_unread_now.discard(tid)
-            if self.live_resync_left and looked:
+            if self.live_resync_left and looked and not core.fills_pending(st):
+                # (1.155.18, the sixth outside audit, P2-02: and not one this look confirmed cancelled, its fills still to read beside the
+                # step — live_sync keeps it on the list until they are)
                 # 1.155.14 (D1): looked at since the start. (An independent re-check:) not after a read that failed — a 5xx, a timeout —
                 # the downtime's fills still unread: asked again next step, the hold kept (LIVE_RESYNC_MAX_MS at the most). (A second
                 # re-check:) nor after one the handler caught itself (live_unread_now)
                 self.live_resync_left.discard(tid)
+                if moved := st.get("rekeyed"):
+                    self.live_resync_left.discard(moved)  # (1.155.18, P3-03: moved to tid#n while it was looked at — live_rekey took the key there)
             if core.trade_mark(trade) != before:
                 self.live_save(tid, trade)  # where it lives: moved to an attempt record (tid#n) meanwhile, there — never again under the old key
         # 1.137.2: a resting maker order the list did not show is read by its hash LIVE_TRACK_READS a step at most, each at most every
@@ -4555,7 +4724,11 @@ class LiveBot(core.Bot):
         # side by side (1.112.1: one after another, each record's reads and cancels added up to the step's 同步 seconds); the
         # API gate bounds them, and a record's own failure is noted on it alone
         working = time.monotonic()
-        await asyncio.gather(*(one(tid, trade) for tid, trade in list(active.items()) if tid not in later))
+        token = LIVE_UNREAD.set(set())  # (1.155.18, P2-02: this pass's own — live_unread_now)
+        try:
+            await asyncio.gather(*(one(tid, trade) for tid, trade in list(active.items()) if tid not in later))
+        finally:
+            LIVE_UNREAD.reset(token)
         page = int(getattr(self.live.api, "ORDERS_PAGE", 50) or 50)
         # 1.154.7: the pages as requested and the rows Predict really put on a full one (LIVE_ORDERS_PAGE asks for `page`)
         asked, full = (getattr(self.live.api, "paged_stats", None) or {}).get("/orders", (0, 0)) if not by_market else (0, 0)
@@ -4806,16 +4979,15 @@ class LiveBot(core.Bot):
             led_ids, led_tokens = named()
             ids.update(led_ids)
             tokens.update(led_tokens)
+        elif ledger is None:
+            # 1.155.18 (the sixth outside audit, P3-01): the mode not running — its file's windows all the same (read at most every
+            # PREOPEN_FILE_NAMED_S): an order of its own left on the book (the mode switched off after a crash) was taken for
+            # somebody's manual order, never swept, where the running mode's ledger named its market
+            led_ids, led_tokens = self.preopen_file_markets()
+            ids.update(led_ids)
+            tokens.update(led_tokens)
         else:  # (a stand-in for the ledger without the index: its records walked, as before)
-            for pair in (getattr(ledger, "rows", None) or {}).values():
-                mid = str(pair.get("market_id") or "")
-                name = str(pair.get("name") or pair.get("slug") or mid)
-                if mid:
-                    ids[mid] = name
-                for o in (pair.get("orders") or {}).values():
-                    token = str((((o.get("body") or {}).get("data") or {}).get("order") or {}).get("tokenId") or "")
-                    if token:
-                        tokens[token] = name
+            self.preopen_markets_of(getattr(ledger, "rows", None) or {}, ids, tokens)
         # 1.154.33 (an outside review, CR-09): ...and the rule taker's windows with a real order. An order of its own whose record it lost
         # rested on a market neither list above names: taken for somebody's manual order, never swept (a record's market id is all
         # its order names here: it keeps no token)
@@ -4961,21 +5133,40 @@ class LiveBot(core.Bot):
         a dozen times on its way. The mark is taken off (``fills_unread``: when the cancel was — the record's own times
         are left as they were: the positions check goes by them) and the record saved: no longer open."""
         reading = self.__dict__.setdefault("live_fills_reading", set())
+        # 1.155.18 (the sixth outside audit, P2-09): order id -> when this process last asked for its fills here. A mark found run out
+        # by a process that never read it (a restart more than FILLS_PENDING_MAX_MS after the cancel) is read once before it is let
+        # go — it was let go unread, what the order filled left to the positions check's guess
+        tried = self.__dict__.setdefault("live_fills_tried", {})  # (a bot built without __init__: the tests')
+        for oid in [oid for oid, at in tried.items() if now_ms - at > 6 * core.FILLS_PENDING_MAX_MS]:
+            tried.pop(oid, None)
         due: list[tuple[str, dict]] = []
         over: list[tuple[str, dict]] = []
+        unchecked: list[tuple[str, dict]] = []
         for tid, t in core.trades_open(self.sim_trades()):  # (a record with fills_pending is an open one)
             st = t.get("live")
+            if (isinstance(st, dict) and st.get("fills_unread") and not st.get("fills_unread_checked") and not core.fills_pending(st)
+                    and len(unchecked) < self.LIVE_FILLS_CLOSE_STEP):
+                unchecked.append((tid, t))  # (1.155.18, P2-09: no positions check looked at it within FILLS_PENDING_MAX_MS more: let go, as the mark was)
+                continue
             if not isinstance(st, dict) or not st.get("fills_pending") or st.get("state") != "done" or str(st.get("order_id") or "") in reading:
                 continue
-            if not core.fills_pending(st):
-                if len(over) < self.LIVE_FILLS_CLOSE_STEP:
+            if not core.fills_mark_live(st):
+                if (str(st.get("order_id") or "") not in tried and len(due) < self.LIVE_FILLS_CLOSE_STEP
+                        and time.time() * 1000 - float(st.get("fills_pending") or 0) < 2 * core.FILLS_PENDING_MAX_MS):
+                    due.append((tid, t))  # (1.155.18, P2-09: read once by this process first — a mark that ran out within the last FILLS_PENDING_MAX_MS)
+                elif len(over) < self.LIVE_FILLS_CLOSE_STEP:
                     over.append((tid, t))
             elif now_ms >= int(st.get("fills_reread_at") or 0):
                 due.append((tid, t))
         for tid, t in due:
+            tried[str(t["live"].get("order_id") or "")] = now_ms
             if not t["live"].get("fills_reread_at"):
                 self.live_fills_again(tid, t, str(t["live"].get("order_id") or ""), now_ms)  # (a): its read was lost — counted, and due again by the usual waits
             self.live_fills_later(tid, t, None)
+        for _, t in unchecked:
+            t["live"]["fills_unread_checked"] = now_ms
+        if unchecked:
+            self.sim_save(unchecked)
         for _, t in over:
             st = t["live"]
             st["fills_unread"] = int(st.pop("fills_pending") or 0)
@@ -4984,6 +5175,7 @@ class LiveBot(core.Bot):
         if over:
             self.sim_save(over)
             self.live_fills_closed = getattr(self, "live_fills_closed", 0) + len(over)
+            self.live_late_checked = -10 ** 15  # (1.155.18, P2-09: the positions check that lets their reservation go runs in this step: live_sync, right after)
 
     async def live_cancel_fills(self, tid: str, trade: dict, mk: Any) -> None:
         """What a removed order filled before its cancel (GET by its hash), onto its record — found by the order id, under
@@ -5021,7 +5213,7 @@ class LiveBot(core.Bot):
         st, now_ms = trade["live"], self.market.now_ms()
         if not isinstance(final, dict):
             # not read (the reads failed, or Predict knows no such order yet): the reservation stays; read again later (1.154.33, R02)
-            if core.fills_pending(st):
+            if core.fills_mark_live(st):
                 self.live_fills_again(tid, trade, order_id, now_ms)
             return
         before = float(trade.get("shares") or 0)
@@ -5204,6 +5396,17 @@ class LiveBot(core.Bot):
         self.live_positions = (rows, time.time())
         if not getattr(self.live.api, "positions_complete", True):
             return  # cut at the page cap: a position missing from it says nothing
+        # 1.155.18 (the sixth outside audit, P2-09): the cancels whose fills ran out unread (fills_unread) are looked at by this check
+        # now — what the account holds of them is booked onto them below (a), as before; the reservation kept for them until a check
+        # had looked (core.fills_pending) goes with this one
+        looked = [(tid, t) for tid, t in live if t["live"].get("fills_unread") and not t["live"].get("fills_unread_checked")]
+        for tid, t in looked:
+            t["live"]["fills_unread_checked"] = now_ms
+        if looked:
+            self.sim_save([(tid, t) for tid, t in looked if t["live"].get("rekeyed") in (None, "", tid)])
+            for tid, t in looked:
+                if t["live"].get("rekeyed") not in (None, "", tid):
+                    self.live_save(tid, t)
         held: dict[tuple[str, int], float] = {}
         priced: dict[tuple[str, int], tuple[float, float]] = {}  # outcome -> (Σ price × shares, Σ shares) of the rows stating a price
         pos_time: dict[tuple[str, int], int] = {}
@@ -5558,6 +5761,7 @@ class LiveBot(core.Bot):
                 continue
             ad["undone"] = {"at": now_ms, "shares": shares}
             st["adopt_undone"] = True
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # (1.155.18, P3-02: a backfill undone — the day's figure moved)
             ended = "expired" if t.get("status") in {"settled", "expired"} else "cancelled"
             t.update(shares=0.0, fills=[], filled=None, unfilled=order, status=ended,
                      note=(f"撤单：{st.get('cancel_why') or '已结束'}，一份都没成交（之前补记的 {shares:g} 份是开盘前预挂在同一边的成交，已撤销）" if ended == "cancelled"
@@ -5635,15 +5839,23 @@ class LiveBot(core.Bot):
             st = t.get("live")
             if not isinstance(st, dict) or key_of(t) != k:
                 continue
-            if t is skip or (skip is not None and st.get("state") == "unknown"):
-                # 1.155.14 (an outside audit, 12-07: C1): asked by an unknown record's release — it is the one asking, and the
-                # outcome's other unknown records do not hold it (waiting on each other, none would ever end): their releases each
-                # count the records again after this read and book in one go (no await between that count and live_finish), so
-                # the second sees the first's shares as explained
+            if t is skip:
+                # 1.155.14 (an outside audit, 12-07: C1): asked by an unknown record's release — it is the one asking. 1.155.18 (the sixth
+                # outside audit, P1-02): the outcome's other unknown records hold it as any working order does — 1.155.14 passed them all
+                # by (waiting on each other, none would ever end), and one whose own read was slow or failed this round, or that has an
+                # id Predict will answer for, then had its fill booked twice: by this release, as the surplus, at this record's limit,
+                # and by its own read a moment later (100 held, 200 recorded). Not waited on (below): one whose hash Predict says it
+                # does not know and that never got an id — nothing but the positions can tell what it filled, by its own release; two
+                # such releases each count the records again after the reads and book in one go (no await between that count and
+                # live_finish), the second seeing the first's shares as explained — nor one with an id whose own read Predict last
+                # answered with "no such order" (read_none: no read of it brings a fill either; two such waited on each other for
+                # ever). One whose read failed, or is on its way, holds it
                 continue
             state, name = st.get("state"), str(st.get("order_id") or st.get("hash") or "")
             if core.fills_pending(st):
                 return f"订单 #{name} 撤单已确认，撤单前的成交还没读回"
+            if state == "unknown" and skip is not None and st.get("order_id") and st.get("read_none"):
+                continue  # (1.155.18, P1-02: above)
             if state == "unknown" and not st.get("order_id") and st.get("hash_not_found"):
                 # 1.150.0 (audit XR-UNKNOWN-TAKES-LATEFILL): an order of unknown state Predict never gave an id (its answer lost: a
                 # timeout, a bare 409, a restart in flight), and whose hash Predict has since answered it does not know (live_recheck:
@@ -5799,6 +6011,8 @@ class LiveBot(core.Bot):
             return
         if now_ms - int(st.get("placing_at") or 0) > self.LIVE_PLACING_GRACE_MS:
             self.live_unknown(tid, trade, "下单后无法确认 Predict 是否收到（重启或超时）", now_ms)  # never re-sent; reserved until it cannot fill
+        else:
+            self.live_unread_now.add(tid)  # (1.155.18, P2-02: not known to Predict yet, its fills not read — a start's hold stays on for it)
 
     async def live_track(self, tid: str, trade: dict, by_id: dict, mk: Any, now_ms: int) -> None:
         st = trade["live"]
@@ -5828,6 +6042,9 @@ class LiveBot(core.Bot):
                 st["events"].append({"at": now_ms, "what": f"开放订单列表没有它，但按哈希查到仍为 {str(final.get('status') or '?')}：继续跟踪"})
             await self.live_taker_due(tid, trade, by_id, mk, now_ms)
             return
+        # 1.155.18 (the sixth outside audit, P2-02): neither on the list nor known to its own read — whatever it did meanwhile (the
+        # downtime's fills) is not read: a start's hold stays on for it while it is not found or ended
+        self.live_unread_now.add(tid)
         if st.get("state") != "open":
             return  # (P1-5) withdrawn meanwhile: an empty read counts for nothing here
         if not self.live_counts_miss(st, max(int(st.get("placed_at") or 0), int(st.get("answered_at") or 0))):
@@ -5926,6 +6143,7 @@ class LiveBot(core.Bot):
                 st["order_id"] = str(row.get("id"))
                 st["events"].append({"at": now_ms, "what": f"撤单前按哈希找到订单 #{st['order_id']}"})
             elif now_ms - int(st.get("placing_at") or st.get("placed_at") or now_ms) <= self.LIVE_PLACING_GRACE_MS:
+                self.live_unread_now.add(tid)  # (1.155.18, P2-02: not read — a start's hold stays on for it)
                 return  # not known to Predict (yet): asked again next step until the grace period passes
             else:
                 return self.live_unknown(tid, trade, "撤单时按哈希也查不到这张单，下单是否送达未知", now_ms)  # not "cancelled": unknown
@@ -6111,6 +6329,8 @@ class LiveBot(core.Bot):
                     # 1.154.76 (an outside audit, P1-5): settled while this read was on its way — the placement's answer came (the
                     # record open by the id it returned), an operator's /live release: that word stands, this read changes nothing
                     return
+                if row is None and st.get("order_id"):
+                    st["read_none"] = now_ms  # (1.155.18, P1-02: Predict's last word on it, "no such order" — live_late_unread)
                 if row is None and not st.get("order_id"):
                     # 1.150.0 (audit XR-UNKNOWN-TAKES-LATEFILL): Predict answers that it knows no order by this hash, and never gave
                     # the record an id: what it filled can be told from the positions alone (below). Marked so, it no longer holds
@@ -6119,6 +6339,7 @@ class LiveBot(core.Bot):
                     # nothing — that order may be on Predict, its fill still to be read
                     st.setdefault("hash_not_found", now_ms)
         if row is not None:
+            st.pop("read_none", None)
             st["order_id"] = str(row.get("id") or st.get("order_id") or "")
             st["events"].append({"at": now_ms, "what": f"找回了订单 #{st['order_id']}（{str(row.get('status') or '?')}）"})
             if order_final(row, order):
@@ -6215,21 +6436,28 @@ class LiveBot(core.Bot):
             # the list was cut at the page cap: a position missing from it says nothing — never "it filled nothing" (1.83.0)
             self.live_positions_cut = True
             return None
-        held = 0.0
-        for row in rows:
-            market = row.get("market") if isinstance(row.get("market"), dict) else {}
-            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            if str(market.get("id") or row.get("marketId") or "") == mid and int(outcome.get("indexSet") or 0) == index_set:
-                with contextlib.suppress(ValueError, TypeError):
-                    held += from_wei(int(str(row.get("amount") or "0")))
-        for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}"):
-            # 1.155.14 (an outside audit, 12-07: C3): redeemed (or a redeem out) — what the outcome held then is its amount, gone
-            # from /positions since: read as held, a fill this order made before the result is still found (it was booked 0,
-            # "filled nothing", its cost out of the P&L and the day's loss stop). Nothing fills there after the result
-            note = self.store.get(note_key)
-            if isinstance(note, dict) and not note.get("lost"):
-                with contextlib.suppress(ValueError, TypeError):
-                    held = max(held, from_wei(int(str(note.get("amount") or "0"))))
+        def held_in(rows: list) -> float:
+            held = 0.0
+            for row in rows:
+                market = row.get("market") if isinstance(row.get("market"), dict) else {}
+                outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+                if str(market.get("id") or row.get("marketId") or "") == mid and int(outcome.get("indexSet") or 0) == index_set:
+                    with contextlib.suppress(ValueError, TypeError):
+                        held += from_wei(int(str(row.get("amount") or "0")))
+            for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}"):
+                # 1.155.14 (an outside audit, 12-07: C3): redeemed (or a redeem out) — what the outcome held then is its amount, gone
+                # from /positions since: read as held, a fill this order made before the result is still found (it was booked 0,
+                # "filled nothing", its cost out of the P&L and the day's loss stop). Nothing fills there after the result
+                note = self.store.get(note_key)
+                # 1.155.18 (the sixth outside audit, P2-07 c): a loser's mark too — what the outcome held when it was found lost is
+                # its amount, whether or not Predict lists the worthless shares since: a fill of this order there was booked 0
+                # ("filled nothing"), its cost out of the P&L and the day's loss stop
+                if isinstance(note, dict):
+                    with contextlib.suppress(ValueError, TypeError):
+                        held = max(held, from_wei(int(str(note.get("amount") or "0"))))
+            return held
+
+        held = held_in(rows)
         # the records' shares on this outcome — this one's own booked ones too (1.154.76, an outside audit, P2-8: an order that had
         # filled 40 of 100 before it went unknown read its own 40 as "the account holds 40 more", and beside the pre-open mode's
         # shares there that surplus could never be told apart: held for good) — and on the market's other outcomes
@@ -6255,6 +6483,7 @@ class LiveBot(core.Bot):
             # reserved, as for the pre-open mode's. The records are counted again after the reads
             key_of = lambda t: (str((t["live"].get("want") or {}).get("market_id") or t.get("market_id") or ""),
                                 int((t["live"].get("want") or {}).get("index_set") or 0))
+            first = explained
             why = await self.live_late_unread((mid, index_set), key_of, self.market.now_ms(), skip=trade)
             self.live_positions_cut, self.live_positions_busy = False, ""  # (again after the reads, as after the positions')
             if why:
@@ -6263,6 +6492,32 @@ class LiveBot(core.Bot):
             mine = [o for o in self.sim_trades().values() if o is not trade and isinstance(o.get("live"), dict) and key_of(o)[0] == mid]
             explained = float(trade.get("shares") or 0) + sum(float(o.get("shares") or 0) for o in mine if key_of(o)[1] == index_set)
             across = sum(float(o.get("shares") or 0) for o in mine if key_of(o)[1] != index_set)
+            if explained > first + 1e-9:
+                # 1.155.18 (the sixth outside audit, P1-03): the reads found more filled there than the records said when the positions
+                # were read (or another release booked meanwhile) — fills that may have come after that read (an order resting on
+                # the outcome matched meanwhile), which those positions then did not hold: the old holding less the new records'
+                # shares took this order's own fill for none, and it was ended "filled nothing" for good (no id: no later pass
+                # reads it). The positions are read again, after those fills, and the records counted again after that read; one
+                # more change meanwhile: decided on the next look (LIVE_UNEXPLAINED_EVERY_MS on), the record reserved till then
+                try:
+                    rows = await self.live.api.positions()
+                except Exception:
+                    rows = None
+                self.live_positions_cut, self.live_positions_busy = False, ""
+                if rows is None:
+                    return None
+                self.live_positions = (rows, time.time())
+                if not getattr(self.live.api, "positions_complete", True):
+                    self.live_positions_cut = True
+                    return None
+                held = held_in(rows)
+                before = explained
+                mine = [o for o in self.sim_trades().values() if o is not trade and isinstance(o.get("live"), dict) and key_of(o)[0] == mid]
+                explained = float(trade.get("shares") or 0) + sum(float(o.get("shares") or 0) for o in mine if key_of(o)[1] == index_set)
+                across = sum(float(o.get("shares") or 0) for o in mine if key_of(o)[1] != index_set)
+                if explained > before + 1e-9:
+                    self.live_positions_busy = "这一边刚读到别的订单的新成交，持仓还在变：下次再核对"
+                    return None
             extra = max(0.0, held - explained)
         if extra <= 1e-9:
             # nothing beyond the records: this order filled nothing the account still holds, whatever the pre-open mode holds or
@@ -6325,8 +6580,9 @@ class LiveBot(core.Bot):
         for other in self.sim_trades().values():
             if other is trade or not isinstance(other.get("live"), dict) or key(other)[0] != mid:
                 continue
-            if other.get("final"):  # (1.155.14: C2) Predict's own result, a redeem may follow at once — not a local pre-settlement
-                return float(trade["live"].get("merged_seen") or 0.0)
+            # (1.155.18, the sixth outside audit, P2-07 b: Predict's result named on a record — ``final`` — no longer ends the look by
+            # itself: only a redeem empties the sides, and one booked or out ends it above. A 5- or 15-minute market's result comes
+            # within minutes, before many a release's first look: no verdict seen then, a fill merged away was "filled nothing")
             recorded[key(other)[1]] = recorded.get(key(other)[1], 0.0) + float(other.get("shares") or 0)
         for (m_id, j), shares in self.side_filled().items():
             if m_id == mid:
@@ -6489,7 +6745,8 @@ class LiveBot(core.Bot):
                 # 1.154.76 (an outside audit, P0-1): a record its market has ended whose order the list still shows open — passed by
                 # before (no tracking taken back, the slot not reserved again: right), and so the order stood on a decided market.
                 # Withdrawn now, its record left as it is; its fills, should it fill meanwhile, read as any withdrawn order's
-                if row is not None and str(row.get("status") or "OPEN").upper() == "OPEN" and not (
+                # (1.155.18, the sixth outside audit, P3-07: any status that is not the order's last word — PARTIALLY_FILLED, LIVE… — not "OPEN" alone)
+                if row is not None and not order_final(row, float(t.get("order") or 0)) and not (
                         at_ms is not None and at_ms < max(core.trade_updated(t), int(st.get("cancel_done_at") or 0))):
                     st.pop("final", None)
                     st.update(state="cancelling", order_id=str(row.get("id") or st.get("order_id") or ""), cancel_sent=0,
@@ -6698,6 +6955,9 @@ class LiveBot(core.Bot):
             return
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         if int(trade.get("settled") or 0) >= int(today.timestamp() * 1000):
+            # (1.155.18, the sixth outside audit, P3-02: a record settled today counts whole — its figure changed all the same: the sums
+            # kept by the day's count of settlements, the rule taker's (RuleTaker.pnl_mark), are made afresh)
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
             return
         change = now_pnl - booked
         trade.setdefault("late", []).append({"at": now_ms, "pnl": change, "shares": float(trade.get("shares") or 0), "price": float(trade.get("price") or 0)})
@@ -6763,12 +7023,14 @@ class LiveBot(core.Bot):
                 # (the read fails: the case this command is for): let go, on the owner's word
                 sent = [(k, v) for k, v in self.store.items(f"{self.REDEEM_SENT}{mid}:")]
                 lookup = getattr(self.live.chain, "lookup", None)
-                gone, kept_out = [], []
+                gone, kept_out, unread = [], [], ""
                 for k, v in sent:
                     state = ""
                     if callable(lookup) and isinstance(v, dict) and v.get("tx"):
-                        with contextlib.suppress(Exception):
+                        try:
                             state = str(await lookup(str(v["tx"])) or "")
+                        except Exception as error:  # (1.155.18, P3-04: said in the reply — it was let go in silence)
+                            unread = unread or core.clean_error(error) or type(error).__name__
                     (kept_out if state in {"queued", "mined"} else gone).append((k, v, state))
                 for _, v, state in kept_out:
                     tx = str(v.get("tx") or "?")
@@ -6781,7 +7043,8 @@ class LiveBot(core.Bot):
                     self.store.delete_keys([k for k, _, _ in gone])
                     txs = "、".join(str(v.get("tx") or "?") for _, v, _ in gone if isinstance(v, dict))
                     lines.append(f"已放掉市场 {mid} 发出后一直没确认的 {len(gone)} 笔领取交易（{txs or '?'}）：下一轮自动领取（或 /live redeem）"
-                                 "重新领取。那笔要是其实已经上链，新的一笔一分钱不付、只花 gas")
+                                 "重新领取。那笔要是其实已经上链，新的一笔一分钱不付、只花 gas"
+                                 + (f"。⚠️ 节点没能查到它的状态（{unread}），是按你的话放掉的：请确认已在 bscscan.com 看过它没上链" if unread else ""))
                 marks = [(k, v) for k, v in self.store.items(f"live:redeemed:{mid}:") if isinstance(v, dict)]
                 lost = [k for k, v in marks if v.get("lost")]
                 kept = [k for k, v in marks if not v.get("lost")]
@@ -7796,7 +8059,10 @@ class LiveBot(core.Bot):
         must = key in self.LIVE_NOTE_MUST
         if self.telegram is None or not (self.config.live_notify or must):
             return False
-        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active")}
+        # 1.155.18 (the sixth outside audit, P2-14): the private chats alone — these are the real account's (each order and fill, the
+        # signer's address with its gas, a redeem's transaction): a group the administrator subscribed for the price alerts read
+        # them all, LIVE_NOTIFY off too for the must-notices
+        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active") and int(sub.get("chat") or 0) > 0}
         if not targets and must and self.config.admin_id:  # (as suspend_target's notice: the administrator's private chat)
             targets = {core.subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
         if not targets or (key and self.stopping.is_set()):
@@ -8389,6 +8655,30 @@ class LiveBot(core.Bot):
         return ""
 
     LIVE_TEST_OPEN = "live:test-open"  # the tests whose order was not known off the book, by hash (1.155.10)
+    LIVE_TEST_SWEEP_SECONDS = 300  # live_sync: those looked up this often beside it (live_test_sweep, 1.155.18)
+
+    def live_test_sweep(self, now_ms: int) -> None:
+        """1.155.18 (the sixth outside audit, P3-07): the earlier tests not known off the book (LIVE_TEST_OPEN) looked up from the sync too,
+        every LIVE_TEST_SWEEP_SECONDS, beside it — never beside a test (live_test_busy, held meanwhile): a test's order whose cancel went
+        unconfirmed rested until the next /live test (or its expiry) with nothing asking after it. What it finds is logged."""
+        if getattr(self, "live_test_busy", False) or not self.store.get(self.LIVE_TEST_OPEN):
+            return
+        now = time.monotonic()
+        task = getattr(self, "live_test_sweeping", None)
+        if now - getattr(self, "live_test_swept", -1e18) < self.LIVE_TEST_SWEEP_SECONDS or (task is not None and not task.done()):
+            return
+        self.live_test_swept = now
+
+        async def sweep() -> None:
+            self.live_test_busy = True
+            try:
+                for line in await self.live_test_leftovers(now_ms):
+                    LOG.info("挂单测试遗留：%s", line)
+            except Exception as error:
+                LOG.warning("挂单测试遗留单核对出错：%s", core.clean_error(error) or type(error).__name__)
+            finally:
+                self.live_test_busy = False
+        self.live_test_sweeping = asyncio.create_task(sweep(), name="live-test-sweep")
     LIVE_TEST_MARGIN_MS = 60_000  # past its signed expiry by this much, an earlier test's order is not looked up any more
 
     def live_test_done(self, record: dict, lines: list[str], ok: bool = True, unresolved: bool = False) -> str:
@@ -8568,7 +8858,7 @@ class LiveBot(core.Bot):
             matches = [p for p in preopen.ledger.rows.values() if any(str(o.get("id") or "") == words[0] for o in p["orders"].values())]
             if words[0] in {"all", "account"} or matches:
                 unsaved = self.preopen_pause_now(preopen)
-                self.__dict__.setdefault("live_cancel_lines", {})["pause"] = unsaved
+                self.live_cancel_lines["pause"] = unsaved
                 if matches and words[0] not in {"all", "account"}:
                     await preopen.cancel_many(matches, "管理员撤单")
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
@@ -8583,7 +8873,7 @@ class LiveBot(core.Bot):
         """Whether a /live cancel all|account (or the emergency stop's) left something it could not withdraw (1.154.76, an outside audit,
         P1-1): the model trader's part said so, the pre-open mode's withdrawal (its own line, not its status) or the rule taker's did,
         or the pause could not be written. The page's 撤单 read the reply's first line alone: green while the others had failed."""
-        lines = self.__dict__.get("live_cancel_lines") or {}
+        lines = getattr(self, "live_cancel_lines", None) or {}  # (the request's own; a stand-in with none: the reply's lines alone)
         # 1.154.85 (an outside audit, 11-28, N01): the pre-open line's 结果未知 too — an order whose answer went missing, its id
         # never known (withdraw_all names it so now): it may rest, and the stop was green over it
         return (text.startswith(("❌", "未就绪")) or any(w in str(lines.get("preopen") or "") for w in ("没撤成", "结果未知"))
@@ -8749,6 +9039,17 @@ class LiveBot(core.Bot):
             self.live_save(tid, t)
         if found:
             await self.live_cancel_blind(found, now_ms)
+        # 1.155.18 (the sixth outside audit, P2-08): ...and one still unknown with an order id — not found by this pass, or not read at all
+        # (the open list unreadable: live_sync_orders raised before any record was looked at) — has its removal sent by that id too, as a
+        # withdrawal sends one (sim_withdraw, D4): the stop sent nothing for it, though Predict gave it an id and it may rest
+        lost = {tid: t for tid, t in again.items() if tid in was_unknown and t["live"].get("state") == "unknown" and t["live"].get("order_id")
+                and str(t["live"]["order_id"]) not in self.live_cancels}
+        for tid, t in lost.items():
+            t["live"].update(state="cancelling", cancel_why=t["live"].get("cancel_why") or "管理员撤单", cancel_sent=0, cancel_confirmed=False)
+            t["live"]["events"].append({"at": now_ms, "what": "管理员撤单：状态未知、有订单号的订单，按订单号直接撤"})
+            self.live_save(tid, t)
+        if lost:
+            await self.live_cancel_blind(lost, now_ms)
         after = self.sim_trades()
         states = [after.get(tid, t)["live"] for tid, t in targets.items()] + [t["live"] for t in again.values()]
         confirmed = sum(s.get("state") == "done" for s in states)
@@ -9482,7 +9783,12 @@ class LiveBot(core.Bot):
         if tries == 1:  # (the page's list of errors keeps ten: not one a try)
             self.live_note_error(f"开盘前预挂模式重新启动失败：{text}")
         try:
-            await handed.remove_unrecorded(time.monotonic() + STOP_CANCEL_S)  # (never raises; nothing to send: at once)
+            until = time.monotonic() + STOP_CANCEL_S
+            await handed.remove_unrecorded(until)  # (never raises; nothing to send: at once)
+            # 1.155.18 (the sixth outside audit, P2-06): and the orders with no id — a placement whose answer went missing — looked up by
+            # their hash and withdrawn, as on_stop does after its own (stop_unknown: never raises). remove_unrecorded takes only an
+            # order with an id: such an order rested on unwatched, its fills unread, until a controller was made again
+            await handed.stop_unknown(until)
             gone = self.preopen_left_said(handed)
         except Exception:
             gone = "撤单情况不明，请到 Predict 核对"
@@ -9517,7 +9823,7 @@ class LiveBot(core.Bot):
         self.preopen_retry_due = due
         self.preopen_retry_task = asyncio.get_running_loop().create_task(again(), name="preopen-retry")
 
-    async def preopen_stop(self, why: str, keep: bool = False) -> None:
+    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0) -> None:
         """The mode stopped: its own stop set, its task waited for. Its run() withdraws its orders on the way out unless
         ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over."""
         preopen, task = self.preopen, self.preopen_task
@@ -9526,7 +9832,7 @@ class LiveBot(core.Bot):
         preopen.keep_on_stop = keep
         preopen.stop.set()
         if task is not None:
-            await asyncio.wait([task], timeout=20)
+            await asyncio.wait([task], timeout=timeout)
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -9534,6 +9840,9 @@ class LiveBot(core.Bot):
             preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
         self.preopen_day_read = None  # its last records are on file now: read afresh at the next loss check (preopen_file_day)
+        # (1.155.18, the sixth outside audit, P3-02: the mode's day counted from its file from now — preopen_pnl: the sums kept by the day's
+        # count of settlements, the rule taker's, made afresh, not up to PNL_FRESH_MS on the running mode's figure)
+        self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
         LOG.info("开盘前预挂模式停止：%s", why)
 
     def preopen_active(self) -> bool:
@@ -9663,6 +9972,42 @@ class LiveBot(core.Bot):
             value, until = None, now + 60
         self.preopen_day_read = (path, day, value, until)
         return value
+
+    PREOPEN_FILE_NAMED_S = 600  # live_known_markets: the pre-open file's markets, read again at most this often while the mode is off
+
+    @staticmethod
+    def preopen_markets_of(rows: Any, ids: dict[str, str], tokens: dict[str, str]) -> None:
+        """The pre-open records' markets (id -> name) and their orders' tokens (-> name) into ``ids`` / ``tokens``."""
+        for pair in (rows.values() if isinstance(rows, dict) else rows):
+            mid = str(pair.get("market_id") or "")
+            name = str(pair.get("name") or pair.get("slug") or mid)
+            if mid:
+                ids[mid] = name
+            for o in (pair.get("orders") or {}).values():
+                token = str((((o.get("body") or {}).get("data") or {}).get("order") or {}).get("tokenId") or "")
+                if token:
+                    tokens[token] = name
+
+    def preopen_file_markets(self) -> tuple[dict[str, str], dict[str, str]]:
+        """The pre-open file's markets and tokens (preopen_markets_of) while the mode does not run, kept PREOPEN_FILE_NAMED_S and while
+        the file is unchanged (tens of thousands of records: not read at every look of the orphan sweep). ({}, {}) with no file."""
+        from preopen import read_rows
+        path = str(getattr(getattr(self.config, "preopen", None), "db", "") or "")
+        try:
+            mtime = os.path.getmtime(path) if path and path != ":memory:" else None
+        except OSError:
+            mtime = None
+        if mtime is None:
+            return {}, {}
+        now, kept = time.monotonic(), getattr(self, "preopen_file_named", None)
+        if kept and kept[0] == mtime and now - kept[1] < self.PREOPEN_FILE_NAMED_S:
+            return kept[2], kept[3]
+        ids: dict[str, str] = {}
+        tokens: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            self.preopen_markets_of(read_rows(path), ids, tokens)
+        self.preopen_file_named = (mtime, now, ids, tokens)
+        return ids, tokens
 
     def preopen_rows(self) -> list[dict]:
         """The pre-open mode's ledger records: the controller's (running or stopped), else the file; [] when neither reads."""
@@ -9887,7 +10232,7 @@ class LiveBot(core.Bot):
         finally:
             await self.stop_beside()  # (Bot.run's end has run it already — before its pools went — unless the run ended before that)
 
-    async def stop_beside(self) -> None:
+    async def stop_beside(self, until: float | None = None) -> None:
         """What runs beside the loops, stopped: the lent key's sign-in, the archive's counts, the rule taker, the pre-open mode
         (its orders stay on the book: the signed expiry is the backstop, the next process takes them over), the fills reads
         and the redeem round (their marks stay: the next process reads and looks up what they left).
@@ -9906,7 +10251,18 @@ class LiveBot(core.Bot):
         side = [t for t in (*list(getattr(self, "live_fill_tasks", ())), getattr(self, "live_redeem_task", None)) if t is not None and not t.done()]
         for task in side:
             task.cancel()
-        await asyncio.gather(self.rules_stop(), self.preopen_stop("进程停止", keep=True), *side, return_exceptions=True)
+        # (1.155.18, the sixth outside audit, P2-12: each within what is left of the process's stop — Bot.run's budget — when less
+        # than its own 10 s / 20 s)
+        within = (lambda own: own) if until is None else (lambda own: max(0.5, min(own, until - time.monotonic())))
+        await asyncio.gather(self.rules_stop(within(10.0)), self.preopen_stop("进程停止", keep=True, timeout=within(20.0)), *side,
+                             return_exceptions=True)
+
+    def loose_tasks(self) -> list[asyncio.Task]:
+        """Bot.loose_tasks, and the real trader's own (1.155.18, the sixth outside audit, P2-12): the account's chain reads
+        (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
+        none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end."""
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping")]
+        return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
     # --- 规则吃单 (rules.py, 1.153.0) ------------------------------------------------------------------------------------------
     def rules_start(self) -> None:
@@ -9917,12 +10273,12 @@ class LiveBot(core.Bot):
         self.rules = RuleTaker(self)
         self.rules_task = asyncio.create_task(self.rules.run(), name="rules")
 
-    async def rules_stop(self) -> None:
+    async def rules_stop(self, timeout: float = 10.0) -> None:
         taker, task = self.rules, self.rules_task
         if taker is None or task is None:
             return
         taker.stop.set()
-        await asyncio.wait([task], timeout=10)
+        await asyncio.wait([task], timeout=timeout)
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)

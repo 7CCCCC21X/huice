@@ -187,6 +187,7 @@ SWEEP_PART = 4                # ...and the order is for all of it; less on offer
 MAX_OPEN_ORDERS = 3           # a window's orders on their way together, at most
 PNL_FRESH_MS = 3_000          # the day's P&L the loss stop goes by may be this old before an order: it is summed after a tick's looks
 JOURNAL_SUFFIX = ".rule-orders"  # the taker's journal beside the database: a line an order, written before its request (RuleTaker.journal)
+JOURNAL_ROTATE_BYTES = 2_000_000  # 1.155.18 (P2-16): past this the journal is begun anew once the store holds every line of it (rotate_journal)
 LAG_EVERY_S = 0.1             # the loop's own delay sampled this often (status: what an order waits for before the taker even looks)
 # 1.154.13 — the makers' moment (RULE_LEAD_MINUTES before a window's start: someone posts five hours ahead, and the fastest taker wins)
 SPRINT_MS = 15 * 60_000       # a window sprints — looked at each second, prepared — from WARM_MS before that moment to this long after it
@@ -326,6 +327,11 @@ def offered(bids: tuple, asks: tuple, side: str, limit: D) -> list[tuple[D, D]]:
     if side == "up":
         return [(p, q) for p, q in sorted(asks) if p <= limit]
     return [(1 - p, q) for p, q in sorted(bids, reverse=True) if 1 - p <= limit]
+
+
+def crossed_book(bids: tuple, asks: tuple) -> bool:
+    """A book whose best bid is at or above its best ask (1.155.18: look)."""
+    return bool(bids and asks and max(p for p, _ in bids) >= min(p for p, _ in asks))
 
 
 def up_book(market: dict | None, bids: tuple, asks: tuple) -> tuple[tuple, tuple]:
@@ -564,7 +570,9 @@ def known_orders(recs: dict[str, dict], now_ms: int) -> tuple[set[str], set[str]
         if rec.get("mode") != "on" or int(rec.get("start_ms") or 0) < since:
             continue
         for o in rec.get("orders") or []:
-            if o.get("state") in NEVER_PLACED and int(o.get("expires") or 0) * 1000 > now_ms:
+            # (1.155.18, the sixth outside audit, P2-01: nor one ended — "final" — while its signature lasts: nothing here follows it any
+            # more either, so one the account still lists is nobody's — the orphan sweep's to withdraw)
+            if o.get("state") in FINAL_STATES and int(o.get("expires") or 0) * 1000 > now_ms:
                 continue
             if o.get("id"):
                 ids.add(str(o["id"]))
@@ -1227,6 +1235,7 @@ class RuleTaker:
         self.first_ticks = 0               # ticks begun by a pushed book in the turn that brought it (status)
         self.first_tasks: set = set()      # ...those still waiting for something (an order's answer): ended with the taker
         self.tail_tasks: set = set()       # 1.155.14 (B2): the guards of orders of the start's last two minutes (tail_guard): ended with the taker
+        self.tail_guarded: set[str] = set()  # 1.155.18 (P2-08): ...the orders (by hash) one guards now — one guard an order (ensure_tail_guard)
         self.withdrawing: set[str] = set()  # ...and the order ids whose withdrawal is under way (withdraw_rest: one at a time an order)
         self.index_looks = 0               # looks at a window in its course that the index's arrival brought (priced, 1.154.24)
         self.index_late = 0                # ...and the indexes that came too old for one (INDEX_FRESH_MS: a clock apart from Binance's, a stalled socket)
@@ -1349,6 +1358,15 @@ class RuleTaker:
             return f"USDT 余额 ${usd_left:,.2f} 不足本单 ${usd:,.2f}"
         if usd_left is not None and net and usd > 0 and (pending := self.pending_usd()) > DUST and usd_left - pending < usd:
             return f"USDT 余额 ${usd_left:,.2f}，在途的规则单还要 ${pending:,.2f}，剩下的不足本单 ${usd:,.2f}"
+        # 1.155.18 (the sixth outside audit, P2-10): ...and what the model trader's and the pre-open mode's fills took since the balance
+        # was read — the wallet is one, read once a minute, and each part counted its own fills alone: the model trader's $90 filled
+        # a moment ago left this taker sizing its $90 on the $100 read before it (Predict refused it: 余额不足, the window lost)
+        besides = getattr(owner, "live_spent_besides", None)
+        if usd_left is not None and net and usd > 0 and callable(besides) and (others := float(besides("rules"))) > DUST:
+            pending = self.pending_usd()
+            if usd_left - pending - others < usd:
+                return (f"USDT 余额 ${usd_left:,.2f}，读到之后其他策略又成交了 ${others:,.2f}"
+                        + (f"、在途的规则单还要 ${pending:,.2f}" if pending > DUST else "") + f"，剩下的不足本单 ${usd:,.2f}")
         return ""
 
     def pending_usd(self) -> float:
@@ -1379,10 +1397,16 @@ class RuleTaker:
         balance = getattr(self.owner.live, "balance", None)
         read_ms = float(balance[2]) * 1000 if isinstance(balance, tuple) and len(balance) > 2 and isinstance(balance[2], (int, float)) else 0.0
         if read_ms > 0:
-            out += sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0)
-                       for rec in self.recs.values() if rec.get("mode") == "on"
-                       for o in rec.get("orders") or () if not o.get("paper") and int(o.get("fill_wall") or 0) > read_ms)
+            out += RuleTaker.spent_since(self, read_ms)  # (by the class: a stand-in with the records alone works too — the tests')
         return out
+
+    def spent_since(self, since_wall_ms: float) -> float:
+        """USDT this taker's real fills learned after ``since_wall_ms`` (the wall clock's ms) took — each such order's filled part at
+        its price (pending_usd's own part; 1.155.18: the model trader's and the pre-open mode's balance checks count it too,
+        LiveBot.live_spent_besides)."""
+        return sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0)
+                   for rec in self.recs.values() if rec.get("mode") == "on"
+                   for o in rec.get("orders") or () if not o.get("paper") and int(o.get("fill_wall") or 0) > since_wall_ms)
 
     def before_send(self, body: dict) -> str:
         """Judged right before an order's bytes go out (preopen.safe_api): the gates again, and the window's start not passed."""
@@ -1472,6 +1496,11 @@ class RuleTaker:
         lagging = asyncio.create_task(self.lag_loop(), name="rules-lag")
         self.stream.on_change = self.pushed_now
         self.running = True
+        # 1.155.18 (the sixth outside audit, P2-08): an order of the start's last two minutes an earlier run left with its rest possibly on
+        # the book (a deploy in those minutes) gets its guard as this one starts — follow alone, at the tick's end, withdrew it
+        for rec in list(self.recs.values()):
+            for o in rec.get("orders") or []:
+                self.ensure_tail_guard(rec, o, self.now())
         try:
             while not self.stop.is_set() and not self.owner.stopping.is_set():
                 try:
@@ -1480,6 +1509,7 @@ class RuleTaker:
                     raise
                 except Exception as error:
                     self.note(core.clean_error(error) or type(error).__name__)
+                self.rotate_journal()  # (1.155.18, P2-16: a look at its size — a cut only past JOURNAL_ROTATE_BYTES)
                 await self.rest()
             self.running = False  # (no tick begun by a pushed book from here on)
             # 1.154.23: a tick a pushed book began may still wait for its order's answer — it ends first, as the loop's own
@@ -2233,7 +2263,12 @@ class RuleTaker:
         w["book_at"] = self.stream.stamps.get(mid, (0, 0)) if pushed is not None else (0, int(time.time() * 1000))
         bids, asks = up_book(w["market"], bids, asks)  # 1.154.85 (D-02): as Up's, whatever the outcomes' order (the stream keeps Predict's own)
         limit = D(cents) / 100  # the rule's price before the window; in the window's course its own (RULE_*_LIVE_CENTS), the lower of the two in the first minute
-        levels = offered(bids, asks, rule.side, limit) if limit > 0 else []
+        # 1.155.18 (the sixth outside audit, P3-05): on paper, a crossed book (its best bid at or over its best ask) gives nothing — the bid
+        # resting above the new offers takes them as Predict matches a moment on; paper booked them as its own fill. A real order still
+        # goes out on it: that moment is the race this taker is for (1.154.28 — the offers shown before the resting buy took them), at
+        # the rule's fixed price, never more; what it does not get is withdrawn as any order's rest
+        crossed = self.settings.mode == "paper" and crossed_book(bids, asks)
+        levels = offered(bids, asks, rule.side, limit) if limit > 0 and not crossed else []
         if levels:  # (1.154.12: the pre-open mode's ledger — tens of thousands of records — is walked only when something is offered at all)
             own = self.own_asks(slug, rule.side)
             if own and min(own) <= limit:
@@ -2691,13 +2726,10 @@ class RuleTaker:
             # way (withdraw_all: cancel_asked), the taker going on — it was left to its own course, withdrawn 1.5 s later
             await self.withdraw_one(order)
         self.save(rec)
-        if order.get("tail") and self.running and order["state"] in REST_STATES and order.get("id") and not order.get("removed"):
-            # 1.155.14 (an outside audit, 12-07: B2): an order of the start's last two minutes — its rest withdrawn from the moment
-            # of its first read whatever the tick is waiting for (tail_guard). While the loop runs: its end withdraws what is
-            # left (withdraw_all) and ends the guards (run)
-            guard = asyncio.create_task(self.tail_guard(rec, order, read_ms), name="rules-tail-guard")
-            self.tail_tasks.add(guard)
-            guard.add_done_callback(self.tail_tasks.discard)
+        # 1.155.14 (an outside audit, 12-07: B2): an order of the start's last two minutes — its rest withdrawn from the moment of its
+        # first read whatever the tick is waiting for (tail_guard). While the loop runs: its end withdraws what is left (withdraw_all)
+        # and ends the guards (run)
+        self.ensure_tail_guard(rec, order, read_ms)
         w["word"] = ("盘中 " if order.get("live") else "") + {
             "open": f"已下单：{rule.word} ≤{int(limit * 100)}¢ × {take:g} 份", "unknown": f"下单结果未知（{order.get('error')}），按哈希核对"}.get(
             order["state"], f"没下成：{order.get('error') or order['state']}")
@@ -2746,6 +2778,26 @@ class RuleTaker:
                 if os.write(self.journal_fd, b"\n") == 1:
                     self.journal_cut = False
             self.note(f"订单日志只写进 {wrote}/{len(line)} 字节（磁盘满了？），改为等数据库写完再发单")
+            return False
+        self.journal_cut = False
+        return True
+
+    def rotate_journal(self) -> bool:
+        """1.155.18 (the sixth outside audit, P2-16): the journal begun anew once it passes JOURNAL_ROTATE_BYTES and the store has written every
+        record it was given (Store.reached, asked, not waited for) — an order's record goes to the store before its line here (place,
+        then send), so each line then stands in the store already; nothing runs between the look and the cut (the loop's own turn).
+        It was begun anew only at a start: a process up for weeks grew it a line an order, and the next start read it whole before
+        anything else. True when it was cut."""
+        fd = self.journal_fd
+        if fd is None:
+            return False
+        try:
+            if os.fstat(fd).st_size < JOURNAL_ROTATE_BYTES:
+                return False
+            if not self.store.reached(self.store.mark(), 0):
+                return False  # (the store's writer behind: the next turn)
+            os.ftruncate(fd, 0)
+        except (OSError, AttributeError):
             return False
         self.journal_cut = False
         return True
@@ -2876,11 +2928,22 @@ class RuleTaker:
                 order["next_ms"] = now + (self.again(order, now, UNKNOWN_EVERY_MS) if order["state"] == "unknown" else FOLLOW_EVERY_MS)
             return
         order["id"] = str(row.get("id") or order.get("id") or "")
+        self.ensure_tail_guard(rec, order, now)  # (1.155.18, P2-08: an order whose answer went missing, its id brought by this read)
         self.take_fills(rec, order, row)
         if float(order.get("filled") or 0) >= float(order["shares"]) - DUST:
             order["state"] = "final"
             return
-        if live.order_final(row, float(order["shares"])) or order.get("removed"):  # off the book
+        final = live.order_final(row, float(order["shares"]))
+        if (not final and order.get("removed") and not late and str(row.get("status") or "").upper() == "OPEN"
+                and now - int(order.get("left_ms") or now) >= LATE_FILL_MS):
+            # 1.155.18 (the sixth outside audit, P2-01): Predict confirmed its removal, yet its record still shows it on the book
+            # LATE_FILL_MS on — it was made final here ("off the book" on the removal's word alone), and a final order is no
+            # withdrawal's (follow, withdraw_all, the tail guard) nor, while its signature lasts, the orphan sweep's (known_orders):
+            # it rested into the window. Back among the orders that may rest: withdrawn again below, read as ever
+            order.pop("removed", None)
+            order.pop("left_ms", None)
+            LOG.warning("规则吃单：%s 的单 Predict 回复已撤，%d 秒后记录仍是挂单状态，重新撤单", rec.get("name") or rec.get("slug"), LATE_FILL_MS // 1000)
+        elif final or order.get("removed"):  # off the book
             order["left_ms"] = int(order.get("left_ms") or now)
             if now - order["left_ms"] >= LATE_FILL_MS or late:
                 order["state"] = "final"
@@ -3026,6 +3089,22 @@ class RuleTaker:
             order.update(noop_ms=now, noops=int(order.get("noops") or 0) + 1)  # (noop_wait: the next ask waits longer each time)
         order.update(state="cancelling", next_ms=now + FOLLOW_EVERY_MS)
 
+    def ensure_tail_guard(self, rec: dict, order: dict, due: int) -> None:
+        """An order of the start's last two minutes (``tail``) with an id, its rest possibly on the book, gets its guard (tail_guard,
+        from ``due``) while the loop runs — one an order. 1.155.18 (the sixth outside audit, P2-08): not at its answer alone (send)
+        — also when a read brings the id of one whose answer went missing (follow_order), and at a start for one an earlier run
+        left out (run): those were followed by the tick alone, and a read that hung there kept the rest on the book into the
+        window."""
+        key = str(order.get("hash") or order.get("id") or "")
+        if (not order.get("tail") or not self.running or order.get("paper") or order.get("state") not in REST_STATES
+                or not order.get("id") or order.get("removed") or not key or key in self.tail_guarded):
+            return
+        self.tail_guarded.add(key)
+        guard = asyncio.create_task(self.tail_guard(rec, order, due), name="rules-tail-guard")
+        self.tail_tasks.add(guard)
+        guard.add_done_callback(self.tail_tasks.discard)
+        guard.add_done_callback(lambda _done, key=key: self.tail_guarded.discard(key))
+
     async def tail_guard(self, rec: dict, order: dict, due: int) -> None:
         """1.155.14 (an outside audit, 12-07: B2): an order of the start's last two minutes answered with an id (send) — its rest
         asked to be withdrawn at ``due`` (its first read, FILL_READ_MS after the answer) and every TAIL_AGAIN_MS after (rest_due:
@@ -3105,14 +3184,20 @@ class RuleTaker:
         Off the book only on Predict's word that it removed it — "nothing to remove" for an order a moment old proves
         nothing; else it is read at the next tick, and asked again (follow_order). 1.154.33 (an outside review, CR-08): on the
         bot's own client when the taker's fails (remove_ids) — in its key's cooldown the order stood until the cooldown ended."""
-        now = self.now()
+        now, oid = self.now(), str(order["id"])
+        if oid in self.withdrawing:  # (1.155.18, P2-08: another withdrawal of it under way — its answer decides; read at the next tick)
+            order["next_ms"] = 0
+            return
+        self.withdrawing.add(oid)
         try:
-            result = await self.remove_ids([str(order["id"])])
+            result = await self.remove_ids([oid])
         except asyncio.CancelledError:
             raise
         except Exception as error:
             order.update(error=core.clean_error(error) or type(error).__name__, next_ms=0)
             return
+        finally:
+            self.withdrawing.discard(oid)
         if str(order["id"]) in {str(i) for i in (result.get("removed") or [])}:
             order.update(removed=now, left_ms=now, state="cancelling", next_ms=now + FOLLOW_EVERY_MS)
         else:
@@ -3162,6 +3247,10 @@ class RuleTaker:
         quiet: set[str] = set()  # Predict's "nothing to remove" (R01)
         error = ""
         if resting:
+            # (1.155.18, the sixth outside audit, P2-08: its ids marked as being withdrawn while its request is out — a guard's or
+            # follow's withdrawal of one of them waits for this answer, as for each other's: withdraw_rest)
+            mine = {str(o["id"]) for _, o in resting} - self.withdrawing
+            self.withdrawing |= mine
             try:  # (the taker's client, then the bot's own: remove_ids)
                 result = await self.remove_ids([str(o["id"]) for _, o in resting])
             except asyncio.CancelledError:
@@ -3171,6 +3260,8 @@ class RuleTaker:
             else:
                 done = {str(i) for i in (result.get("removed") or [])}
                 quiet = {str(i) for i in (result.get("noop") or [])} - done
+            finally:
+                self.withdrawing -= mine
         now, off, gone = self.now(), 0, 0
         for rec, o in resting:
             if o.get("state") in FINAL_STATES or o.get("removed") or o.get("state") == "closing":

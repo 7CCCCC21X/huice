@@ -169,9 +169,13 @@ async def run():
         if [t for t in tg.sent if "上涨超过" in t]: break
     assert [t for t in tg.sent if "上涨超过" in t], tg.sent
     assert len(bot.reference_tasks) == 17 and all(not t.done() for t in bot.reference_tasks)
+    flushed, plain_flush = [], bot.store.flush
+    bot.store.flush = lambda timeout=m.Store.FLUSH_SECONDS: (flushed.append(timeout), plain_flush(timeout))[1]
     bot.stopping.set()
     await asyncio.wait_for(runner, 3)
     assert all(t.done() for t in bot.reference_tasks) and bot.reference_pool._shutdown
+    # 1.155.18 (the sixth outside audit, P2-12): the store's queued writes committed before run() returns, within the stop's budget
+    assert m.SHUTDOWN_FLUSH_SECONDS in flushed, flushed
     print("REFLOOP_OK")
 
 

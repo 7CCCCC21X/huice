@@ -177,6 +177,9 @@ def run():
                        "https://[fe80::1]/x": inner, "https://[fd00::1]/x": inner, "https://[fec0::1]/x": inner, "https://[::]/x": inner,
                        "https://[::ffff:127.0.0.1]/x": inner, "https://[::ffff:a9fe:a9fe]/x": inner, "https://[64:ff9b::7f00:1]/x": inner,
                        "https://localhost/x": inner, "https://LOCALHOST./x": inner, "https://app.localhost/x": inner,
+                       # 1.155.18 (the sixth outside audit, P3-08): the names a private network's by convention (no DNS read here)
+                       "https://ip6-localhost/x": inner, "https://metadata.google.internal/computeMetadata/v1/": inner,
+                       "https://web.railway.internal/x": inner, "https://printer.local/x": inner, "https://router.home.arpa/x": inner,
                        "ftp://ftp.example.test/x": no_url, "file:///etc/hostname": no_url, "https://[::1/x": no_url, f"https://{host}:99999/x": no_url}
             for where, why in refused.items():
                 del SENT[:]

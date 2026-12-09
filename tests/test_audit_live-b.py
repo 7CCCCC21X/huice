@@ -364,7 +364,7 @@ async def live_send_after_pause():
     L = T["L"]
     tid = f"{HSI_SLUG}|up|吃"
     real_get = m._http_get
-    for how in ("pause", "withdraw", "none"):
+    for how in ("pause", "withdraw", "none", "sync"):
         held = {"reads": threading.Event(), "writes": threading.Event()}
         posts = []
 
@@ -408,6 +408,8 @@ async def live_send_after_pause():
                 async with bot.sim_lock:
                     bot.sim_withdraw(trade, "测试撤单", NOW)
                     bot.sim_save([(tid, trade)])
+            elif how == "sync":  # 1.155.18 (the sixth outside audit, P2-10): the account's orders unread too long meanwhile, the last read failed
+                bot.live_synced_at, bot.live_sync_failed_ms = NOW - bot.LIVE_SYNC_STALE_MS - 1_000, NOW
             held["reads"].set(); held["writes"].set()
             await asyncio.gather(place, *busy)
         finally:
@@ -415,6 +417,9 @@ async def live_send_after_pause():
         rows = {k: v for k, v in bot.sim_trades().items() if k.startswith(tid)}
         if how == "none":  # nothing changed meanwhile: sent as before
             assert len(posts) == 1 and any(v["live"].get("order_id") == "555" and v["live"]["state"] == "open" for v in rows.values()), {k: v["live"]["state"] for k, v in rows.items()}
+            continue
+        if how == "sync":  # ...not sent: it waits, pending, as live_place_pending's own hold leaves it (not failed)
+            assert not posts and rows[tid]["live"]["state"] == "pending" and not rows[tid]["live"].get("order_id"), {k: v["live"] for k, v in rows.items()}
             continue
         assert not posts, (how, posts)
         assert all(not v["live"].get("order_id") and v["live"]["state"] not in {"open", "placing", "cancelling", "unknown"} for v in rows.values()), \

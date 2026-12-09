@@ -2526,6 +2526,10 @@ async def cancel_reads():
             assert not m.sim_open_order(t), "the last word read: released"
         if case == "unknown":
             t["live"]["fills_pending"] = time.time() * 1000 - m.FILLS_PENDING_MAX_MS - 1
+            # 1.155.18 (the sixth outside audit, P2-09): its reads over, held still — till it is closed unread and the positions check
+            # has looked (live_fills_reread, live_late_fills): twice FILLS_PENDING_MAX_MS at the most
+            assert not m.fills_mark_live(t["live"]) and abs(bot.live_reserved(t) - 100 * 0.55) < 1e-9 and m.sim_open_order(t), "run out: held till the check"
+            t["live"]["fills_pending"] = time.time() * 1000 - 2 * m.FILLS_PENDING_MAX_MS - 1
             assert abs(bot.live_reserved(t) - 20 * 0.55) < 1e-9 and not m.sim_open_order(t), "too old to hold: released"
     # "noop", gone from the open list, OPEN by its hash: asked again 30 s on, and once more each 30 s while that holds
     bot = make_bot(SIM_WAYS="maker")

@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.17"
+VERSION = "1.155.18"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -124,7 +124,26 @@ def bold(text: Any) -> str:
 
 
 def to_html(text: str) -> str:
-    return html.escape(text, quote=False).replace(B0, "<b>").replace(B1, "</b>")
+    """The bot's text as Telegram's HTML: escaped, its bold sentinels (B0 … B1) as <b> … </b>. 1.155.18 (the sixth outside audit, P3-09):
+    always balanced — a sentinel inside an outside text (a market's title, an answer's error) opened or closed a tag out of turn, and
+    Telegram refused the message (sent again as plain text: its bold lost); one that opens nothing or closes nothing is dropped."""
+    if B0 not in text and B1 not in text:
+        return html.escape(text, quote=False)
+    out, bold_on = [], False
+    for part in re.split(f"([{B0}{B1}])", html.escape(text, quote=False)):
+        if part == B0:
+            if not bold_on:
+                out.append("<b>")
+                bold_on = True
+        elif part == B1:
+            if bold_on:
+                out.append("</b>")
+                bold_on = False
+        else:
+            out.append(part)
+    if bold_on:
+        out.append("</b>")
+    return "".join(out)
 
 
 def trend_mark(change: D, style: str) -> str:
@@ -193,6 +212,9 @@ def redact_secrets(text: str) -> str:
     # of it ("[URL] REDACTED]/sendMessage")
     text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    # 1.155.18 (the sixth outside audit, P3-10): the keys' own headers too — Predict's (x-api-key) and the console's (X-Control-Key,
+    # X-Control-Trust) — as a header line or a dict's item ("x-api-key: …", 'x-api-key': '…')
+    text = re.sub(r"(?i)(x-api-key|x-control-key|x-control-trust)(['\"]?\s*[:=]\s*['\"]?)[^\s'\",}]+", r"\1\2[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_.-]{16,}", "[JWT REDACTED]", text)
     # Telegram tokens must never appear in logs, chat messages or diagnostics. 1.155.14 (outside audit E4): not after a letter
     # either — \b wanted a word's start, and the token in Telegram's own path (/bot123456789:AA…/sendMessage, with or without
@@ -341,6 +363,15 @@ DEFAULT_TICKERS = "UNITREEUSDT=sh:688836,HK0625USDT=hk:00625:same,CXMTUSDT=sh:68
 NOTICE_GRACE_SECONDS = 30  # a data fault must last this long before subscribers hear of it (one failed request is not an outage)
 WATCHDOG_SECONDS = 600     # the sampling loop not starting a cycle for this long means it is stuck: the process exits, Railway restarts it
 SHUTDOWN_GRACE_SECONDS = 8  # at shutdown, how long messages already on their way may take to finish
+# 1.155.18 (the sixth outside audit, P2-12): the whole stop inside Railway's drain (railway.json: drainingSeconds 45) — the messages
+# (8 s), the orders on their way (15 s), the rule taker and the pre-open mode (10 s / 20 s side by side), the page (5 s) one after the
+# other could take 48 s before the store's last writes (its flush and close after run(): up to 15 s more), and a SIGKILL there loses
+# what was still queued. Each step gets what is left of this budget; then the store's queued writes are committed within
+# SHUTDOWN_FLUSH_SECONDS, before run() returns — asyncio.run then waits for the I/O threads (an HTTP read up to its own timeout),
+# and main()'s own close of the store came only after that
+SHUTDOWN_BUDGET_SECONDS = 30.0
+SHUTDOWN_BESIDE_SECONDS = 12.0  # ...of which the rule taker's and the pre-open mode's stop is kept at least this much (their records saved)
+SHUTDOWN_FLUSH_SECONDS = 8.0
 REFERENCE_TICK = 1        # seconds between checks in each reference task (each feed has its own cadence; stock quotes run at 1 s)
 REFERENCE_TIMEOUT = 300   # one reference refresh may take this long before it is abandoned
 EXCHANGE_BASE_HOLD_DAYS = 30  # safety cap for a held exchange-close baseline; National Day / Chuseok fit easily
@@ -596,7 +627,9 @@ def parse_ws_urls(spec: str, name: str) -> tuple[str, ...]:
             if url.endswith(tail):
                 url = url[:-len(tail)].rstrip("/")
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme not in ("wss", "ws") or not parsed.netloc or parsed.username or parsed.query or parsed.fragment:
+        # (1.155.18, the sixth outside audit, P2-14: a password with no user — wss://:secret@host — is an account too)
+        if (parsed.scheme not in ("wss", "ws") or not parsed.netloc or parsed.username or parsed.password is not None
+                or parsed.query or parsed.fragment):
             raise ValueError(f"{name} 应为逗号分隔的 wss:// 地址（不带账号、查询参数），如 wss://fstream.binance.com/market")
         out.append(url)
     return tuple(out)
@@ -2896,6 +2929,12 @@ def public_host(host: str) -> bool:
     except UnicodeError:
         return False  # no name a connection could be made to
     if host == "localhost" or host.endswith(".localhost"):
+        return False
+    # 1.155.18 (the sixth outside audit, P3-08): and the names that are a private network's by convention — the machine's own (ip6-localhost
+    # and the like, the hosts file's), a cloud's or a platform's internal ones (metadata.google.internal, *.railway.internal), the
+    # local network's (*.local mDNS, *.lan, *.home.arpa) — with no DNS read here, a name was taken for the public internet's
+    if (host in {"ip6-localhost", "ip6-loopback", "localhost.localdomain", "metadata", "instance-data"}
+            or host.endswith((".internal", ".local", ".localdomain", ".lan", ".home.arpa", ".intranet", ".corp"))):
         return False
     try:
         ip: Any = ipaddress.ip_address(host)
@@ -7514,6 +7553,7 @@ class PredictPacer:
         self.waits: collections.deque = collections.deque()  # (monotonic, seconds) of each request that waited for its token (waited_last, 1.154.21), KEEP_S of them
         self.sent: collections.deque = collections.deque()  # monotonic times of the requests let through (/diag: the key's minute), KEEP_S of them
         self.limits: collections.deque = collections.deque(maxlen=200)  # (monotonic, the minute's count then) at each 429 on the key (note_429)
+        self.lanes: dict[float, tuple[Any, asyncio.Lock]] = {}  # what a request needs in the bucket -> (its loop, the line of those waiting for it): lane
 
     def prune(self) -> None:
         """sent and waits cut to their last KEEP_S seconds (oldest first: appended as they come)."""
@@ -7528,32 +7568,54 @@ class PredictPacer:
         self.tokens = min(self.BURST, self.tokens + (now - self.at) * self.per_min / 60.0)
         self.at = now
 
+    LANES_KEPT = 16  # different needs at the most: past them, the idle lines are let go (lane)
+
+    def lane(self, need: float) -> asyncio.Lock:
+        """The line of the requests that need ``need`` in the bucket (1.155.18, sixth outside audit P3-14): the first of them
+        sleeps on the bucket, the rest wait behind it in the order they came. Each slept for the same deficit, so every token
+        let out woke every one of them, one got it and the rest went back to sleep: a thousand reads waiting on a key paced at
+        2,000 a minute woke 33,000 times a second. One line a need — the trader's reads still pass the feed's low ones (1.154.9),
+        an order or a cancel still passes the reads — and one a loop (a lock is its loop's: the suites run several)."""
+        loop = asyncio.get_running_loop()
+        key = round(need, 6)
+        held = self.lanes.get(key)
+        if held is None or held[0] is not loop:
+            if len(self.lanes) >= self.LANES_KEPT:
+                for gone in [k for k, (_, lock) in self.lanes.items() if not lock.locked()]:
+                    del self.lanes[gone]
+            held = self.lanes[key] = (loop, asyncio.Lock())
+        return held[1]
+
     async def take(self, write: bool = False, low: bool = False, leave: float = 0.0) -> None:
         """A token for one request: a read waits for a whole one; an order or a cancel (``write``) may borrow up to a burst ahead;
         a ``low`` read (1.154.9: the orderbook feed's — its rounds ask for dozens at once) leaves LOW_RESERVE behind, so the
         trader's reads on the same key go first: 11-17 14:41, 主 Key 220 次 a minute, the trader's sync (its order reads, the
         minute's positions pages) queued 22 s behind the book rounds. ``leave`` (1.154.21): that many more left behind — the
         account snapshot's pages on a borrowed key, behind the placements borrowed there (PredictApi.leave). The pace set to 0
-        (no pacing) while one waits: it goes at once, as with the pacing off (1.154.85)."""
+        (no pacing) while one waits: it goes at once, as with the pacing off (1.154.85). Those that need the same wait in line
+        (lane, 1.155.18): only the first sleeps on the bucket."""
         if self.per_min > 0 and PREDICT_PACING:
             need = 1.0 - self.BURST if write else 1.0 + (self.LOW_RESERVE if low else 0.0) + max(0.0, leave)  # what must be in the bucket for this one to go
-            began = 0.0
-            while True:
-                self.refill()
-                if self.tokens >= need - 1e-9:
-                    self.tokens -= 1.0
-                    break
-                if self.per_min <= 0:
-                    # 1.154.85 (an outside audit, 11-28): PREDICT_RATE_PER_MIN saved as 0 while this request slept (predict_pacer sets the
-                    # pace in place at every request): the wait below divided by zero — every request waiting then, an order or a cancel
-                    # among them, failed unsent. Now it goes, as a request with the pacing off (the bucket left alone)
-                    break
-                wait = (need - self.tokens) * 60.0 / self.per_min
-                self.waited += wait
-                began = began or time.monotonic()
-                await asyncio.sleep(wait)
-            if began:
-                self.waits.append((time.monotonic(), time.monotonic() - began))
+            entered = time.monotonic()
+            line = self.lane(need)
+            queued, slept = line.locked(), False  # (behind another of its kind: it waits, whatever the bucket holds when its turn comes)
+            async with line:
+                while True:
+                    self.refill()
+                    if self.tokens >= need - 1e-9:
+                        self.tokens -= 1.0
+                        break
+                    if self.per_min <= 0:
+                        # 1.154.85 (an outside audit, 11-28): PREDICT_RATE_PER_MIN saved as 0 while this request slept (predict_pacer sets the
+                        # pace in place at every request): the wait below divided by zero — every request waiting then, an order or a cancel
+                        # among them, failed unsent. Now it goes, as a request with the pacing off (the bucket left alone)
+                        break
+                    wait = (need - self.tokens) * 60.0 / self.per_min
+                    self.waited += wait
+                    slept = True
+                    await asyncio.sleep(wait)
+            if queued or slept:
+                self.waits.append((time.monotonic(), time.monotonic() - entered))
         self.sent.append(time.monotonic())
         self.prune()
 
@@ -7964,9 +8026,9 @@ PREDICT_META_KEEP_SECONDS = 86400  # FEED-CACHE-GROWTH: a market no card follows
 PREDICT_REWARD_SECONDS = 60    # price-ladder reward metadata is refreshed every minute
 PREDICT_REWARD_STALE_SECONDS = 120  # allows the normal refresh to finish across a 60-second alert confirmation
 PREDICT_POINTS_STALE_SECONDS = 3 * PREDICT_META_SECONDS  # other markets' points (read with the fee) are shown this long
-PREDICT_STRIKE_SECONDS = 300   # a known target price is looked at again this often — and kept as it is: the read that could change it was
-                               # GraphQL's alone (gone in 1.155.15; refused since 2026-11, and never made with PREDICT_GRAPHQL=off). A
-                               # figure Predict corrects is taken at a restart, with the card's next slug, or by /market
+PREDICT_STRIKE_SECONDS = 300   # a target price is read again from its category's REST record this often, known or not (1.155.18: a
+                               # known one was kept as first read, so a figure Predict corrected stood until a restart, the card's next
+                               # slug or /market; a missing one looked again at the record kept from the market's lookup alone)
 PREDICT_MISS_SECONDS = 60      # an unknown slug is looked up again after this long (new markets show up within a minute)
 PREDICT_STRIKE_EAGER_SECONDS = 5  # a missing start price is asked for again this soon when asked eagerly (a window just started: Bot.updown_strike)
 PREDICT_LIST_SECONDS = 600     # a category's market list is read again this often: levels and deadlines Predict adds later
@@ -8006,8 +8068,13 @@ def predict_slug(stem: str, day: dt.date) -> str:
 def predict_url(slug: str, ref: str = "") -> str:
     """Market page link, with the referral code when one is configured. 1.155.14 (outside audit E8): the slug as one path segment —
     it is Predict's (its API's), and a "/", "?" or "#" in one led the link elsewhere on the site; a slug as they are (letters,
-    digits, -) reads the same."""
-    return PREDICT_SITE + urllib.parse.quote(slug, safe="") + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
+    digits, -) reads the same.
+    1.155.18 (sixth outside audit P3-12): "." and ".." are no market — a browser reads either as "this folder" or "one folder up",
+    written as %2e too (the WHATWG URL standard), so the link went to another page of the site; such a slug gets no link."""
+    seg = urllib.parse.quote(slug, safe="")
+    if seg in ("", ".", ".."):
+        return ""
+    return PREDICT_SITE + seg + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
 
 
 def predict_levels(rows: Any, bids: bool) -> tuple[tuple[D, D], ...]:
@@ -8838,32 +8905,44 @@ class PredictFeed:
         """The market's target price (目标价 / price to beat: the close it settles against), from the category's REST record
         (marketData.startPrice, 1.112.0), else the market's details. Best effort: None when neither carries one. ``eager``
         (1.110.1: a window that just started, whose figure appears seconds after): a missing one is asked for again after
-        PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too."""
+        PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too.
+
+        1.155.18 (the operator's call, and the sixth outside audit's P2-03): the category's record is read afresh once it is
+        PREDICT_STRIKE_SECONDS old, the figure known or not. A known figure was kept as first read (the read that could change
+        it was GraphQL's, gone in 1.155.15) — one Predict corrected stood until a restart, the card's next market or /market;
+        and a missing one asked without ``eager`` looked only at the record kept from the market's lookup (resolve keeps the
+        market for good, so that record was never read again): a daily card whose start price Predict fills in after its
+        window's first minutes — past updown_strike's eager reads — went the whole day without its official line, and so
+        without the check that stops it when that line is 5% off its own (settle_on_strike). A read that fails, or carries
+        no figure, keeps the one known; a figure that changes is logged."""
         cached = self.strikes.get(slug)
         miss = PREDICT_STRIKE_EAGER_SECONDS if eager else PREDICT_MISS_SECONDS
         if cached and time.monotonic() - cached[1] < (PREDICT_STRIKE_SECONDS if cached[0] is not None else miss):
             return cached[0]
-        value = cached[0] if cached else None
-        if value is None:
-            # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read when missing,
-            # and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly
-            raw = self.category_raw.get(slug)
-            if raw is None or (eager and time.monotonic() - raw[1] >= PREDICT_STRIKE_EAGER_SECONDS):
-                with contextlib.suppress(Exception):  # best effort, as the details read below
-                    raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}"), time.monotonic())
-            if raw is not None:
-                value = json_start_price(raw[0], market_id)
-                if value is not None:
-                    self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+        known, value = (cached[0] if cached else None), None
+        # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read afresh once it is
+        # PREDICT_STRIKE_SECONDS old — every PREDICT_STRIKE_EAGER_SECONDS while a missing one is asked for eagerly
+        raw = self.category_raw.get(slug)
+        every = PREDICT_STRIKE_EAGER_SECONDS if eager and known is None else PREDICT_STRIKE_SECONDS
+        if raw is None or time.monotonic() - raw[1] >= every:
+            with contextlib.suppress(Exception):  # best effort, as the details read below
+                raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}"), time.monotonic())
+        if raw is not None:
+            value = json_start_price(raw[0], market_id)
         if value is None:  # the market's details (read for the fee every PREDICT_META_SECONDS) may carry it: no request of its own
             meta = self.market_meta.get(str(market_id))
-            if eager and (not meta or time.monotonic() - meta[1] >= PREDICT_STRIKE_EAGER_SECONDS):
+            if eager and known is None and (not meta or time.monotonic() - meta[1] >= PREDICT_STRIKE_EAGER_SECONDS):
                 with contextlib.suppress(Exception):  # best effort: the details may carry the figure under another name (market_start_price)
                     details = await self.market_details(market_id)
                     meta = self.market_meta[str(market_id)] = (details, time.monotonic())
             if meta and isinstance(meta[0], dict) and meta[0].get("start_price"):
                 value = meta[0]["start_price"]
-                self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+        if value is not None:
+            self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+            if known is not None and value != known:
+                LOG.warning("Predict 目标价变了：%s %s → %s", slug, known, value)
+        else:
+            value = known  # a read that failed, or that carries no figure, does not take back the one known
         self.strikes[slug] = (value, time.monotonic())
         if eager:  # (strike_unlikely: how often a kind was asked this way and gave nothing)
             tried, stem = self.__dict__.setdefault("strike_tried", {}), slug.rsplit("-", 1)[0]
@@ -9357,9 +9436,23 @@ async def ws_connect(url: str, headers: dict[str, str]) -> Any:
         from websockets.asyncio.client import connect
     except ImportError as error:
         raise RemoteError("websockets 包未安装（requirements.txt 已列出）") from error
+    if not isinstance(connect, type):  # (the tests' offline stand-in: a function that connects nowhere)
+        return await connect(url, additional_headers=headers)
+
+    class Kept(connect):
+        """1.155.18 (the sixth outside audit, P2-15): a redirect followed only to the same host and port, never down from wss — the
+        library followed any (up to ten), the headers given (x-api-key: Predict's key) sent along to wherever the answer pointed."""
+
+        def process_redirect(self, exc: Exception) -> Exception | str:
+            got = super().process_redirect(exc)
+            if isinstance(got, str):
+                old, new = urllib.parse.urlsplit(url), urllib.parse.urlsplit(got)
+                if ((new.hostname or "").lower(), new.port) != ((old.hostname or "").lower(), old.port) or (old.scheme == "wss" and new.scheme != "wss"):
+                    return RemoteError(f"WebSocket 服务器要求跳转到 {new.hostname or '?'}，不跟随（连接带的 Key 只发给原地址）")
+            return got
     # close_timeout: the closing handshake waits this long at most for the server (its default of ten seconds held a stop)
-    return await connect(url, additional_headers=headers, open_timeout=15, close_timeout=1, ping_interval=20, ping_timeout=20,
-                         max_size=4 * 1024 * 1024)
+    return await Kept(url, additional_headers=headers, open_timeout=15, close_timeout=1, ping_interval=20, ping_timeout=20,
+                      max_size=4 * 1024 * 1024)
 
 
 class PredictStream:
@@ -9534,6 +9627,8 @@ class PredictStream:
             # for good, never asked for again and never pushed (a connection's end clears the marks: nothing is left over)
             self.subscribed[mid] = target
             await self.request(ws, "subscribe", mid)
+        for mid in [mid for mid in self.refused if mid not in self.wanted]:
+            del self.refused[mid]  # 1.155.18 (sixth outside audit P3-14): a refused market no longer wanted is forgotten (it was kept for good)
         for mid in [mid for mid in self.subscribed if mid not in self.wanted]:
             self.subscribed.pop(mid, None)  # (the same: let go before the request, a push read meanwhile dropped)
             self.versions.pop(mid, None)
@@ -9923,7 +10018,18 @@ class PushStream:
             await PredictStream.pause(stopping, self.backoff)
 
     def address(self) -> str:
-        return self.url.partition("?")[0]
+        """The address /diag shows: the one in hand, without its query. 1.155.18 (the sixth outside audit, P2-14): and without an
+        account in it; a server other than the bot's own defaults (a relay: BINANCE_WS_URL) with its path cut to the endpoint
+        (/ws, /stream — the raw endpoint told from the combined one): a relay's token sits in its path, and /diag may be read in a group."""
+        parts = urllib.parse.urlsplit(self.url)
+        if not parts.scheme or not parts.netloc:
+            return self.url.partition("?")[0]
+        base = f"{parts.scheme}://{self.host()}"
+        if any(self.url.startswith(d) for d in (*BINANCE_WS_FUTURES, *BINANCE_WS_SPOT)):
+            return base + parts.path
+        path = parts.path.rstrip("/")
+        tail = next((t for t in ("/stream", "/ws") if path.endswith(t)), "")
+        return base + ("/…" if path[:len(path) - len(tail)].strip("/") else "") + tail
 
     def host(self) -> str:
         """The address's host (and port) alone: what the log says of it (1.155.14). /diag keeps the address (its path tells the
@@ -13985,7 +14091,9 @@ def deadline_from_text(texts: list[str], after_ms: int) -> int:
 
 def parse_yahoo_chart(raw: bytes) -> tuple[dict, list[tuple[int, float | None, float | None, float | None, float | None]]]:
     """Yahoo v8 chart -> ({"price": regularMarketPrice, "time_ms": its trade time, "offset": gmtoffset},
-    bars (open ms, open, high, low, close) oldest first, those with no close dropped). A chart error is a ValueError."""
+    bars (open ms, open, high, low, close) oldest first, those with no close dropped). A chart error is a ValueError.
+    1.155.18 (sixth outside audit P3-14): a price is a finite number above 0 — a symbol Yahoo has put to sleep answers 0 (and a
+    JSON NaN reads as one): the price None, such a bar's field None, a bar with no such close dropped."""
     try:
         chart = json.loads(raw)["chart"]
         if chart.get("error"):
@@ -13997,12 +14105,15 @@ def parse_yahoo_chart(raw: bytes) -> tuple[dict, list[tuple[int, float | None, f
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise ValueError(f"Yahoo 行情返回格式异常：{clean_error(error)[:60]}" if str(error) else "Yahoo 行情返回格式异常") from None
     price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
-    out = {"price": float(price) if isinstance(price, (int, float)) else None,
-           "time_ms": int(when) * 1000 if isinstance(when, (int, float)) else 0, "offset": int(meta.get("gmtoffset") or 0)}
+
+    def priced(value: Any) -> float | None:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 else None
+    out = {"price": priced(price),
+           "time_ms": int(when) * 1000 if isinstance(when, (int, float)) and math.isfinite(when) else 0, "offset": int(meta.get("gmtoffset") or 0)}
     col = lambda key: quote.get(key) or []
     bars = []
     for i, ts in enumerate(stamps):
-        values = [c[i] if i < len(c) and isinstance(c[i], (int, float)) else None for c in (col("open"), col("high"), col("low"), col("close"))]
+        values = [priced(c[i]) if i < len(c) else None for c in (col("open"), col("high"), col("low"), col("close"))]
         if values[3] is None:
             continue
         bars.append((int(ts) * 1000, *values))
@@ -15303,13 +15414,29 @@ def sim_in_flight(trade: Mapping) -> bool:
 FILLS_PENDING_MAX_MS = 10 * 60_000  # fills_pending: a cancelled order's fills count as "not read yet" this long at most (a read that keeps failing must not reserve forever)
 
 
+def fills_mark_live(st: Mapping) -> bool:
+    """A real order Predict confirmed cancelled whose fills read is still due (live_fills_reread, live_cancel_fills_read): its
+    mark (fills_pending, the wall clock) set within FILLS_PENDING_MAX_MS — a read that keeps failing is not asked for ever."""
+    at = st.get("fills_pending") if isinstance(st, Mapping) else None
+    return bool(at) and time.time() * 1000 - float(at) < FILLS_PENDING_MAX_MS
+
+
 def fills_pending(st: Mapping) -> bool:
     """A real order Predict confirmed cancelled whose fills are not read back yet (live.py sets fills_pending, the wall
     clock, until the read): the shares it may have filled just before the cancel stay counted by the caps and the
     reservation (1.122.0: the cancel confirmed, the whole reservation was freed and the slot quoted again at once, the
-    fills read a moment later — 90 of 100 shares filled before the cancel had let a second full-size order through)."""
-    at = st.get("fills_pending") if isinstance(st, Mapping) else None
-    return bool(at) and time.time() * 1000 - float(at) < FILLS_PENDING_MAX_MS
+    fills read a moment later — 90 of 100 shares filled before the cancel had let a second full-size order through).
+
+    1.155.18 (the sixth outside audit, P2-09): held past the mark's FILLS_PENDING_MAX_MS too (its reads stop then:
+    fills_mark_live) until it is closed unread (fills_unread, live_fills_reread) and the positions check has looked at its
+    outcome since (fills_unread_checked: live_late_fills, run in the step the mark is closed — what the account holds of it
+    is booked onto it there): twice FILLS_PENDING_MAX_MS at the most. At the tenth minute the reservation and the share caps
+    let go of it at once, before that check: the slot was quoted again on shares the account may hold, and an unknown
+    record's release on the outcome (live_unexplained) took them as its own fill, at its own limit."""
+    if not isinstance(st, Mapping):
+        return False
+    at = st.get("fills_pending") or (None if st.get("fills_unread_checked") else st.get("fills_unread"))
+    return bool(at) and time.time() * 1000 - float(at) < 2 * FILLS_PENDING_MAX_MS
 
 
 def sim_open_order(trade: Mapping) -> bool:
@@ -15594,7 +15721,8 @@ def trade_open(trade: Mapping) -> bool:
     if status == "cancelled" and trade.get("shares"):
         return True
     st = trade.get("live")
-    return isinstance(st, dict) and (st.get("state") != "done" or bool(st.get("fills_pending")))
+    return isinstance(st, dict) and (st.get("state") != "done" or bool(st.get("fills_pending"))
+                                     or bool(st.get("fills_unread") and not st.get("fills_unread_checked")))  # (1.155.18, P2-09: fills_pending)
 
 
 def trade_order_keys(trade: Mapping) -> tuple[str, str] | None:
@@ -17434,7 +17562,9 @@ def journal_match(trade: dict, flt: Mapping) -> bool:
             and (not flt.get("way") or bool(trade.get("maker")) == JOURNAL_WAYS[flt["way"]]))
 
 
-CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")  # a cell beginning with one of these is a formula to a spreadsheet app
+CSV_RISKY = ("=", "+", "-", "@", "\t", "\r", "|")  # a cell beginning with one of these is a formula to a spreadsheet app
+CSV_LEAD = re.compile(r"[\s\x00\u200b-\u200d\u2060\ufeff]+")  # what a spreadsheet app can drop before it reads a cell
+CSV_NUMBER = re.compile(r" *[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)? *")  # a plain decimal number, as this program writes one
 
 
 def csv_safe(value: Any) -> Any:
@@ -17442,14 +17572,16 @@ def csv_safe(value: Any) -> Any:
     formula (=, +, -, @, a tab, a carriage return) and is not a number gets a leading ' — a market's title, a note or a link's
     filter written in as =HYPERLINK(…) ran when the owner opened the file in Excel. A number written as text (-0.234568) stays.
     1.155.14 (outside audit E8): the same behind leading blanks (" =1+1", a line break, a full-width space), which a spreadsheet
-    app can drop before it reads the cell."""
-    if not isinstance(value, str) or not (value.startswith(CSV_RISKY) or value.lstrip().startswith(CSV_RISKY)):
+    app can drop before it reads the cell.
+    1.155.18 (sixth outside audit P3-12): the same behind a byte-order mark, a NUL or a zero-width space, and after a "|" (the DDE
+    form); a cell passes as a number only when it is a plain finite decimal with at most spaces before it — "\t-1", "+inf", "nan"
+    and "-1_0" each read as a number to Python, and each is text that begins like a formula to a spreadsheet app."""
+    if not isinstance(value, str):
         return value
-    try:
-        float(value)
+    lead = CSV_LEAD.match(value)
+    if not (value.startswith(CSV_RISKY) or value[lead.end() if lead else 0:].startswith(CSV_RISKY)):
         return value
-    except ValueError:
-        return "'" + value
+    return value if CSV_NUMBER.fullmatch(value) else "'" + value
 
 
 class CsvSafeWriter:
@@ -18251,7 +18383,7 @@ input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!impo
    the bar wraps into rows, so that two rows' chips never take each other's taps). "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
    areas lie over each other: where a card's first line under its name is the 昨收 line, the star and the grip keep theirs */
 .hr .tog{padding:7px 12px 7px 10px}.opp{padding:7px 12px}h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}h2 .secsort select{min-height:34px}
-summary{padding:8px 0;margin:-6px 0}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
+summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
 .fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}
 .star,.grip{position:relative;z-index:1}.quote a.open:after{content:"";position:absolute;inset:-6px}}
 </style></head><body><div class="wrap">
@@ -18552,6 +18684,12 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
 // (no prompt, no 5 s re-polls; a click on the title reads again) instead of asking after every value typed
 let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false,whySig="";
 function whyKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -18572,7 +18710,7 @@ async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实
 const WHY_TIMEOUT_MS=8000;
 async function whyFetch(){  // [status, the answer's JSON or null] of one read of why.json, within WHY_TIMEOUT_MS
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),WHY_TIMEOUT_MS),key=whyKey();
-  try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
+  try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
     let j=null;try{j=await r.json()}catch(e){if(e.name==="AbortError")throw e}
     return[r.status,j]}
   finally{clearTimeout(timer)}}
@@ -19428,7 +19566,7 @@ async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e)
 // until the page was reloaded. ``read`` takes the answer (its body read under the deadline too); headOnly — an export's file, once it
 // flows, is not cut off however long it takes
 async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
-  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});if(headOnly)clearTimeout(timer);return await read(r)}
+  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);if(headOnly)clearTimeout(timer);return await read(r)}
   catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
   finally{clearTimeout(timer)}}
 const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
@@ -20108,7 +20246,7 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
     return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),more):tile(name+tag,"—","","没有结算的交易",more)};
   const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
   const sub=seg($("div","s"),"已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
-  if(t0&&t0.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn","待确认 "+t0.local));
+  if(t0&&t0.mismatch)sub.append(" · ",$("span","bad sg","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn sg","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
   el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
@@ -20227,7 +20365,7 @@ function unrecorded(){  // the positions the account holds beyond the records (1
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开";
   document.getElementById("unrecread").textContent=(L.unknown_orders?"账户上还有 "+L.unknown_orders+" 张没有记录的挂单。":"")+(L.positions_at?"持仓读于 "+when(L.positions_at):"还没读过持仓");
   const list=$("div","ulist");  // one position a row: its market (named in full, linked to Predict) above, the figures below — a phone shows them all
-  rows.forEach(r=>{const it=$("div","urow");let nm=$("span","",r.name);if(r.url){nm=$("a","",r.name);nm.href=r.url;nm.target="_blank";nm.rel="noopener"}
+  rows.forEach(r=>{const it=$("div","urow");let nm=$("span","",r.name);if(r.url){nm=$("a","",r.name);nm.href=r.url;nm.target="_blank";nm.rel="noopener noreferrer"}
     it.append(nm,$("div","small mut",["账户多出 "+num(r.shares)+" 份",r.value!=null?"现值 "+usd(r.value):"",r.price!=null?"Predict 均价 "+cent(r.price):"",  // Predict's positions carry no average price: said only when a row states one
       r.status?UNREC_RESULT[r.status]||r.status:"",r.at?"持仓时间 "+when(r.at):""].filter(Boolean).join(" · ")));list.append(it)});
   document.getElementById("unrectbl").replaceChildren(rows.length?list:$("p","small mut","持仓和记录一致"))}
@@ -20236,6 +20374,12 @@ function two(n){return String(n).padStart(2,"0")}
 function clock(ms){clock.f=clock.f||new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});  // 1.155.2: Beijing time (it was the device's)
   return clock.f.format(new Date(ms))}
 function ctlKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -20260,7 +20404,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
   if(dead||load.busy||load.keyBad)return;load.busy=true;let again=false;
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),20000);
   const wantAll=allLoaded||!!load.more;
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(wantAll?"?all=1":""),{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
+  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(wantAll?"?all=1":""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
       if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;throw new Error(j.message||("HTTP "+r.status))}
     if(!r.ok)throw await oops(r);const j=await r.json();  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
@@ -20716,7 +20860,7 @@ a{color:var(--best)}.bar,.kv,table,.poslist,#simline{font-variant-numeric:tabula
      the right. The state, what waits and 今日 first there (the order drawn, not the words': a reader hears them as written);
      the stop 32px high for a thumb, and the bar's own colour behind and past it (the figures showed in the 16px beside it) */
   .bar>.state,.bar>a.chip{order:-2}.bar>.chip[data-k=day]{order:-1}.bar .state .pre{display:none}
-  .bar .fstop{min-height:32px}.bar .fstop::before,.bar .fstop::after{content:"";position:absolute;top:0;bottom:0;background:var(--bg)}
+  .bar .fstop{min-height:32px}.bar .fstop::before,.bar .fstop::after{content:"";position:absolute;top:0;bottom:0;background:var(--bg);pointer-events:none}
   .bar .fstop::before{right:100%;width:7px;margin-right:1px}.bar .fstop::after{left:100%;width:17px;margin-left:1px}
   .jump{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.jump::-webkit-scrollbar{display:none}}
 /* R01: a short window (400% zoom: 320×204) keeps nothing stuck on top — the bar took 108 of its 204 px and hid the focus; elsewhere
@@ -20780,6 +20924,12 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 </div><button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button><div id="toast" hidden></div>
 <script>
 const base=location.pathname.replace(/\/control\/?$/,"");
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
 let data=null,busy="",folded=false,detailOpen={},checksFolded=false;  // (busy: the name of the ordinary action in flight, 1.154.89)
@@ -20852,7 +21002,7 @@ function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)ag
   loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
 async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
-  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});
+  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
     if(r.status===404){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
@@ -20908,7 +21058,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
   if(urgent)stopping=true;else busy=name;
   const was=data.live||{},ms=SLOW.has(body.action)?ACT_MS.slow:ACT_MS.plain,ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
   let ok=false,lost="",reload=false;
-  try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,...body}),signal:ctl.signal});
+  try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null;try{j=await r.json()}catch(e){}
     if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
@@ -21009,7 +21159,7 @@ const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂�
 function renderChecks(){const cb=$("checks");cb.replaceChildren();
   if(data.checks&&data.checks.length){const t=el("table");const h=el("tr");CHECK_LABELS.forEach(x=>h.append(el("th","",x)));t.append(h);
     const lvl=x=>x?(x[0]*100).toFixed(1)+"¢×"+qty(x[1]):"—";
-    data.checks.forEach(r=>{const tr=el("tr");const td0=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";td0.append(a,el("div","mut",r.kind));tr.append(td0);
+    data.checks.forEach(r=>{const tr=el("tr");const td0=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";td0.append(a,el("div","mut",r.kind));tr.append(td0);
       tr.append(el("td","",(r.fair*100).toFixed(1)+"¢ · "+lvl(r.bid)+" / "+lvl(r.ask)));tr.append(el("td","",r.session===null?"—":r.session?"盘中":"盘后"));
       tr.append(el("td",r.points_active===true?"ok":"",r.points||"—"));tr.append(el("td",r.maker&&!r.maker_why?"ok":r.maker?"":"no",r.maker?r.maker+(r.maker_why?"｜拦下："+r.maker_why:""):r.maker_why));
       tr.append(el("td",r.taker_why?"no":"",r.taker||r.taker_why));[...tr.children].forEach((c,i)=>{c.dataset.l=i?CHECK_LABELS[i]:""});t.append(tr)});cb.append(t)}
@@ -21175,7 +21325,7 @@ function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=
   if(!shown.length){o.append(el("p","mut",!rows.length?"还没有记录：等有卡片的净优势达到门槛就开始。":recQ&&older?"最近的记录里没有含“"+recQ+"”的；更早的在复盘页（上面的链接），那里可以搜全部记录。":"这一栏没有记录。"));return}
   const t=el("table");const h=el("tr");["时间","市场","方向","价格×份数","状态","订单",""].forEach(x=>h.append(el("th","",x)));t.append(h);
   shown.forEach(r=>{const tr=el("tr");tr.append(el("td","",r.opened));
-    const tdm=el("td","mkt");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";tdm.append(a);tr.append(tdm);
+    const tdm=el("td","mkt");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";tdm.append(a);tr.append(tdm);
     tr.append(el("td","",r.label));tr.append(el("td","",(r.price*100).toFixed(1)+"¢×"+qty(r.order)+(r.shares&&r.group!=="resting"&&r.shares!==r.order?"（成交 "+qty(r.shares)+"）":"")));
     const tds=el("td","stc");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
     // (1.154.89, C05: a paper record says so — 模拟 — beside the real ones' order numbers; it was a blank cell while LIVE was on)
@@ -21428,6 +21578,8 @@ class WebBusy(Exception):
 # in the rule taker's priority period too (WebServer.busy): the owner chose a few seconds of the taker's loop for it. One request's
 # own flag (a contextvar: set around that request's route alone)
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
+# 1.155.18 (the sixth outside audit, P2-15): the trust mark the request's answer carries (WebServer.control_key_ok: a right key), "" for none
+CONTROL_TRUST_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_trust_give", default="")
 
 FILE_LIMIT_WANTED = 65536  # the open files asked for when the system sets no ceiling (raise_file_limit)
 
@@ -21462,7 +21614,7 @@ class WebServer:
     MAX_HEADER_BYTES = 8192
     GZIP_MIN_BYTES = 512  # below this a gzip header costs about as much as it saves
     # (1.155.10, outside audits, 12-04: B P1-13 — samples.csv too: every request built the whole file on the event loop, seconds of it)
-    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "samples.csv": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
+    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "samples.csv": 30.0, "journal.csv": 30.0, "summary.csv": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
     # 1.154.26 — the review page's data is seconds of the event loop a build (11-18 20:55: 6–7 s each, every minute the page
     # stood open: 57.9 s in ten minutes, the pushed books and the orders waiting behind it). While the rule taker goes first, or
     # will within HEAVY_CLEAR_S (Bot.rules_clear: its per-second hours, a makers' moment, a window's last quarter hour and its
@@ -21485,6 +21637,12 @@ class WebServer:
     # sections asking at once)
     FORCE_QUIET_TEXT = "规则吃单正在抢单的那几秒（还剩约 {left} 秒），这几秒强制刷新也不算——机器人里别的事这时都让开；过 {left} 秒再点“强制刷新”"
     FORCE_FRESH_S = 15.0
+    # 1.155.18 (the sixth outside audit, P1-05): a heavy build waits for the pre-open mode's cancels too — a window at, or this close
+    # to, its cancel time, or in its last stretch with an order out (Controller.cancel_soon): seconds of the one event loop then
+    # held the cancels that must land before the window starts
+    PREOPEN_CLEAR_MS = 15_000
+    PREOPEN_BUSY_TEXT = ("开盘前预挂马上到撤单时间（开场前十几秒），复盘数据这几秒不重算，免得撤单被拖慢；十几秒后自动恢复，"
+                         "急着看就稍后再点“强制刷新”")
     CONTROL_BODY_MAX = 16384   # bytes a control request may carry
     CONTROL_TRIES = 5          # wrong keys within CONTROL_LOCK_SECONDS that lock the control route for as long
     CONTROL_GLOBAL_TRIES = 50  # wrong keys from every address together that lock the route for everyone (addresses can be forged)
@@ -21538,8 +21696,16 @@ class WebServer:
         or, for a request the owner forced (WEB_FORCE: the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's
         own seconds (force_wait)."""
         if WEB_FORCE.get():
-            return self.force_wait() > 0
-        return self.priority()
+            return self.force_wait() > 0 or self.preopen_soon()
+        return self.priority() or self.preopen_soon()
+
+    def preopen_soon(self) -> bool:
+        """Whether the pre-open mode has a cancel due within PREOPEN_CLEAR_MS (1.155.18: busy) — False without that mode."""
+        soon = getattr(getattr(self.bot, "preopen", None), "cancel_soon", None)
+        try:
+            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS))
+        except Exception:  # (a mode that cannot say keeps no page waiting)
+            return False
 
     def priority(self) -> bool:
         """Whether the rule taker goes first now, or will within HEAVY_CLEAR_S (Bot.rules_clear: its per-second hours, a makers'
@@ -21562,6 +21728,8 @@ class WebServer:
         """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last."""
         if WEB_FORCE.get() and (left := self.force_wait()) > 0:
             return self.FORCE_QUIET_TEXT.format(left=max(1, math.ceil(left)))
+        if (WEB_FORCE.get() or not self.priority()) and self.preopen_soon():
+            return self.PREOPEN_BUSY_TEXT
         return self.BUSY_TEXT
 
     def forced_note(self, name: str, began: float) -> None:
@@ -21702,13 +21870,14 @@ class WebServer:
     async def drain(self, writer: asyncio.StreamWriter) -> None:
         await asyncio.wait_for(writer.drain(), self.DRAIN_SECONDS)
 
-    async def stop(self) -> None:
+    async def stop(self, seconds: float | None = None) -> None:
         if self.server:
             self.server.close()
             with contextlib.suppress(Exception):
                 # 1.154.76 (an outside audit, P1-11): bounded — since Python 3.12 this waits for every open connection, and an event
-                # stream to a stalled viewer stood in its drain without end; the shutdown past Railway's 45 s drain is a SIGKILL
-                await asyncio.wait_for(self.server.wait_closed(), self.STOP_SECONDS)
+                # stream to a stalled viewer stood in its drain without end; the shutdown past Railway's 45 s drain is a SIGKILL.
+                # (1.155.18, P2-12: or what is left of the stop's budget, when less)
+                await asyncio.wait_for(self.server.wait_closed(), self.STOP_SECONDS if seconds is None else min(self.STOP_SECONDS, seconds))
 
     def route(self, method: str, path: str, query: str = "") -> tuple[int, str, bytes]:
         if method not in {"GET", "HEAD"}:
@@ -21751,18 +21920,17 @@ class WebServer:
             # is — it needs no key (the model's own figures, 1.154.78), and every request built the whole file on the event loop:
             # 1.3 s at 50,000 samples, 8 s at 300,000, a stall each, whoever asked and however often
             return 200, "text/csv; charset=utf-8", self.cached("samples.csv", lambda: self.bot.window_csv().encode("utf-8"))
-        if self.busy():  # (an export is built whole each time: none kept to serve instead)
+        # journal.csv / summary.csv, with the review page's filter when it has one (1.107.0, 1.107.2). 1.155.18 (the sixth outside
+        # audit, P1-05): built once per CACHE_SECONDS a filter (cached: in the review scope, its gzip kept) — every request built the
+        # whole file on the event loop, the summary's analysis reading the pre-open review twice (6.6 s at 60,000 pre-open records,
+        # the cancels held meanwhile). Never served stale: one past its time is built again, or the request told to come back
+        flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
+        key = name + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
+        entry = self.cache.get(key)
+        if self.busy() and (entry is None or time.monotonic() >= entry[0]):
             raise WebBusy(self.busy_text())
-        began = time.perf_counter()
-        try:
-            if name == "journal.csv":  # with the review page's filter, when it has one (1.107.2; summary.csv since 1.107.0)
-                flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
-                return 200, "text/csv; charset=utf-8", self.bot.journal_csv(flt).encode("utf-8")
-            # summary.csv: with the review page's filter, when it has one (1.107.0)
-            flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
-            return 200, "text/csv; charset=utf-8", self.bot.journal_summary_csv(flt).encode("utf-8")
-        finally:
-            self.forced_note(name, began)
+        build = (lambda: self.bot.journal_csv(flt).encode("utf-8")) if name == "journal.csv" else (lambda: self.bot.journal_summary_csv(flt).encode("utf-8"))
+        return 200, "text/csv; charset=utf-8", self.cached(key, build)
 
     def filter_of(self, params: Mapping) -> dict[str, str]:
         """journal_filter_of, a card checked against the records' (Bot.journal_card_names, 1.155.10 — outside audits, 12-04: B P1-14):
@@ -21786,12 +21954,23 @@ class WebServer:
             if row is None:
                 return 404, ctype, self.json_body({"ok": False, "message": "没有这笔记录"})
             return 200, ctype, self.json_body({"version": VERSION, "trade": row})
-        if (params.get("tally") or [""])[0].strip():  # 1.143.0: 市场涨跌统计 — not cached: it turns ready within seconds of the candles' read
-            if self.busy():
-                raise WebBusy(self.busy_text())
+        if (params.get("tally") or [""])[0].strip():  # 1.143.0: 市场涨跌统计
+            # 1.155.18 (the sixth outside audit, P1-05): a ready answer kept as the review's bodies are (cached: in the review scope,
+            # once per CACHE_SECONDS); one not ready yet (the candles still being read: it turns ready within seconds) is not kept.
+            # Every request built it: 1.6 s at 60,000 pre-open records (4.4 s while the ledger's archive ran)
             arg = lambda key: (params.get(key) or [""])[0].strip()
-            payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
-            return 200, ctype, self.json_body(payload)
+            name = "journal.json?tally" + "".join(f"&{k}={arg(k)[:40]}" for k in ("tally", "from", "to", "range"))
+            got: dict = {}
+
+            def build() -> bytes:
+                got["payload"] = payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
+                return self.json_body(payload)
+            body = self.cached(name, build)
+            if "payload" in got and not got["payload"].get("ready"):
+                self.cache.pop(name, None)
+                self.built.pop(name, None)
+                self.zips_prune()
+            return 200, ctype, body
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
             flt = self.filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
@@ -21842,6 +22021,12 @@ class WebServer:
     PROXY_SHARED = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598's shared address space: Railway's edge reaches us from there
 
     @staticmethod
+    def private_proxy() -> bool:
+        """Whether a private peer is the proxy in front of this server (client_of): on Railway (its variables set), or WEB_TRUST_PROXY=on."""
+        return (any(os.environ.get(name) for name in ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PROJECT_ID"))
+                or os.environ.get("WEB_TRUST_PROXY", "").strip().lower() in {"1", "on", "true", "yes"})
+
+    @staticmethod
     def client_of(head: str, writer: asyncio.StreamWriter | None) -> str:
         """Who is asking, for the per-client lock: the last address in X-Forwarded-For (the one the proxy in front of
         us appended; earlier entries are whatever the client sent), honoured only when the peer is that proxy (a
@@ -21855,7 +22040,10 @@ class WebServer:
         try:
             ip = ipaddress.ip_address(peer_ip) if peer_ip else None
             ip = getattr(ip, "ipv4_mapped", None) or ip  # (::ffff:a.b.c.d: the IPv4 address it carries)
-            proxied = ip is None or ip.is_private or ip.is_loopback or ip in WebServer.PROXY_SHARED
+            # 1.155.18 (the sixth outside audit, P2-15): a private peer is a proxy only where one is known to be in front — on Railway, or
+            # WEB_TRUST_PROXY=on. Run elsewhere (a container on a LAN, reached directly), any viewer on that network is a private
+            # address: its own X-Forwarded-For was taken — a new address at each guess, past the per-address lock and the streams' cap
+            proxied = ip is None or ip.is_loopback or ip in WebServer.PROXY_SHARED or (ip.is_private and WebServer.private_proxy())
         except ValueError:
             proxied = False
         lines = re.findall(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]*)", head)
@@ -21894,7 +22082,7 @@ class WebServer:
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now):
+        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return 429, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试"
         if now < self.control_lock_until.get(client, 0.0):
             return 429, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试"
@@ -21940,15 +22128,37 @@ class WebServer:
             return not self.account_private()
         return self.key_check(head, client) is None
 
-    def control_trusted(self, client: str, now: float) -> bool:
-        """Whether ``client`` gave the right key within CONTROL_TRUST_SECONDS (1.154.85): the lock for all (CONTROL_GLOBAL_TRIES) does
-        not shut it out — its own lock (CONTROL_TRIES) does, and its key is still checked."""
-        return now - self.control_known.get(client, -1e18) < self.CONTROL_TRUST_SECONDS
+    def control_trusted(self, client: str, now: float, head: str = "") -> bool:
+        """Whether ``client`` gave the right key within CONTROL_TRUST_SECONDS (1.154.85), or the request carries this server's trust mark
+        (X-Control-Trust: control_trust_mark — 1.155.18, the sixth outside audit, P2-15): the lock for all (CONTROL_GLOBAL_TRIES) does not
+        shut it out — its own lock (CONTROL_TRIES) does, and its key is still checked. The address alone was lost with a restart (the
+        memory) and with the owner's network (Wi-Fi to mobile): fifty wrong keys from anyone holding the page link then kept the right
+        one out of the console, the emergency stop included, ten minutes at a time, again and again."""
+        if now - self.control_known.get(client, -1e18) < self.CONTROL_TRUST_SECONDS:
+            return True
+        found = re.search(r"(?im)^x-control-trust:[ \t]*([0-9a-f]{16,128})[ \t]*\r?$", head) if head else None
+        mark = self.control_trust_mark()
+        return bool(found and mark and hmac.compare_digest(found.group(1), mark))
+
+    def control_trust_mark(self) -> str:
+        """The mark a browser that gave the right key keeps (the pages: localStorage) and sends with its key (X-Control-Trust): an HMAC of
+        the configured key under a secret of this server's own, kept in the store (a restart keeps it). Not to be guessed — 256 bits,
+        nothing a guess of the key gives — and bound to the key: a new WEB_CONTROL_KEY makes the old marks worthless. "" with no key."""
+        configured = self.bot.config.web_control_key
+        if not configured:
+            return ""
+        secret = self.bot.store.get("web:trust_secret") or ""
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.bot.store.put("web:trust_secret", secret)
+        return hmac.new(secret.encode(), ("control-trust:" + configured).encode(), "sha256").hexdigest()
 
     def control_key_ok(self, client: str, now: float) -> None:
-        """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on."""
+        """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on — and the answer
+        carries the trust mark (X-Control-Trust, 1.155.18: the browser's own, whatever its address later)."""
         self.control_failures.pop(client, None)
         self.control_known[client] = now
+        CONTROL_TRUST_GIVE.set(self.control_trust_mark())
         if len(self.control_known) > 64:  # (only the right key adds one: the owner's few addresses; the oldest go)
             for old in sorted(self.control_known, key=self.control_known.get)[:-64]:
                 self.control_known.pop(old, None)
@@ -22010,7 +22220,7 @@ class WebServer:
                 or (site and site.group(1).strip().lower() not in {"same-origin", "none"})):
             return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now):
+        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
         if now < self.control_lock_until.get(client, 0.0):
             return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
@@ -22033,6 +22243,7 @@ class WebServer:
         return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""))
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > self.MAX_HEADER_BYTES:
@@ -22075,7 +22286,9 @@ class WebServer:
                 self.bot.log_limited("web", f"web gzip failed: {clean_error(error) or type(error).__name__}")
         reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
+        trust = CONTROL_TRUST_GIVE.get()
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
+                   + (f"X-Control-Trust: {trust}\r\n" if trust else "") +
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                    "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
@@ -23046,6 +23259,9 @@ class Bot:
         self.stopping = asyncio.Event()
         self.started = time.time()
         self.last_cycle = 0.0
+        # 1.155.18 (sixth outside audit P3-14): the watchdog's own stamps, on the monotonic clock — a wall clock set forward by
+        # more than WATCHDOG_SECONDS (an NTP step) ended a healthy process, one set back hid a stuck loop for that long
+        self.started_mono, self.last_cycle_mono = time.monotonic(), 0.0
         self.last_log: dict[str, float] = {}
         self.command_notice: dict[int, float] = {}
         self.username = ""
@@ -23237,13 +23453,13 @@ class Bot:
         self.deliveries[key] = asyncio.create_task(guarded(), name=f"deliver:{key}")
         return True
 
-    async def stop_beside(self) -> None:
+    async def stop_beside(self, until: float | None = None) -> None:
         """At the end of run(): what a subclass runs beside the loops, stopped before the pools and the store's threads go
-        (the real trader's rule taker and pre-open mode: LiveBot.stop_beside). Nothing here."""
+        (the real trader's rule taker and pre-open mode: LiveBot.stop_beside), by ``until`` (time.monotonic()) when given. Nothing here."""
 
-    async def drain_orders(self) -> None:
+    async def drain_orders(self, until: float | None = None) -> None:
         """At shutdown, after the deliveries: the real trader waits for the orders and cancels on their way
-        (LiveBot.drain_orders); nothing to wait for on paper."""
+        (LiveBot.drain_orders), by ``until`` (time.monotonic()) when given; nothing to wait for on paper."""
         return None
 
     async def drain_deliveries(self) -> None:
@@ -23322,6 +23538,8 @@ class Bot:
                 if req.chat < 0 and "@" not in message.get("text", "").split()[0]:
                     return  # a group's command for some other bot: not ours to answer
                 reply: Any = "未知命令。发送 /help 查看用法。"
+            elif why := self.group_refusal(req):
+                reply = why
             else:
                 reply = handler(req)
             if inspect.isawaitable(reply):
@@ -23865,6 +24083,7 @@ class Bot:
         error and what held it back; scored once the market has its result (window_resolve; /calib, /samples). A sample
         due longer than WSAMPLE_LATE_MS ago (a restart) is passed over. The number taken now."""
         taken = 0
+        current: set[str] = set()  # (1.155.18: the keys of the windows the cards are on now — wsample_done keeps these alone, below)
         for mkt in self.updowns.values():
             kind = self.window_kind(mkt)
             if not kind:
@@ -23873,6 +24092,7 @@ class Bot:
             for left in WSAMPLE_HORIZONS[kind]:
                 due = spec.end_ms + 60_000 - left * 1000
                 key = f"wsample:{spec.slug}:{left}"
+                current.add(key)
                 if now_ms < due or key in self.wsample_done:
                     continue
                 self.wsample_done.add(key)
@@ -23880,6 +24100,10 @@ class Bot:
                     continue  # another moment than the one meant, or taken before a restart
                 self.store.put(key, self.window_snapshot(mkt, kind, left, now_ms))
                 taken += 1
+        if len(self.wsample_done) > 2 * len(current) + 64:
+            # 1.155.18 (the sixth outside audit, P2-16): a window the cards have moved past is never asked of again — its keys were kept for
+            # good, some 9,500 a day on a process up for weeks
+            self.wsample_done &= current
         # (1.154.25: the day's pruning reads every sample — seconds of the event loop: with a clear stretch ahead of the rule taker)
         if self.day_pass_due(self.wsample_pruned):
             self.wsample_pruned = time.monotonic()
@@ -25877,7 +26101,10 @@ class Bot:
                           f"{ref_note}·{close.source}",
                           f"A50 {fmt(a50.last)} / {base_note} {fmt(base)} → {percent(a50.last, base):+.3f}% × {beta_note}",
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
-        return dataclasses.replace(odds, warn=warn) if warn else odds
+        # 1.155.18 (the sixth outside audit, P2-04): an A50 silent past its staleness (10 to 60 minutes while it trades) is also too old
+        # to leave an order resting on — withdrawn (stale → SimMarket.price_problem), as the HSI card's still futures are. The hold
+        # alone kept new orders off and left the one resting to SIM_NO_ODDS_WITHDRAW_MINUTES: a bid for whoever saw A50 move
+        return dataclasses.replace(odds, warn=warn, stale=warn) if warn else odds
 
     @staticmethod
     def kospi_close_ms(q: IndexQuote) -> int:
@@ -26728,14 +26955,38 @@ class Bot:
                 # when it can come at all (1.111.1: where REST gives none for the kind, the candle is the line, at once)
                 return f"等 Predict 公布这个窗口的起点价（最多 {mkt.STRIKE_WAIT_MS // 1000} 秒）", ""
             return hold, ""
+        if wrong := self.updown_strike_problem(mkt, odds):
+            return hold or f"{wrong}，请核实；暂不给建议", ""
+        return hold, "；与 Predict 目标价一致"
+
+    def updown_strike_problem(self, mkt: "UpDownMarket", odds: UpDownOdds) -> str:
+        """How Predict's target price for ``mkt``'s window disagrees with the line the card reads ("" when it agrees, or Predict
+        shows none): updown_hold's hold, and (1.155.18) a resting order's withdrawal (updown_line_problem)."""
+        strike = (self.predict.strikes.get(mkt.spec.slug) or (None,))[0]
+        if strike is None:
+            return ""
+        index = isinstance(mkt, IndexUpDownMarket)
         # (percent: in %) the daily close is the very number Predict shows; an index window's start is Chainlink's report at
         # that second against the index candle closing then — within 0.1%, or the window was read a quarter hour off. An
         # index card prices on the shown figure once it agrees (line_used): judged against the candle, not against itself
         against = (mkt.close_of("start") if index else None) or odds.line
         if abs(percent(strike, against)) > (D("0.1") if index else D("0.005")):
             shown = (lambda x: f"{x:,.4f}") if index else (lambda x: f"{x:,.2f}")
-            return hold or f"Predict 目标价 {shown(strike)} 与{'起点' + mkt.WORD if index else '币安起点'} {shown(against)} 不一致，请核实；暂不给建议", ""
-        return hold, "；与 Predict 目标价一致"
+            return f"Predict 目标价 {shown(strike)} 与{'起点' + mkt.WORD if index else '币安起点'} {shown(against)} 不一致"
+        return ""
+
+    def updown_line_problem(self, mkt: "UpDownMarket", odds: UpDownOdds) -> str:
+        """1.155.18 (the sixth outside audit, P2-04): why an order resting on an up/down card stands on a line that is not the
+        market's — Predict's target price disagrees with the one the card read, or a 15-minute card's question names another
+        window — "" when neither (or the market is settled). The card holds for either (updown_hold), and a held card's resting
+        order stands (sim_requote_reason): left for SIM_NO_ODDS_WITHDRAW_MINUTES — half an hour, the whole of a 15-minute
+        window — priced against the wrong line. Withdrawn instead (SimMarket.price_problem), as on a price too old to trade
+        on; nothing is placed while the card holds, and the card quotes afresh once the two agree."""
+        if odds.settled:
+            return ""
+        if isinstance(mkt, IndexUpDownMarket) and self.window_title_problem(mkt.spec):
+            return "Predict 市场写的时间段和按链接推算的窗口对不上"
+        return self.updown_strike_problem(mkt, odds)
 
     def window_title_problem(self, spec: UpDownSpec) -> str:
         """A 15-minute market's question names its time range ("… 10:00PM-10:15PM ET"): when it does, it must start where
@@ -27242,7 +27493,7 @@ class Bot:
                                      self.edge_need(mkt.model_swing(odds)), self.updown_hold(mkt, odds, now_ms)[0], ("涨", "跌"),
                                      self.updown_settle(mkt.spec),
                                      self.evidence(lambda mkt=mkt, odds=odds: self.market_evidence("updown", now_ms, mkt=mkt, odds=odds)),
-                                     price_problem="" if odds.settled else mkt.price_problem(now_ms)))
+                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.updown_line_problem(mkt, odds))))
         for fm in self.flips.values():
             if only is not None and fm.spec.key != only:
                 continue
@@ -29642,6 +29893,15 @@ class Bot:
             self.predict.updated(key)
         self.sim_cooling_timers[tid] = loop.call_later(left + 0.1, fire)
 
+    def sim_express_note(self, tid: str, price: float) -> None:
+        """The express lane withdrew ``tid``'s order at ``price`` now (sim_express_cooling). 1.155.18 (the sixth outside audit, P2-16): the
+        slots past their cooldown let go once there are many — an entry a slot, kept for good on a process up for weeks."""
+        self.sim_express_withdrawn[tid] = (time.monotonic(), price)
+        if len(self.sim_express_withdrawn) > 256:
+            cut = time.monotonic() - self.SIM_EXPRESS_COOLDOWN_SECONDS
+            for old in [k for k, v in self.sim_express_withdrawn.items() if v[0] < cut]:
+                self.sim_express_withdrawn.pop(old, None)
+
     def sim_express_cooling(self, tid: str, price: float) -> bool:
         """Whether the express lane leaves this slot alone: it withdrew the slot's order within SIM_EXPRESS_COOLDOWN_SECONDS
         and the order it would place now is at the same price — a fair price flickering about the bar, the same order
@@ -29687,7 +29947,7 @@ class Bot:
                 if why:
                     self.sim_withdraw(trade, why, now_ms)
                     trade["withdrawn"]["rule"] = True
-                    self.sim_express_withdrawn[tid] = (time.monotonic(), float(trade.get("price") or 0))
+                    self.sim_express_note(tid, float(trade.get("price") or 0))
                     if float(trade.get("shares") or 0) <= 1e-9:
                         rekeys.append(tid)
             if trade_mark(trade) != before:
@@ -30942,9 +31202,11 @@ class Bot:
         start, the shares filled a side, the price, Predict's result where the record keeps it (u / d / s, else ""), and when the
         record was made — its orders decided (created_ms; 0 when it kept none: 1.154.85, tally_streaks). ``ledger``: the records
         to look through in place of every one (1.154.51)."""
-        from preopen import quote_of, window_of
+        from preopen import has_fill, quote_of, window_of
         out = []
         for pair in self.preopen_rows() if ledger is None else ledger:
+            if not has_fill(pair):
+                continue  # 1.155.18 (the sixth outside audit, P1-05): its quote not made for nothing (as ev_bets, 1.155.15) — 1.6 s at 60,000 records
             start = card.start_of(window_of(pair))
             if start not in starts:
                 continue
@@ -31804,7 +32066,11 @@ class Bot:
             return
         report_day = due_at.date()
         day_key = f"simreport:{report_day.isoformat()}"
-        due = [(sub_id, sub) for sub_id, sub in self.subscriptions().items() if sub.get("active")
+        # 1.155.18 (the sixth outside audit, P2-14): with a real account behind the records (a real-trading key, or real orders kept) the
+        # report is that account's — its orders, fills, P&L and positions: the administrator's private chat alone, not a group's
+        real = bool(getattr(self.config, "live_key", "")) or self.sim_has_real()
+        mine = lambda sub: bool(self.config.admin_id) and (sub["chat"], sub["thread"]) == (self.config.admin_id, 0)
+        due = [(sub_id, sub) for sub_id, sub in self.subscriptions().items() if sub.get("active") and (not real or mine(sub))
                and not self.store.get(f"{day_key}:{sub_id}") and not self.delivering(f"{day_key}:{sub_id}")]
         if not due:
             return
@@ -32765,6 +33031,20 @@ class Bot:
     async def live_control(self, action: str, data: dict) -> dict:
         return {"ok": False, "message": "真实交易模块未加载（LIVE=off，没有配置 PREDICT_PRIVATE_KEY）：这里只能改模拟交易的参数。"}
 
+    PRIVATE_COMMANDS = frozenset({"/live", "/preopen", "/rules"})  # the real trading's own: its account, orders, keys' figures
+    ACCOUNT_COMMANDS = frozenset({"/journal", "/summary", "/export", "/diag"})  # ...and these, once a real account is behind the records
+
+    def group_refusal(self, req: Request) -> str:
+        """Why a command is not answered in a group ("" when it is): 1.155.18 (the sixth outside audit, P2-14) — what it shows is the
+        real account's (its orders, fills, P&L, positions, the signer's address, the relay's address), and everyone in the group
+        reads the answer. The administrator's private chat answers it as ever."""
+        if req is None or req.chat >= 0:
+            return ""
+        real = bool(getattr(self.config, "live_key", "")) or self.sim_has_real()
+        if req.command in self.PRIVATE_COMMANDS or (real and req.command in self.ACCOUNT_COMMANDS):
+            return f"🔒 {req.command} 会显示真实账户的信息（订单、成交、盈亏、地址），不在群里回。请在和机器人的私聊里发。"
+        return ""
+
     def cmd_web(self, req: Request) -> str:
         if req is not None and req.chat < 0:
             # 1.155.10 (outside audits, 12-04: B P2-05): the link carries the private page token — not in a group, whoever is in it
@@ -32908,7 +33188,7 @@ class Bot:
     async def one_cycle(self) -> None:
         settings = self.settings()
         threshold = D(settings["threshold"])
-        self.last_cycle = time.time()
+        self.last_cycle, self.last_cycle_mono = time.time(), time.monotonic()
         try:
             # FEED-SYNC-CLOCK: a failed re-sync (the /time read refused during a 418/429 cooldown that a klines or
             # price_at read started, or one failed /time request) used to abort the whole cycle, so every contract
@@ -34468,7 +34748,7 @@ class Bot:
             await self.wait(self.WATCHDOG_TICK)
             with contextlib.suppress(Exception):  # (1.155.10, B P2-07: the data volume's room, every DISK_CHECK_SECONDS)
                 self.disk_watch(self.market.now_ms())
-            idle = time.time() - max(self.last_cycle, self.started)
+            idle = time.monotonic() - max(self.last_cycle_mono, self.started_mono)
             if not self.stopping.is_set() and idle > WATCHDOG_SECONDS:
                 LOG.error("监控循环已 %s 秒没有开始新一轮采样：退出，等待 Railway 重启", int(idle))
                 return
@@ -34726,13 +35006,17 @@ class Bot:
         finally:
             self.stopping.set()
             stopper.cancel()
+            end = time.monotonic() + SHUTDOWN_BUDGET_SECONDS  # (1.155.18, P2-12: the whole stop's budget)
+            left = lambda reserve=0.0: max(0.0, end - reserve - time.monotonic())
             # Railway drains for 45 seconds: give the messages already on their way a moment to finish (Telegram may
             # have taken them, and only then is their state recorded), then stop everything else.
             pending = [task for task in self.deliveries.values() if not task.done()]
             if pending:
-                await asyncio.wait(pending, timeout=SHUTDOWN_GRACE_SECONDS)
+                await asyncio.wait(pending, timeout=min(SHUTDOWN_GRACE_SECONDS, left(SHUTDOWN_BESIDE_SECONDS)))
             with contextlib.suppress(Exception):
-                await self.drain_orders()  # the orders and cancels on their way are answered before their tasks are cancelled (1.104.10)
+                # the orders and cancels on their way are answered before their tasks are cancelled (1.104.10) — within the budget,
+                # what the rule taker's and the pre-open mode's stop needs kept back
+                await self.drain_orders(time.monotonic() + max(left(SHUTDOWN_BESIDE_SECONDS), 0.5))
             for task in [*tasks, *pending]:
                 task.cancel()
             await asyncio.gather(*tasks, *pending, stopper, return_exceptions=True)
@@ -34747,7 +35031,7 @@ class Bot:
             # them: the rule taker's and the pre-open mode's last requests found the pool shut ("cannot schedule new futures
             # after shutdown"), their last writes the store's threads gone
             with contextlib.suppress(Exception):
-                await self.stop_beside()
+                await self.stop_beside(time.monotonic() + max(left(1.0), 1.0))  # (1.155.18, P2-12: by the budget's end, a second kept for the page)
             predict_pools_close()  # (1.154.76: the references dropped too — a later request makes a fresh pool, not "after shutdown")
             store_wait_close()
             if self.reference_pool:
@@ -34756,8 +35040,12 @@ class Bot:
                 if pool is not None:
                     pool.shutdown(wait=False, cancel_futures=True)
             if self.web:
-                await self.web.stop()
-            LOG.info("Stopped safely (exit %s)", exit_code)
+                await self.web.stop(max(left(), 0.5))
+            # (1.155.18, P2-12: the store's queued writes committed now — see SHUTDOWN_FLUSH_SECONDS)
+            with contextlib.suppress(Exception):
+                if not self.store.flush(SHUTDOWN_FLUSH_SECONDS):
+                    LOG.warning("停止时数据库还有写入 %.0f 秒内没写完：%s", SHUTDOWN_FLUSH_SECONDS, self.store.write_error or "写入线程未应答")
+            LOG.info("Stopped safely (exit %s; the stop took %.1f s)", exit_code, SHUTDOWN_BUDGET_SECONDS - left())
         return exit_code
 
 
@@ -34837,7 +35125,7 @@ def private_state(*paths: str) -> None:
     for path in paths:
         if not path or path == ":memory:":
             continue
-        for name in (path, f"{path}-wal", f"{path}-shm"):
+        for name in (path, f"{path}-wal", f"{path}-shm", f"{path}-journal", f"{path}.rule-orders"):  # (1.155.18, P3-11: a rollback journal, the rule taker's)
             try:
                 if os.stat(name).st_mode & 0o077:
                     os.chmod(name, 0o600)
