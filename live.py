@@ -998,12 +998,15 @@ class PredictApi:
         if self.wallet is None:
             raise core.RemoteError("没有签名钱包，无法登录 Predict")
         try:
-            data = await self.call("GET", "/auth/message")
+            # 1.155.18 (the sixth outside audit, P2-13): with the orders' and cancels' priority — past the reads' own gate. A sign-in is what
+            # every request of the client waits for once its token is gone (a 401: ensure_auth), an emergency stop's cancel among them;
+            # behind three slow reads holding the reads' slots (an account snapshot's pages) it waited up to their timeout first
+            data = await self.call("GET", "/auth/message", priority=True)
             message = str(((data or {}).get("data") or {}).get("message") or "")
             if not message:
                 raise core.RemoteError("登录消息格式异常（应答字段：" + answer_shape(data) + "）")
             answer = await self.call("POST", "/auth", {"signer": self.wallet.maker, "signature": self.wallet.sign_text(message),
-                                                      "message": message})
+                                                      "message": message}, priority=True)
             token = str(((answer or {}).get("data") or {}).get("token") or "")
             if not token:
                 raise core.RemoteError("登录未返回 token（应答字段：" + answer_shape(answer) + "）")  # never the answer itself: a token under another name would be logged

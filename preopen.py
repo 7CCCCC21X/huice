@@ -243,7 +243,11 @@ class Ledger:
         self.path = path
         self.conn = sqlite3.connect(path)
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=FULL")
+        # 1.155.18 (the sixth outside audit, P2-13): NORMAL, as the bot's own store — under WAL a commit is then kept through a crash or a
+        # kill of the process (the case a redeploy is), only a power loss of the host may take the last ones back (never the file's
+        # integrity); this mode's records of orders lost that way are its account's at the next start (unmanaged: the orphans' sweep).
+        # FULL waited for the disk at every commit, on the event loop: three a pair placed, 2.2 s for a hundred pairs measured (38 ms now)
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("CREATE TABLE IF NOT EXISTS pairs (slug TEXT PRIMARY KEY, body TEXT NOT NULL)")
         self.conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, body TEXT NOT NULL)")
         self.conn.commit()
@@ -3661,6 +3665,7 @@ class Controller:
         self.listed_by_card: dict[str, int] = {}  # card key -> the latest window of it seen listed (the status, per card: a card never found stands out)
         self.listed_at: dict[str, int] = {}  # card key -> when its latest window was first seen listed: the next listing is expected LISTING_CYCLE_MS on (poll_wait)
         self.allowance_cache: dict[str, tuple[int, int]] = {}  # exchange key -> (read at, allowance in wei)
+        self.allowance_reads: dict[str, asyncio.Future] = {}  # ...and the read of it under way (allowance_read: one for every placement waiting)
         self.details: dict[str, tuple[int, dict]] = {}  # market id -> (read at, its details): one read for every level of a window (1.154.2)
         self.detail_reads: dict[str, asyncio.Future] = {}  # market id -> the read of its details under way: the levels asking meanwhile share it (details_read, 1.154.60)
         for p in self.ledger.rows.values():
@@ -5932,8 +5937,7 @@ class Controller:
         exchange = live.exchange_key(info.neg_risk, info.yield_bearing)
         cached = self.allowance_cache.get(exchange)
         if cached is None or self.now() - cached[0] > ALLOWANCE_MS:
-            cached = (self.now(), int(await self.owner.live.chain.allowance(exchange)))
-            self.allowance_cache[exchange] = cached
+            cached = await self.allowance_read(exchange)
         if not cached[1] >= live.to_wei(pair_usd):
             raise core.RemoteError("开盘前双边挂单授权额度不足")
         await home.ensure_auth()  # 1.154.33 (CR-10): the client the orders go out on (first_api for a fresh listing), before the lock — not self.api's alone
@@ -6083,6 +6087,23 @@ class Controller:
             await self.cancel_pair(pair, "单边未确认或已到撤单时间")
         LOG.info("开盘前预挂 %s：%s", pair["slug"], {s: o["state"] for s, o in pair["orders"].items()})
         return ""
+
+    async def allowance_read(self, exchange: str) -> tuple[int, int]:
+        """(when, the allowance in wei) for ``exchange`` read anew and kept (allowance_cache) — one chain read however many placements
+        find the kept one out of date at once. 1.155.18 (the sixth outside audit, P2-13): each placement read its own; a burst of a
+        listing's levels (the fast lane's workers, twenty at a time) past the minute sent as many RPC calls together, onto the
+        threads the Telegram sends and the stops' writes share. A read that fails fails each of them, as each one's own did."""
+        pending = self.allowance_reads.get(exchange)
+        if pending is None or pending.done():
+            async def read() -> tuple[int, int]:
+                try:
+                    got = (self.now(), int(await self.owner.live.chain.allowance(exchange)))
+                    self.allowance_cache[exchange] = got
+                    return got
+                finally:
+                    self.allowance_reads.pop(exchange, None)
+            pending = self.allowance_reads[exchange] = asyncio.ensure_future(read())
+        return await asyncio.shield(pending)  # (a placement cancelled meanwhile leaves the read to the others)
 
     def apply_fill(self, order: dict, row: dict, pair: dict) -> None:
         # Fixed shares are the actual signed shares — the pair's own (a pair from older settings keeps its size), not an estimated count.

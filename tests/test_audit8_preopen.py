@@ -587,6 +587,78 @@ class OneWallet(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超过 LIVE_MAX_ORDER_USD 5U，不再发送", ctl.error)
 
 
+class SignInAndDisk(unittest.IsolatedAsyncioTestCase):
+    """P2-13: a sign-in goes past the reads' gate (an emergency cancel waits on it after a 401); one allowance read for every placement
+    that finds the kept one out of date; the ledger commits without waiting for the disk at each (WAL, NORMAL)."""
+
+    async def test_a_sign_in_past_three_slow_reads(self):
+        hold, sent = asyncio.Event(), []
+
+        async def send(self, method, path, payload, timeout):
+            sent.append(path)
+            if path.startswith("/orders/0x"):
+                await hold.wait()  # an account read that takes its time
+                return b'{"success": true, "data": null}'
+            if path == "/auth/message":
+                return json.dumps({"success": True, "data": {"message": "sign me"}}).encode()
+            if path == "/auth":
+                return json.dumps({"success": True, "data": {"token": "a.b.c"}}).encode()
+            return b'{"success": true}'
+        wallet = types.SimpleNamespace(maker="0x" + "1" * 40, sign_text=lambda message: "0xsig")
+        api = L.PredictApi(BASE_URL, "k", wallet)
+        api.jwt, api.jwt_exp = "old", int(time.time()) + 3600  # signed in a while ago
+        real, L.PredictApi.send = L.PredictApi.send, send
+        try:
+            reads = [asyncio.create_task(api.order("", f"0x{i}")) for i in range(L.PredictApi.READ_PARALLEL)]
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(sent), L.PredictApi.READ_PARALLEL)  # the reads' slots all held
+            api.jwt_exp = int(time.time()) - 1  # ...and its token gone now (expired): the next request signs in first
+            await asyncio.wait_for(api.ensure_auth(), 2)  # (before: queued behind them, as long as they took)
+            self.assertEqual((api.jwt, sent[-2:]), ("a.b.c", ["/auth/message", "/auth"]))
+        finally:
+            hold.set()
+            await asyncio.gather(*reads, return_exceptions=True)
+            L.PredictApi.send = real
+
+    async def test_one_allowance_read_for_many(self):
+        ctl, api, clock = T.controller()
+        try:
+            calls = []
+
+            async def allowance(key, owner=None):
+                calls.append(key)
+                await asyncio.sleep(0.05)
+                return 10 ** 30
+            ctl.owner.live.chain.allowance = allowance
+            got = await asyncio.gather(*(ctl.allowance_read("std") for _ in range(20)))
+            self.assertEqual((len(calls), {g[1] for g in got}), (1, {10 ** 30}))
+            self.assertEqual(ctl.allowance_cache["std"][1], 10 ** 30)
+            await ctl.allowance_read("std")  # (asked again once it is in: a read of its own — place_pair asks only when out of date)
+            self.assertEqual(len(calls), 2)
+
+            async def failing(key, owner=None):
+                calls.append(key)
+                await asyncio.sleep(0.01)
+                raise m.RemoteError("RPC timeout")
+            ctl.owner.live.chain.allowance = failing
+            answers = await asyncio.gather(*(ctl.allowance_read("neg") for _ in range(5)), return_exceptions=True)
+            self.assertTrue(all(isinstance(a, m.RemoteError) for a in answers) and len(calls) == 3, (answers, calls))
+            self.assertEqual(ctl.allowance_reads, {}, "nothing left under way")
+        finally:
+            ctl.ledger.close()
+
+    async def test_the_ledger_commits_without_waiting_for_the_disk(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = P.Ledger(str(pathlib.Path(folder) / "x.sqlite3"))
+            try:
+                mode = ledger.conn.execute("PRAGMA synchronous").fetchone()[0]
+                journal = ledger.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual((mode, journal), (1, "wal"))  # NORMAL (FULL: 2) — under WAL, kept through a crash of the process
+            finally:
+                ledger.close()
+
+
 class WayOut(unittest.IsolatedAsyncioTestCase):
     """P2-12: the further keys' sign-ins (more_warm) are cancelled with the controller's other tasks on its way out."""
 
@@ -603,7 +675,7 @@ class WayOut(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet, WayOut):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet, SignInAndDisk, WayOut):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)
