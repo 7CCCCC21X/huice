@@ -1352,6 +1352,15 @@ class RuleTaker:
             return f"USDT 余额 ${usd_left:,.2f} 不足本单 ${usd:,.2f}"
         if usd_left is not None and net and usd > 0 and (pending := self.pending_usd()) > DUST and usd_left - pending < usd:
             return f"USDT 余额 ${usd_left:,.2f}，在途的规则单还要 ${pending:,.2f}，剩下的不足本单 ${usd:,.2f}"
+        # 1.155.18 (the sixth outside audit, P2-10): ...and what the model trader's and the pre-open mode's fills took since the balance
+        # was read — the wallet is one, read once a minute, and each part counted its own fills alone: the model trader's $90 filled
+        # a moment ago left this taker sizing its $90 on the $100 read before it (Predict refused it: 余额不足, the window lost)
+        besides = getattr(owner, "live_spent_besides", None)
+        if usd_left is not None and net and usd > 0 and callable(besides) and (others := float(besides("rules"))) > DUST:
+            pending = self.pending_usd()
+            if usd_left - pending - others < usd:
+                return (f"USDT 余额 ${usd_left:,.2f}，读到之后其他策略又成交了 ${others:,.2f}"
+                        + (f"、在途的规则单还要 ${pending:,.2f}" if pending > DUST else "") + f"，剩下的不足本单 ${usd:,.2f}")
         return ""
 
     def pending_usd(self) -> float:
@@ -1382,10 +1391,16 @@ class RuleTaker:
         balance = getattr(self.owner.live, "balance", None)
         read_ms = float(balance[2]) * 1000 if isinstance(balance, tuple) and len(balance) > 2 and isinstance(balance[2], (int, float)) else 0.0
         if read_ms > 0:
-            out += sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0)
-                       for rec in self.recs.values() if rec.get("mode") == "on"
-                       for o in rec.get("orders") or () if not o.get("paper") and int(o.get("fill_wall") or 0) > read_ms)
+            out += self.spent_since(read_ms)
         return out
+
+    def spent_since(self, since_wall_ms: float) -> float:
+        """USDT this taker's real fills learned after ``since_wall_ms`` (the wall clock's ms) took — each such order's filled part at
+        its price (pending_usd's own part; 1.155.18: the model trader's and the pre-open mode's balance checks count it too,
+        LiveBot.live_spent_besides)."""
+        return sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0)
+                   for rec in self.recs.values() if rec.get("mode") == "on"
+                   for o in rec.get("orders") or () if not o.get("paper") and int(o.get("fill_wall") or 0) > since_wall_ms)
 
     def before_send(self, body: dict) -> str:
         """Judged right before an order's bytes go out (preopen.safe_api): the gates again, and the window's start not passed."""

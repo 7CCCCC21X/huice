@@ -389,7 +389,56 @@ async def a_record_moved_while_looked_at() -> None:
     print("P3_03_MOVED_RECORD_LEAVES_THE_LIST_OK")
 
 
+# --- P2-10 -------------------------------------------------------------------------------------------------------------------------
+async def the_wallet_is_one() -> None:
+    """P2-10: the wallet is one, its balance read once a minute. The model trader's checks take the rule taker's and the pre-open mode's
+    fills since the read off it (live_spent_besides), as they took its own; the rule taker's take the model trader's; a balance never
+    read stops the send itself (live_send_block: live_balance_gate), not only the decision."""
+    import rules as R
+    bot = make_bot(LIVE_MAX_OPEN_USD="200", LIVE_MAX_ORDER_USD="200")
+    await bot.live_prepare()
+    bot.live.chain.usdt = 100 * WEI
+    await bot.live.refresh_balance()
+    await bot.live.market("101")
+    now = bot.market.now_ms()
+    read = time.time() - 5
+    bot.live.balance = (bot.live.balance[0], bot.live.balance[1], read)  # $100, read five seconds ago
+    mk = hsi(0.70, [("0.47", "300")], [("0.55", "400")], now)
+    pending = {"market": HSI_SLUG, "side": "up", "maker": True, "price": 0.5, "order": 40.0, "settle": None, "key": "HSI",
+               "live": {"state": "pending", "want": {"shares": 40.0}, "events": [{"at": now}]}}
+    assert bot.live_room({}, mk, "up", 0.5, 40) == "" and bot.live_send_block(pending, {}, now) == ""
+    spent = {"rules": 90.0, "preopen": 0.0}
+    bot.rules = types.SimpleNamespace(recs={}, spent_since=lambda since: spent["rules"] if since <= read * 1000 else 0.0)
+    why = "USDT 余额 $100.00，读到之后其他策略又成交了 $90.00，剩下的 $10.00 不足本单 $20.00"
+    assert bot.live_room({}, mk, "up", 0.5, 40) == why, bot.live_room({}, mk, "up", 0.5, 40)
+    assert bot.live_send_block(pending, {}, now) == why, bot.live_send_block(pending, {}, now)
+    assert abs(bot.live_fit_shares({}, 0.5) - 20.0) < 1e-9, bot.live_fit_shares({}, 0.5)  # $10 at 50¢
+    bot.preopen, spent["preopen"] = types.SimpleNamespace(spent_since=lambda since: 30.0 if since <= read * 1000 else 0.0), 30.0
+    try:
+        assert (bot.live_spent_besides("model"), bot.live_spent_besides("rules"), bot.live_spent_besides("preopen")) == (120.0, 30.0, 90.0)
+    finally:
+        bot.preopen = None
+    bot.rules = types.SimpleNamespace(recs={}, spent_since=lambda since: (_ for _ in ()).throw(RuntimeError("x")))  # a part that cannot answer: nothing
+    assert bot.live_spent_besides("model") == 0.0
+    bot.rules = None
+    # the rule taker's gate: the model trader's own fill since the read ($90) taken off — it was its own alone before
+    filled = {"market": "other-market", "side": "up", "maker": True, "status": "filled", "price": 0.5, "order": 180.0, "shares": 180.0,
+              "filled": now - 1_000, "fills": [{"at": now - 1_000, "shares": 180.0}], "item": "x", "label": "挂涨", "kind": "close", "key": "HSI",
+              "live": {"state": "done", "order_id": "77", "want": {"shares": 180.0}, "events": [{"at": now - 1_000}]}}
+    bot.sim_save([("other-market|up|挂", filled)])
+    assert abs(bot.live_spent_besides("rules") - 90.0) < 1e-9, bot.live_spent_besides("rules")
+    me = types.SimpleNamespace(owner=bot, settings=types.SimpleNamespace(mode="on"), cooling=lambda: 0.0, day_pnl_now=lambda: 0.0, pending_usd=lambda: 0.0)
+    got = R.RuleTaker.block(me, 20.0, net=True)
+    assert got == "USDT 余额 $100.00，读到之后其他策略又成交了 $90.00，剩下的不足本单 $20.00", got
+    assert R.RuleTaker.block(me, 9.0, net=True) == ""
+    # a balance never read: the send itself stops (before: the balance checks were skipped, the order sent)
+    bot.live.balance = None
+    assert bot.live_send_block(pending, {}, now) == "余额尚未读到，暂不开新仓", bot.live_send_block(pending, {}, now)
+    print("P2_10_THE_WALLET_IS_ONE_OK")
+
+
 async def run() -> None:
+    await the_wallet_is_one()
     await an_unknown_still_readable_holds_the_release()
     await a_fill_read_after_the_positions()
     await a_lost_outcomes_mark_counts()

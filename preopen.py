@@ -3585,6 +3585,8 @@ class Controller:
         self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
         self.account_at = 0
         self.balance = 0.0
+        self.balance_wall = 0.0  # 1.155.18 (P2-10): when the latest snapshot's balance read began (time.time(), ms) — usable_balance
+        self.spent_log: collections.deque = collections.deque(maxlen=20_000)  # (wall ms, USDT) of each fill as it is learned (spent_since)
         self.refusals: collections.deque = collections.deque(maxlen=REFUSALS_KEPT)  # 1.154.81: refusal_context of each refusal seen since the start
         # 1.154.82 (an outside audit, 11-28): refusal_line's table since the start — the levels placed, by whether their market's bids were
         # past the balance as they went out (note_placed), and the refusals of those levels the same way; a refusal Predict says was a
@@ -3900,9 +3902,9 @@ class Controller:
         looked at again BALANCE_RETRY_MS on and placed once the market has room, the levels nearest the market first (queue_rank)."""
         if not getattr(self.settings, "balance_cap", True) or not self.account_at or float(self.balance) <= 0:
             return ""
-        bids = self.market_bids(c, pending=True)
-        if bids + pair_usd > float(self.balance) + 1e-9:
-            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${float(self.balance):,.0f}"
+        bids, usable = self.market_bids(c, pending=True), self.usable_balance()  # (1.155.18, P2-10: less the fills since the balance's read)
+        if bids + pair_usd > usable + 1e-9:
+            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${usable:,.0f}"
         return ""
 
     def weekend_line(self) -> str:
@@ -4786,8 +4788,8 @@ class Controller:
         limit = self.settings.max_open_usd  # 0: none (1.132.3) — the balance (one pair's worth) and the per-order cap still hold
         if limit and self.risk() + pair_usd > limit + 1e-9:
             return f"预挂资金上限不足：已预留 {self.risk():.2f}U，再挂一场双边要 {pair_usd:g}U，限额 {limit:g}U（PREOPEN_MAX_OPEN_USD）"
-        if self.balance < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
-            return f"可用USDT {self.balance:.2f}U 不够一场双边（{pair_usd:g}U）"
+        if (usable := self.usable_balance()) < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
+            return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:g}U）"
         if side_usd > self.owner.config.live_max_order_usd:
             return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:g}U"
         return ""
@@ -4907,9 +4909,41 @@ class Controller:
         # out, nothing of the pair is kept and the window is placed again once the balance is back (budget_problem holds it till
         # then); a side already out is withdrawn, as at any of these gates
         price, shares = pair_quote(pair)
-        if price and shares and float(self.balance) < 2 * price * shares - 1e-9:
-            return f"可用USDT {float(self.balance):.2f}U 不够一场双边（{2 * price * shares:g}U），不再发送"
+        if price and shares and (usable := self.usable_balance()) < 2 * price * shares - 1e-9:
+            return f"可用USDT {usable:.2f}U 不够一场双边（{2 * price * shares:g}U），不再发送"
+        # 1.155.18 (the sixth outside audit, P2-10): ...and the per-order cap and the market's bids against the balance, as the queue judged
+        # them (budget_problem, room_problem) — LIVE_MAX_ORDER_USD lowered, or a snapshot with a smaller balance applied, while the
+        # requests waited their turn: sent all the same, past the cap, or into Predict's invalidation of the market's bids past the balance
+        if price and shares and price * shares > float(self.owner.config.live_max_order_usd) + 1e-9:
+            return f"每边 {price * shares:g}U 超过 LIVE_MAX_ORDER_USD {float(self.owner.config.live_max_order_usd):g}U，不再发送"
+        if why := self.room_problem(pair, 0.0):  # (the pair's own orders, on their way, among the market's bids: market_bids' pending)
+            return why + "，不再发送"
         return ""
+
+    def usable_balance(self) -> float:
+        """The latest account snapshot's USDT balance less what fills took since it was read: this mode's own (spent_since) and the
+        model trader's and the rule taker's (LiveBot.live_spent_besides). 1.155.18 (the sixth outside audit, P2-10): the wallet is
+        one; each part took its own fills off the figure it read, none the others' — a $90 fill of the model trader's a moment
+        ago left this mode's levels sized and sent on the $100 read before it, and Predict invalidated its bids past the balance.
+        The balance itself where its read's time is not known (a snapshot of an older version, the tests' own figure)."""
+        balance, at = float(self.balance), float(getattr(self, "balance_wall", 0.0) or 0.0)
+        if not at:
+            return balance
+        spent = self.spent_since(at)
+        besides = getattr(self.owner, "live_spent_besides", None)
+        if callable(besides):
+            with contextlib.suppress(Exception):
+                spent += float(besides("preopen", at))
+        return balance - spent
+
+    def spent_since(self, since_wall_ms: float) -> float:
+        """USDT this mode's fills learned after ``since_wall_ms`` (the wall clock's ms) took — apply_fill's log, newest first."""
+        out = 0.0
+        for at, usd in reversed(self.spent_log):
+            if at <= since_wall_ms:
+                break
+            out += usd
+        return out
 
     def known(self) -> tuple[set[str], set[str]]:
         """The ids and the hashes of this mode's orders (1.154.20: from the ledger's index — the walk of every record's orders
@@ -5081,6 +5115,7 @@ class Controller:
                     if amount <= 0 or not 0 <= filled <= amount:
                         raise core.RemoteError("账户订单缺少有效数量，暂停新增订单")
                     reserved += float(D(str(order["makerAmount"])) / live.WEI * (1 - filled / amount))
+            balance_wall = time.time() * 1000  # (1.155.18, P2-10: the fills learned after this are not in it — usable_balance)
             balance = float(await self.owner.live.chain.usdt_balance()) / live.WEI
         except Exception as error:
             self.account_at = 0
@@ -5092,6 +5127,7 @@ class Controller:
             self.first_snapshot_ms = self.now()  # 1.154.63: the listings found before this waited for it (the status's 发现→挂上)
         async with self.account_lock:
             self.unmanaged, self.open_reserved, self.balance, self.unmanaged_detail = unmanaged, reserved, balance, detail
+            self.balance_wall = balance_wall
             self.listed_ids = {str(r.get("id")) for r in rows}
             self.account_rows = rows
             by_hash = {digest: r for r in rows if (digest := live.order_hash_of(r))}
@@ -6060,6 +6096,9 @@ class Controller:
         order["filled"] = max(before, float(shares * filled / amount))
         if order["filled"] > before:  # 1.151.0: when a fill was first seen (the snapshot's pace: seconds, a minute with thousands of orders) — the review's 成交时距开场
             order.setdefault("fill_ms", self.now())
+            # 1.155.18 (the sixth outside audit, P2-10): what it took, when it was learned (spent_since: this mode's balance checks and the
+            # other strategies' — the wallet is one, its balance read now and then)
+            self.spent_log.append((time.time() * 1000, (order["filled"] - before) * float(pair_quote(pair)[0] or 0)))
             # 1.154.82 (an outside audit, 11-28): and each increase with its moment — fills_seen, [ms, shares filled by then]: fill_ms
             # alone timed an order's later shares at its first fill (cancel_study kept them at a cut they came after). An order
             # filled before this version starts from its first moment with what it had; past FILLS_SEEN_MAX the last one takes the

@@ -2738,8 +2738,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < notional - 1e-9:
-            return self.live_spent_why(usd, spent, notional)
+        if usd is not None and sum(spent := self.live_spent_all(trades)) > 1e-9 and usd - sum(spent) < notional - 1e-9:
+            return self.live_spent_why(usd, spent[0], notional, spent[1])
         info = self.live.markets.get(str(mk.book.market_id))
         if info is None:
             self.live_wanted.add(str(mk.book.market_id))
@@ -2849,10 +2849,10 @@ class LiveBot(core.Bot):
         room = min(c.live_max_order_usd, c.live_max_open_usd - self.live_exposure(trades))  # 1.132.1: the pre-open's reservation is its own cap's
         usd = self.live.usd()
         if usd is not None:
-            room = min(room, usd - self.live_spent_since_read(trades))
+            room = min(room, usd - sum(self.live_spent_all(trades)))  # (1.155.18, P2-10: every strategy's fills since the read)
         return room / price if room >= MIN_ORDER_USD - 1e-9 else 0.0
 
-    def live_spent_since_read(self, trades: dict[str, dict]) -> float:
+    def live_spent_since_read(self, trades: dict[str, dict], since_wall_ms: float | None = None) -> float:
         """USDT this trader's own fills recorded since the balance read began took (shares × what a share cost, the fee aside).
         1.155.10 (outside audits, 12-04: B P1-05 / A R06 (d)): the balance is the chain's, read every minute; a fill spends its
         USDT at once, and the next decision was sized on the figure from before it — $30 read, $29 bought, the next order sized
@@ -2862,10 +2862,12 @@ class LiveBot(core.Bot):
         record kept (12,800 on 11-17) was what 1.154.20 / 1.154.22 took off that way. A record holding a fill of the last
         minute is open — filled and not yet settled and confirmed (trade_open) — but for a market Predict resolved and the
         bot confirmed within that minute: left out then, as before this release (the order sized on the balance read)."""
-        b = self.live.balance
-        if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
-            return 0.0
-        since = self.market.now_ms() - max(time.time() - float(b[2]), 0.0) * 1000  # the read's start on the bot's clock
+        if since_wall_ms is None:  # (1.155.18: the read's start unless told — live_spent_besides asks from the pre-open snapshot's)
+            b = self.live.balance
+            if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
+                return 0.0
+            since_wall_ms = float(b[2]) * 1000
+        since = self.market.now_ms() - max(time.time() * 1000 - since_wall_ms, 0.0)  # the read's start on the bot's clock
         out = 0.0
         for _, t in core.trades_open(trades):
             if t.get("filled") is None or not isinstance(t.get("live"), dict):
@@ -2877,9 +2879,38 @@ class LiveBot(core.Bot):
                 out += float(f.get("shares") or 0) * unit
         return out
 
+    def live_spent_besides(self, engine: str, since_wall_ms: float | None = None) -> float:
+        """1.155.18 (the sixth outside audit, P2-10): USDT the fills of the strategies other than ``engine`` ("model", "rules",
+        "preopen") took since ``since_wall_ms`` (the wall clock's ms; the balance read's start when not given). The wallet is one,
+        its balance the chain's — read once a minute here, with each account snapshot by the pre-open mode — and each strategy
+        took its own fills since the read off it (live_spent_since_read, RuleTaker.pending_usd), none the others': the model
+        trader's $90 filled a moment ago, the rule taker sized its $90 on the $100 read before it (Predict refused it: 余额不足),
+        or the pre-open mode its levels (their bids past the balance invalidated). A part that cannot answer counts nothing."""
+        if since_wall_ms is None:
+            b = self.live.balance
+            if not b or len(b) < 3 or not isinstance(b[2], (int, float)):
+                return 0.0
+            since_wall_ms = float(b[2]) * 1000
+        out = 0.0
+        if engine != "model":
+            with contextlib.suppress(Exception):
+                out += self.live_spent_since_read(self.sim_trades(), since_wall_ms)
+        for name in ("rules", "preopen"):
+            part = getattr(self, name, None)
+            if name != engine and part is not None and callable(spent := getattr(part, "spent_since", None)):
+                with contextlib.suppress(Exception):
+                    out += float(spent(since_wall_ms))
+        return out
+
+    def live_spent_all(self, trades: dict[str, dict]) -> tuple[float, float]:
+        """(this trader's own fills since the balance read, the other strategies' since it — live_spent_besides): what the balance
+        read does not show yet (1.155.18, P2-10)."""
+        return self.live_spent_since_read(trades), self.live_spent_besides("model")
+
     @staticmethod
-    def live_spent_why(usd: float, spent: float, notional: float) -> str:
-        return f"USDT 余额 ${usd:,.2f}，读到之后本策略又成交了 ${spent:,.2f}，剩下的 ${max(usd - spent, 0.0):,.2f} 不足本单 ${notional:,.2f}"
+    def live_spent_why(usd: float, spent: float, notional: float, others: float = 0.0) -> str:
+        parts = ([f"本策略又成交了 ${spent:,.2f}"] if spent > 1e-9 else []) + ([f"其他策略又成交了 ${others:,.2f}"] if others > 1e-9 else [])
+        return (f"USDT 余额 ${usd:,.2f}，读到之后{'、'.join(parts)}，剩下的 ${max(usd - spent - others, 0.0):,.2f} 不足本单 ${notional:,.2f}")
 
     def live_fit_why(self, trades: dict[str, dict], price: float) -> str:
         """Why not even a share fits the real-trading limits at ``price``: the exposure limit (LIVE_MAX_OPEN_USD less the
@@ -2894,8 +2925,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f} 不够一份"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
-            return f"USDT 余额 ${usd:,.2f}，读到之后本策略又成交了 ${spent:,.2f}，剩下的不够一份"
+        if usd is not None and (spent := sum(self.live_spent_all(trades))) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
+            return f"USDT 余额 ${usd:,.2f}，读到之后又成交了 ${spent:,.2f}，剩下的不够一份"
         if c.live_max_order_usd < MIN_ORDER_USD - 1e-9:
             return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g} 不够一份"
         return ""
@@ -3540,6 +3571,11 @@ class LiveBot(core.Bot):
             return hold
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"
+        if gate := self.live_balance_gate():
+            # 1.155.18 (the sixth outside audit, P2-10): judged when the order was decided (live_room), not at the send — a balance whose
+            # refresh had failed went past LIVE_BALANCE_STALE_S while the order waited (a cooldown, a sign-in), and a figure never
+            # read skipped the balance checks below altogether
+            return gate
         decided = self.live_decided(trade, now_ms)
         if now_ms - decided > self.LIVE_DECISION_MAX_MS:
             return f"决定已过时（{(now_ms - decided) // 1000} 秒前的盘口），不下单"
@@ -3554,8 +3590,8 @@ class LiveBot(core.Bot):
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
-        if usd is not None and (spent := self.live_spent_since_read(trades)) > 1e-9 and usd - spent < notional - 1e-9:
-            return self.live_spent_why(usd, spent, notional)
+        if usd is not None and sum(spent := self.live_spent_all(trades)) > 1e-9 and usd - sum(spent) < notional - 1e-9:
+            return self.live_spent_why(usd, spent[0], notional, spent[1])
         return ""
 
     @staticmethod
@@ -3867,6 +3903,12 @@ class LiveBot(core.Bot):
                 if why := self.live_send_block(trade, self.sim_trades(), at):
                     return why
                 refusal.clear()
+                if hold := self.live_send_hold(at):
+                    # 1.155.18 (the sixth outside audit, P2-10): ...and what holds every new order back for a while — the account's orders
+                    # unread too long, the restart's read-back not done — as live_place_pending judged it before the slot's wait: the
+                    # order waits (pending), as it would have there
+                    refusal.update(why=hold, wait=True)
+                    return hold
                 try:
                     return self.live_slot_recheck(trade, want, at, gated_at, refusal)
                 except Exception as error:  # (the review of the fix: never an error here — that reads as "result unknown" for an order not sent)

@@ -496,9 +496,100 @@ class PlacingAndStopping(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((pair["phase"], pair["reason"], pair.get("free")), ("closing", "到时撤单或真实交易暂停", True))
 
 
+class OneWallet(unittest.IsolatedAsyncioTestCase):
+    """P2-10: the balance this mode judges by is its snapshot's less what fills took since it was read — its own and the other
+    strategies'; the send judges the per-order cap and the market's bids against it again, as the queue did."""
+
+    async def asyncSetUp(self):
+        self.ctl, self.api, self.clock = T.controller()
+        self.c = P.candidate(T.market(), T.NOW, self.ctl.owner.config, self.ctl.settings)
+        self.others = 0.0
+        self.ctl.owner.live_spent_besides = lambda engine, since: self.others if engine == "preopen" else 0.0
+
+    async def asyncTearDown(self):
+        await T.PreopenTests.finish(None, self.ctl)
+
+    def place(self):
+        return self.ctl.place_pair({**self.c, "market": T.market(), "read_ms": T.NOW})
+
+    async def test_the_balance_less_the_fills_since_its_read(self):
+        ctl = self.ctl
+        ctl.balance, ctl.balance_wall = 100.0, time.time() * 1000 - 5_000
+        self.assertEqual(ctl.usable_balance(), 100.0)
+        self.others = 30.0  # the model trader's and the rule taker's fills since the read
+        self.assertEqual(ctl.usable_balance(), 70.0)
+        ctl.spent_log.append((time.time() * 1000 - 10_000, 99.0))  # one of its own before the read: in the balance already
+        ctl.spent_log.append((time.time() * 1000, 20.0))  # ...and one after it
+        self.assertEqual((ctl.spent_since(ctl.balance_wall), ctl.usable_balance()), (20.0, 50.0))
+        self.assertEqual(ctl.budget_problem(pair_usd=60.0), "可用USDT 50.00U 不够一场双边（60U）")
+        ctl.balance_wall = 0.0  # a balance whose read time is not known: as it is
+        self.assertEqual(ctl.usable_balance(), 100.0)
+
+    async def test_the_markets_room_takes_the_spent_off(self):
+        ctl = self.ctl
+        ctl.balance, ctl.balance_wall = 100.0, time.time() * 1000 - 5_000
+        self.assertEqual(ctl.room_problem(dict(self.c), 80.0), "")  # (no bids of this mode on the market yet)
+        self.others = 30.0
+        self.assertEqual(ctl.room_problem(dict(self.c), 80.0), "这一场挂单合计会到 $80，超过余额 $70")
+
+    async def test_a_fill_is_logged_with_what_it_took(self):
+        ctl, api = self.ctl, self.api
+        self.assertEqual(await self.place(), "")
+        pair = ctl.ledger.rows[self.c["slug"]]
+        up = pair["orders"]["up"]
+        row = api.rows[up["hash"]]
+        row["amountFilled"] = str(int(row["amount"]) * 20 // 50)  # 20 of Up's 50
+        before = time.time() * 1000 - 1
+        ctl.apply_fill(up, row, pair)
+        price = P.pair_quote(pair)[0]
+        self.assertAlmostEqual(ctl.spent_since(before), 20 * price)
+        ctl.apply_fill(up, row, pair)  # the same fill read again: nothing more
+        self.assertAlmostEqual(ctl.spent_since(before), 20 * price)
+
+    async def test_the_send_judges_the_market_and_the_cap_again(self):
+        ctl, api = self.ctl, self.api
+        ctl.balance, ctl.balance_wall = 10_000.0, time.time() * 1000 - 5_000
+
+        async def spent_meanwhile():  # while the requests waited their turn, another strategy's fills took most of the balance
+            self.others = 9_990.0
+        api.before = spent_meanwhile
+        with self.assertLogs("preopen", level="WARNING"):
+            self.assertEqual(await self.place(), "")
+        self.assertEqual(api.sent, [], "the balance less what the others spent since its read: not a pair's worth any more")
+        self.assertNotIn(self.c["slug"], ctl.ledger.rows)
+        self.assertIn("可用USDT 10.00U 不够一场双边", ctl.error)
+        # the market's bids past the balance while they waited (room_problem, as the queue judged it)
+        api.before, self.others = None, 0.0
+
+        async def bids_past_the_balance():
+            ctl.room_problem = lambda c, usd: "这一场挂单合计会到 $120，超过余额 $100"
+        api.before = bids_past_the_balance
+        try:
+            with self.assertLogs("preopen", level="WARNING"):
+                self.assertEqual(await self.place(), "")
+        finally:
+            del ctl.room_problem  # (the class's own again)
+        self.assertEqual(api.sent, [], "nothing sent into Predict's invalidation of the market's bids past the balance")
+        self.assertIn("超过余额 $100，不再发送", ctl.error)
+        # the per-order cap lowered while they waited
+        api.before = None
+
+        async def lowered():
+            ctl.owner.config = types.SimpleNamespace(**{**vars(ctl.owner.config), "live_max_order_usd": 5.0})
+        api.before = lowered
+        plain = ctl.owner.config
+        try:
+            with self.assertLogs("preopen", level="WARNING"):
+                self.assertEqual(await self.place(), "")
+        finally:
+            ctl.owner.config = plain
+        self.assertEqual(api.sent, [])
+        self.assertIn("超过 LIVE_MAX_ORDER_USD 5U，不再发送", ctl.error)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)
