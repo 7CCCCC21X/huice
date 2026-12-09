@@ -175,7 +175,8 @@ async def run():
     assert s["SIM_SKIP"]["kind"] == "detail" and s["SIM_SKIP"]["value"] == ",".join(sorted(m.DEFAULT_SIM_SKIP)) and s["SIM_SKIP"]["group"] == "策略"
     assert isinstance(data["catalog"], list) and all({"kind", "key", "name", "skipped"} <= set(r) for r in data["catalog"]) and "展开详细选项" in body.decode()
     # every setting has a widget, every group is one the page knows, and every preset / option is a value the Config accepts
-    assert set(m.CONTROL_FORMS) == set(m.CONTROL_KEY_SET) and {f["group"] for f in m.CONTROL_FORMS.values()} == {"策略", "风控", "预挂", "预挂5", "预挂15", "预挂E5", "预挂E15", "预挂B5", "预挂B15", "规则", "高级"}
+    # (1.155.17: a group of its own for every card that may have settings of its own — preopen_own_table; the page shows those picked)
+    assert set(m.CONTROL_FORMS) == set(m.CONTROL_KEY_SET) and {f["group"] for f in m.CONTROL_FORMS.values()} == {"策略", "风控", "预挂", "规则", "高级", *(g for *_, g in m.preopen_own_table())}
     withkey = {**base, "PREDICT_PRIVATE_KEY": "a" * 64}
     for key, form in m.CONTROL_FORMS.items():
         if form["kind"] == "detail":  # SIM_SKIP: drawn inside the SIM_MARKETS card from the catalog, no presets or options of its own
@@ -186,7 +187,8 @@ async def run():
             m.Config.from_env({**withkey, key: value})  # raises when a preset is out of range
         if form["kind"] == "multi":
             m.Config.from_env({**withkey, key: ",".join(o[0] for o in form["options"])})
-    assert data["scope"] == ["只吃单", "指数/个股日涨跌"] and data["sim"]["trades"] == 0 and len(data["settings"]) == len(m.CONTROL_KEYS)
+    # (1.155.17: every setting but the own ones of the cards not picked — the six by default: 23 cards × 7)
+    assert data["scope"] == ["只吃单", "指数/个股日涨跌"] and data["sim"]["trades"] == 0 and len(data["settings"]) == len(m.CONTROL_KEYS) - 23 * 7
     # the token still gates everything; other POSTs stay refused; the key is required and compared, the body must be JSON
     st, _, _ = await request(port, f"GET /p/{'u' * 20}/control.json HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 404
     st, _, _ = await request(port, f"POST /p/{TOKEN}/journal HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405
@@ -460,7 +462,7 @@ async def run():
     assert ebot.config.sim_maker_deep_markets == {"HSI"} and ebot.config.sim_skip == {"BNB"} and ebot.config.sources_off == {"eastmoney"}
     # (1.155.10, B P1-15: and the pre-open ladders whose "" preset means 跟所有卡一样 / none — saved as "", not the environment's back)
     assert m.CONTROL_CLEARABLE == {"SIM_SKIP", "SOURCES_OFF", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_MAKER_FLOOR_MARKETS",
-                                   "PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS", *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.PREOPEN_OWN)}
+                                   "PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS", *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.preopen_own_table())}  # (1.155.17: every card's)
     assert ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "sse"})["ok"] and ebot.config.sim_maker_deep_markets == {"SSE"}
     r = ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": "", "SOURCES_OFF": ""})
     assert r["ok"] and ebot.config.sim_maker_deep_markets == frozenset() and ebot.config.sim_skip == frozenset() and ebot.config.sources_off == frozenset(), r

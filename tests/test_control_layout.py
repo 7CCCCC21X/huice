@@ -23,9 +23,10 @@ import main as m
 KEY, TOKEN = "secret-key-12345", "t" * 20
 page = m.CONTROL_PAGE
 for want in ('id="gtabs"', 'id="setq"', 'id="setnote"', 'id="keycard"', 'class="rb"', "function hintEl(", "function shortHint(", "const TAB_NAMES=",
-             '"预挂5":"BTC 5分"', "展开全部说明", "ctlsettab", "ctlhints", ".set.changed{", "--barh"):
+             "function groupsNow(", "function tabName(", "展开全部说明", "ctlsettab", "ctlhints", ".set.changed{", "--barh"):
     assert want in page, want
-assert '["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"]' in page, "the groups' titles as they were"
+# (1.155.17: a card's own group comes from the server — own_groups, the cards picked — its title and tab name as they were: tests/test_preopen_own_pick.py)
+assert '"预挂5":"BTC 5分"' not in page and "data.own_groups" in page
 assert 'id="adv"' in page and 'id="cards"' in page and 'id="fold"' in page
 assert "ctladv" not in page, "高级 is a tab now, not a switch of its own"
 node = shutil.which("node") or ("/opt/node22/bin/node" if os.path.exists("/opt/node22/bin/node") else "")
@@ -126,7 +127,7 @@ async def browser_check() -> None:
     for name, r in result.items():
         assert not r["errors"], (name, r["errors"])
         assert r["first"] == "预挂" and r["preopen"] == group, (name, r["first"], r["preopen"][:3])  # the mode on: its group first
-        assert any(t.startswith("预挂" + str(len(group)) + "改 2") for t in r["tabs"]) and r["tabs"][-2:] == ["已改2", f"全部{sum(1 for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]['kind'] != 'detail')}"], r["tabs"]
+        assert any(t.startswith("预挂" + str(len(group)) + "改 2") for t in r["tabs"]) and r["tabs"][-2:] == ["已改2", f"全部{sum(1 for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]['kind'] != 'detail' and not m.CONTROL_FORMS[k]['group'].startswith('预挂·'))}"], r["tabs"]  # (1.155.17: a card not picked, none of its own)
         assert r["keyok"] and r["rb"] == 3 and sorted(r["changedMarks"]) == ["PREOPEN_SHARES", "PREOPEN_WEEKEND_MARKETS"] and r["inline"] == 1, r
         assert r["strategy"] == ["真实交易模式", "触发买入的净优势（¢/份）"], r["strategy"]
         assert r["found"].startswith("找到 ") and {"周末也挂", "周末挂哪几张卡"} <= set(r["search"]) and r["searchSel"] == 0, (r["found"], r["search"])

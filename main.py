@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.16"
+VERSION = "1.155.17"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -753,6 +753,12 @@ PREOPEN_MIN_LIFE_S = 125
 PREOPEN_OWN = (("BTC-5M", "BTC5", "BTC 5 分钟", "预挂5"), ("BTC-15M", "BTC15", "BTC 15 分钟", "预挂15"),
                ("ETH-5M", "ETH5", "ETH 5 分钟", "预挂E5"), ("ETH-15M", "ETH15", "ETH 15 分钟", "预挂E15"),
                ("BNB-5M", "BNB5", "BNB 5 分钟", "预挂B5"), ("BNB-15M", "BNB15", "BNB 15 分钟", "预挂B15"))
+# 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): any pre-open card may have the same seven of its own — the cards picked under
+# PREOPEN_OWN_MARKETS, named as PREOPEN_MARKETS's (all / none; empty = the six above, as every version before read them). The six keep
+# their variables, names and groups; every other card's stem is its key without the dash and the minutes' M (XAU-15M: PREOPEN_XAU15_*,
+# BTC-1H: PREOPEN_BTC1H_*), its group 预挂·<stem> (preopen_own_table). A card not picked has nothing of its own in force: what is saved or
+# set for it stays as it is, unread, until the card is picked again
+PREOPEN_OWN_DEFAULT = frozenset(key for key, *_ in PREOPEN_OWN)
 # 1.155.14 (美股 23 小时): PREOPEN_US_HOURS — the hours the twelve US stock cards are quoted in: 23h, every window Predict lists (it lists
 # them 23 hours a day since Sunday 2026-12-06: us23_session), or regular, the regular session alone (us_session, 1.151.0). Empty is the
 # default; 23h also as 23 / 23小时 (PREOPEN_US_HOURS_23H). Any other value reads as regular (1.155.14, a second re-check: a word not
@@ -856,9 +862,13 @@ class PreopenSettings:
     # 15-minute's) — (card key, PreopenOwn) each card
     # with anything of its own; BTC 5-minute's are still read by their old names (btc5_*)
     own: tuple = ()
+    # 1.155.17: the cards picked to have settings of their own (PREOPEN_OWN_MARKETS; the six of PREOPEN_OWN unless said) — only theirs are
+    # read into ``own``. Not compared: a pick that brings no value of its own changes nothing quoted, and the mode is not started again for
+    # it (LiveBot.preopen_apply restarts on a change of the settings); one that does changes ``own``
+    own_picked: frozenset = dataclasses.field(default=PREOPEN_OWN_DEFAULT, compare=False)
 
     def own_of(self, key: str) -> PreopenOwn:
-        """A card's own settings (PREOPEN_OWN); nothing of its own for any other card."""
+        """A card's own settings (PREOPEN_OWN; 1.155.17: any card picked, preopen_own_table); nothing of its own for any other card."""
         return next((o for k, o in self.own if k == key), PREOPEN_NOTHING_OWN)
 
     btc5_cancel_seconds = property(lambda self: self.own_of("BTC-5M").cancel_seconds)  # PREOPEN_BTC5_CANCEL_SECONDS
@@ -987,8 +997,12 @@ class PreopenSettings:
             return (len(rungs) > PREOPEN_MAX_LEVELS or any(not 1 <= c <= 50 or not 1 <= s <= 500 or c * s / 100 < PREOPEN_MIN_SIDE_USD for c, s in rungs)
                     or any(rungs[i][0] <= rungs[i + 1][0] for i in range(len(rungs) - 1)))
         levels = [(cents, shares), *ladder("PREOPEN_LEVELS", "48x20,47x40（第一档是 PREOPEN_PRICE_CENTS × PREOPEN_SHARES）")]
+        # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards whose own settings are read (PREOPEN_OWN_MARKETS); a card's own
+        # of any other is left unread
+        own_picked = preopen_own_pick(e)
+        table = [row for row in preopen_own_table() if row[0] in own_picked]
         own_ladders = {}  # card key -> (its ladder, () = every card's; first price ¢; first shares; deeper levels, None = every card's; the whole one)
-        for key, stem, name, _ in PREOPEN_OWN:  # 1.154.75: BTC 5-minute's, ETH 5- and 15-minute's alike (1.155.5: every card of the table)
+        for key, stem, name, _ in table:  # 1.154.75: BTC 5-minute's, ETH 5- and 15-minute's alike (1.155.5: every card of the table; 1.155.17: every card picked)
             whole = ladder(f"PREOPEN_{stem}_LEVELS", "47x10,43x40（第一档在前；空 = 跟所有卡一样）") if stem == "BTC5" else []  # (1.154.37's, BTC 5-minute's alone)
             if whole and bad_ladder(whole):
                 raise ValueError(f"PREOPEN_{stem}_LEVELS（{name}自己的价格档位，含第一档）至多 {PREOPEN_MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、"
@@ -1026,7 +1040,7 @@ class PreopenSettings:
         if why := preopen_timing_problem(cancel, expiry, entry):  # 1.155.13: its own words, the way out in them (was a clause of the above)
             raise ValueError(f"所有卡的预挂时间（PREOPEN_CANCEL / EXPIRY / ENTRY_SECONDS）：{why}")
         own = []
-        for key, stem, name, _ in PREOPEN_OWN:  # 1.152.0's timing of BTC 5-minute's; 1.154.75 ETH 5- and 15-minute's alike
+        for key, stem, name, _ in table:  # 1.152.0's timing of BTC 5-minute's; 1.154.75 ETH 5- and 15-minute's alike (1.155.17: every card picked)
             t = [int_of(f"PREOPEN_{stem}_{part}", "0", True) for part in ("CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")]
             o_cancel, o_expiry, o_entry, o_ahead = (mine or general for mine, general in zip(t, (cancel, expiry, entry, ahead)))
             head = f"{name}自己的预挂时间（PREOPEN_{stem}_*，0 = 跟所有卡一样，按合起来的值算）："
@@ -1045,7 +1059,7 @@ class PreopenSettings:
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
                    weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, us_hours=us_hours, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
-                   app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
+                   app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked)
 
     @classmethod
     def from_config(cls, config: "Config", force: bool = False) -> "PreopenSettings":
@@ -1185,9 +1199,11 @@ class RuleSettings:
                    tuple(live.items()), lead, tail == "on")
 
 
-def preopen_own_keys(stem: str, name: str, since: str = "1.154.75") -> tuple[tuple[str, str, str], ...]:
+def preopen_own_control_keys(stem: str, name: str, since: str = "1.154.75") -> tuple[tuple[str, str, str], ...]:
     """A card's own pre-open settings on the control page (1.154.75: ETH 5- and 15-minute's, as BTC 5-minute's — PREOPEN_OWN;
-    1.155.5: BTC 15-minute's and BNB 5- and 15-minute's). ``since``: the version its hints name."""
+    1.155.5: BTC 15-minute's and BNB 5- and 15-minute's; 1.155.17: every other card's, preopen_own_table). ``since``: the version its
+    hints name. (1.155.17: named apart from preopen_own_keys, the pre-open mode's API keys — that one, defined further down, took
+    this name over once the module was read: a call made after it, as every other card's settings are made, reached the keys' one)"""
     only = f"只管 {name}卡（{since}）"
     return ((f"PREOPEN_{stem}_PRICE_CENTS", f"{name}：第一档价格（¢）", f"{only}；0 = 跟所有卡一样（上面的“预挂价格”）。1～50：{name}每场两边的第一档按这个价挂；"
              f"要比它后面的档位高——后面的档默认跟所有卡的一样，第一档调低到不比它们高时，把下面“更深的价格档位”也单独填上。改了只撤、重挂{name}第一档的单，别的卡不动"),
@@ -1218,9 +1234,10 @@ def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
 
 
 def preopen_own_values(settings: "PreopenSettings", plain: Callable[[float], str]) -> dict[str, str]:
-    """What is in force of each card's own settings (PREOPEN_OWN, BTC 5-minute's apart), as the control page shows it (Bot.control_value)."""
+    """What is in force of each card's own settings (PREOPEN_OWN, BTC 5-minute's apart; 1.155.17: every card's, preopen_own_table —
+    a card not picked has nothing of its own in force: 0 / empty), as the control page shows it (Bot.control_value)."""
     out: dict[str, str] = {}
-    for key, stem, _, _ in PREOPEN_OWN:
+    for key, stem, _, _ in preopen_own_table():
         if stem == "BTC5":
             continue  # (BTC 5-minute's: by their names there, as before)
         o = settings.own_of(key)
@@ -1239,9 +1256,12 @@ def preopen_own_in_force(settings: "PreopenSettings", plain: Callable[[float], s
     也要显示出来"): for each of a card's own settings left at 0 / empty (PREOPEN_OWN, BTC 5-minute's too), what that card is
     quoted and timed by instead — written as the setting itself is (none = its first level alone) — and whose it is: every
     card's, or, of BTC 5-minute's ladder, its whole ladder's of 1.154.37 where one is still set (the three settings stand over
-    it: parse). {setting: {"value", "of"}}; a setting with a value of its own is not in it — the page shows that value."""
+    it: parse). {setting: {"value", "of"}}; a setting with a value of its own is not in it — the page shows that value.
+    1.155.17: the cards picked to have settings of their own (PREOPEN_OWN_MARKETS) — the page shows no other card's."""
     out: dict[str, dict] = {}
-    for key, stem, _, _ in PREOPEN_OWN:
+    for key, stem, _, _ in preopen_own_table():
+        if key not in settings.own_picked:
+            continue
         o, timed, levels = settings.own_of(key), settings.timing(key), settings.levels_for(key)
         for part, mine, now in (("CANCEL_SECONDS", o.cancel_seconds, timed.cancel_seconds), ("EXPIRY_SECONDS", o.expiry_seconds, timed.expiry_seconds),
                                 ("ENTRY_SECONDS", o.entry_seconds, timed.entry_seconds), ("AHEAD_MINUTES", o.ahead_minutes, timed.ahead_minutes)):
@@ -1365,6 +1385,13 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "而我们的单要挂到开场前几秒。regular = 只挂常规时段（纽约 09:30–16:00）：跟以前一样，09:30 开盘后头几分钟的不挂。"
      "留空 = 23h；填了别的值（不认识的）按 regular，挂得少的那种。"
      "从 23h 改成 regular，已挂的夜盘、盘前、盘后场次按“设置不同”撤掉（不算再报价次数）。原策略不受影响：美股卡只在常规时段给建议。1.155.14"),
+    # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): which cards have settings of their own — a group (a tab) each
+    ("PREOPEN_OWN_MARKETS", "单独设置哪几张卡", "点亮的卡多出一个自己的标签页（比如点亮“黄金”就多出“黄金 15分”），里面是同样的七项："
+     "第一档价格、第一档每边份数、更深的价格档位、开场前几秒撤单、签名到期、距开场不足几秒不再新挂、只挂几分钟内开始的场次，"
+     "留 0 / 留空 = 跟所有卡一样，只管这一张卡。默认点亮原来那六张：BTC、ETH、BNB 的 5 分和 15 分。"
+     "取消点亮 = 这张卡全部跟所有卡一样，标签页收起；它已经存的单独设置留着、不起作用，再点亮就恢复"
+     "（期间改过所有卡的设置、和它存的合不上的，那一项会删掉并说明）。只点亮、不填，什么都不变。"
+     "和“预挂哪几张卡”互不影响：这里只决定哪些卡可以单独设置，挂不挂还看那一项（1.155.17）"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_KEEP_PLACED", "改设置只对新挂的生效", "关（默认）= 改了某一档的价格或份数、去掉某一档、或把“签名开场前几秒到期”改大，已挂的单里跟新设置不一样的那些会撤掉、按新设置重挂"
      "（排队位置丢掉，一天的场次全部挂回要几个小时）。开 = 这些已挂的单一张都不撤：按挂出去时的价格、份数和签的到期时间留到开场前，新设置只管之后新挂的单；"
@@ -1404,8 +1431,9 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_BTC5_AHEAD_MINUTES", "BTC 5 分钟：只挂几分钟内开始的场次", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。1440 = 挂满：Predict 发布的场次全部挂上，"
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
-    *preopen_own_keys("ETH5", "ETH 5 分钟"), *preopen_own_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
-    *preopen_own_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_keys("BNB5", "BNB 5 分钟", "1.155.5"), *preopen_own_keys("BNB15", "BNB 15 分钟", "1.155.5"),
+    *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
+    *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),
+    *preopen_own_control_keys("BNB15", "BNB 15 分钟", "1.155.5"),
     ("PREOPEN_BTC5_LEVELS", "BTC 5 分钟：整串价格档位（旧写法）", "1.154.37 的写法，留着兼容：价格x份数、逗号分隔、第一档在前，如 47x10,43x40，一次把 BTC 5 分钟的所有档写全；空 = 不用。"
      "1.154.56 起用“开盘前预挂 · BTC 5 分钟”那一组里的“第一档价格”“第一档每边份数”“更深的价格档位”分开填就行——那三项填了的，盖在这里的整串之上"),
     ("PREOPEN_APP_TRADING_PER_MIN", "Predict 限额：Trading（每分钟）", "照抄 Predict 开发者后台 → 预挂那把 Key 所在的 App → Rate limits 页上 “Trading … requests per minute” 的数（比如 5000、2000）；"
@@ -11539,6 +11567,61 @@ def preopen_cards() -> tuple:
     return (*WINDOW_UPDOWN_MARKETS, *HOURLY_UPDOWN_MARKETS, *DAY_WINDOW_MARKETS)
 
 
+def preopen_own_stem(key: str) -> str:
+    """1.155.17: the stem of a card's own pre-open variables — its key without the dash and the minutes' M: XAU-15M → XAU15
+    (PREOPEN_XAU15_*), BTC-1H → BTC1H, BTC-1D → BTC1D; the six of PREOPEN_OWN come out as they were named (BTC-5M → BTC5)."""
+    stem = key.replace("-", "")
+    return stem[:-1] if stem.endswith("M") else stem
+
+
+def preopen_own_name(card: Any) -> str:
+    """...and the card's name in those settings' labels, hints and refusals, as the six's are written: 黄金 15 分钟, BTC 小时, BTC 日."""
+    if isinstance(card, HourlyUpDownSpec):
+        return f"{card.coin} 小时"
+    if isinstance(card, DayWindowSpec):
+        return f"{card.coin} 日"
+    return f"{card.coin} {card.minutes} 分钟"
+
+
+def preopen_own_table() -> tuple:
+    """Every card that may have pre-open settings of its own (1.155.17, the owner: "预挂的市场可以自定义单独设置") — (card key, the
+    variables' stem, its name, its group on the control page): the six of PREOPEN_OWN first, as named and grouped since 1.152.0 /
+    1.154.75 / 1.155.5, then every other card the mode quotes in the order the control page's chips list them (PREOPEN_MARKETS), each
+    in a group 预挂·<stem>. Which of them are read is PREOPEN_OWN_MARKETS's (PreopenSettings.own_picked). Read at each use, as
+    preopen_cards is."""
+    known = {key for key, *_ in PREOPEN_OWN}
+    chips = {short: i for i, (short, _) in enumerate(CONTROL_FORMS["PREOPEN_MARKETS"]["options"])}
+    rest = sorted((c for c in preopen_cards() if c.key not in known), key=lambda c: chips.get(c.short, len(chips)))  # (stable: one not a chip last)
+    return (*PREOPEN_OWN, *((c.key, preopen_own_stem(c.key), preopen_own_name(c), "预挂·" + preopen_own_stem(c.key)) for c in rest))
+
+
+def preopen_own_pick(e: Mapping) -> frozenset:
+    """1.155.17: the cards PREOPEN_OWN_MARKETS picks to have pre-open settings of their own, named as PREOPEN_MARKETS's — all = every
+    card that may (preopen_own_table), none = none, empty = the six of PREOPEN_OWN (as every version before read them); a name that is
+    no card raises ValueError. Read by itself: a save that picks a card weighs the values it brings back (Bot.control_woken)."""
+    named = [w.strip() for w in str(e.get("PREOPEN_OWN_MARKETS", "")).replace("，", ",").split(",") if w.strip()]
+    if not named:
+        return PREOPEN_OWN_DEFAULT
+    cards = frozenset(key for key, *_ in preopen_own_table())
+    stems = {r.short.lower(): r.key for r in preopen_cards()}
+    picked = (cards if any(w.lower() == "all" for w in named) else frozenset() if any(w.lower() == "none" for w in named)
+              else frozenset(stems.get(w.lower(), w.upper()) for w in named))
+    if not picked <= cards:
+        raise ValueError(f"PREOPEN_OWN_MARKETS（单独设置哪几张卡）只能是 {'、'.join(sorted(stems))}（逗号分隔）、all 或 none")
+    return picked
+
+
+PREOPEN_OWN_PARTS = ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")
+
+
+def preopen_own_setting_cards() -> dict[str, str]:
+    """1.155.17: each card's own setting on the control page -> that card's key (BTC 5-minute's whole ladder of 1.154.37 too): the page
+    shows a card's while it is picked (PREOPEN_OWN_MARKETS), and a save that picks one weighs the values it had (Bot.control_woken)."""
+    out = {f"PREOPEN_{stem}_{part}": key for key, stem, _, _ in preopen_own_table() for part in PREOPEN_OWN_PARTS}
+    out["PREOPEN_BTC5_LEVELS"] = "BTC-5M"
+    return out
+
+
 # --- the review page's 市场涨跌统计 (1.143.0): each window's up or down by Binance's 1-minute candles -------------------------------
 TALLY_CHUNK_MS = 1000 * 60_000  # candles read 1,000 minutes a request, the chunks aligned on the epoch: a closed chunk is kept, never read again
 TALLY_MAX_DAYS = 31             # the longest range asked for at once
@@ -15185,6 +15268,16 @@ CONTROL_FORMS: dict[str, dict] = {
 CONTROL_FORMS["PREOPEN_WEEKEND_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
                                            "nonecap": "无（周末一张都不挂）",
                                            "offask": "一键全关：北京时间周六 00:00 到周一 08:00 开始的场次一张都不挂，周末里已挂的撤掉（再点亮一张卡就恢复）。继续？"}
+# 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards with settings of their own, picked as PREOPEN_MARKETS's (the same chips);
+# its 一键全关 and its "none" in its own words. Then every other card's own seven (preopen_own_table: the six's are above), a group each,
+# labelled, hinted and preset as the six's are — CONTROL_KEYS takes them here, once the cards are defined
+CONTROL_FORMS["PREOPEN_OWN_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
+                                       "nonecap": "无（所有卡都跟所有卡的设置一样）",
+                                       "offask": "一键全关：所有卡都不再单独设置，全部按所有卡的设置挂（各卡已存的单独设置留着、不起作用，再点亮那张卡就恢复）。继续？"}
+for _key, _stem, _name, _group in preopen_own_table()[len(PREOPEN_OWN):]:
+    CONTROL_KEYS += preopen_own_control_keys(_stem, _name, "1.155.17")
+    CONTROL_FORMS.update(preopen_own_forms(_stem, _group))
+CONTROL_KEY_SET = frozenset(k for k, _, _ in CONTROL_KEYS)
 CONTROL_CLEARABLE = (frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
                      # 1.155.10 (outside audits, 12-04: B P1-15): ...and the pre-open ladders whose empty button means something of its own —
                      # 只挂第一档, 跟所有卡一样, 不用: it removed the saved value, and the environment's ladder (a longer one) came back
@@ -19695,7 +19788,7 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
     table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏","时刻不详（当时撤单后才读到）"],cs.cuts.map((x,i)=>[sk(x.label,i),x.n,poPn(x.pnl),poPn(x.avoided),lateCell(x)])),
     hint("每一边的成交按第一次看到的时刻算：早于撤单时间的照样成交，其余的避开（一场两边都成交、另一边来得晚的，提前撤就只剩先成交的那一边）；不早于当时撤单时间的几档照实际算——那些成交在当时的撤单下照样发生；"
       +"当时撤单后才读到的成交时刻不详，单列在最后一栏，不算避开，也不参与比较。靠近开场的几档会偏乐观（成交时刻看到得晚）；1.154.82 之前的成交只记了每张单第一次成交的时刻，后来补的份数按那一刻算。"
-      +"这张卡的撤单时间在控制台单独设（BTC、ETH、BNB 的 5 分钟和 15 分钟卡各有一组）。"));
+      +"这张卡的撤单时间可以在控制台单独设：“预挂”里“单独设置哪几张卡”点亮它，就多出它自己的一组（1.155.17 起哪张卡都行，原来只有 BTC、ETH、BNB 的 5 分钟和 15 分钟）。"));
   kids.push($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏"],(d.sides||[]).map(x=>[x.name,x.records,x.filled_windows||"—",num(x.filled),usd(x.volume),poWl(x),x.settled?poPn(x.pnl):"—"]),{first:["盈亏","已结算"]}));
   if((d.levels||[]).length)kids.push($("div","sub","按价格档：预期（按五五开）对实际"),poLevels(d.levels));  // 1.154.34: the EV columns
   kids.push(hint("怎么看：只成交一边时成交那边赢不到一半、偏离低于 −2σ，就是被知道方向的人挑着吃（逆向选择），不是运气；亏损挤在某几个开始时间，或者越早成交越亏，多半是那几个钟点标的休市、刚开盘或有固定的消息。两边都成交的场次，配成对的份数两边对冲，每对稳赚 1 − 两边价格；两边份数不等时多出的那几份是单边押注，算进只成交一边，按份数看赢了多少。",
@@ -20940,7 +21033,11 @@ async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
   const q={on:"切到 LIVE=on 后，模拟交易的每个决定都会在 Predict 真实下单。继续？",off:"切到 LIVE=off 会撤掉未成交的真实挂单并回到只记账（已有持仓继续跟踪到结算）。继续？",pause:"切到 LIVE=pause：登录 Predict、可自检和挂单测试，不开新仓。继续？"}[v];
   askAct({action:"mode",value:v},q,{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
-const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂15","开盘前预挂 · BTC 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E5","开盘前预挂 · ETH 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂B5","开盘前预挂 · BNB 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂B15","开盘前预挂 · BNB 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
+const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
+// 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): each card picked to have settings of its own (单独设置哪几张卡) a group of its own
+// right after the pre-open one, as the server lists them (own_groups: [group, title, tab]) — BTC 5分 … BNB 15分 by default, as they were
+function groupsNow(){const own=((data&&data.own_groups)||[]).map(g=>[g[0],g[1]]),i=GROUPS.findIndex(([g])=>g==="预挂")+1;return [...GROUPS.slice(0,i),...own,...GROUPS.slice(i)]}
+function tabName(g){const o=((data&&data.own_groups)||[]).find(x=>x[0]===g);return o?o[2]:TAB_NAMES[g]||g}
 function fmt(s,v){return s.unit==="$"?"$"+v:s.unit==="¢"?v+"¢":s.unit?v+" "+s.unit:v}
 function capOf(s,v){return s.captions&&s.captions[v]?"（"+s.captions[v]+"）":""}  // a preset's own name: 1440 分钟（挂满） (1.152.2)
 function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.map(o=>o[0]):s.value.split(",")):[s.value])}
@@ -21023,26 +21120,26 @@ function card(s){
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
   return c}
-const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","预挂5":"BTC 5分","预挂15":"BTC 15分","预挂E5":"ETH 5分","预挂E15":"ETH 15分","预挂B5":"BNB 5分","预挂B15":"BNB 15分","规则":"规则","高级":"高级"};
+const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","规则":"规则","高级":"高级"};  // (1.155.17: a card's own group, its name from own_groups — tabName)
 function renderSettings(){if(!data)return;
   const box=$("cards"),a=document.activeElement;
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
   $("adv").textContent=hintsAll?"收起全部说明":"展开全部说明";
   // 1.154.88: a tab a group (its cards, how many changed here), 已改 (every card changed here), 全部; a search over every card
-  const shown=data.settings.filter(s=>s.kind!=="detail"),changed=s=>!!(s.saved||s.overridden);
-  if(!GROUPS.some(([g])=>g===setTab)&&setTab!=="已改"&&setTab!=="全部")setTab=(data.settings.find(x=>x.key==="PREOPEN_15M")||{}).value==="on"?"预挂":"策略";  // (a first visit: the pre-open group while the mode is on)
+  const shown=data.settings.filter(s=>s.kind!=="detail"),changed=s=>!!(s.saved||s.overridden),groups=groupsNow();
+  if(!groups.some(([g])=>g===setTab)&&setTab!=="已改"&&setTab!=="全部")setTab=(data.settings.find(x=>x.key==="PREOPEN_15M")||{}).value==="on"?"预挂":"策略";  // (a first visit: the pre-open group while the mode is on)
   const tabs=$("gtabs");tabs.replaceChildren();
   const tab=(id,name,n,c)=>{const b=el("button","gtab"+(setTab===id&&!setQ?" sel":""));b.dataset.tab=id;b.append(name,el("span","n",String(n)));if(c)b.append(el("span","chg","改 "+c));
     b.setAttribute("aria-pressed",setTab===id&&!setQ?"true":"false");tabs.append(b)};  // (1.154.89, A04: the group shown, pressed)
-  GROUPS.forEach(([g])=>{const items=shown.filter(s=>s.group===g);if(items.length)tab(g,TAB_NAMES[g]||g,items.length,items.filter(changed).length)});
+  groups.forEach(([g])=>{const items=shown.filter(s=>s.group===g);if(items.length)tab(g,tabName(g),items.length,items.filter(changed).length)});
   tab("已改","已改",shown.filter(changed).length,0);tab("全部","全部",shown.length,0);
   if(a&&a.tagName==="INPUT"&&box.contains(a))return;  // someone is typing a value: leave the cards as they are
   box.replaceChildren();
   const q=setQ.toLowerCase(),many=!!q||setTab==="已改"||setTab==="全部";
   const want=s=>q?(s.label+" "+s.hint+" "+s.key).toLowerCase().includes(q):setTab==="全部"||(setTab==="已改"?changed(s):s.group===setTab);
   let n=0;
-  GROUPS.forEach(([g,title])=>{const items=shown.filter(s=>s.group===g&&want(s));if(!items.length)return;
-    if(many||title!==(TAB_NAMES[g]||g))box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k){box.append(k);n++}})});
+  groups.forEach(([g,title])=>{const items=shown.filter(s=>s.group===g&&want(s));if(!items.length)return;
+    if(many||title!==tabName(g))box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k){box.append(k);n++}})});
   if(q)box.prepend(el("div","found",n?"找到 "+n+" 项（清空搜索框回到分组）":"没有找到含“"+setQ+"”的设置"));
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"))}
 $("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";
@@ -32215,7 +32312,8 @@ class Bot:
             return Config.from_env({**env, **saved}), {}
         except ValueError:
             pass  # one value or more no longer fits: rebuilt below
-        rank = lambda key: 0 if key in Bot.CONTROL_RISK_KEYS else 2 if key == "PREOPEN_15M" else 1
+        # (1.155.17: PREOPEN_OWN_MARKETS before the other values: a card's own that no longer fits is dropped, not the pick that reads it)
+        rank = lambda key: 0 if key in Bot.CONTROL_RISK_KEYS else 1 if key == "PREOPEN_OWN_MARKETS" else 3 if key == "PREOPEN_15M" else 2
         order = sorted(saved, key=rank)  # stable: the others in their saved order
         config, kept, why = Config.from_env(dict(env)), {}, {}
         grown = True
@@ -32324,7 +32422,14 @@ class Bot:
                     self.vols.calib = self.sigma_calibs()
 
     def control_value(self, key: str) -> str:
-        """A control setting's value in force, as the variable would be written."""
+        """A control setting's value in force, as the variable would be written. (Read off the config alone, as it always was:
+        called with a stand-in that holds only ``config`` too — Bot.control_values by name, not by the stand-in's attribute.)"""
+        return Bot.control_values(self).get(key, "")
+
+    def control_values(self) -> dict[str, str]:
+        """Every control setting's value in force (control_value), worked out once — 1.155.17: the page's data and a save read them
+        all, and the table was built for each of them: 324 settings with every card's own (preopen_own_table) made that 105,000 entries
+        a poll of the page, on the event loop."""
         c = self.config
         flag = lambda value: "on" if value else "off"
         plain = lambda value: f"{value:.10g}"  # 1000000, never 1e+06
@@ -32367,6 +32472,8 @@ class Bot:
                   "PREOPEN_WEEKEND": c.preopen.weekend_mode,  # (btc: 1.154.86; 1.154.87: as given — PREOPEN_WEEKEND_MARKETS=none turns the weekend off, not this)
                   "PREOPEN_WEEKEND_MARKETS": ("all" if c.preopen.weekend_pick is None else "none" if not c.preopen.weekend_pick
                                               else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.weekend_pick)),  # 1.154.87
+                  "PREOPEN_OWN_MARKETS": ("all" if c.preopen.own_picked >= {key for key, *_ in preopen_own_table()} else "none" if not c.preopen.own_picked
+                                          else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.own_picked)),  # 1.155.17
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
                   "PREOPEN_US_HOURS": c.preopen.us_hours,  # 1.155.14 (美股 23 小时)
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
@@ -32393,7 +32500,7 @@ class Bot:
                   "LIVE_RETRY_SECONDS": str(c.live_retry), "LIVE_TAKER_RETRY_SECONDS": str(c.live_taker_retry),
                   "LIVE_AUTO_REDEEM": flag(c.live_auto_redeem), "LIVE_REDEEM_MIN_USD": plain(c.live_redeem_min_usd),
                   "LIVE_NOTIFY": flag(c.live_notify), "LIVE_ORPHAN_CANCEL": flag(c.live_orphan_cancel)}
-        return values.get(key, "")
+        return values
 
     CONTROL_HISTORY = 200  # the control page's record list: the resting orders, the positions and this many finished records (control_records)
 
@@ -32436,14 +32543,22 @@ class Bot:
         saved = self.store.get("control:env") or {}
         totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
         in_force = preopen_own_in_force(self.config.preopen, lambda value: f"{value:.10g}")  # 1.155.6: a card's own left at 0 / empty — what holds for it
+        # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards picked to have settings of their own (PREOPEN_OWN_MARKETS) — theirs
+        # are shown, each card's in a group of its own (own_groups: [group, title, tab], in the table's order); a card not picked, none
+        picked = self.config.preopen.own_picked
+        hidden = {k for k, card in preopen_own_setting_cards().items() if card not in picked}
+        values = self.control_values()
+        own_groups = [[group, f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）", tally_name(card) if (card := tally_card(key)) else name]
+                      for key, _, name, group in preopen_own_table() if key in picked]
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
                 "enabled": bool(self.config.web_control_key), "mode": "paper", "live": None,
-                "settings": [{"key": key, "label": label, "hint": hint, "value": self.control_value(key),
+                "settings": [{"key": key, "label": label, "hint": hint, "value": values.get(key, ""),
                               "saved": str(saved.get(key, "")) if isinstance(saved, dict) else "", "env": self.config.env.get(key, ""),
                               "overridden": isinstance(saved, dict) and key in saved,  # saved, if only as "" (CONTROL_CLEARABLE)
                               **CONTROL_FORMS.get(key, {"kind": "number", "group": "高级", "presets": [], "unit": ""}),
                               **({"inforce": in_force[key]} if key in in_force else {})}
-                             for key, label, hint in CONTROL_KEYS],
+                             for key, label, hint in CONTROL_KEYS if key not in hidden],
+                "own_groups": own_groups,
                 "scope": sim_scope(self.config), "checks": self.sim_checks(now_ms), "catalog": self.sim_catalog(now_ms),
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
                 "presets": [{"name": n, "label": l, "hint": h, "values": dict(v)} for n, l, h, v in CONTROL_PRESETS],
@@ -32568,6 +32683,9 @@ class Bot:
         stale = {k: why for k, why in stale.items() if k not in values}  # a key the request sends is the request's to decide
         for key in stale:  # a saved value that stopped validating since: dropped, the save goes on
             saved.pop(key, None)
+        for key, why in self.control_woken(before_saved, saved, values).items():  # 1.155.17: a card picked again, its own that no longer fits
+            saved.pop(key, None)
+            stale[key] = why
         try:
             config = Config.from_env({**self.config.env, **saved})
         except ValueError as error:
@@ -32586,12 +32704,63 @@ class Bot:
                 else:
                     return {"ok": False, "message": clean_error(error)}
         config = dataclasses.replace(config, env=self.config.env)
-        before = {key: self.control_value(key) for key, _, _ in CONTROL_KEYS}
+        before = self.control_values()  # (1.155.17: once — every value was worked out afresh for each key)
+        was_picked = self.config.preopen.own_picked
         self.store.put("control:env", saved)
         self.apply_config(config)
-        words = [f"{key}={self.control_value(key)}（原 {before[key]}）" for key in changed if self.control_value(key) != before[key]]
-        words += [f"{key} 保存的值已失效、已删除，现在 {self.control_value(key)}（{brief_error(why, 80)}）" for key, why in stale.items()]
+        after = self.control_values()
+        words = [f"{key}={after.get(key, '')}（原 {before.get(key, '')}）" for key in changed if after.get(key, "") != before.get(key, "")]
+        words += [f"{key} 保存的值已失效、已删除，现在 {after.get(key, '')}（{brief_error(why, 80)}）" for key, why in stale.items()]
+        # 1.155.17: a card picked to have settings of its own, or no longer — which tab came, which went (its saved values kept, unread)
+        tabs = lambda keys: "、".join(tally_name(card) if (card := tally_card(key)) else name for key, _, name, _ in preopen_own_table() if key in keys)
+        if gained := tabs(self.config.preopen.own_picked - was_picked):
+            words.append(f"多出标签页：{gained}（在“预挂”后面）")
+        if lost := tabs(was_picked - self.config.preopen.own_picked):
+            words.append(f"收起：{lost}（这几张卡全部跟所有卡一样；它们存的单独设置留着、不起作用，再点亮就恢复）")
         return {"ok": True, "message": ("已保存并生效：" + "；".join(words)) if words else "已保存，设置没有变化。"}
+
+    def control_woken(self, before_saved: Mapping[str, str], saved: Mapping[str, str], values: Mapping) -> dict[str, str]:
+        """1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the saved own settings of the cards this save picks again
+        (PREOPEN_OWN_MARKETS) that no longer fit — {key: why}. A card not picked keeps what was saved for it, unread (parse): every
+        card's ladder or timing may have changed meanwhile, and its own, read again, may no longer go with them. Refused as a whole,
+        the pick could not be saved, and the values that stood in its way are on a tab the page shows only once it is — they are
+        laid back one at a time as control_prune lays the saved values at the start, and those that no longer read are dropped (the
+        answer names them). Only those this request does not send itself; the values of the environment are never dropped."""
+        env = self.config.env
+        try:
+            woke = preopen_own_pick({**env, **saved}) - preopen_own_pick({**env, **before_saved})
+        except ValueError:
+            return {}  # (a name that is no card: the request's own refusal says so)
+        cards = preopen_own_setting_cards()
+        mine = [k for k in saved if k not in values and cards.get(k) in woke]
+        if not mine:
+            return {}
+        rest = {k: v for k, v in saved.items() if k not in mine}
+        check = lambda extra: PreopenSettings.from_env({**env, **rest, **extra}, force=True)
+        try:
+            check({key: saved[key] for key in mine})
+            return {}  # (all of them still fit — as a rule: nothing dropped, and no passes one at a time)
+        except ValueError:
+            pass
+        try:
+            check({})
+        except ValueError:
+            return {}  # the rest does not read either: the request's own refusal says why, as before
+        kept: dict[str, str] = {}
+        why: dict[str, str] = {}
+        grown = True
+        while grown:  # (passes repeat while one keeps something more: a pair valid only together is kept, as control_prune keeps it)
+            grown = False
+            for key in mine:
+                if key in kept:
+                    continue
+                try:
+                    check({**kept, key: saved[key]})
+                except ValueError as error:
+                    why[key] = clean_error(error)
+                    continue
+                kept[key], grown = saved[key], True
+        return {key: why[key] for key in mine if key not in kept}
 
     async def live_control(self, action: str, data: dict) -> dict:
         return {"ok": False, "message": "真实交易模块未加载（LIVE=off，没有配置 PREDICT_PRIVATE_KEY）：这里只能改模拟交易的参数。"}

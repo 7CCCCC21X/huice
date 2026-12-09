@@ -263,8 +263,8 @@ def empty_choices_hold() -> None:
     plain = bot_of(WEB_CONTROL_KEY=KEY)
     assert plain.control_set({"SIM_MARKET_BLEND": "", "PREOPEN_LEVELS": ""})["ok"]
     assert not {"SIM_MARKET_BLEND", "PREOPEN_LEVELS"} & set(plain.store.get("control:env") or {})
-    assert {k for k in m.CONTROL_CLEARABLE if k.startswith("PREOPEN_")} == {"PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS",
-                                                                             *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.PREOPEN_OWN)}
+    assert {k for k in m.CONTROL_CLEARABLE if k.startswith("PREOPEN_")} == {"PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS",  # (1.155.17: every card's)
+                                                                             *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.preopen_own_table())}
     print("EMPTY_CHOICES_HOLD_OK")
 
 
