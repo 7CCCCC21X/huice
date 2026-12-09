@@ -9,6 +9,7 @@ Run: python tests/test_audit8_live.py
 """
 import asyncio
 import copy
+import os
 import pathlib
 import sys
 import time
@@ -521,7 +522,60 @@ async def the_account_stays_out_of_groups() -> None:
     print("P2_14_ACCOUNT_OUT_OF_GROUPS_OK")
 
 
+# --- P2-16 -------------------------------------------------------------------------------------------------------------------------
+async def what_is_past_is_let_go() -> None:
+    """P2-16: what the trader keeps of things past goes once it says nothing more (live_prune_memory, an hour apart): a redeem's failure
+    past its retry hour and its error, a notice's pace past its own, a market's details not read for two days; the window samples' keys
+    of windows the cards have left; the express lane's withdrawals past their cooldown; the rule taker's journal begun anew past its size
+    once the store holds every line of it."""
+    import rules as R
+    import tempfile
+    bot = make_bot()
+    now = time.monotonic()
+    bot.live_redeem_failed.update({"old": now - bot.LIVE_REDEEM_RETRY_SECONDS - 5, "new": now - 60})
+    errors = bot.__dict__.setdefault("live_redeem_errors", {})
+    errors.update({"old": "gas", "new": "gas", "gone": "x"})
+    bot.live_noted.update({"kill": now - 7 * 3600, "redeem:out": now - 3600})
+    bot.live.markets.update({"1": L.MarketInfo("1", [], None, False, False, "c", "OPEN", now - bot.LIVE_MARKET_KEEP_SECONDS - 1),
+                             "2": L.MarketInfo("2", [], None, False, False, "c", "OPEN", now - 60)})
+    assert bot.live_prune_memory() == 5
+    assert (set(bot.live_redeem_failed), set(errors), set(bot.live_noted), set(bot.live.markets)) == ({"new"}, {"new"}, {"redeem:out"}, {"2"})
+    assert bot.live_prune_memory() == 0, "an hour apart"
+    # the window samples' keys: those of the windows the cards are on alone
+    bot.wsample_done.update(f"wsample:old-window-{i}:120" for i in range(200))
+    bot.window_sample(bot.market.now_ms())
+    assert not [k for k in bot.wsample_done if "old-window" in k], len(bot.wsample_done)
+    # the express lane's withdrawals past their cooldown
+    bot.sim_express_withdrawn.update({f"t{i}": (now - 60, 0.5) for i in range(300)})
+    bot.sim_express_note("fresh", 0.42)
+    assert set(bot.sim_express_withdrawn) == {"fresh"}, len(bot.sim_express_withdrawn)
+    # the rule taker's journal: begun anew past its size once the store has written all it was given — never while the store is behind
+    with tempfile.TemporaryDirectory() as folder:
+        store = m.Store(str(pathlib.Path(folder) / "x.sqlite3"))
+        try:
+            taker = types.SimpleNamespace(store=store, journal_cut=True)
+            path = str(pathlib.Path(folder) / "x.sqlite3") + R.JOURNAL_SUFFIX
+            taker.journal_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            os.write(taker.journal_fd, b"x" * 100)
+            assert not R.RuleTaker.rotate_journal(taker) and os.path.getsize(path) == 100, "under its size: kept"
+            os.write(taker.journal_fd, b"x" * R.JOURNAL_ROTATE_BYTES)
+            store.put("k", {"v": 1})
+            behind = store.reached
+            store.reached = lambda mark, timeout=0: False
+            assert not R.RuleTaker.rotate_journal(taker), "the store behind: the journal kept"
+            store.reached = behind
+            store.flush()
+            assert R.RuleTaker.rotate_journal(taker) and os.path.getsize(path) == 0 and taker.journal_cut is False
+            os.write(taker.journal_fd, b"next\n")
+            assert os.path.getsize(path) == 5, "appended from its start again"
+            os.close(taker.journal_fd)
+        finally:
+            store.close()
+    print("P2_16_PAST_LET_GO_OK")
+
+
 async def run() -> None:
+    await what_is_past_is_let_go()
     await the_account_stays_out_of_groups()
     await the_stop_inside_its_budget()
     await the_wallet_is_one()

@@ -24013,6 +24013,7 @@ class Bot:
         error and what held it back; scored once the market has its result (window_resolve; /calib, /samples). A sample
         due longer than WSAMPLE_LATE_MS ago (a restart) is passed over. The number taken now."""
         taken = 0
+        current: set[str] = set()  # (1.155.18: the keys of the windows the cards are on now — wsample_done keeps these alone, below)
         for mkt in self.updowns.values():
             kind = self.window_kind(mkt)
             if not kind:
@@ -24021,6 +24022,7 @@ class Bot:
             for left in WSAMPLE_HORIZONS[kind]:
                 due = spec.end_ms + 60_000 - left * 1000
                 key = f"wsample:{spec.slug}:{left}"
+                current.add(key)
                 if now_ms < due or key in self.wsample_done:
                     continue
                 self.wsample_done.add(key)
@@ -24028,6 +24030,10 @@ class Bot:
                     continue  # another moment than the one meant, or taken before a restart
                 self.store.put(key, self.window_snapshot(mkt, kind, left, now_ms))
                 taken += 1
+        if len(self.wsample_done) > 2 * len(current) + 64:
+            # 1.155.18 (the sixth outside audit, P2-16): a window the cards have moved past is never asked of again — its keys were kept for
+            # good, some 9,500 a day on a process up for weeks
+            self.wsample_done &= current
         # (1.154.25: the day's pruning reads every sample — seconds of the event loop: with a clear stretch ahead of the rule taker)
         if self.day_pass_due(self.wsample_pruned):
             self.wsample_pruned = time.monotonic()
@@ -29817,6 +29823,15 @@ class Bot:
             self.predict.updated(key)
         self.sim_cooling_timers[tid] = loop.call_later(left + 0.1, fire)
 
+    def sim_express_note(self, tid: str, price: float) -> None:
+        """The express lane withdrew ``tid``'s order at ``price`` now (sim_express_cooling). 1.155.18 (the sixth outside audit, P2-16): the
+        slots past their cooldown let go once there are many — an entry a slot, kept for good on a process up for weeks."""
+        self.sim_express_withdrawn[tid] = (time.monotonic(), price)
+        if len(self.sim_express_withdrawn) > 256:
+            cut = time.monotonic() - self.SIM_EXPRESS_COOLDOWN_SECONDS
+            for old in [k for k, v in self.sim_express_withdrawn.items() if v[0] < cut]:
+                self.sim_express_withdrawn.pop(old, None)
+
     def sim_express_cooling(self, tid: str, price: float) -> bool:
         """Whether the express lane leaves this slot alone: it withdrew the slot's order within SIM_EXPRESS_COOLDOWN_SECONDS
         and the order it would place now is at the same price — a fair price flickering about the bar, the same order
@@ -29862,7 +29877,7 @@ class Bot:
                 if why:
                     self.sim_withdraw(trade, why, now_ms)
                     trade["withdrawn"]["rule"] = True
-                    self.sim_express_withdrawn[tid] = (time.monotonic(), float(trade.get("price") or 0))
+                    self.sim_express_note(tid, float(trade.get("price") or 0))
                     if float(trade.get("shares") or 0) <= 1e-9:
                         rekeys.append(tid)
             if trade_mark(trade) != before:

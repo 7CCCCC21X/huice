@@ -176,6 +176,7 @@ MAX_ATTEMPTS = 5       # a window's quotes that ended by its own failure, at mos
 # are counted afresh from the records at the start: 3 or 4 is under 5), the refused ones REFUSED_RETRY_MS after their refusal as before
 BULK_MIN_IDS = 40        # more orders than this to withdraw at once (a pause, a settings change, the mode off) go in batches that wait out a rate limit (1.141.0)
 BULK_WORKERS = 4         # ...holding at most this many of the cancel client's requests (live.PredictApi.PARALLEL: one left for a window at its cancel time)
+SKIPPED_KEEP = 2000      # 1.155.18 (P2-16): the windows not placed kept (Controller.skipped: the status names the last three) — half go past it
 STOP_CANCEL_S = 600      # a controller that crashed withdraws for this long at most on its way out (was 12 s for any stop: a book of thousands mostly stayed)
 DEAD_WITHDRAW_S = 30     # a crashed controller's withdrawal from an operator's command: this long at most, the command waiting (1.141.1)
 BULK_REFUSED_MAX = 2     # a pair whose batch withdrawal stopped on a refusal of the request this often goes to the per-pair path (an id of its own Predict will not take)
@@ -242,6 +243,10 @@ class Ledger:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.conn = sqlite3.connect(path)
+        if self.conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+            # 1.155.18 (the sixth outside audit, P2-16): a new file hands the pages the archive's purge frees back to the disk (release_space);
+            # a file made before keeps its own setting (a change needs a VACUUM of it all) and reuses them for what it writes next
+            self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.conn.execute("PRAGMA journal_mode=WAL")
         # 1.155.18 (the sixth outside audit, P2-13): NORMAL, as the bot's own store — under WAL a commit is then kept through a crash or a
         # kill of the process (the case a redeploy is), only a power loss of the host may take the last ones back (never the file's
@@ -782,7 +787,25 @@ class Ledger:
                 break
         if at != saved:
             self.kept(PURGE_AT_KEY, at)  # (records passed by and kept: not read again)
+        if done:
+            self.release_space()
         return done
+
+    RELEASE_PAGES = 2048  # release_space: at most this many pages a pass (8 MB at SQLite's 4 KB)
+
+    def release_space(self) -> int:
+        """1.155.18 (the sixth outside audit, P2-16): the pages a purge freed handed back to the disk — RELEASE_PAGES at most a pass — where
+        the file can (auto_vacuum INCREMENTAL: one made by 1.155.18 on); an older file reuses them for what it writes next. The pages
+        released; never raises."""
+        try:
+            if self.conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                return 0
+            free = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+            if free:
+                self.conn.execute(f"PRAGMA incremental_vacuum({min(free, self.RELEASE_PAGES)})").fetchall()
+            return min(free, self.RELEASE_PAGES)
+        except sqlite3.Error:
+            return 0
 
     def has_archive(self) -> bool:
         return self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive'").fetchone() is not None
@@ -799,6 +822,10 @@ class Ledger:
                 yield json.loads(body)
 
     def close(self) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            # 1.155.18 (the sixth outside audit, P2-16): the write-ahead log folded in and cut back at a clean close — left to grow to its
+            # last peak until the next checkpoint (a start's first reads)
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         self.conn.close()
 
     def kept(self, name: str, value: Any = None) -> Any:
@@ -5831,8 +5858,7 @@ class Controller:
             self.keep_details(str(market["id"]), market)
         c = candidate(market, self.now(), self.owner.config, self.settings)
         if c is None:
-            self.skipped[slug] = candidate_problem(market, self.now(), self.owner.config, self.settings)
-            self.skipped_at[slug] = self.now()
+            self.note_skipped(slug, candidate_problem(market, self.now(), self.owner.config, self.settings))
             return
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
@@ -5896,6 +5922,15 @@ class Controller:
         for error in await asyncio.gather(*(one(ps) for ps in batch.values()), return_exceptions=True):
             if isinstance(error, BaseException):
                 raise error
+
+    def note_skipped(self, slug: str, why: str) -> None:
+        """A listed window not placed, and why (the status's 没挂的已发布场次; asked again SKIP_RETRY_MS on). 1.155.18 (the sixth outside audit,
+        P2-16): past SKIPPED_KEEP the oldest half let go — every listing passed over was kept for good on a process up for weeks."""
+        self.skipped[slug], self.skipped_at[slug] = why, self.now()
+        if len(self.skipped) > SKIPPED_KEEP:
+            for old in list(self.skipped)[:len(self.skipped) - SKIPPED_KEEP // 2]:
+                self.skipped.pop(old, None)
+                self.skipped_at.pop(old, None)
 
     async def place_pair(self, c: dict) -> str:
         """The pair for a queued candidate: "" when done with it (placed, refused, or not this window's any more), "held"

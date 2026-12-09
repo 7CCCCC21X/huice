@@ -4204,9 +4204,43 @@ class LiveBot(core.Bot):
             self.sim_save([(moved, trade)])
 
     # --- reading back: fills, cancels, the final state of each order ---------------------------------------------------
+    LIVE_PRUNE_SECONDS = 3600  # the trader's memory of things past (live_prune_memory) gone through this often
+    LIVE_MARKET_KEEP_SECONDS = 2 * 86_400  # a market's details not read again this long are let go (LiveTrader.market reads them anew)
+
+    def live_prune_memory(self) -> int:
+        """1.155.18 (the sixth outside audit, P2-16): what the trader keeps of things past, let go once it says nothing more — every
+        LIVE_PRUNE_SECONDS from the sync: a redeem's failure past its retry hour (live_redeem_failed; its error with it), a notice's
+        pace past its own (live_noted), a market's details not read again for LIVE_MARKET_KEEP_SECONDS (LiveTrader.markets: read anew
+        when asked). Each grew without end on a process up for weeks — a key a position, a notice, a market (the 15-minute windows'
+        alone: a hundred a card a day). How many entries went."""
+        now = time.monotonic()
+        if now - getattr(self, "live_pruned_at", -1e18) < self.LIVE_PRUNE_SECONDS:
+            return 0
+        self.live_pruned_at = now
+        gone = 0
+        failed = self.live_redeem_failed
+        for key in [k for k, at in failed.items() if now - at > self.LIVE_REDEEM_RETRY_SECONDS]:
+            failed.pop(key, None)
+            gone += 1
+        errors, untold = self.__dict__.get("live_redeem_errors") or {}, self.__dict__.get("live_redeem_untold") or {}
+        for key in [k for k in errors if k not in failed and k not in untold]:
+            errors.pop(key, None)
+            gone += 1
+        pace = max([self.LIVE_NOTE_SECONDS, *self.LIVE_NOTE_EVERY.values()])
+        for key in [k for k, at in self.live_noted.items() if now - at > pace]:
+            self.live_noted.pop(key, None)
+            gone += 1
+        markets = getattr(self.live, "markets", None)
+        if isinstance(markets, dict):
+            for key in [k for k, info in markets.items() if now - float(getattr(info, "at", now) or now) > self.LIVE_MARKET_KEEP_SECONDS]:
+                markets.pop(key, None)
+                gone += 1
+        return gone
+
     async def live_sync(self, now_ms: int) -> None:
         trades = self.sim_trades()
         self.live_check_kill(trades, now_ms)  # first, and never behind the open-order read: a list that cannot be read must not keep the switch from tripping
+        self.live_prune_memory()  # (1.155.18, P2-16: once an hour)
         active = {tid: t for tid, t in core.trades_open(trades) if isinstance(t.get("live"), dict) and t["live"].get("state") in PLACING  # (1.154.22: the open records alone)
                   and t["live"].get("state") != "pending"}
         if active and not self.live.ready:

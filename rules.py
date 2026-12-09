@@ -187,6 +187,7 @@ SWEEP_PART = 4                # ...and the order is for all of it; less on offer
 MAX_OPEN_ORDERS = 3           # a window's orders on their way together, at most
 PNL_FRESH_MS = 3_000          # the day's P&L the loss stop goes by may be this old before an order: it is summed after a tick's looks
 JOURNAL_SUFFIX = ".rule-orders"  # the taker's journal beside the database: a line an order, written before its request (RuleTaker.journal)
+JOURNAL_ROTATE_BYTES = 2_000_000  # 1.155.18 (P2-16): past this the journal is begun anew once the store holds every line of it (rotate_journal)
 LAG_EVERY_S = 0.1             # the loop's own delay sampled this often (status: what an order waits for before the taker even looks)
 # 1.154.13 — the makers' moment (RULE_LEAD_MINUTES before a window's start: someone posts five hours ahead, and the fastest taker wins)
 SPRINT_MS = 15 * 60_000       # a window sprints — looked at each second, prepared — from WARM_MS before that moment to this long after it
@@ -1503,6 +1504,7 @@ class RuleTaker:
                     raise
                 except Exception as error:
                     self.note(core.clean_error(error) or type(error).__name__)
+                self.rotate_journal()  # (1.155.18, P2-16: a look at its size — a cut only past JOURNAL_ROTATE_BYTES)
                 await self.rest()
             self.running = False  # (no tick begun by a pushed book from here on)
             # 1.154.23: a tick a pushed book began may still wait for its order's answer — it ends first, as the loop's own
@@ -2766,6 +2768,26 @@ class RuleTaker:
                 if os.write(self.journal_fd, b"\n") == 1:
                     self.journal_cut = False
             self.note(f"订单日志只写进 {wrote}/{len(line)} 字节（磁盘满了？），改为等数据库写完再发单")
+            return False
+        self.journal_cut = False
+        return True
+
+    def rotate_journal(self) -> bool:
+        """1.155.18 (the sixth outside audit, P2-16): the journal begun anew once it passes JOURNAL_ROTATE_BYTES and the store has written every
+        record it was given (Store.reached, asked, not waited for) — an order's record goes to the store before its line here (place,
+        then send), so each line then stands in the store already; nothing runs between the look and the cut (the loop's own turn).
+        It was begun anew only at a start: a process up for weeks grew it a line an order, and the next start read it whole before
+        anything else. True when it was cut."""
+        fd = self.journal_fd
+        if fd is None:
+            return False
+        try:
+            if os.fstat(fd).st_size < JOURNAL_ROTATE_BYTES:
+                return False
+            if not self.store.reached(self.store.mark(), 0):
+                return False  # (the store's writer behind: the next turn)
+            os.ftruncate(fd, 0)
+        except (OSError, AttributeError):
             return False
         self.journal_cut = False
         return True

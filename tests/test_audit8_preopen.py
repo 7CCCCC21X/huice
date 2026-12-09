@@ -659,6 +659,46 @@ class SignInAndDisk(unittest.IsolatedAsyncioTestCase):
                 ledger.close()
 
 
+class LongRun(unittest.TestCase):
+    """P2-16: a new ledger file hands the pages a purge freed back to the disk; the windows not placed are kept to SKIPPED_KEEP."""
+
+    def test_the_freed_pages_go_back(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(pathlib.Path(folder) / "x.sqlite3")
+            ledger = P.Ledger(path)
+            try:
+                self.assertEqual(ledger.conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+                with ledger.conn:
+                    ledger.conn.execute("CREATE TABLE IF NOT EXISTS archive (slug TEXT PRIMARY KEY, body TEXT NOT NULL)")
+                    ledger.conn.executemany("INSERT INTO archive VALUES (?,?)", ((f"s{i}", "x" * 3000) for i in range(2000)))
+                with ledger.conn:
+                    ledger.conn.execute("DELETE FROM archive")
+                free = ledger.conn.execute("PRAGMA freelist_count").fetchone()[0]
+                self.assertGreater(free, 1000)
+                self.assertEqual(ledger.release_space(), min(free, P.Ledger.RELEASE_PAGES))
+                self.assertLess(ledger.conn.execute("PRAGMA freelist_count").fetchone()[0], free)
+            finally:
+                ledger.close()
+            again = P.Ledger(path)  # (a file made before keeps its own setting: here the new one's)
+            try:
+                self.assertEqual(again.conn.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+            finally:
+                again.close()
+
+    def test_the_windows_not_placed_are_kept_to_a_bound(self):
+        ctl, api, clock = T.controller()
+        try:
+            for i in range(P.SKIPPED_KEEP + 1):
+                ctl.note_skipped(f"w{i}", "不在挂单时段")
+            self.assertEqual(len(ctl.skipped), P.SKIPPED_KEEP // 2)
+            self.assertIn(f"w{P.SKIPPED_KEEP}", ctl.skipped)  # (the newest kept)
+            self.assertNotIn("w0", ctl.skipped)
+            self.assertEqual(set(ctl.skipped), set(ctl.skipped_at))
+        finally:
+            ctl.ledger.close()
+
+
 class WayOut(unittest.IsolatedAsyncioTestCase):
     """P2-12: the further keys' sign-ins (more_warm) are cancelled with the controller's other tasks on its way out."""
 
@@ -675,7 +715,7 @@ class WayOut(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet, SignInAndDisk, WayOut):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping, OneWallet, SignInAndDisk, LongRun, WayOut):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)
