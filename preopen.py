@@ -2284,10 +2284,11 @@ def late_entries(row: dict) -> list[tuple[str, float]]:
 
 
 def own_lines(settings: Settings) -> str:
-    """The status's lines for the cards with settings of their own (core.PREOPEN_OWN) that are quoted: their timing, their ladder."""
+    """The status's lines for the cards with settings of their own (core.PREOPEN_OWN; 1.155.17: any card picked, core.preopen_own_table)
+    that are quoted: their timing, their ladder."""
     out = ""
-    for key, _, name, _ in core.PREOPEN_OWN:
-        if key not in settings.markets:
+    for key, _, name, _ in core.preopen_own_table():
+        if key not in settings.markets:  # (a card not picked has nothing of its own: settings.own holds the picked alone)
             continue
         timed = settings.timing(key)
         if timed is not settings:
@@ -7907,7 +7908,7 @@ class Controller:
         spent, refused, again = self.unquotable()
         quoted_to: dict[str, int] = {}  # card -> the latest window with a quote resting (the first level's, the deeper ones wait for the start)
         early = 0  # ...and those signed, before a setting changed, to leave the book earlier than the settings say now (resumable, 1.154.54)
-        expiry_of = {key: self.settings.timing(key).expiry_seconds for key, *_ in core.PREOPEN_OWN}  # (1.154.75: every card with its own)
+        expiry_of = {key: self.settings.timing(key).expiry_seconds for key, _ in self.settings.own}  # (1.154.75: every card with its own; 1.155.17: any card)
         # 1.155.4: ...and those resting as placed though the settings say otherwise now (PREOPEN_KEEP_PLACED, kept_how): at another
         # price, size or level than the ladder's (and the windows they hold as they are), or signed to expire later; the last of their starts
         kept_ladder = kept_expiry = kept_until = 0

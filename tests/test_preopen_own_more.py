@@ -75,15 +75,23 @@ def the_table_and_the_page() -> None:
             assert m.CONTROL_FORMS[mine] == {**m.CONTROL_FORMS[eth], "group": group}, mine
     assert said["PREOPEN_ETH5_SHARES"][1].startswith("只管 ETH 5 分钟卡（1.154.75）"), "ETH's as they were"
     # the page: every group the settings name, in its order, each with a tab — a card's own right after the general group, the coins in turn
+    # (1.155.17: a card's own group comes from the server — own_groups, the cards picked, the six by default — right after the page's 预挂)
     page = m.CONTROL_PAGE
-    groups = json.loads(re.search(r"const GROUPS=(\[\[.*?\]\]);", page).group(1))
+    static = json.loads(re.search(r"const GROUPS=(\[\[.*?\]\]);", page).group(1))
     tabs = json.loads(re.search(r"const TAB_NAMES=(\{.*?\});", page).group(1))
+    bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", **BASE}),
+                m.Store(":memory:"), FM(NOW), None)
+    own = bot.control_payload()["own_groups"]
+    bot.store.close()
+    assert [g for g, _ in static] == ["策略", "风控", "预挂", "规则", "高级"], static
+    groups = [*static[:3], *([g, title] for g, title, _ in own), *static[3:]]
+    tabs.update({g: name for g, _, name in own})
     assert [g for g, _ in groups] == ["策略", "风控", "预挂", "预挂5", "预挂15", "预挂E5", "预挂E15", "预挂B5", "预挂B15", "规则", "高级"], groups
-    assert {f["group"] for f in m.CONTROL_FORMS.values()} == set(tabs) == {g for g, _ in groups}
+    assert {f["group"] for f in m.CONTROL_FORMS.values() if not f["group"].startswith("预挂·")} == set(tabs) == {g for g, _ in groups}
     titles = dict(groups)
     for key, stem, name, group in m.PREOPEN_OWN:
         assert titles[group] == f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）" and tabs[group] == name.replace(" 分钟", "分"), (group, titles[group], tabs[group])
-    assert "这张卡的撤单时间在控制台单独设（BTC、ETH、BNB 的 5 分钟和 15 分钟卡各有一组）" in m.JOURNAL_PAGE
+    assert "这张卡的撤单时间可以在控制台单独设：“预挂”里“单独设置哪几张卡”点亮它，就多出它自己的一组" in m.JOURNAL_PAGE  # (1.155.17)
 
 
 def read_and_checked() -> None:
