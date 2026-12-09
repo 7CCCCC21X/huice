@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.15"
+VERSION = "1.155.16"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -18046,7 +18046,7 @@ button.tog{font-family:inherit}.fsort select{font:inherit;font-size:12.5px;borde
 .famt{display:inline-flex;align-items:center;gap:4px;color:var(--muted)}.famt input{width:64px;font:inherit;font-size:12.5px;padding:3px 6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}
 .famt input:focus,.fsort select:focus,.hotset input:focus,.panel input[type=number]:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring)}
 /* a phone: the bar is one rail that scrolls sideways (chips, sort, size), so it does not stack three rows on top of every screen */
-@media(max-width:560px){.fbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;margin:0 -16px 4px;padding:6px 16px;mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
+@media(max-width:560px){.fbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;margin:0 -16px 4px;padding:6px 16px;--tap:-7px;mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
 .fbar::-webkit-scrollbar{display:none}.fbar>*{flex:none}.fchips{flex-wrap:nowrap}.fbar .famt:after{content:"";display:block;width:12px;flex:none}}
 #stale{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--warn-bg);border:1px solid var(--warn);color:var(--text);border-radius:12px;padding:8px 12px;margin:6px 0;font-size:13px}
 body.olddata .card.hot{border:1px solid var(--line);box-shadow:var(--shadow);padding:12px 14px 10px}
@@ -18150,7 +18150,17 @@ h2{margin:12px 2px 6px}.legend{margin-bottom:4px}.edge{min-height:40px}.pb{paddi
    a.open come after the old touch rule), and every text box and list at 16px, under which iOS zooms the page in on focus */
 @media (pointer:coarse){.star{padding:8px;margin:-8px -6px -8px -9px}.grip{padding:8px;margin:-8px 0 -8px -10px}h2 .grip{padding:8px;margin:-8px 2px -8px -6px}
 .ctl .grip{padding:6px 12px;margin:0}.edge{min-height:44px}.quote a.open{padding:4px 11px}
-input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!important}}
+input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!important}
+/* 1.155.16 (the owner: "站在用户角度体验下 优化"): the rest of what a finger aims at was 17 to 28 px high. The header's buttons, the 机会
+   chips, a section's own sort list and a price ladder's rows are drawn taller; the others keep their look and the cards their
+   height, and the area that takes the tap grows into the space around them: a card's 昨收 line, a section's title, "Predict ↗",
+   the filter chips (the whole bar's height on a phone's one-row rail: --tap, its padding and the chip's border; 3 px a side where
+   the bar wraps into rows, so that two rows' chips never take each other's taps). "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
+   areas lie over each other: where a card's first line under its name is the 昨收 line, the star and the grip keep theirs */
+.hr .tog{padding:7px 12px 7px 10px}.opp{padding:7px 12px}h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}h2 .secsort select{min-height:34px}
+summary{padding:8px 0;margin:-6px 0}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
+.fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}
+.star,.grip{position:relative;z-index:1}.quote a.open:after{content:"";position:absolute;inset:-6px}}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1>收盘涨跌概率</h1><div class="meta" id="meta">加载中…</div></div><div class="hr"><label class="tog"><input type="checkbox" id="showbook" checked>显示 Predict 盘口</label><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button><button type="button" class="tog" id="edit" title="调整卡片和栏目顺序、隐藏卡片或栏目、改高亮门槛">✎ 自定义</button><a class="tog" id="ctl" href="#" title="交易控制台：真实交易、订单、参数">⚙ 控制台</a><a class="tog" id="jrn" href="#" title="模拟交易复盘：每笔证据、导出">📒 复盘</a></div></header>
 <div class="legend" id="legend"></div>
@@ -19110,6 +19120,7 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--best);outline-offse
 .wrap{max-width:1100px;margin:0 auto;padding:12px 16px 40px}
 header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:4px 0 6px}
 .ttl{display:flex;flex-direction:column;gap:2px;min-width:0}
+@media (max-width:600px){header{flex-wrap:nowrap;align-items:flex-start}header .ttl{flex:1 1 0}header #theme{flex:none}}  /* (1.155.16: the theme button took a row) */
 h1{font-size:20px;font-weight:750;letter-spacing:-.01em;margin:0;line-height:1.3;display:flex;align-items:center;gap:9px}
 h1:before{content:"";flex:none;width:22px;height:22px;border-radius:7px;box-shadow:0 2px 6px var(--glow),inset 0 1px 0 rgba(255,255,255,.3);
   background:linear-gradient(#fff,#fff) 5px 12px/3px 6px no-repeat,linear-gradient(#fff,#fff) 9.5px 8px/3px 10px no-repeat,linear-gradient(#fff,#fff) 14px 5px/3px 13px no-repeat,linear-gradient(135deg,#5b8dff,#2a66e0 55%,#7a5cff)}
@@ -19124,7 +19135,7 @@ a{color:var(--best)}.mut{color:var(--muted)}.small{font-size:12.5px}.warn{color:
 .tile{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:10px 13px;min-width:0;box-shadow:var(--shadow)}
 .tile:has(>.v.ok){background:linear-gradient(180deg,color-mix(in srgb,var(--best-bg) 80%,var(--card)),var(--card) 50px) var(--card)}.tile:has(>.v.bad){background:linear-gradient(180deg,color-mix(in srgb,var(--hot-bg) 80%,var(--card)),var(--card) 50px) var(--card)}
 .tile .k{font-size:12px;color:var(--muted)}.tile .v{font-size:20px;font-weight:750;letter-spacing:-.01em;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.3}
-.tile .s{font-size:12px;color:var(--muted);margin-top:2px}
+.tile .s{font-size:12px;color:var(--muted);margin-top:2px}.tile .s .sg{display:inline-block}b.ok,b.bad{white-space:nowrap}  /* (1.155.16: "−" ended a line and "$207.60" began the next) */
 .box{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);margin:10px 0;padding:0 14px}
 .box .hd{display:flex;align-items:center;gap:10px;padding:10px 0;cursor:pointer;user-select:none}
 .box .hd .sum{flex:1 1 auto;min-width:0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -19138,16 +19149,19 @@ table{border-collapse:collapse;font-size:12.5px;width:100%;font-variant-numeric:
 .tbl tr.sub td{color:var(--muted)}.tbl tr.sub td:first-child{padding-left:22px}.tbl tr.sub.way td{font-size:11.5px}.tbl tr.sub.way td:first-child{padding-left:38px}.tbl tr.all td{font-weight:700;border-top:2px solid var(--line)}.tbl tr.dayrow td{cursor:pointer}.tbl tr.dayrow td:first-child{font-weight:600}.tbl tr.dayrow.open td{background:var(--chip)}#s-detail,#d-detail{margin-top:10px}#s-detail .day,#d-detail .day{margin:6px 2px}.tbl tr.grp td{font-weight:650;border-top:2px solid var(--line);background:var(--chip)}.tbl tr.rec td{cursor:pointer}.tbl tr.rec.open td{background:var(--chip)}.tbl tr.det>td{white-space:normal;padding:0;background:var(--chip)}.tbl tr.det:hover td{background:var(--chip)}#scat{font-weight:400;margin-left:4px}
 td,th{border-bottom:1px solid var(--line2);padding:6px 10px;text-align:left;vertical-align:top;white-space:nowrap}
 th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.03em;background:var(--chip)}tr:last-child td{border-bottom:0}tr:hover td{background:var(--chip)}td.wrap{white-space:normal;min-width:160px}
-.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px}
+.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px}.filters .cardchips{display:contents}
+@media (max-width:600px){.filters .cardchips{display:flex;flex:0 0 100%;min-width:0;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:2px 0}.filters .cardchips::-webkit-scrollbar{display:none}.filters .cardchips .chip{flex:none;white-space:nowrap}.filters .sep.pre{display:none}}
 .search{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:14px 0 0}.search input{flex:1 1 240px;max-width:460px;font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--text);transition:box-shadow .15s}
 .search input:focus,.tbar input:focus,.tbar select:focus,.kbox input.kin:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring);outline:2px solid transparent}
-@media (prefers-reduced-motion:reduce){.tog,.btn,.chip,.search input{transition:none!important}}
+@media (prefers-reduced-motion:reduce){.tog,.btn,.chip,.search input,#totop{transition:none!important}}
+/* 1.155.16: back to the top, as the odds page has it — this page is thirteen screens long on a phone */
+#totop{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom,0px));z-index:6;width:40px;height:40px;border-radius:50%;border:1px solid var(--line);background:var(--card);box-shadow:var(--shadow2);color:var(--text);font:inherit;font-size:16px;line-height:1;padding:0;cursor:pointer;visibility:hidden;transform:translateY(8px);transition:transform .2s}#totop.show{visibility:visible;transform:none}
 .chip{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:4px 11px;font:inherit;font-size:12.5px;color:var(--muted);cursor:pointer;transition:border-color .15s,color .15s,background .15s}
 .chip:hover{border-color:var(--best-soft);color:var(--text)}.chip.on{border-color:var(--best);color:var(--on-accent);background:var(--best);box-shadow:0 1px 3px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
 .chip .n{margin-left:5px;font-size:11px;opacity:.7;font-variant-numeric:tabular-nums}.chip.on .n{opacity:.9}
 .sep{display:inline-block;width:1px;height:16px;background:var(--line);margin:0 4px}
 .list{display:flex;flex-direction:column;gap:8px}
-.day{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 10px;margin:8px 2px 0;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}.day .dn{color:var(--text);font-weight:650}.list>.day:first-child{margin-top:0}
+.day{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 10px;margin:8px 2px 0;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}.day .dn{color:var(--text);font-weight:650}.day .sg{display:inline-block}.list>.day:first-child{margin-top:0}
 .tr{background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0;box-shadow:var(--shadow);transition:box-shadow .2s,border-color .2s}
 .tr:hover{box-shadow:var(--shadow2)}.tr.open{border-color:var(--best);box-shadow:0 0 0 1px var(--best),var(--shadow)}
 .row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 12px;padding:10px 14px;cursor:pointer;width:100%;border-radius:var(--r);
@@ -19242,6 +19256,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <div class="morebar" id="more" hidden></div>
 <footer id="foot"></footer>
 </div>
+<button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button>
 <script>
 const $=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
 const cent=x=>x==null||!isFinite(x)?"—":(x*100).toFixed(1)+"¢",sg=x=>x==null||!isFinite(x)?"—":(x>=0?"+":"")+cent(x);
@@ -19708,11 +19723,14 @@ function dayDetail(rows){  // under the daily summary (1.115.0): the opened day'
     {key:t=>t.card||"",label:k=>k||"—",sub:t=>itemLess(t.item,t.card)},"这一天没有成交、持仓或挂单")}
 function oidCell(id){  // 1.154.89 (an outside audit, 11-29: J13): a long order id (77 digits widened a phone's page to 572px) shortened, the whole of it on hover and in the record
   const s=String(id),sp=$("span","",s.length>16?"#"+s.slice(0,6)+"…"+s.slice(-6):"#"+s);sp.title="#"+s;return sp}
+// 1.155.16: a line of parts with dots between them, each part a piece (.sg) that goes to the next line whole — a phone broke a day's line as
+// "（赢 6 输 / 7）−$144.00", and before the amounts kept together (b.ok, b.bad) as "（赢 6 输 7）− / $144.00". The text is what it was
+function pieces(parts){const el=$("span","");parts.forEach((p,i)=>{if(i)el.append(" · ");const g=$("span","sg");g.append(...p);el.append(g)});return el}
 function totalLine(s){  // the line over a panel's records, from the server's summary_of every one of them (dayLine's figures, listed or not)
-  const el=$("span","",s.records+" 笔"+(s.filled?" · 成交 "+num(s.filled)+" 份 "+usd(s.volume):"")+(s.settled?" · 已结算 "+s.settled+" 笔（赢 "+s.wins+" 输 "+s.losses+(s.ties?" 平 "+s.ties:"")+"）":""));
-  if(s.settled)el.append(pn(s.pnl));
-  if(s.open){el.append(" · 持仓 "+s.open+" 笔");if(s.marked)el.append("（浮动 ",pn(s.unrealized),"）")}
-  if(s.resting)el.append(" · 挂单中 "+s.resting+" 笔");return el}
+  const ps=[[s.records+" 笔"]];if(s.filled)ps.push(["成交 "+num(s.filled)+" 份 "+usd(s.volume)]);
+  if(s.settled)ps.push(["已结算 "+s.settled+" 笔（赢 "+s.wins+" 输 "+s.losses+(s.ties?" 平 "+s.ties:"")+"）",pn(s.pnl)]);
+  if(s.open)ps.push(s.marked?["持仓 "+s.open+" 笔（浮动 ",pn(s.unrealized),"）"]:["持仓 "+s.open+" 笔"]);
+  if(s.resting)ps.push(["挂单中 "+s.resting+" 笔"]);return pieces(ps)}
 function recTable(ts,g){  // one compact table of records (1.114.1): in groups by g.key (a line with the group's figures first, when there are several), the newest first, a total at the end; a row opens the record in place
   const groups=[],by=new Map();ts.forEach(t=>{const k=g.key(t);if(!by.has(k)){by.set(k,[]);groups.push(k)}by.get(k).push(t)});
   const w=$("div","tbl rtbl"),tb=$("table"),h=$("tr");["市场","时间","盈亏","结果","方向","价格","份数","成本","状态","订单号"].forEach(x=>h.append($("th","",x)));tb.append(h);  // 1.155.3: the P&L third
@@ -19975,12 +19993,15 @@ function realView(){  // 1.155.2 (a check of the review page, 12-02): the live m
   const none={settled:0,wins:0,losses:0,ties:0,pnl:0},rec=n=>(mt.recent||[]).find(r=>r.name===n)||none;
   const parts=(mt?[{name:"原策略",today:rec("今天"),week:rec("近 7 天"),total:mt.total,open:mt.total.open,open_cost:mt.total.open_cost,resting:mt.total.resting}]:[]).concat(more);
   return {mt,parts,paper:mt?data.paper:data}}
+// 1.155.16: a tile's line, each part between the dots a piece of its own (.sg) — a narrow tile broke "赢 74 输 / 56" and "预挂 / +$264.10" apart; a
+// piece moves to the next line whole (one wider than the tile still wraps inside, as it did); a remark in brackets after it a piece too
+const seg=(box,text)=>{String(text).split(" · ").forEach((p,i)=>{if(i)box.append(" · ");p.split(/(?=（)/).forEach(q=>box.append($("span","sg",q)))});return box};
 function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs — 1.154.82: in the live mode the real orders', the paper
   // records' apart (模拟另计); 1.155.2: the real money in all — 原策略, 预挂, 规则吃单 (realView) — each strategy's own in a line under it ("今天 · 真实" read
   // "没有结算的交易" on a day of real pre-open losses, and the rule taker's money was in no total)
   const V=realView(),el=document.getElementById("tiles"),tag=V?" · 真实":"";
   const tile=(k,v,cls,...lines)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);
-    lines.forEach(l=>{if(l)x.append(typeof l==="string"?$("div","s",l):l)});return x};
+    lines.forEach(l=>{if(l)x.append(typeof l==="string"?seg($("div","s"),l):l)});return x};
   const wl=r=>"赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"");
   const paper=r=>r&&r.settled?"模拟另计 "+money(r.pnl)+"（已结算 "+r.settled+" 笔）":"";
   const add=rows=>rows.reduce((a,r)=>{["settled","wins","losses","ties","pnl","cost"].forEach(k=>{a[k]+=Number(r&&r[k])||0});return a},{settled:0,wins:0,losses:0,ties:0,pnl:0,cost:0});
@@ -19989,11 +20010,11 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
   const several=!!V&&(V.parts.length>1||V.parts[0].name!=="原策略");  // (the model trader's real orders alone: no line of parts, as before)
   const split=pick=>{if(!several)return "";const xs=V.parts.filter(p=>pick(p)&&pick(p).settled);if(!xs.length)return "";
-    const s=$("div","s");xs.forEach((p,i)=>{if(i)s.append(" · ");s.append(p.name+" ",pn(pick(p).pnl))});return s};
+    const s=$("div","s");xs.forEach((p,i)=>{if(i)s.append(" · ");const g=$("span","sg");g.append(p.name+" ",pn(pick(p).pnl));s.append(g)});return s};
   const recent=(name,pick)=>{const r=add(parts.map(pick)),more=paper(pc[name]);
     return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),more):tile(name+tag,"—","","没有结算的交易",more)};
   const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
-  const sub=$("div","s");sub.append("已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
+  const sub=seg($("div","s"),"已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
   if(t0&&t0.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
@@ -20044,19 +20065,22 @@ function filters(){  // one row of chips with counts; a chip nobody matches is n
   const kinds=Object.entries(KINDS).map(([k,t])=>[k,t,cnt(x=>x.kind===k)]).filter(x=>x[2]);if(!kinds.some(([k])=>k===kindF))kindF="all";
   if(kinds.length>1)parts.push($("i","sep"),...kinds.map(([k,t,n])=>chip("k:"+k,t,n,kindF===k,()=>{kindF=kindF===k?"all":k;shown=PAGE;render()})));
   const cards=[...new Set(ts.map(x=>x.card).filter(Boolean))].map(c=>[c,cnt(x=>x.card===c)]).sort((a,b)=>b[1]-a[1]);if(!cards.some(([c])=>c===cardF))cardF="all";
-  if(cards.length>1)parts.push($("i","sep"),...cards.map(([c,n])=>chip("c:"+c,c,n,cardF===c,()=>{cardF=cardF===c?"all":c;shown=PAGE;render()})));  // 1.105.1: one chip per card
+  // 1.105.1: one chip per card. 1.155.16: in a row of their own (.cardchips) — a phone showed seventeen of them as eight rows above the
+  // list; there the row scrolls sideways (its place kept through a re-draw), elsewhere the chips flow on as they did (display:contents)
+  const was=document.querySelector("#filters .cardchips"),at=was?was.scrollLeft:0;let rail=null;
+  if(cards.length>1){const sep=$("i","sep pre");rail=$("div","cardchips");rail.setAttribute("role","group");rail.setAttribute("aria-label","按市场筛选");
+    rail.append(...cards.map(([c,n])=>chip("c:"+c,c,n,cardF===c,()=>{cardF=cardF===c?"all":c;shown=PAGE;render()})));parts.push(sep,rail)}
   if(stateF!=="all"||wayF!=="all"||kindF!=="all"||cardF!=="all"){const b=$("button","lnk","清除筛选");b.type="button";b.id="fclear";
     b.addEventListener("click",()=>{stateF=wayF=kindF=cardF="all";shown=PAGE;render()});parts.push(b)}
-  document.getElementById("filters").replaceChildren(...parts)}
+  document.getElementById("filters").replaceChildren(...parts);if(rail&&at)rail.scrollLeft=at}
 function dayLine(items){  // one line over some rows: fills, the settled P&L, what is open (a day's heading in the list; a card's records under 今日按市场)
   const done=items.filter(t=>t.pnl!=null),pnl=done.reduce((a,t)=>a+t.pnl,0),filled=items.filter(t=>t.shares>0);
   const open=items.filter(t=>t.status==="filled"),rest=items.filter(t=>t.status==="resting"),marked=open.filter(t=>t.unrealized!=null),unr=marked.reduce((a,t)=>a+t.unrealized,0);
-  const s=$("span","",items.length+" 笔"+(filled.length?" · 成交 "+num(filled.reduce((a,t)=>a+t.shares,0))+" 份 "+usd(filled.reduce((a,t)=>a+t.shares*t.price,0)):"")
-    +(done.length?" · 已结算 "+done.length+" 笔（赢 "+done.filter(t=>t.payout===1).length+" 输 "+done.filter(t=>t.payout===0).length+"）":""));
-  if(done.length){const b=$("b","",money(pnl));b.className=tone(pnl);s.append(b)}
-  if(open.length){s.append(" · 持仓 "+open.length+" 笔");if(marked.length){const u=$("b","",money(unr));u.className=tone(unr);s.append("（浮动 ",u,"）")}}
-  if(rest.length)s.append(" · 挂单中 "+rest.length+" 笔");
-  return s}
+  const parts=[[items.length+" 笔"]];if(filled.length)parts.push(["成交 "+num(filled.reduce((a,t)=>a+t.shares,0))+" 份 "+usd(filled.reduce((a,t)=>a+t.shares*t.price,0))]);
+  if(done.length)parts.push(["已结算 "+done.length+" 笔（赢 "+done.filter(t=>t.payout===1).length+" 输 "+done.filter(t=>t.payout===0).length+"）",pn(pnl)]);
+  if(open.length)parts.push(marked.length?["持仓 "+open.length+" 笔（浮动 ",pn(unr),"）"]:["持仓 "+open.length+" 笔"]);
+  if(rest.length)parts.push(["挂单中 "+rest.length+" 笔"]);
+  return pieces(parts)}
 function dayHead(ms,items){const h=$("div","day");h.append($("b","dn",dayName(ms)),dayLine(items));return h}  // the day's line over the rows shown (a card's, when one is chosen)
 function more(n){const el=document.getElementById("more");el.replaceChildren();
   if(shown<n){const b=$("button","btn","再显示 "+Math.min(PAGE,n-shown)+" 笔（还有 "+(n-shown)+" 笔）");b.type="button";b.addEventListener("click",()=>{shown+=PAGE;renderList()});el.append(b)}
@@ -20451,6 +20475,9 @@ window.addEventListener("resize",()=>exportFit());
 // every one; never for a tab that is not looked at (it loads as it is looked at again, when what it shows is over a minute old)
 load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});
+// 1.155.16: back to the top
+{const up=document.getElementById("totop");addEventListener("scroll",()=>up.classList.toggle("show",scrollY>600),{passive:true});
+  up.addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}))}
 </script></body></html>"""
 
 
@@ -20516,6 +20543,8 @@ pre{white-space:pre-wrap;word-break:break-all;font:13px/1.5 ui-monospace,Menlo,C
 /* 1.154.89 (an outside audit, 11-29: A06, UI-P1-03): the toast as wide as a phone allows (left:50% with a translate shrank it to fit
    half the screen), clear of the bottom safe area, its lines kept, a long one scrolling under its close button */
 #toast{position:fixed;left:12px;right:12px;bottom:calc(16px + env(safe-area-inset-bottom,0px));margin:0 auto;max-width:640px;display:flex;gap:6px;align-items:flex-start;padding:10px 6px 10px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);border-left-width:4px;box-shadow:0 8px 24px rgba(0,0,0,.18);z-index:50}
+/* 1.155.16: back to the top, as the odds page has it (shown past 600px; a transform alone eased: this page's rule) */
+#totop{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom,0px));z-index:6;width:40px;height:40px;border-radius:50%;padding:0;font-size:16px;line-height:1;visibility:hidden;transform:translateY(8px);transition:transform .2s}#totop.show{visibility:visible;transform:none}
 #toast[hidden]{display:none}#toast.ok{border-color:var(--down)}#toast.bad{border-color:var(--up)}#toast.info{border-left-color:var(--best)}
 #toast .msg{flex:1;min-width:0;max-height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}#toast .x{flex:none;border:none;background:none;color:var(--muted);font-size:20px;line-height:1;padding:0 8px;box-shadow:none}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:8px}.hd h2{margin:0}
@@ -20588,15 +20617,26 @@ a{color:var(--best)}.bar,.kv,table,.poslist,#simline{font-variant-numeric:tabula
 .bar .who{font-weight:600;padding-left:12px;border-left:1px solid var(--line)}.bar .chip{white-space:nowrap}
 .bar a.chip{text-decoration:none;border:1px solid currentColor;border-radius:999px;padding:0 8px}.bar a.chip .k{color:inherit}
 /* UI-P1-03: a phone's bar one row that scrolls sideways (it wrapped to three or four rows) */
-@media(max-width:560px){.bar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:4px 10px;padding:6px 16px}
+@media(max-width:560px){.bar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:4px 10px;padding:3px 16px}
   .bar::-webkit-scrollbar{display:none}.bar>*{flex:none}
+  /* 1.155.16 (the owner: "站在用户角度体验下 优化"): a phone's bar showed the state and 真实 持仓 — the day's P&L was two swipes to
+     the right. The state, what waits and 今日 first there (the order drawn, not the words': a reader hears them as written);
+     the stop 32px high for a thumb, and the bar's own colour behind and past it (the figures showed in the 16px beside it) */
+  .bar>.state,.bar>a.chip{order:-2}.bar>.chip[data-k=day]{order:-1}.bar .state .pre{display:none}
+  .bar .fstop{min-height:32px}.bar .fstop::before,.bar .fstop::after{content:"";position:absolute;top:0;bottom:0;background:var(--bg)}
+  .bar .fstop::before{right:100%;width:7px;margin-right:1px}.bar .fstop::after{left:100%;width:17px;margin-left:1px}
   .jump{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.jump::-webkit-scrollbar{display:none}}
 /* R01: a short window (400% zoom: 320×204) keeps nothing stuck on top — the bar took 108 of its 204 px and hid the focus; elsewhere
    a focused field or a jump lands below the bar */
 @media(max-height:480px){.bar,.setnav{position:static}}
 @media(min-height:481px){html{scroll-padding-top:calc(var(--barh,44px) + 8px)}}
 /* UI-P1-12: 16 px fields on a touch screen (iOS zooms the page into a smaller one) */
-@media(pointer:coarse){input[type=text],input[type=password],input[type=search],.custom input[type=text],.opts .inl input[type=text],.setnav input[type=search]{font-size:16px}}
+@media(pointer:coarse){input[type=text],input[type=password],input[type=search],.custom input[type=text],.opts .inl input[type=text],.setnav input[type=search]{font-size:16px}
+  /* 1.155.16: on a touch screen no control under 32px high (the review page's floor since 1.155.3: "手机上有些按钮太小") — the jump
+     links were 23px, 展开说明 17px, a market's link 16px, the tabs 31px. The bar's 待处理 is drawn 31px high (the bar is 39) and takes
+     the tap over the bar's whole height: 3px past its border, the bar's own padding */
+  .jump a{padding:8px 0}.bar a.chip{padding:5px 10px;position:relative}.bar a.chip::after{content:"";position:absolute;inset:-4px 0}.tab,.gtab{min-height:36px}.opt{min-height:38px}button.lnk{min-height:34px}
+  .set .hint .more{padding:8px 6px;margin:-8px -4px}#orders td.mkt a{display:inline-block;padding:8px 0;margin:-8px 0}#orders td.act button{min-height:38px}}
 /* 1.154.89 (an outside audit, 11-29: UI-P0-04, UI-P0-03): figures that are old said under the sticky bar, the bar itself greyed; the
    emergency stop in the bar; the questions asked in the page (some in-app browsers never show confirm() / prompt()) */
 #stale{position:sticky;top:44px;z-index:5;margin:0 -16px 8px;padding:7px 16px;background:var(--up-bg);color:var(--up);border-bottom:1px solid var(--up);font-size:13px;font-weight:600;overflow-wrap:anywhere}
@@ -20644,7 +20684,7 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 <p class="mut" id="setnote">点选项立即生效并保存（重启仍有效）；数字也可以在“自定义”里填。左边蓝条 = 在这里改过的，“恢复环境变量”撤销单项。</p>
 <div id="cards"></div><div class="row"><button id="adv">展开全部说明</button><button id="reset" disabled>清除全部，按环境变量运行</button></div></div></section>
 </div></div>
-</div><div id="toast" hidden></div>
+</div><button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button><div id="toast" hidden></div>
 <script>
 const base=location.pathname.replace(/\/control\/?$/,"");
 const $=id=>document.getElementById(id);
@@ -21111,7 +21151,9 @@ function renderTest(text){const box=$("testlines");box.replaceChildren();box.sty
 function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const liveOn=!!L&&L.mode!=="off";
   const chip=(k,v,tone,title)=>{const s=el("span","chip"+(tone?" "+tone:""));s.append(el("span","k",k+" "),el("b","",String(v)));if(title)s.title=title;return s};
   const mode=L?(L.mode==="off"?"LIVE=off 只记账":L.mode==="pause"?"LIVE=pause 不开仓":L.paused?(L.killed?"已暂停｜今日停开新仓":"已暂停"):L.killed?"今日停开新仓":L.ready?(L.gate?"LIVE=on 新单受限":"LIVE=on 运行中"):"LIVE=on 未就绪"):"纸面模拟";
-  b.append(el("span","state "+(L?(L.mode==="off"?"":L.mode==="pause"||L.paused||L.killed||(L.ready&&L.gate)?"warn":L.ready?"on":"off"):""),mode));
+  // (1.155.16: the prefix a part of its own — a phone's bar drops it, the words stay as they were)
+  const st=el("span","state "+(L?(L.mode==="off"?"":L.mode==="pause"||L.paused||L.killed||(L.ready&&L.gate)?"warn":L.ready?"on":"off"):"")),pre=/^LIVE=\w+ /.exec(mode);
+  if(pre)st.append(el("span","pre",pre[0]),mode.slice(pre[0].length));else st.textContent=mode;b.append(st);
   const ex=$("exlist").querySelectorAll(".ex").length;
   if(ex){const a=el("a","chip "+($("exlist").querySelector(".ex.bad")?"bad":"warn"));a.href="#exbox";a.append(el("span","k","待处理 "),el("b","",String(ex)));b.append(a)}
   const {R,P,split}=splitOf(data);
@@ -21119,7 +21161,8 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   if(split){const g=el("span","who","真实");g.title="真实订单：原策略在 Predict 下的单（预挂和规则吃单的累计在复盘页）";b.append(g,...totals(R,true))}
   else b.append(...totals(data.sim,false));
   if(liveOn){const day=dayParts(L).total;
-    b.append(chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，亏损停机按这个数"),chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
+    const dayChip=chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，亏损停机按这个数");dayChip.dataset.k="day";  // (1.155.16: first on a phone)
+    b.append(dayChip,chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
       chip("未确认",L.unconfirmed,L.unconfirmed?"warn":""),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—",toneSync(L.sync_age_s)))}
   if(split&&P.trades){const g=el("span","who","模拟另计");g.title="只记账的模拟记录，不是账户的钱";b.append(g,chip("持仓",P.open));if(P.resting)b.append(chip("挂单中",P.resting));b.append(chip("已结算",P.settled+" 笔 "+money(P.pnl)))}
   b.append(chip("刷新于",bjTime()));  // (1.155.10: Beijing time)
@@ -21196,6 +21239,9 @@ $("reload").addEventListener("click",()=>{gone=false;if($("key").value.trim()!==
 load();setInterval(()=>{if(canPoll()&&document.visibilityState==="visible")load()},5000);setInterval(showStale,1000);
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&canPoll())load(true);showStale()});
 addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();if(canPoll())load(true)}});
+// 1.155.16: back to the top (the page is long on a phone: the settings alone are six screens)
+addEventListener("scroll",()=>$("totop").classList.toggle("show",scrollY>600),{passive:true});
+$("totop").addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}));
 </script></body></html>
 """
 
