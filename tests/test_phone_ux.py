@@ -188,7 +188,7 @@ const { chromium } = require('playwright');
       const onPend = y => { const h = document.elementFromPoint((pb.left + pb.right) / 2, y); return !!h && (h === pend || pend.contains(h)) };  // (a tap at the bar's top and bottom edge)
       return { coarse: matchMedia('(pointer:coarse)').matches, bar: r(bar), state: r(state), pend: pend ? r(pend) : null, pendTap: pend ? [onPend(bb.top + 1.5), onPend(bb.bottom - 2.5)] : null, day: r(day), stop: r(stop), vw: innerWidth,
         text: state.textContent, shown: state.innerText, pre: pre ? getComputedStyle(pre).display : null, dom: [...bar.children].map(e => e.textContent.trim()),
-        dayClass: day.className, dayText: day.textContent, wrap: getComputedStyle(bar).flexWrap, beside: [at(sr.left - 4), at(sr.right + 8)], scroll: [bar.scrollWidth, bar.clientWidth], tall: [bar.scrollHeight, bar.clientHeight] };
+        dayClass: day.className, dayText: day.textContent, wrap: getComputedStyle(bar).flexWrap, beside: [at(sr.left - 4), at(sr.right + 8)], masks: ['::before', '::after'].map(w => { const c = getComputedStyle(stop, w); return [c.width, c.pointerEvents, c.backgroundColor === getComputedStyle(document.body).backgroundColor] }), scroll: [bar.scrollWidth, bar.clientWidth], tall: [bar.scrollHeight, bar.clientHeight] };
     });
     out.controlPhone = { errors, bar: await bar() };
     out.controlPhone.targets = await page.evaluate(() => { const h = s => [...document.querySelectorAll(s)].filter(e => e.offsetParent).map(e => Math.round(e.getBoundingClientRect().height * 10) / 10);
@@ -283,6 +283,12 @@ const { chromium } = require('playwright');
       lab.className = 'fsort secsort'; sel.append(new Option('按净优势', 'x')); lab.append('排序 ', sel); h2.append(lab);
       pg.className = 'pg'; cell.className = 'pcell ptarget'; cell.type = 'button'; cell.textContent = '≥ 100,000'; pg.append(cell);
       document.body.append(h2, pg); r.made = [H(sel), H(cell)]; h2.remove(); pg.remove(); }
+    { // a price ladder's card: its model's summary and its touched levels' one, as the page builds them — the two tap areas apart
+      // (1.155.18, the sixth outside audit, P3-13: 2 px of the one lay over the other on a touch screen)
+      const c = document.createElement('div'), m = document.createElement('details'), t = document.createElement('details'), ms = document.createElement('summary'), ts = document.createElement('summary');
+      c.className = 'card price-lad'; m.className = 'price-model'; t.className = 'touched'; ms.textContent = '模型 0.5σ'; ts.textContent = '✓ 已触及 2 档'; m.append(ms); t.append(ts); c.append(m, t);
+      document.getElementById('g-index').append(c); const a = ms.getBoundingClientRect(), b = ts.getBoundingClientRect();
+      r.lad = [Math.round((b.top - a.bottom) * 10) / 10, Math.round(a.height * 10) / 10]; c.remove(); }
     const bar = document.getElementById('fbar'), br = bar.getBoundingClientRect(), c = bar.querySelector('.tog'), cr = c.getBoundingClientRect(), x = (cr.left + cr.right) / 2, on = y => document.elementFromPoint(x, y) === c;
     r.bar = { h: Math.round(br.height * 10) / 10, y: [bar.scrollHeight, bar.clientHeight], top: on(br.top + 2), bottom: on(br.bottom - 3), gap: document.elementFromPoint(cr.left - 2.5, (cr.top + cr.bottom) / 2) === c, tap: getComputedStyle(bar).getPropertyValue('--tap').trim() };
     // no two tap areas over each other: each control's own box and what its ::before / ::after adds, by where a tap lands
@@ -379,7 +385,8 @@ async def browser_check() -> None:
     assert dom[:3] == ["LIVE=on 运行中", "待处理 1", "真实"] and dom.index("今日 −$47.00") == 6 and dom[-1] == "⛔ 急停", dom
     assert b["text"] == "LIVE=on 运行中" and b["shown"] == "运行中" and b["pre"] == "none", (b["text"], b["shown"], b["pre"])
     assert b["dayClass"] == "chip bad" and b["dayText"] == "今日 −$47.00", (b["dayClass"], b["dayText"])  # (its class as the other checks read it)
-    assert b["stop"][2] >= 32 and b["stop"][1] <= b["vw"] and b["beside"] == ["stop", "stop"], (b["stop"], b["beside"])  # nothing shows beside it
+    assert b["stop"][2] >= 32 and b["stop"][1] <= b["vw"] and b["masks"] == [["7px", "none", True], ["17px", "none", True]], (b["stop"], b["masks"])  # nothing shows beside it...
+    assert "stop" not in b["beside"], b["beside"]  # ...and a tap there is no tap on 急停 (1.155.18, the sixth outside audit, P2-17: it was, either side)
     t = c["targets"]
     # (what they were: the jump links 23, 展开说明 17, the tabs 31, an option 31, 收起 27, a market's link 16, an order's button 31)
     for kind, least in (("jump", 34), ("more", 33), ("tab", 36), ("gtab", 36), ("opt", 38), ("lnk", 34), ("mkt", 32), ("act", 38)):
@@ -438,6 +445,7 @@ async def browser_check() -> None:
     assert all(taps[k] for k in ("sumAbove", "sumBelow", "whyRight", "openAbove", "openBelow", "foldAbove", "starLow", "starHigh")) and not taps["openFar"], taps
     assert not mo["taps"]["openAbove"] and not mo["taps"]["openBelow"] and not mo["bar"]["top"] and not mo["bar"]["bottom"], (mo["taps"], mo["bar"])  # a mouse's page: as it was
     assert t["bar"]["top"] and t["bar"]["bottom"] and not t["bar"]["gap"] and t["bar"]["tap"] == "-7px", t["bar"]  # a chip: the bar's whole height, not the gap beside it
+    assert t["lad"][0] >= 0 and t["lad"][1] >= 28, t["lad"]  # (1.155.18, P3-13) a ladder's two summaries: tall enough, neither over the other
     assert t["star"] == [31, "1"] and t["tapsRead"] >= 40 and t["lost"] == [] and mo["lost"] == [], (t["star"], t["tapsRead"], t["lost"], mo["lost"])  # no area over another
     assert (t["whyOpen"], t["whyShut"], t["sumOpen"]) == ("true", "false", True), (t["whyOpen"], t["whyShut"], t["sumOpen"])  # taps at the line's far end, at the line's top edge
     assert t["over"] <= 0 and mo["over"] <= 0

@@ -258,9 +258,39 @@ class PairWithdrawal(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.down["id"], ids)
 
 
+class LossLineLatch(unittest.IsolatedAsyncioTestCase):
+    """P2-07 a: a pre-open loss booked past the mode's own line is kept at once (loss_booked → check_loss_stop) — judged at the
+    cancellation loop's next turn only, a win settled beside it brought the day back above the line first: crossed, never kept."""
+
+    async def test_a_loss_past_the_line_is_kept_at_once(self):
+        import dataclasses
+        import datetime as dt
+        ctl, api, clock = T.controller(LIVE_MAX_DAILY_LOSS_USD="0")
+        ctl.owner.config = dataclasses.replace(ctl.owner.config, preopen_max_daily_loss_usd=50.0)
+        ctl.owner.live_notify = lambda text, key="": True
+        day = dt.datetime.fromtimestamp(clock.ms / 1000, m.BEIJING).date().isoformat()
+
+        def settled(slug, pnl):
+            orders = {side: {"hash": f"0x{slug}{side}", "id": f"{slug}-{side}", "state": "final", "index_set": j, "filled": 20.0 if side == "up" else 0.0}
+                      for side, j in (("up", 2), ("down", 1))}
+            return {"slug": slug, "key": "BTC-15M", "window": slug, "level": 0, "attempt": 0, "price": "0.49", "shares": "20", "phase": "closed",
+                    "accounted": True, "accounted_day": day, "result": "down", "pnl": pnl, "start_ms": clock.ms - 3_600_000,
+                    "cancel_ms": clock.ms - 3_620_000, "expiry_ms": clock.ms - 3_610_000, "market_id": "777", "name": slug, "orders": orders}
+        try:
+            ctl.ledger.save(settled("lossy", -60.0))
+            ctl.loss_booked(-60.0)  # (settle_pair's call, as its record is written)
+            self.assertTrue(ctl.loss_stop(), "kept at once")
+            ctl.ledger.save(settled("winner", 30.0))  # the win settled beside it, half a second later
+            ctl.check_loss_stop(clock.ms)
+            self.assertTrue(ctl.loss_stop(), "a win after the trip does not lift it")
+            self.assertAlmostEqual(ctl.daily_pnl(), -30.0)
+        finally:
+            await T.PreopenTests.finish(None, ctl)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)

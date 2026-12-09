@@ -306,8 +306,8 @@ async def merged_away() -> None:
 
 
 async def merged_final() -> None:
-    """1.155.14 (an outside audit, 12-07: C2): the look is off only once a redeem may have emptied both sides — Predict's result named
-    (a record's ``final``: a redeem may follow at once), a redeem of the market booked or out — and the verdict seen before stands."""
+    """1.155.14 (an outside audit, 12-07: C2): the look is off only once a redeem may have emptied both sides — a redeem of the market
+    booked or out (1.155.18, P2-07 b: no longer Predict's result named alone) — and the verdict seen before stands."""
     bot, t = await taker()
     down = unknown_bot_records(bot, t)
     st = t["live"]
@@ -330,7 +330,9 @@ async def merged_final() -> None:
     bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
     assert await bot.live_unexplained(t) is None and "这个市场另一边的持仓比记录少 100 份" in bot.live_positions_busy, bot.live_positions_busy
     st.pop("merged_seen")
-    assert await bot.live_unexplained(t) == 0.0, bot.live_positions_busy  # (Predict's result alone, none seen before: the positions decide)
+    # 1.155.18 (the sixth outside audit, P2-07 b): Predict's result alone empties nothing — the look stays on (a redeem ends it, below);
+    # it was "the positions decide": a 5- or 15-minute market's result in before the release's first look, a merged fill booked 0
+    assert await bot.live_unexplained(t) is None and st["merged_seen"] == 100.0 and "少 100 份" in bot.live_positions_busy, bot.live_positions_busy
     # a redeem booked or out with no result in the records: the same — the verdict seen before stands; none seen, the positions decide
     down.update(status="filled")
     down.pop("final")

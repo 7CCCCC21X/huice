@@ -18280,7 +18280,7 @@ input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!impo
    the bar wraps into rows, so that two rows' chips never take each other's taps). "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
    areas lie over each other: where a card's first line under its name is the 昨收 line, the star and the grip keep theirs */
 .hr .tog{padding:7px 12px 7px 10px}.opp{padding:7px 12px}h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}h2 .secsort select{min-height:34px}
-summary{padding:8px 0;margin:-6px 0}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
+summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
 .fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}
 .star,.grip{position:relative;z-index:1}.quote a.open:after{content:"";position:absolute;inset:-6px}}
 </style></head><body><div class="wrap">
@@ -20137,7 +20137,7 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
     return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),more):tile(name+tag,"—","","没有结算的交易",more)};
   const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
   const sub=seg($("div","s"),"已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
-  if(t0&&t0.mismatch)sub.append(" · ",$("span","bad","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn","待确认 "+t0.local));
+  if(t0&&t0.mismatch)sub.append(" · ",$("span","bad sg","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn sg","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
   el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
@@ -20745,7 +20745,7 @@ a{color:var(--best)}.bar,.kv,table,.poslist,#simline{font-variant-numeric:tabula
      the right. The state, what waits and 今日 first there (the order drawn, not the words': a reader hears them as written);
      the stop 32px high for a thumb, and the bar's own colour behind and past it (the figures showed in the 16px beside it) */
   .bar>.state,.bar>a.chip{order:-2}.bar>.chip[data-k=day]{order:-1}.bar .state .pre{display:none}
-  .bar .fstop{min-height:32px}.bar .fstop::before,.bar .fstop::after{content:"";position:absolute;top:0;bottom:0;background:var(--bg)}
+  .bar .fstop{min-height:32px}.bar .fstop::before,.bar .fstop::after{content:"";position:absolute;top:0;bottom:0;background:var(--bg);pointer-events:none}
   .bar .fstop::before{right:100%;width:7px;margin-right:1px}.bar .fstop::after{left:100%;width:17px;margin-left:1px}
   .jump{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.jump::-webkit-scrollbar{display:none}}
 /* R01: a short window (400% zoom: 320×204) keeps nothing stuck on top — the bar took 108 of its 204 px and hid the focus; elsewhere
@@ -21491,7 +21491,7 @@ class WebServer:
     MAX_HEADER_BYTES = 8192
     GZIP_MIN_BYTES = 512  # below this a gzip header costs about as much as it saves
     # (1.155.10, outside audits, 12-04: B P1-13 — samples.csv too: every request built the whole file on the event loop, seconds of it)
-    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "samples.csv": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
+    CACHE_SECONDS = {"data.json": 1.0, "journal.json": 30.0, "samples.csv": 30.0, "journal.csv": 30.0, "summary.csv": 30.0, "live.json": 1.0, "control.json": 1.0, "why.json": 2.0}  # several tabs (or a scanner) share one build per interval
     # 1.154.26 — the review page's data is seconds of the event loop a build (11-18 20:55: 6–7 s each, every minute the page
     # stood open: 57.9 s in ten minutes, the pushed books and the orders waiting behind it). While the rule taker goes first, or
     # will within HEAVY_CLEAR_S (Bot.rules_clear: its per-second hours, a makers' moment, a window's last quarter hour and its
@@ -21514,6 +21514,12 @@ class WebServer:
     # sections asking at once)
     FORCE_QUIET_TEXT = "规则吃单正在抢单的那几秒（还剩约 {left} 秒），这几秒强制刷新也不算——机器人里别的事这时都让开；过 {left} 秒再点“强制刷新”"
     FORCE_FRESH_S = 15.0
+    # 1.155.18 (the sixth outside audit, P1-05): a heavy build waits for the pre-open mode's cancels too — a window at, or this close
+    # to, its cancel time, or in its last stretch with an order out (Controller.cancel_soon): seconds of the one event loop then
+    # held the cancels that must land before the window starts
+    PREOPEN_CLEAR_MS = 15_000
+    PREOPEN_BUSY_TEXT = ("开盘前预挂马上到撤单时间（开场前十几秒），复盘数据这几秒不重算，免得撤单被拖慢；十几秒后自动恢复，"
+                         "急着看就稍后再点“强制刷新”")
     CONTROL_BODY_MAX = 16384   # bytes a control request may carry
     CONTROL_TRIES = 5          # wrong keys within CONTROL_LOCK_SECONDS that lock the control route for as long
     CONTROL_GLOBAL_TRIES = 50  # wrong keys from every address together that lock the route for everyone (addresses can be forged)
@@ -21567,8 +21573,16 @@ class WebServer:
         or, for a request the owner forced (WEB_FORCE: the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's
         own seconds (force_wait)."""
         if WEB_FORCE.get():
-            return self.force_wait() > 0
-        return self.priority()
+            return self.force_wait() > 0 or self.preopen_soon()
+        return self.priority() or self.preopen_soon()
+
+    def preopen_soon(self) -> bool:
+        """Whether the pre-open mode has a cancel due within PREOPEN_CLEAR_MS (1.155.18: busy) — False without that mode."""
+        soon = getattr(getattr(self.bot, "preopen", None), "cancel_soon", None)
+        try:
+            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS))
+        except Exception:  # (a mode that cannot say keeps no page waiting)
+            return False
 
     def priority(self) -> bool:
         """Whether the rule taker goes first now, or will within HEAVY_CLEAR_S (Bot.rules_clear: its per-second hours, a makers'
@@ -21591,6 +21605,8 @@ class WebServer:
         """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last."""
         if WEB_FORCE.get() and (left := self.force_wait()) > 0:
             return self.FORCE_QUIET_TEXT.format(left=max(1, math.ceil(left)))
+        if (WEB_FORCE.get() or not self.priority()) and self.preopen_soon():
+            return self.PREOPEN_BUSY_TEXT
         return self.BUSY_TEXT
 
     def forced_note(self, name: str, began: float) -> None:
@@ -21780,18 +21796,17 @@ class WebServer:
             # is — it needs no key (the model's own figures, 1.154.78), and every request built the whole file on the event loop:
             # 1.3 s at 50,000 samples, 8 s at 300,000, a stall each, whoever asked and however often
             return 200, "text/csv; charset=utf-8", self.cached("samples.csv", lambda: self.bot.window_csv().encode("utf-8"))
-        if self.busy():  # (an export is built whole each time: none kept to serve instead)
+        # journal.csv / summary.csv, with the review page's filter when it has one (1.107.0, 1.107.2). 1.155.18 (the sixth outside
+        # audit, P1-05): built once per CACHE_SECONDS a filter (cached: in the review scope, its gzip kept) — every request built the
+        # whole file on the event loop, the summary's analysis reading the pre-open review twice (6.6 s at 60,000 pre-open records,
+        # the cancels held meanwhile). Never served stale: one past its time is built again, or the request told to come back
+        flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
+        key = name + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
+        entry = self.cache.get(key)
+        if self.busy() and (entry is None or time.monotonic() >= entry[0]):
             raise WebBusy(self.busy_text())
-        began = time.perf_counter()
-        try:
-            if name == "journal.csv":  # with the review page's filter, when it has one (1.107.2; summary.csv since 1.107.0)
-                flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
-                return 200, "text/csv; charset=utf-8", self.bot.journal_csv(flt).encode("utf-8")
-            # summary.csv: with the review page's filter, when it has one (1.107.0)
-            flt = self.filter_of(urllib.parse.parse_qs(query, keep_blank_values=True))
-            return 200, "text/csv; charset=utf-8", self.bot.journal_summary_csv(flt).encode("utf-8")
-        finally:
-            self.forced_note(name, began)
+        build = (lambda: self.bot.journal_csv(flt).encode("utf-8")) if name == "journal.csv" else (lambda: self.bot.journal_summary_csv(flt).encode("utf-8"))
+        return 200, "text/csv; charset=utf-8", self.cached(key, build)
 
     def filter_of(self, params: Mapping) -> dict[str, str]:
         """journal_filter_of, a card checked against the records' (Bot.journal_card_names, 1.155.10 — outside audits, 12-04: B P1-14):
@@ -21815,12 +21830,23 @@ class WebServer:
             if row is None:
                 return 404, ctype, self.json_body({"ok": False, "message": "没有这笔记录"})
             return 200, ctype, self.json_body({"version": VERSION, "trade": row})
-        if (params.get("tally") or [""])[0].strip():  # 1.143.0: 市场涨跌统计 — not cached: it turns ready within seconds of the candles' read
-            if self.busy():
-                raise WebBusy(self.busy_text())
+        if (params.get("tally") or [""])[0].strip():  # 1.143.0: 市场涨跌统计
+            # 1.155.18 (the sixth outside audit, P1-05): a ready answer kept as the review's bodies are (cached: in the review scope,
+            # once per CACHE_SECONDS); one not ready yet (the candles still being read: it turns ready within seconds) is not kept.
+            # Every request built it: 1.6 s at 60,000 pre-open records (4.4 s while the ledger's archive ran)
             arg = lambda key: (params.get(key) or [""])[0].strip()
-            payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
-            return 200, ctype, self.json_body(payload)
+            name = "journal.json?tally" + "".join(f"&{k}={arg(k)[:40]}" for k in ("tally", "from", "to", "range"))
+            got: dict = {}
+
+            def build() -> bytes:
+                got["payload"] = payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
+                return self.json_body(payload)
+            body = self.cached(name, build)
+            if "payload" in got and not got["payload"].get("ready"):
+                self.cache.pop(name, None)
+                self.built.pop(name, None)
+                self.zips_prune()
+            return 200, ctype, body
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
             flt = self.filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
@@ -30971,9 +30997,11 @@ class Bot:
         start, the shares filled a side, the price, Predict's result where the record keeps it (u / d / s, else ""), and when the
         record was made — its orders decided (created_ms; 0 when it kept none: 1.154.85, tally_streaks). ``ledger``: the records
         to look through in place of every one (1.154.51)."""
-        from preopen import quote_of, window_of
+        from preopen import has_fill, quote_of, window_of
         out = []
         for pair in self.preopen_rows() if ledger is None else ledger:
+            if not has_fill(pair):
+                continue  # 1.155.18 (the sixth outside audit, P1-05): its quote not made for nothing (as ev_bets, 1.155.15) — 1.6 s at 60,000 records
             start = card.start_of(window_of(pair))
             if start not in starts:
                 continue

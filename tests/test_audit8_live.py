@@ -12,6 +12,7 @@ import copy
 import pathlib
 import sys
 import time
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -147,6 +148,24 @@ async def a_fill_read_after_the_positions() -> None:
     print("P1_03_FILL_READ_AFTER_THE_POSITIONS_OK")
 
 
+# --- P2-07 c ----------------------------------------------------------------------------------------------------------------------
+async def a_lost_outcomes_mark_counts() -> None:
+    """The maker of unknown state filled 100 on 涨, which lost; the redeem pass marked the outcome lost with what it held then (100),
+    and Predict no longer lists the worthless shares. Read as "the account holds none", its fill was booked 0 — its cost out of the
+    P&L and the day's loss stop. The mark's amount is held, as a redeem's is."""
+    bot, t = await taker()
+    now = TNOW + 15 * MIN
+    bot.market.now = now
+    t["live"].update(state="done", final="cancelled")
+    t.update(status="cancelled", shares=0.0, unfilled=100.0)
+    bot.live.api.open.pop(t["live"]["order_id"], None)
+    u = unknown_maker(bot, t, now)
+    positions(bot, up=0)
+    bot.store.put("live:redeemed:101:1", {"at": now, "lost": True, "amount": str(int(100 * WEI)), "title": "恒生指数", "status": "RESOLVED"})
+    assert await bot.live_unexplained(u) == 100.0, bot.live_positions_busy
+    print("P2_07_LOST_MARK_COUNTS_OK")
+
+
 # --- P2-09 -------------------------------------------------------------------------------------------------------------------------
 async def a_run_out_mark_holds_till_the_check() -> None:
     """The taker's cancel confirmed, its fills never read back (the read kept failing): ten minutes on its mark runs out. Its 100
@@ -193,6 +212,45 @@ async def a_run_out_mark_holds_till_the_check() -> None:
     bot.live_fills_reread(now + 100_000)
     assert st.get("fills_unread_checked") == now + 100_000 and bot.store.get(f"sim:{TID}")["live"].get("fills_unread_checked") == now + 100_000, "closed, saved"
     print("P2_09_RUN_OUT_MARK_HOLDS_OK")
+
+
+# --- P2-11 -------------------------------------------------------------------------------------------------------------------------
+async def two_stops_side_by_side() -> None:
+    """The page's emergency stop: the pre-open mode's withdrawal says some were not withdrawn ("没撤成"), then the stop waits for its
+    pause to be written. A second cancel (Telegram's /live cancel all) beside it emptied the one record of what the parts said: the
+    first stop answered ok — a green toast over orders still resting. Each request keeps its own now."""
+    bot, t = await taker()
+    now = TNOW + MIN
+    t["live"].update(state="done", final="cancelled")  # (the model trader has nothing out: its part says nothing against the stop)
+    t.update(status="cancelled")
+    bot.sim_save([(TID, t)])
+    bot.live.api.open.clear()
+    said = {"n": 0}
+
+    async def withdraw_all(why):
+        said["n"] += 1
+        return "预挂：有 3 张挂单没撤成，下一轮再撤" if said["n"] == 1 else ""
+    bot.preopen = types.SimpleNamespace(ledger=types.SimpleNamespace(rows={}, pause=lambda value: value), withdraw_all=withdraw_all,
+                                        status=lambda: "预挂状态", manual_pause=False, unmanaged_rows=lambda rows: rows,
+                                        following=lambda: (set(), set()), account_rows=[])
+    first_write = asyncio.Event()
+    real = bot.control_durable
+
+    async def durable(mark):
+        if not first_write.is_set():
+            first_write.set()
+            await asyncio.sleep(0.05)  # (the disk slow for the first stop's pause)
+        return await real(mark)
+    bot.control_durable = durable
+
+    async def second():
+        await first_write.wait()
+        return await bot.live_cancel_command(["all"], now)
+    stop, other = await asyncio.gather(bot.live_control("stop", {}), second())
+    assert "❌" not in stop["message"].split("\n")[1], stop["message"]  # (the model trader's part: nothing to withdraw)
+    assert stop["ok"] is False and "没撤成" in stop["message"], stop
+    assert "没撤成" not in other, other
+    print("P2_11_TWO_STOPS_OK")
 
 
 # --- P2-02 / P3-03 ---------------------------------------------------------------------------------------------------------------
@@ -334,8 +392,10 @@ async def a_record_moved_while_looked_at() -> None:
 async def run() -> None:
     await an_unknown_still_readable_holds_the_release()
     await a_fill_read_after_the_positions()
+    await a_lost_outcomes_mark_counts()
     await a_run_out_mark_holds_till_the_check()
     await the_pass_has_its_own_unread_set()
+    await two_stops_side_by_side()
     await a_start_waits_for_the_downtimes_cancel_fills()
     await a_start_waits_for_the_other_kinds()
     await a_record_moved_while_looked_at()

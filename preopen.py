@@ -6086,6 +6086,11 @@ class Controller:
         if callable(check) and getattr(getattr(owner, "config", None), "live_max_daily_loss_usd", 0):
             with contextlib.suppress(Exception):
                 check(owner.sim_trades(), self.now())
+        # 1.155.18 (the sixth outside audit, P2-07 a): this mode's own line judged now too, and its trip kept (check_loss_stop) — judged
+        # at the cancellation loop's next turn only, a win settled beside it (settle_gate: two at a time) brought the day back above
+        # the line first: crossed, never kept, the windows quoted on
+        with contextlib.suppress(Exception):
+            self.check_loss_stop(self.now())
 
     def gave_up(self, pair: dict) -> bool:
         """Past the window's start by GIVE_UP_MS: an order Predict cannot show cannot fill any more (it expired before
@@ -6156,6 +6161,20 @@ class Controller:
         self.ledger.save_many(seen)
         if fresh := next((pair for pair in seen if pair.get("fresh") and pair.get("market_id")), None):  # 1.154.91: what is still ahead now
             self.look_once(self.open_looks, slug, lambda: self.look_open(slug, str(fresh["market_id"])))
+
+    def cancel_soon(self, within_ms: int) -> bool:
+        """Whether a window of this mode is at its cancel time within ``within_ms`` (an active pair: its orders on the book), or in
+        its last stretch with an order out (in_sprint) — 1.155.18 (the sixth outside audit, P1-05): what the web server's heavy
+        builds wait for (core.WebServer.busy), as they wait for the rule taker's moments."""
+        cut = self.now() + within_ms
+        for p in self.ledger.pending():
+            if p.get("accounted"):
+                continue
+            if p.get("phase") == "active" and int(p.get("cancel_ms") or 0) <= cut:
+                return True
+            if p.get("phase") != "active" and self.in_sprint(p):
+                return True
+        return False
 
     def in_sprint(self, pair: dict) -> bool:
         """The last stretch: past the cancel time, before the signed expiry, with an order that may still be on the book —

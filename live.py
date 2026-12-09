@@ -790,6 +790,10 @@ ORDER_SEND_CHECK: contextvars.ContextVar[Any] = contextvars.ContextVar("order_se
 # that pass's own set: one set on the bot, it was emptied by a second pass beside it (/live cancel beside the step) and grown for good by
 # the express lane's blind cancels, which no pass emptied
 LIVE_UNREAD: contextvars.ContextVar = contextvars.ContextVar("live_unread", default=None)
+# 1.155.18 (the sixth outside audit, P2-11): what a /live cancel all|account (or the emergency stop) said of its parts — the request's own
+# (LiveBot.live_cancel_lines). One dict on the bot, a second stop or cancel beside the first (the page's, Telegram's) emptied it
+# while the first waited for its pause to be written: the first's pre-open "没撤成" gone, its reply a green ok
+LIVE_CANCEL_LINES: contextvars.ContextVar = contextvars.ContextVar("live_cancel_lines", default=None)
 
 
 class SendRefused(core.RemoteError):
@@ -3087,6 +3091,11 @@ class LiveBot(core.Bot):
             # first by that round (1.150.0, RDM-SOON-NO-TARGET)
             self.live_redeem_soon(str((st.get("want") or {}).get("market_id") or trade.get("market_id") or ""))
         if isinstance(st, dict) and st.get("state") in {"pending", "placing", "open", "unknown"} and trade["status"] in {"expired", "settled"}:
+            if st.get("state") == "unknown" and str(st.get("order_id") or "") not in self.live_cancels:
+                # 1.155.18 (the sixth outside audit, P2-08): as sim_withdraw (D4) — an order of unknown state may carry the removal that
+                # made it so; cancelling with that cancel_sent, its new removal waited LIVE_CANCEL_RETRY_MS: an order on a market whose
+                # result is in rested up to 30 s more
+                st["cancel_sent"], st["cancel_confirmed"] = 0, False
             st["state"], st["cancel_why"] = "cancelling", "市场已出结果"
             st["events"].append({"at": now_ms, "what": "撤单：市场已出结果"})
 
@@ -4103,6 +4112,19 @@ class LiveBot(core.Bot):
             left.discard(tid)
             left.add(new_tid)
         return new_tid
+
+    @property
+    def live_cancel_lines(self) -> dict:
+        """What the cancel command under way said of its parts (live_cancel_failed): that request's own (LIVE_CANCEL_LINES, 1.155.18)."""
+        got = LIVE_CANCEL_LINES.get()
+        if got is None:
+            got = {}
+            LIVE_CANCEL_LINES.set(got)
+        return got
+
+    @live_cancel_lines.setter
+    def live_cancel_lines(self, value: dict) -> None:
+        LIVE_CANCEL_LINES.set(value)
 
     @property
     def live_unread_now(self) -> set[str]:
@@ -6333,7 +6355,10 @@ class LiveBot(core.Bot):
                 # from /positions since: read as held, a fill this order made before the result is still found (it was booked 0,
                 # "filled nothing", its cost out of the P&L and the day's loss stop). Nothing fills there after the result
                 note = self.store.get(note_key)
-                if isinstance(note, dict) and not note.get("lost"):
+                # 1.155.18 (the sixth outside audit, P2-07 c): a loser's mark too — what the outcome held when it was found lost is
+                # its amount, whether or not Predict lists the worthless shares since: a fill of this order there was booked 0
+                # ("filled nothing"), its cost out of the P&L and the day's loss stop
+                if isinstance(note, dict):
                     with contextlib.suppress(ValueError, TypeError):
                         held = max(held, from_wei(int(str(note.get("amount") or "0"))))
             return held
@@ -6461,8 +6486,9 @@ class LiveBot(core.Bot):
         for other in self.sim_trades().values():
             if other is trade or not isinstance(other.get("live"), dict) or key(other)[0] != mid:
                 continue
-            if other.get("final"):  # (1.155.14: C2) Predict's own result, a redeem may follow at once — not a local pre-settlement
-                return float(trade["live"].get("merged_seen") or 0.0)
+            # (1.155.18, the sixth outside audit, P2-07 b: Predict's result named on a record — ``final`` — no longer ends the look by
+            # itself: only a redeem empties the sides, and one booked or out ends it above. A 5- or 15-minute market's result comes
+            # within minutes, before many a release's first look: no verdict seen then, a fill merged away was "filled nothing")
             recorded[key(other)[1]] = recorded.get(key(other)[1], 0.0) + float(other.get("shares") or 0)
         for (m_id, j), shares in self.side_filled().items():
             if m_id == mid:
@@ -8704,7 +8730,7 @@ class LiveBot(core.Bot):
             matches = [p for p in preopen.ledger.rows.values() if any(str(o.get("id") or "") == words[0] for o in p["orders"].values())]
             if words[0] in {"all", "account"} or matches:
                 unsaved = self.preopen_pause_now(preopen)
-                self.__dict__.setdefault("live_cancel_lines", {})["pause"] = unsaved
+                self.live_cancel_lines["pause"] = unsaved
                 if matches and words[0] not in {"all", "account"}:
                     await preopen.cancel_many(matches, "管理员撤单")
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
@@ -8719,7 +8745,7 @@ class LiveBot(core.Bot):
         """Whether a /live cancel all|account (or the emergency stop's) left something it could not withdraw (1.154.76, an outside audit,
         P1-1): the model trader's part said so, the pre-open mode's withdrawal (its own line, not its status) or the rule taker's did,
         or the pause could not be written. The page's 撤单 read the reply's first line alone: green while the others had failed."""
-        lines = self.__dict__.get("live_cancel_lines") or {}
+        lines = self.live_cancel_lines
         # 1.154.85 (an outside audit, 11-28, N01): the pre-open line's 结果未知 too — an order whose answer went missing, its id
         # never known (withdraw_all names it so now): it may rest, and the stop was green over it
         return (text.startswith(("❌", "未就绪")) or any(w in str(lines.get("preopen") or "") for w in ("没撤成", "结果未知"))
@@ -8885,6 +8911,17 @@ class LiveBot(core.Bot):
             self.live_save(tid, t)
         if found:
             await self.live_cancel_blind(found, now_ms)
+        # 1.155.18 (the sixth outside audit, P2-08): ...and one still unknown with an order id — not found by this pass, or not read at all
+        # (the open list unreadable: live_sync_orders raised before any record was looked at) — has its removal sent by that id too, as a
+        # withdrawal sends one (sim_withdraw, D4): the stop sent nothing for it, though Predict gave it an id and it may rest
+        lost = {tid: t for tid, t in again.items() if tid in was_unknown and t["live"].get("state") == "unknown" and t["live"].get("order_id")
+                and str(t["live"]["order_id"]) not in self.live_cancels}
+        for tid, t in lost.items():
+            t["live"].update(state="cancelling", cancel_why=t["live"].get("cancel_why") or "管理员撤单", cancel_sent=0, cancel_confirmed=False)
+            t["live"]["events"].append({"at": now_ms, "what": "管理员撤单：状态未知、有订单号的订单，按订单号直接撤"})
+            self.live_save(tid, t)
+        if lost:
+            await self.live_cancel_blind(lost, now_ms)
         after = self.sim_trades()
         states = [after.get(tid, t)["live"] for tid, t in targets.items()] + [t["live"] for t in again.values()]
         confirmed = sum(s.get("state") == "done" for s in states)
