@@ -577,8 +577,11 @@ async def preopen_adoption_undo():
         #     read again (no longer never), booked back
         bot, fake, pair, t, adopted_at = await setup(10.0)
         del t["live"]["adopted"]["po"]
+        epoch = bot.__dict__.get("live_pnl_epoch", 0)
         t = await later(bot, fake, adopted_at, (11,))
         assert t["shares"] == 0.0 and t["live"].get("adopt_undone"), t["shares"]
+        # 1.155.18 (the sixth outside audit, P3-02): the day's figure moved — the rule taker's kept sum made afresh (live_pnl_epoch)
+        assert bot.__dict__.get("live_pnl_epoch", 0) > epoch, epoch
         t = await later(bot, fake, adopted_at, (13,), record=10.0)
         assert t["shares"] == 10.0 and bot.live_unrecorded_positions() == [], (t["shares"], t["live"]["events"][-2:])
         assert any("结束后再读订单记录，读到成交 10 份" in e["what"] for e in t["live"]["events"]), t["live"]["events"][-3:]

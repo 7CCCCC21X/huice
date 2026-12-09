@@ -1339,7 +1339,10 @@ async def category_market(api: Any, slug: str) -> dict | None:
     """A window's market, by its category (GET /categories/<slug>: the read the bot's feed has always used for these
     markets), and then its details (GET /markets/<id>) unless the category's own market object carries every field the
     order needs (listing_complete); the slug put on it, ``_from`` saying which; None when the category is not listed (404).
-    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs."""
+    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs.
+    1.155.18 (sixth outside audit P3-14): an answer under HTTP 200 that is no category's record at all (an error in an envelope,
+    null, a list — core.category_record, as the feed reads it) is a read that failed, not "not listed": it read as None, and a
+    window known listed was then put aside for a minute ("已发布的场次读不到"), one not yet listed counted a miss."""
     try:
         answer = await api.call("GET", f"/categories/{core.urllib.parse.quote(slug)}")
     except core.RemoteError as error:
@@ -1348,6 +1351,8 @@ async def category_market(api: Any, slug: str) -> dict | None:
         raise
     found = core.predict_markets(answer)
     if not found:
+        if not core.category_record(answer):
+            raise core.RemoteError("Predict 的类别应答里没有类别记录")
         return None
     node = category_node(answer)
     if node is not None and str(node.get("id")) == found[0]["id"] and listing_complete(node):

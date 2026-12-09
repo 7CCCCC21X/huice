@@ -124,7 +124,26 @@ def bold(text: Any) -> str:
 
 
 def to_html(text: str) -> str:
-    return html.escape(text, quote=False).replace(B0, "<b>").replace(B1, "</b>")
+    """The bot's text as Telegram's HTML: escaped, its bold sentinels (B0 … B1) as <b> … </b>. 1.155.18 (the sixth outside audit, P3-09):
+    always balanced — a sentinel inside an outside text (a market's title, an answer's error) opened or closed a tag out of turn, and
+    Telegram refused the message (sent again as plain text: its bold lost); one that opens nothing or closes nothing is dropped."""
+    if B0 not in text and B1 not in text:
+        return html.escape(text, quote=False)
+    out, bold_on = [], False
+    for part in re.split(f"([{B0}{B1}])", html.escape(text, quote=False)):
+        if part == B0:
+            if not bold_on:
+                out.append("<b>")
+                bold_on = True
+        elif part == B1:
+            if bold_on:
+                out.append("</b>")
+                bold_on = False
+        else:
+            out.append(part)
+    if bold_on:
+        out.append("</b>")
+    return "".join(out)
 
 
 def trend_mark(change: D, style: str) -> str:
@@ -193,6 +212,9 @@ def redact_secrets(text: str) -> str:
     # of it ("[URL] REDACTED]/sendMessage")
     text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    # 1.155.18 (the sixth outside audit, P3-10): the keys' own headers too — Predict's (x-api-key) and the console's (X-Control-Key,
+    # X-Control-Trust) — as a header line or a dict's item ("x-api-key: …", 'x-api-key': '…')
+    text = re.sub(r"(?i)(x-api-key|x-control-key|x-control-trust)(['\"]?\s*[:=]\s*['\"]?)[^\s'\",}]+", r"\1\2[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_.-]{16,}", "[JWT REDACTED]", text)
     # Telegram tokens must never appear in logs, chat messages or diagnostics. 1.155.14 (outside audit E4): not after a letter
     # either — \b wanted a word's start, and the token in Telegram's own path (/bot123456789:AA…/sendMessage, with or without
@@ -2907,6 +2929,12 @@ def public_host(host: str) -> bool:
     except UnicodeError:
         return False  # no name a connection could be made to
     if host == "localhost" or host.endswith(".localhost"):
+        return False
+    # 1.155.18 (the sixth outside audit, P3-08): and the names that are a private network's by convention — the machine's own (ip6-localhost
+    # and the like, the hosts file's), a cloud's or a platform's internal ones (metadata.google.internal, *.railway.internal), the
+    # local network's (*.local mDNS, *.lan, *.home.arpa) — with no DNS read here, a name was taken for the public internet's
+    if (host in {"ip6-localhost", "ip6-loopback", "localhost.localdomain", "metadata", "instance-data"}
+            or host.endswith((".internal", ".local", ".localdomain", ".lan", ".home.arpa", ".intranet", ".corp"))):
         return False
     try:
         ip: Any = ipaddress.ip_address(host)
@@ -7525,6 +7553,7 @@ class PredictPacer:
         self.waits: collections.deque = collections.deque()  # (monotonic, seconds) of each request that waited for its token (waited_last, 1.154.21), KEEP_S of them
         self.sent: collections.deque = collections.deque()  # monotonic times of the requests let through (/diag: the key's minute), KEEP_S of them
         self.limits: collections.deque = collections.deque(maxlen=200)  # (monotonic, the minute's count then) at each 429 on the key (note_429)
+        self.lanes: dict[float, tuple[Any, asyncio.Lock]] = {}  # what a request needs in the bucket -> (its loop, the line of those waiting for it): lane
 
     def prune(self) -> None:
         """sent and waits cut to their last KEEP_S seconds (oldest first: appended as they come)."""
@@ -7539,32 +7568,54 @@ class PredictPacer:
         self.tokens = min(self.BURST, self.tokens + (now - self.at) * self.per_min / 60.0)
         self.at = now
 
+    LANES_KEPT = 16  # different needs at the most: past them, the idle lines are let go (lane)
+
+    def lane(self, need: float) -> asyncio.Lock:
+        """The line of the requests that need ``need`` in the bucket (1.155.18, sixth outside audit P3-14): the first of them
+        sleeps on the bucket, the rest wait behind it in the order they came. Each slept for the same deficit, so every token
+        let out woke every one of them, one got it and the rest went back to sleep: a thousand reads waiting on a key paced at
+        2,000 a minute woke 33,000 times a second. One line a need — the trader's reads still pass the feed's low ones (1.154.9),
+        an order or a cancel still passes the reads — and one a loop (a lock is its loop's: the suites run several)."""
+        loop = asyncio.get_running_loop()
+        key = round(need, 6)
+        held = self.lanes.get(key)
+        if held is None or held[0] is not loop:
+            if len(self.lanes) >= self.LANES_KEPT:
+                for gone in [k for k, (_, lock) in self.lanes.items() if not lock.locked()]:
+                    del self.lanes[gone]
+            held = self.lanes[key] = (loop, asyncio.Lock())
+        return held[1]
+
     async def take(self, write: bool = False, low: bool = False, leave: float = 0.0) -> None:
         """A token for one request: a read waits for a whole one; an order or a cancel (``write``) may borrow up to a burst ahead;
         a ``low`` read (1.154.9: the orderbook feed's — its rounds ask for dozens at once) leaves LOW_RESERVE behind, so the
         trader's reads on the same key go first: 11-17 14:41, 主 Key 220 次 a minute, the trader's sync (its order reads, the
         minute's positions pages) queued 22 s behind the book rounds. ``leave`` (1.154.21): that many more left behind — the
         account snapshot's pages on a borrowed key, behind the placements borrowed there (PredictApi.leave). The pace set to 0
-        (no pacing) while one waits: it goes at once, as with the pacing off (1.154.85)."""
+        (no pacing) while one waits: it goes at once, as with the pacing off (1.154.85). Those that need the same wait in line
+        (lane, 1.155.18): only the first sleeps on the bucket."""
         if self.per_min > 0 and PREDICT_PACING:
             need = 1.0 - self.BURST if write else 1.0 + (self.LOW_RESERVE if low else 0.0) + max(0.0, leave)  # what must be in the bucket for this one to go
-            began = 0.0
-            while True:
-                self.refill()
-                if self.tokens >= need - 1e-9:
-                    self.tokens -= 1.0
-                    break
-                if self.per_min <= 0:
-                    # 1.154.85 (an outside audit, 11-28): PREDICT_RATE_PER_MIN saved as 0 while this request slept (predict_pacer sets the
-                    # pace in place at every request): the wait below divided by zero — every request waiting then, an order or a cancel
-                    # among them, failed unsent. Now it goes, as a request with the pacing off (the bucket left alone)
-                    break
-                wait = (need - self.tokens) * 60.0 / self.per_min
-                self.waited += wait
-                began = began or time.monotonic()
-                await asyncio.sleep(wait)
-            if began:
-                self.waits.append((time.monotonic(), time.monotonic() - began))
+            entered = time.monotonic()
+            line = self.lane(need)
+            queued, slept = line.locked(), False  # (behind another of its kind: it waits, whatever the bucket holds when its turn comes)
+            async with line:
+                while True:
+                    self.refill()
+                    if self.tokens >= need - 1e-9:
+                        self.tokens -= 1.0
+                        break
+                    if self.per_min <= 0:
+                        # 1.154.85 (an outside audit, 11-28): PREDICT_RATE_PER_MIN saved as 0 while this request slept (predict_pacer sets the
+                        # pace in place at every request): the wait below divided by zero — every request waiting then, an order or a cancel
+                        # among them, failed unsent. Now it goes, as a request with the pacing off (the bucket left alone)
+                        break
+                    wait = (need - self.tokens) * 60.0 / self.per_min
+                    self.waited += wait
+                    slept = True
+                    await asyncio.sleep(wait)
+            if queued or slept:
+                self.waits.append((time.monotonic(), time.monotonic() - entered))
         self.sent.append(time.monotonic())
         self.prune()
 
@@ -8017,8 +8068,13 @@ def predict_slug(stem: str, day: dt.date) -> str:
 def predict_url(slug: str, ref: str = "") -> str:
     """Market page link, with the referral code when one is configured. 1.155.14 (outside audit E8): the slug as one path segment —
     it is Predict's (its API's), and a "/", "?" or "#" in one led the link elsewhere on the site; a slug as they are (letters,
-    digits, -) reads the same."""
-    return PREDICT_SITE + urllib.parse.quote(slug, safe="") + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
+    digits, -) reads the same.
+    1.155.18 (sixth outside audit P3-12): "." and ".." are no market — a browser reads either as "this folder" or "one folder up",
+    written as %2e too (the WHATWG URL standard), so the link went to another page of the site; such a slug gets no link."""
+    seg = urllib.parse.quote(slug, safe="")
+    if seg in ("", ".", ".."):
+        return ""
+    return PREDICT_SITE + seg + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
 
 
 def predict_levels(rows: Any, bids: bool) -> tuple[tuple[D, D], ...]:
@@ -9571,6 +9627,8 @@ class PredictStream:
             # for good, never asked for again and never pushed (a connection's end clears the marks: nothing is left over)
             self.subscribed[mid] = target
             await self.request(ws, "subscribe", mid)
+        for mid in [mid for mid in self.refused if mid not in self.wanted]:
+            del self.refused[mid]  # 1.155.18 (sixth outside audit P3-14): a refused market no longer wanted is forgotten (it was kept for good)
         for mid in [mid for mid in self.subscribed if mid not in self.wanted]:
             self.subscribed.pop(mid, None)  # (the same: let go before the request, a push read meanwhile dropped)
             self.versions.pop(mid, None)
@@ -14033,7 +14091,9 @@ def deadline_from_text(texts: list[str], after_ms: int) -> int:
 
 def parse_yahoo_chart(raw: bytes) -> tuple[dict, list[tuple[int, float | None, float | None, float | None, float | None]]]:
     """Yahoo v8 chart -> ({"price": regularMarketPrice, "time_ms": its trade time, "offset": gmtoffset},
-    bars (open ms, open, high, low, close) oldest first, those with no close dropped). A chart error is a ValueError."""
+    bars (open ms, open, high, low, close) oldest first, those with no close dropped). A chart error is a ValueError.
+    1.155.18 (sixth outside audit P3-14): a price is a finite number above 0 — a symbol Yahoo has put to sleep answers 0 (and a
+    JSON NaN reads as one): the price None, such a bar's field None, a bar with no such close dropped."""
     try:
         chart = json.loads(raw)["chart"]
         if chart.get("error"):
@@ -14045,12 +14105,15 @@ def parse_yahoo_chart(raw: bytes) -> tuple[dict, list[tuple[int, float | None, f
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise ValueError(f"Yahoo 行情返回格式异常：{clean_error(error)[:60]}" if str(error) else "Yahoo 行情返回格式异常") from None
     price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
-    out = {"price": float(price) if isinstance(price, (int, float)) else None,
-           "time_ms": int(when) * 1000 if isinstance(when, (int, float)) else 0, "offset": int(meta.get("gmtoffset") or 0)}
+
+    def priced(value: Any) -> float | None:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0 else None
+    out = {"price": priced(price),
+           "time_ms": int(when) * 1000 if isinstance(when, (int, float)) and math.isfinite(when) else 0, "offset": int(meta.get("gmtoffset") or 0)}
     col = lambda key: quote.get(key) or []
     bars = []
     for i, ts in enumerate(stamps):
-        values = [c[i] if i < len(c) and isinstance(c[i], (int, float)) else None for c in (col("open"), col("high"), col("low"), col("close"))]
+        values = [priced(c[i]) if i < len(c) else None for c in (col("open"), col("high"), col("low"), col("close"))]
         if values[3] is None:
             continue
         bars.append((int(ts) * 1000, *values))
@@ -17499,7 +17562,9 @@ def journal_match(trade: dict, flt: Mapping) -> bool:
             and (not flt.get("way") or bool(trade.get("maker")) == JOURNAL_WAYS[flt["way"]]))
 
 
-CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")  # a cell beginning with one of these is a formula to a spreadsheet app
+CSV_RISKY = ("=", "+", "-", "@", "\t", "\r", "|")  # a cell beginning with one of these is a formula to a spreadsheet app
+CSV_LEAD = re.compile(r"[\s\x00\u200b-\u200d\u2060\ufeff]+")  # what a spreadsheet app can drop before it reads a cell
+CSV_NUMBER = re.compile(r" *[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)? *")  # a plain decimal number, as this program writes one
 
 
 def csv_safe(value: Any) -> Any:
@@ -17507,14 +17572,16 @@ def csv_safe(value: Any) -> Any:
     formula (=, +, -, @, a tab, a carriage return) and is not a number gets a leading ' — a market's title, a note or a link's
     filter written in as =HYPERLINK(…) ran when the owner opened the file in Excel. A number written as text (-0.234568) stays.
     1.155.14 (outside audit E8): the same behind leading blanks (" =1+1", a line break, a full-width space), which a spreadsheet
-    app can drop before it reads the cell."""
-    if not isinstance(value, str) or not (value.startswith(CSV_RISKY) or value.lstrip().startswith(CSV_RISKY)):
+    app can drop before it reads the cell.
+    1.155.18 (sixth outside audit P3-12): the same behind a byte-order mark, a NUL or a zero-width space, and after a "|" (the DDE
+    form); a cell passes as a number only when it is a plain finite decimal with at most spaces before it — "\t-1", "+inf", "nan"
+    and "-1_0" each read as a number to Python, and each is text that begins like a formula to a spreadsheet app."""
+    if not isinstance(value, str):
         return value
-    try:
-        float(value)
+    lead = CSV_LEAD.match(value)
+    if not (value.startswith(CSV_RISKY) or value[lead.end() if lead else 0:].startswith(CSV_RISKY)):
         return value
-    except ValueError:
-        return "'" + value
+    return value if CSV_NUMBER.fullmatch(value) else "'" + value
 
 
 class CsvSafeWriter:
@@ -20298,7 +20365,7 @@ function unrecorded(){  // the positions the account holds beyond the records (1
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开";
   document.getElementById("unrecread").textContent=(L.unknown_orders?"账户上还有 "+L.unknown_orders+" 张没有记录的挂单。":"")+(L.positions_at?"持仓读于 "+when(L.positions_at):"还没读过持仓");
   const list=$("div","ulist");  // one position a row: its market (named in full, linked to Predict) above, the figures below — a phone shows them all
-  rows.forEach(r=>{const it=$("div","urow");let nm=$("span","",r.name);if(r.url){nm=$("a","",r.name);nm.href=r.url;nm.target="_blank";nm.rel="noopener"}
+  rows.forEach(r=>{const it=$("div","urow");let nm=$("span","",r.name);if(r.url){nm=$("a","",r.name);nm.href=r.url;nm.target="_blank";nm.rel="noopener noreferrer"}
     it.append(nm,$("div","small mut",["账户多出 "+num(r.shares)+" 份",r.value!=null?"现值 "+usd(r.value):"",r.price!=null?"Predict 均价 "+cent(r.price):"",  // Predict's positions carry no average price: said only when a row states one
       r.status?UNREC_RESULT[r.status]||r.status:"",r.at?"持仓时间 "+when(r.at):""].filter(Boolean).join(" · ")));list.append(it)});
   document.getElementById("unrectbl").replaceChildren(rows.length?list:$("p","small mut","持仓和记录一致"))}
@@ -21092,7 +21159,7 @@ const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂�
 function renderChecks(){const cb=$("checks");cb.replaceChildren();
   if(data.checks&&data.checks.length){const t=el("table");const h=el("tr");CHECK_LABELS.forEach(x=>h.append(el("th","",x)));t.append(h);
     const lvl=x=>x?(x[0]*100).toFixed(1)+"¢×"+qty(x[1]):"—";
-    data.checks.forEach(r=>{const tr=el("tr");const td0=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";td0.append(a,el("div","mut",r.kind));tr.append(td0);
+    data.checks.forEach(r=>{const tr=el("tr");const td0=el("td");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";td0.append(a,el("div","mut",r.kind));tr.append(td0);
       tr.append(el("td","",(r.fair*100).toFixed(1)+"¢ · "+lvl(r.bid)+" / "+lvl(r.ask)));tr.append(el("td","",r.session===null?"—":r.session?"盘中":"盘后"));
       tr.append(el("td",r.points_active===true?"ok":"",r.points||"—"));tr.append(el("td",r.maker&&!r.maker_why?"ok":r.maker?"":"no",r.maker?r.maker+(r.maker_why?"｜拦下："+r.maker_why:""):r.maker_why));
       tr.append(el("td",r.taker_why?"no":"",r.taker||r.taker_why));[...tr.children].forEach((c,i)=>{c.dataset.l=i?CHECK_LABELS[i]:""});t.append(tr)});cb.append(t)}
@@ -21258,7 +21325,7 @@ function renderRecords(){if(!data)return;const rows=data.records||[];const tabs=
   if(!shown.length){o.append(el("p","mut",!rows.length?"还没有记录：等有卡片的净优势达到门槛就开始。":recQ&&older?"最近的记录里没有含“"+recQ+"”的；更早的在复盘页（上面的链接），那里可以搜全部记录。":"这一栏没有记录。"));return}
   const t=el("table");const h=el("tr");["时间","市场","方向","价格×份数","状态","订单",""].forEach(x=>h.append(el("th","",x)));t.append(h);
   shown.forEach(r=>{const tr=el("tr");tr.append(el("td","",r.opened));
-    const tdm=el("td","mkt");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener";tdm.append(a);tr.append(tdm);
+    const tdm=el("td","mkt");const a=el("a","",r.item);a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";tdm.append(a);tr.append(tdm);
     tr.append(el("td","",r.label));tr.append(el("td","",(r.price*100).toFixed(1)+"¢×"+qty(r.order)+(r.shares&&r.group!=="resting"&&r.shares!==r.order?"（成交 "+qty(r.shares)+"）":"")));
     const tds=el("td","stc");tds.append(el("span",stClass(r),r.status+(r.state?"·"+r.state:"")));if(r.cost_pending)tds.append(el("div","why","成本待对账：按限价计，等 Predict 回报成交均价"));if(r.why)tds.append(el("div","why",r.why));tr.append(tds);
     // (1.154.89, C05: a paper record says so — 模拟 — beside the real ones' order numbers; it was a blank cell while LIVE was on)
@@ -23192,6 +23259,9 @@ class Bot:
         self.stopping = asyncio.Event()
         self.started = time.time()
         self.last_cycle = 0.0
+        # 1.155.18 (sixth outside audit P3-14): the watchdog's own stamps, on the monotonic clock — a wall clock set forward by
+        # more than WATCHDOG_SECONDS (an NTP step) ended a healthy process, one set back hid a stuck loop for that long
+        self.started_mono, self.last_cycle_mono = time.monotonic(), 0.0
         self.last_log: dict[str, float] = {}
         self.command_notice: dict[int, float] = {}
         self.username = ""
@@ -33118,7 +33188,7 @@ class Bot:
     async def one_cycle(self) -> None:
         settings = self.settings()
         threshold = D(settings["threshold"])
-        self.last_cycle = time.time()
+        self.last_cycle, self.last_cycle_mono = time.time(), time.monotonic()
         try:
             # FEED-SYNC-CLOCK: a failed re-sync (the /time read refused during a 418/429 cooldown that a klines or
             # price_at read started, or one failed /time request) used to abort the whole cycle, so every contract
@@ -34678,7 +34748,7 @@ class Bot:
             await self.wait(self.WATCHDOG_TICK)
             with contextlib.suppress(Exception):  # (1.155.10, B P2-07: the data volume's room, every DISK_CHECK_SECONDS)
                 self.disk_watch(self.market.now_ms())
-            idle = time.time() - max(self.last_cycle, self.started)
+            idle = time.monotonic() - max(self.last_cycle_mono, self.started_mono)
             if not self.stopping.is_set() and idle > WATCHDOG_SECONDS:
                 LOG.error("监控循环已 %s 秒没有开始新一轮采样：退出，等待 Railway 重启", int(idle))
                 return
@@ -35055,7 +35125,7 @@ def private_state(*paths: str) -> None:
     for path in paths:
         if not path or path == ":memory:":
             continue
-        for name in (path, f"{path}-wal", f"{path}-shm"):
+        for name in (path, f"{path}-wal", f"{path}-shm", f"{path}-journal", f"{path}.rule-orders"):  # (1.155.18, P3-11: a rollback journal, the rule taker's)
             try:
                 if os.stat(name).st_mode & 0o077:
                     os.chmod(name, 0o600)

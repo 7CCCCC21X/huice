@@ -329,6 +329,11 @@ def offered(bids: tuple, asks: tuple, side: str, limit: D) -> list[tuple[D, D]]:
     return [(1 - p, q) for p, q in sorted(bids, reverse=True) if 1 - p <= limit]
 
 
+def crossed_book(bids: tuple, asks: tuple) -> bool:
+    """A book whose best bid is at or above its best ask (1.155.18: look)."""
+    return bool(bids and asks and max(p for p, _ in bids) >= min(p for p, _ in asks))
+
+
 def up_book(market: dict | None, bids: tuple, asks: tuple) -> tuple[tuple, tuple]:
     """A window's book as Up's (what offered and bidding read). 1.154.85 (an outside audit, 11-28, D-02): Predict's book prices
     the market's first outcome by index set (main.PredictFeed.market_details) — Up on every gold and oil window so far; on one
@@ -2258,7 +2263,12 @@ class RuleTaker:
         w["book_at"] = self.stream.stamps.get(mid, (0, 0)) if pushed is not None else (0, int(time.time() * 1000))
         bids, asks = up_book(w["market"], bids, asks)  # 1.154.85 (D-02): as Up's, whatever the outcomes' order (the stream keeps Predict's own)
         limit = D(cents) / 100  # the rule's price before the window; in the window's course its own (RULE_*_LIVE_CENTS), the lower of the two in the first minute
-        levels = offered(bids, asks, rule.side, limit) if limit > 0 else []
+        # 1.155.18 (the sixth outside audit, P3-05): on paper, a crossed book (its best bid at or over its best ask) gives nothing — the bid
+        # resting above the new offers takes them as Predict matches a moment on; paper booked them as its own fill. A real order still
+        # goes out on it: that moment is the race this taker is for (1.154.28 — the offers shown before the resting buy took them), at
+        # the rule's fixed price, never more; what it does not get is withdrawn as any order's rest
+        crossed = self.settings.mode == "paper" and crossed_book(bids, asks)
+        levels = offered(bids, asks, rule.side, limit) if limit > 0 and not crossed else []
         if levels:  # (1.154.12: the pre-open mode's ledger — tens of thousands of records — is walked only when something is offered at all)
             own = self.own_asks(slug, rule.side)
             if own and min(own) <= limit:

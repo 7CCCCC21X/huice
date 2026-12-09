@@ -41,6 +41,7 @@ import datetime as dt
 import decimal
 import json
 import math
+import os
 import random
 import re
 import time
@@ -390,7 +391,7 @@ def order_word(kind: str, value: Any) -> bytes:
 def build_order(wallet: Wallet, token_id: str, maker_amount: int, taker_amount: int, fee_bps: int, expiration: int,
                 salt: int | None = None) -> dict:
     """An unsigned BUY order as the exchange reads it (every uint as a decimal string, as the SDKs send them)."""
-    return {"salt": str(random.SystemRandom().randint(0, MAX_SALT) if salt is None else salt),
+    return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else salt),  # (1.155.18, P3-07: under MAX_SALT, as the SDKs)
             "maker": wallet.maker, "signer": wallet.maker, "taker": ZERO_ADDRESS, "tokenId": str(token_id),
             "makerAmount": str(maker_amount), "takerAmount": str(taker_amount), "expiration": str(int(expiration)),
             "nonce": "0", "feeRateBps": str(int(fee_bps)), "side": 0, "signatureType": 0}
@@ -1530,8 +1531,8 @@ def rpc_error_text(error: Any) -> str:
     insufficient funds…) read as before. Never raises (only isinstance tests): an exception that is not a RemoteError here
     would turn a five-minute retry into an hour's."""
     if not isinstance(error, dict):
-        return core.brief_error(str(error), 120)
-    text = str(error.get("message") or (f"code {error['code']}" if error.get("code") is not None else "?"))
+        return core.brief_error(core.redact_secrets(str(error)), 120)  # (1.155.18, P3-10: kept out here too, whoever shows it)
+    text = core.redact_secrets(str(error.get("message") or (f"code {error['code']}" if error.get("code") is not None else "?")))
     data = error.get("data")
     if isinstance(data, dict):  # (some clients nest it: {"data": "0x…"})
         data = data.get("data")
@@ -1810,7 +1811,10 @@ class Chain:
                 raise
             return Sent(str(answer), gas_price) if answer else tx_hash  # (a node answering null: the hash of what it was given)
 
-    RECEIPT_POLL_SECONDS = 3.0  # the receipt is asked for this often while a sent transaction is awaited (Chain.wait)
+    # the receipt is asked for this often while a sent transaction is awaited (Chain.wait). 1.155.18 (sixth outside audit P3-14):
+    # 2.5, not 3 — every JSON-RPC call is a POST, and a POST reuses only a connection used within KEEPALIVE_POST_IDLE_SECONDS (3):
+    # a poll every 3 seconds found its connection just past that each time and paid a new TCP + TLS handshake for every read
+    RECEIPT_POLL_SECONDS = 2.5
 
     async def wait(self, tx_hash: str, timeout: float = 120.0) -> dict:
         """The receipt once mined; RemoteError when it reverted, TxPending when it did not come in time."""
@@ -1818,7 +1822,7 @@ class Chain:
         # no JSON, a JSON-RPC error answer: every JSON-RPC call is a POST, which the HTTP layer never repeats — ended the wait,
         # and the redeem of a transaction that had been sent (and was mined a block later) was booked as failed: no mark, no
         # 💵 line, a 没领成 alert and an hour's back-off (then, while Predict still listed the row, a second redeem that paid
-        # nothing). A failed poll says nothing about the transaction: polled again, to the same deadline (at most 40 reads, no
+        # nothing). A failed poll says nothing about the transaction: polled again, to the same deadline (at most 48 reads, no
         # transaction); after a 429 not sooner than the node asked. A revert still ends the wait at once; the deadline is
         # still TxPending (never "not sent": the transaction may still be mined), now saying why the receipt was not read.
         deadline = time.monotonic() + timeout
@@ -1982,6 +1986,10 @@ class Chain:
         Chain.send's, told the hash before broadcast."""
         condition = bytes.fromhex(condition_id.removeprefix("0x"))
         target = self.redeem_target(neg_risk, yield_bearing)
+        if neg_risk and index_set not in (1, 2):
+            # 1.155.18 (the sixth outside audit, P3-04): the adapter's amounts are by outcome — any other number read as the second one's
+            # (the amounts [0, amount]): a record's index set gone wrong redeemed the wrong side. Nothing is sent
+            raise TxNotSent(f"多结果市场的结果编号 {index_set} 不是 1 或 2，领取交易没有发出")
         if neg_risk:
             amounts = [amount, 0] if index_set == 1 else [0, amount]
             try:
@@ -4248,6 +4256,7 @@ class LiveBot(core.Bot):
         if not self.live.signed_in:
             return  # 1.150.0: the sign-in is enough (LiveTrader.signed_in): the on-chain account check holds new orders, never these reads and cancels
         await self.live_renew_auth()
+        self.live_test_sweep(now_ms)  # (1.155.18, P3-07: a test's order left resting, looked up beside the sync)
         # 1.155.18 (the sixth outside audit, P2-02): ...and the ones whose confirmed cancel's fills are still to read (fills_pending: read
         # beside the step, live_fills_reread). Only the records on their way were taken: a start that found the downtime's cancels
         # confirmed and their fills unread let new orders out at its first sync, before those fills — the day's loss above all — were in
@@ -4970,16 +4979,15 @@ class LiveBot(core.Bot):
             led_ids, led_tokens = named()
             ids.update(led_ids)
             tokens.update(led_tokens)
+        elif ledger is None:
+            # 1.155.18 (the sixth outside audit, P3-01): the mode not running — its file's windows all the same (read at most every
+            # PREOPEN_FILE_NAMED_S): an order of its own left on the book (the mode switched off after a crash) was taken for
+            # somebody's manual order, never swept, where the running mode's ledger named its market
+            led_ids, led_tokens = self.preopen_file_markets()
+            ids.update(led_ids)
+            tokens.update(led_tokens)
         else:  # (a stand-in for the ledger without the index: its records walked, as before)
-            for pair in (getattr(ledger, "rows", None) or {}).values():
-                mid = str(pair.get("market_id") or "")
-                name = str(pair.get("name") or pair.get("slug") or mid)
-                if mid:
-                    ids[mid] = name
-                for o in (pair.get("orders") or {}).values():
-                    token = str((((o.get("body") or {}).get("data") or {}).get("order") or {}).get("tokenId") or "")
-                    if token:
-                        tokens[token] = name
+            self.preopen_markets_of(getattr(ledger, "rows", None) or {}, ids, tokens)
         # 1.154.33 (an outside review, CR-09): ...and the rule taker's windows with a real order. An order of its own whose record it lost
         # rested on a market neither list above names: taken for somebody's manual order, never swept (a record's market id is all
         # its order names here: it keeps no token)
@@ -5753,6 +5761,7 @@ class LiveBot(core.Bot):
                 continue
             ad["undone"] = {"at": now_ms, "shares": shares}
             st["adopt_undone"] = True
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # (1.155.18, P3-02: a backfill undone — the day's figure moved)
             ended = "expired" if t.get("status") in {"settled", "expired"} else "cancelled"
             t.update(shares=0.0, fills=[], filled=None, unfilled=order, status=ended,
                      note=(f"撤单：{st.get('cancel_why') or '已结束'}，一份都没成交（之前补记的 {shares:g} 份是开盘前预挂在同一边的成交，已撤销）" if ended == "cancelled"
@@ -6736,7 +6745,8 @@ class LiveBot(core.Bot):
                 # 1.154.76 (an outside audit, P0-1): a record its market has ended whose order the list still shows open — passed by
                 # before (no tracking taken back, the slot not reserved again: right), and so the order stood on a decided market.
                 # Withdrawn now, its record left as it is; its fills, should it fill meanwhile, read as any withdrawn order's
-                if row is not None and str(row.get("status") or "OPEN").upper() == "OPEN" and not (
+                # (1.155.18, the sixth outside audit, P3-07: any status that is not the order's last word — PARTIALLY_FILLED, LIVE… — not "OPEN" alone)
+                if row is not None and not order_final(row, float(t.get("order") or 0)) and not (
                         at_ms is not None and at_ms < max(core.trade_updated(t), int(st.get("cancel_done_at") or 0))):
                     st.pop("final", None)
                     st.update(state="cancelling", order_id=str(row.get("id") or st.get("order_id") or ""), cancel_sent=0,
@@ -6945,6 +6955,9 @@ class LiveBot(core.Bot):
             return
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         if int(trade.get("settled") or 0) >= int(today.timestamp() * 1000):
+            # (1.155.18, the sixth outside audit, P3-02: a record settled today counts whole — its figure changed all the same: the sums
+            # kept by the day's count of settlements, the rule taker's (RuleTaker.pnl_mark), are made afresh)
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
             return
         change = now_pnl - booked
         trade.setdefault("late", []).append({"at": now_ms, "pnl": change, "shares": float(trade.get("shares") or 0), "price": float(trade.get("price") or 0)})
@@ -7010,12 +7023,14 @@ class LiveBot(core.Bot):
                 # (the read fails: the case this command is for): let go, on the owner's word
                 sent = [(k, v) for k, v in self.store.items(f"{self.REDEEM_SENT}{mid}:")]
                 lookup = getattr(self.live.chain, "lookup", None)
-                gone, kept_out = [], []
+                gone, kept_out, unread = [], [], ""
                 for k, v in sent:
                     state = ""
                     if callable(lookup) and isinstance(v, dict) and v.get("tx"):
-                        with contextlib.suppress(Exception):
+                        try:
                             state = str(await lookup(str(v["tx"])) or "")
+                        except Exception as error:  # (1.155.18, P3-04: said in the reply — it was let go in silence)
+                            unread = unread or core.clean_error(error) or type(error).__name__
                     (kept_out if state in {"queued", "mined"} else gone).append((k, v, state))
                 for _, v, state in kept_out:
                     tx = str(v.get("tx") or "?")
@@ -7028,7 +7043,8 @@ class LiveBot(core.Bot):
                     self.store.delete_keys([k for k, _, _ in gone])
                     txs = "、".join(str(v.get("tx") or "?") for _, v, _ in gone if isinstance(v, dict))
                     lines.append(f"已放掉市场 {mid} 发出后一直没确认的 {len(gone)} 笔领取交易（{txs or '?'}）：下一轮自动领取（或 /live redeem）"
-                                 "重新领取。那笔要是其实已经上链，新的一笔一分钱不付、只花 gas")
+                                 "重新领取。那笔要是其实已经上链，新的一笔一分钱不付、只花 gas"
+                                 + (f"。⚠️ 节点没能查到它的状态（{unread}），是按你的话放掉的：请确认已在 bscscan.com 看过它没上链" if unread else ""))
                 marks = [(k, v) for k, v in self.store.items(f"live:redeemed:{mid}:") if isinstance(v, dict)]
                 lost = [k for k, v in marks if v.get("lost")]
                 kept = [k for k, v in marks if not v.get("lost")]
@@ -8639,6 +8655,30 @@ class LiveBot(core.Bot):
         return ""
 
     LIVE_TEST_OPEN = "live:test-open"  # the tests whose order was not known off the book, by hash (1.155.10)
+    LIVE_TEST_SWEEP_SECONDS = 300  # live_sync: those looked up this often beside it (live_test_sweep, 1.155.18)
+
+    def live_test_sweep(self, now_ms: int) -> None:
+        """1.155.18 (the sixth outside audit, P3-07): the earlier tests not known off the book (LIVE_TEST_OPEN) looked up from the sync too,
+        every LIVE_TEST_SWEEP_SECONDS, beside it — never beside a test (live_test_busy, held meanwhile): a test's order whose cancel went
+        unconfirmed rested until the next /live test (or its expiry) with nothing asking after it. What it finds is logged."""
+        if getattr(self, "live_test_busy", False) or not self.store.get(self.LIVE_TEST_OPEN):
+            return
+        now = time.monotonic()
+        task = getattr(self, "live_test_sweeping", None)
+        if now - getattr(self, "live_test_swept", -1e18) < self.LIVE_TEST_SWEEP_SECONDS or (task is not None and not task.done()):
+            return
+        self.live_test_swept = now
+
+        async def sweep() -> None:
+            self.live_test_busy = True
+            try:
+                for line in await self.live_test_leftovers(now_ms):
+                    LOG.info("挂单测试遗留：%s", line)
+            except Exception as error:
+                LOG.warning("挂单测试遗留单核对出错：%s", core.clean_error(error) or type(error).__name__)
+            finally:
+                self.live_test_busy = False
+        self.live_test_sweeping = asyncio.create_task(sweep(), name="live-test-sweep")
     LIVE_TEST_MARGIN_MS = 60_000  # past its signed expiry by this much, an earlier test's order is not looked up any more
 
     def live_test_done(self, record: dict, lines: list[str], ok: bool = True, unresolved: bool = False) -> str:
@@ -9800,6 +9840,9 @@ class LiveBot(core.Bot):
             preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
         self.preopen_day_read = None  # its last records are on file now: read afresh at the next loss check (preopen_file_day)
+        # (1.155.18, the sixth outside audit, P3-02: the mode's day counted from its file from now — preopen_pnl: the sums kept by the day's
+        # count of settlements, the rule taker's, made afresh, not up to PNL_FRESH_MS on the running mode's figure)
+        self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
         LOG.info("开盘前预挂模式停止：%s", why)
 
     def preopen_active(self) -> bool:
@@ -9929,6 +9972,42 @@ class LiveBot(core.Bot):
             value, until = None, now + 60
         self.preopen_day_read = (path, day, value, until)
         return value
+
+    PREOPEN_FILE_NAMED_S = 600  # live_known_markets: the pre-open file's markets, read again at most this often while the mode is off
+
+    @staticmethod
+    def preopen_markets_of(rows: Any, ids: dict[str, str], tokens: dict[str, str]) -> None:
+        """The pre-open records' markets (id -> name) and their orders' tokens (-> name) into ``ids`` / ``tokens``."""
+        for pair in (rows.values() if isinstance(rows, dict) else rows):
+            mid = str(pair.get("market_id") or "")
+            name = str(pair.get("name") or pair.get("slug") or mid)
+            if mid:
+                ids[mid] = name
+            for o in (pair.get("orders") or {}).values():
+                token = str((((o.get("body") or {}).get("data") or {}).get("order") or {}).get("tokenId") or "")
+                if token:
+                    tokens[token] = name
+
+    def preopen_file_markets(self) -> tuple[dict[str, str], dict[str, str]]:
+        """The pre-open file's markets and tokens (preopen_markets_of) while the mode does not run, kept PREOPEN_FILE_NAMED_S and while
+        the file is unchanged (tens of thousands of records: not read at every look of the orphan sweep). ({}, {}) with no file."""
+        from preopen import read_rows
+        path = str(getattr(getattr(self.config, "preopen", None), "db", "") or "")
+        try:
+            mtime = os.path.getmtime(path) if path and path != ":memory:" else None
+        except OSError:
+            mtime = None
+        if mtime is None:
+            return {}, {}
+        now, kept = time.monotonic(), getattr(self, "preopen_file_named", None)
+        if kept and kept[0] == mtime and now - kept[1] < self.PREOPEN_FILE_NAMED_S:
+            return kept[2], kept[3]
+        ids: dict[str, str] = {}
+        tokens: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            self.preopen_markets_of(read_rows(path), ids, tokens)
+        self.preopen_file_named = (mtime, now, ids, tokens)
+        return ids, tokens
 
     def preopen_rows(self) -> list[dict]:
         """The pre-open mode's ledger records: the controller's (running or stopped), else the file; [] when neither reads."""
@@ -10182,7 +10261,7 @@ class LiveBot(core.Bot):
         """Bot.loose_tasks, and the real trader's own (1.155.18, the sixth outside audit, P2-12): the account's chain reads
         (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
         none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end."""
-        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task")]
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping")]
         return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
     # --- 规则吃单 (rules.py, 1.153.0) ------------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -17,11 +17,16 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt
 # hash checked too, coincurve.lock.txt)
 RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r coincurve.lock.txt || echo "coincurve: no wheel for this platform, signing in pure Python"
 COPY main.py live.py preopen.py rules.py ./
-COPY tests ./tests
 
 # Offline suites (no network, no token, no key): a failing test fails the build instead of shipping.
 # The headless-browser check in tests/test_web.py is skipped here because Chromium is not installed.
-RUN python -m py_compile main.py live.py preopen.py rules.py && python tests/run_all.py && rm -rf tests
+# 1.155.18 (the sixth outside audit, P3-11): in a stage of their own — the image the bot runs from carries the code alone (the tests
+# were copied in a layer of it and removed in the next: still there, in its history), and is built only once they pass (.tested)
+FROM base AS test
+COPY tests ./tests
+RUN python -m py_compile main.py live.py preopen.py rules.py && python tests/run_all.py && touch /app/.tested
 
+FROM base
+COPY --from=test /app/.tested /app/.tested
 CMD ["python", "-u", "main.py"]
 

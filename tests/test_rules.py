@@ -262,6 +262,32 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
                          ("off", "01:00-07:00"), "the review page's 规则吃单 says the hours")
         self.assertIn("规则吃单在真实交易模块里", m.Bot.cmd_rules(bot, None))
 
+    async def test_paper_skips_a_crossed_book(self):
+        """1.155.18 (the sixth outside audit, P3-05): on paper, a crossed book (its best bid at or over its best ask) buys nothing —
+        the bid resting above takes those offers as Predict matches a moment on, and paper booked them as its own fill. The same
+        offers under a lower bid are bought as before."""
+        t, api, clock, x = taker("paper")
+        slug = f"xau-updown-15m-{GOLD_0600 // 1000}"
+        mkt = api.markets["901"] = gold_market(GOLD_0600, status="MATCHING_NOT_ENABLED")
+        api.books["901"] = {"bids": [[0.53, 30]], "asks": [[0.51, 30], [0.55, 40], [0.60, 100]]}
+        api.listed.add(slug)
+        await t.tick()
+        clock.ms += 31_000
+        await t.tick()
+        mkt["tradingStatus"] = "OPEN"
+        clock.ms += int(R.OFFER_STATUS_S * 1000)
+        await t.tick()
+        self.assertEqual((t.record(slug) or {}).get("orders", []), [], "crossed: nothing bought on paper")
+        self.assertFalse(t.track[slug].get("offer"))
+        api.books["901"]["bids"] = [[0.45, 30]]  # the bid back under the offers
+        clock.ms += 61_000
+        await t.tick()
+        rec = t.record(slug)
+        self.assertIsNotNone(rec)
+        self.assertEqual((rec["mode"], rec["orders"][0]["paper"], rec["orders"][0]["filled"]), ("paper", True, 50.0))
+        self.assertTrue(R.crossed_book(((R.D("0.51"), R.D("1")),), ((R.D("0.51"), R.D("1")),)))
+        self.assertFalse(R.crossed_book(((R.D("0.50"), R.D("1")),), ((R.D("0.51"), R.D("1")),)) or R.crossed_book((), ((R.D("0.51"), R.D("1")),)))
+
     async def test_paper_records_what_it_would_have_bought(self):
         """paper: the listing found, matching waited for, the book taken up to RULE_SHARES at the book's prices — no order; one
         window bought once; settled on Predict's result, not counted against the day's loss stop."""

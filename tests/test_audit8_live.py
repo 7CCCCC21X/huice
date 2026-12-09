@@ -444,7 +444,8 @@ async def the_stop_inside_its_budget() -> None:
     pre-open mode's stop each within what is left), the store's writes committed before run() returns (test_refloop); the real
     trader's own tasks that ran on past the HTTP pools cancelled with the loops (loose_tasks)."""
     import json as _json
-    drain = _json.loads((ROOT / "railway.json").read_text(encoding="utf-8"))["deploy"]["drainingSeconds"]
+    railway = ROOT / "railway.json"  # (not in the image the Dockerfile builds — its build runs this suite: Railway's 45 s then)
+    drain = _json.loads(railway.read_text(encoding="utf-8"))["deploy"]["drainingSeconds"] if railway.exists() else 45
     # (5 s kept for asyncio.run's own end and main()'s close of a store with nothing left to write)
     assert m.SHUTDOWN_BUDGET_SECONDS + m.SHUTDOWN_FLUSH_SECONDS + 5 <= drain, (m.SHUTDOWN_BUDGET_SECONDS, m.SHUTDOWN_FLUSH_SECONDS, drain)
     bot = make_bot()
