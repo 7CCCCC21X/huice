@@ -469,7 +469,60 @@ async def the_stop_inside_its_budget() -> None:
     print("P2_12_STOP_IN_BUDGET_OK")
 
 
+# --- P2-14 -------------------------------------------------------------------------------------------------------------------------
+async def the_account_stays_out_of_groups() -> None:
+    """P2-14: what shows the real account — the real trading's commands, the journal's with a real account behind it, its notices
+    (the signer's address with its gas among the must-notices), the daily report — goes to the administrator's private chat, never
+    to a group the administrator subscribed for the price alerts; a stream's password-only address is refused, a relay's path kept
+    out of /diag."""
+    import dataclasses
+    bot = make_bot()
+    bot.config = dataclasses.replace(bot.config, admin_id=bot.config.admin_id or 4242)
+    admin = bot.config.admin_id
+    sent = []
+
+    async def reply(req, text, markup=None, html_mode=False):
+        sent.append((req.chat, text))
+    bot.reply = reply
+    for command in ("/live", "/preopen", "/rules", "/journal", "/summary", "/export", "/diag"):
+        sent.clear()
+        await bot.process_message({"text": command, "chat": {"id": -100555}, "from": {"id": admin}, "date": time.time()})
+        assert sent == [(-100555, f"🔒 {command} 会显示真实账户的信息（订单、成交、盈亏、地址），不在群里回。请在和机器人的私聊里发。")], (command, sent)
+    assert bot.group_refusal(m.Request("/live", [], admin, 0, admin)) == "" and bot.group_refusal(m.Request("/price", [], -100555, 0, admin)) == ""
+    # the notices: the private chats alone — a must-notice too, LIVE_NOTIFY off or on
+    bot.set_subscription(m.Request("/subscribe", [], -100555, 0, admin), True)
+    bot.set_subscription(m.Request("/subscribe", [], admin, 0, admin), True)
+    told = []
+    bot.telegram = types.SimpleNamespace()
+    bot.deliver = lambda key, job: told.append(key) or True
+    assert bot.live_notify("⛽ 签名地址 0x" + "a" * 40 + " 的 BNB 不够付手续费", key="redeem:gas")
+    assert len(told) == 1 and told[0].endswith(":" + m.subscription_key(admin, 0)) and not [k for k in told if "-100555" in k], told
+    # the daily report: with a real account behind the records (a real-trading key here), the private chat alone
+    import datetime as _dt
+    now = bot.market.now_ms()
+    local = _dt.datetime.fromtimestamp(now / 1000, m.BEIJING) - _dt.timedelta(minutes=1)
+    bot.config = dataclasses.replace(bot.config, sim_daily_report=f"{local.hour:02d}:{local.minute:02d}")
+    bot.daily_report_text = lambda now_ms, link=True, day=None: "今天的报告"
+    told.clear()
+    await bot.daily_report(now)
+    assert len(told) == 1 and told[0].endswith(":" + m.subscription_key(admin, 0)), told
+    # the price streams' addresses: a password with no user refused; a relay's path not in /diag
+    for bad in ("wss://:secret@relay.example/ws", "wss://user:pw@relay.example/ws"):
+        try:
+            m.parse_ws_urls(bad, "BINANCE_WS_URL")
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    stream = m.PushStream(None)
+    stream.url = "wss://relay.example:8443/v1/TOKEN123/ws"
+    assert stream.address() == "wss://relay.example:8443/…/ws" and "TOKEN123" not in stream.address(), stream.address()
+    stream.url = m.BINANCE_WS_FUTURES[0] + "/ws"
+    assert stream.address() == "wss://fstream.binance.com/market/ws", stream.address()  # the bot's own default: as it is
+    print("P2_14_ACCOUNT_OUT_OF_GROUPS_OK")
+
+
 async def run() -> None:
+    await the_account_stays_out_of_groups()
     await the_stop_inside_its_budget()
     await the_wallet_is_one()
     await an_unknown_still_readable_holds_the_release()

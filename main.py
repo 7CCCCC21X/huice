@@ -605,7 +605,9 @@ def parse_ws_urls(spec: str, name: str) -> tuple[str, ...]:
             if url.endswith(tail):
                 url = url[:-len(tail)].rstrip("/")
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme not in ("wss", "ws") or not parsed.netloc or parsed.username or parsed.query or parsed.fragment:
+        # (1.155.18, the sixth outside audit, P2-14: a password with no user — wss://:secret@host — is an account too)
+        if (parsed.scheme not in ("wss", "ws") or not parsed.netloc or parsed.username or parsed.password is not None
+                or parsed.query or parsed.fragment):
             raise ValueError(f"{name} 应为逗号分隔的 wss:// 地址（不带账号、查询参数），如 wss://fstream.binance.com/market")
         out.append(url)
     return tuple(out)
@@ -9944,7 +9946,18 @@ class PushStream:
             await PredictStream.pause(stopping, self.backoff)
 
     def address(self) -> str:
-        return self.url.partition("?")[0]
+        """The address /diag shows: the one in hand, without its query. 1.155.18 (the sixth outside audit, P2-14): and without an
+        account in it; a server other than the bot's own defaults (a relay: BINANCE_WS_URL) with its path cut to the endpoint
+        (/ws, /stream — the raw endpoint told from the combined one): a relay's token sits in its path, and /diag may be read in a group."""
+        parts = urllib.parse.urlsplit(self.url)
+        if not parts.scheme or not parts.netloc:
+            return self.url.partition("?")[0]
+        base = f"{parts.scheme}://{self.host()}"
+        if any(self.url.startswith(d) for d in (*BINANCE_WS_FUTURES, *BINANCE_WS_SPOT)):
+            return base + parts.path
+        path = parts.path.rstrip("/")
+        tail = next((t for t in ("/stream", "/ws") if path.endswith(t)), "")
+        return base + ("/…" if path[:len(path) - len(tail)].strip("/") else "") + tail
 
     def host(self) -> str:
         """The address's host (and port) alone: what the log says of it (1.155.14). /diag keeps the address (its path tells the
@@ -23387,6 +23400,8 @@ class Bot:
                 if req.chat < 0 and "@" not in message.get("text", "").split()[0]:
                     return  # a group's command for some other bot: not ours to answer
                 reply: Any = "未知命令。发送 /help 查看用法。"
+            elif why := self.group_refusal(req):
+                reply = why
             else:
                 reply = handler(req)
             if inspect.isawaitable(reply):
@@ -31898,7 +31913,11 @@ class Bot:
             return
         report_day = due_at.date()
         day_key = f"simreport:{report_day.isoformat()}"
-        due = [(sub_id, sub) for sub_id, sub in self.subscriptions().items() if sub.get("active")
+        # 1.155.18 (the sixth outside audit, P2-14): with a real account behind the records (a real-trading key, or real orders kept) the
+        # report is that account's — its orders, fills, P&L and positions: the administrator's private chat alone, not a group's
+        real = bool(getattr(self.config, "live_key", "")) or self.sim_has_real()
+        mine = lambda sub: bool(self.config.admin_id) and (sub["chat"], sub["thread"]) == (self.config.admin_id, 0)
+        due = [(sub_id, sub) for sub_id, sub in self.subscriptions().items() if sub.get("active") and (not real or mine(sub))
                and not self.store.get(f"{day_key}:{sub_id}") and not self.delivering(f"{day_key}:{sub_id}")]
         if not due:
             return
@@ -32858,6 +32877,20 @@ class Bot:
 
     async def live_control(self, action: str, data: dict) -> dict:
         return {"ok": False, "message": "真实交易模块未加载（LIVE=off，没有配置 PREDICT_PRIVATE_KEY）：这里只能改模拟交易的参数。"}
+
+    PRIVATE_COMMANDS = frozenset({"/live", "/preopen", "/rules"})  # the real trading's own: its account, orders, keys' figures
+    ACCOUNT_COMMANDS = frozenset({"/journal", "/summary", "/export", "/diag"})  # ...and these, once a real account is behind the records
+
+    def group_refusal(self, req: Request) -> str:
+        """Why a command is not answered in a group ("" when it is): 1.155.18 (the sixth outside audit, P2-14) — what it shows is the
+        real account's (its orders, fills, P&L, positions, the signer's address, the relay's address), and everyone in the group
+        reads the answer. The administrator's private chat answers it as ever."""
+        if req is None or req.chat >= 0:
+            return ""
+        real = bool(getattr(self.config, "live_key", "")) or self.sim_has_real()
+        if req.command in self.PRIVATE_COMMANDS or (real and req.command in self.ACCOUNT_COMMANDS):
+            return f"🔒 {req.command} 会显示真实账户的信息（订单、成交、盈亏、地址），不在群里回。请在和机器人的私聊里发。"
+        return ""
 
     def cmd_web(self, req: Request) -> str:
         if req is not None and req.chat < 0:

@@ -1391,7 +1391,7 @@ class RuleTaker:
         balance = getattr(self.owner.live, "balance", None)
         read_ms = float(balance[2]) * 1000 if isinstance(balance, tuple) and len(balance) > 2 and isinstance(balance[2], (int, float)) else 0.0
         if read_ms > 0:
-            out += self.spent_since(read_ms)
+            out += RuleTaker.spent_since(self, read_ms)  # (by the class: a stand-in with the records alone works too — the tests')
         return out
 
     def spent_since(self, since_wall_ms: float) -> float:

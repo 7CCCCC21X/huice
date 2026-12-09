@@ -8009,7 +8009,10 @@ class LiveBot(core.Bot):
         must = key in self.LIVE_NOTE_MUST
         if self.telegram is None or not (self.config.live_notify or must):
             return False
-        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active")}
+        # 1.155.18 (the sixth outside audit, P2-14): the private chats alone — these are the real account's (each order and fill, the
+        # signer's address with its gas, a redeem's transaction): a group the administrator subscribed for the price alerts read
+        # them all, LIVE_NOTIFY off too for the must-notices
+        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active") and int(sub.get("chat") or 0) > 0}
         if not targets and must and self.config.admin_id:  # (as suspend_target's notice: the administrator's private chat)
             targets = {core.subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
         if not targets or (key and self.stopping.is_set()):

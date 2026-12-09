@@ -6119,7 +6119,8 @@ class Controller:
             order.setdefault("fill_ms", self.now())
             # 1.155.18 (the sixth outside audit, P2-10): what it took, when it was learned (spent_since: this mode's balance checks and the
             # other strategies' — the wallet is one, its balance read now and then)
-            self.spent_log.append((time.time() * 1000, (order["filled"] - before) * float(pair_quote(pair)[0] or 0)))
+            if (log := getattr(self, "spent_log", None)) is not None:  # (a stand-in without one: the tests' — nothing to log)
+                log.append((time.time() * 1000, (order["filled"] - before) * float(pair_quote(pair)[0] or 0)))
             # 1.154.82 (an outside audit, 11-28): and each increase with its moment — fills_seen, [ms, shares filled by then]: fill_ms
             # alone timed an order's later shares at its first fill (cancel_study kept them at a cut they came after). An order
             # filled before this version starts from its first moment with what it had; past FILLS_SEEN_MAX the last one takes the
