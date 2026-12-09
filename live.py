@@ -9655,7 +9655,12 @@ class LiveBot(core.Bot):
         if tries == 1:  # (the page's list of errors keeps ten: not one a try)
             self.live_note_error(f"开盘前预挂模式重新启动失败：{text}")
         try:
-            await handed.remove_unrecorded(time.monotonic() + STOP_CANCEL_S)  # (never raises; nothing to send: at once)
+            until = time.monotonic() + STOP_CANCEL_S
+            await handed.remove_unrecorded(until)  # (never raises; nothing to send: at once)
+            # 1.155.18 (the sixth outside audit, P2-06): and the orders with no id — a placement whose answer went missing — looked up by
+            # their hash and withdrawn, as on_stop does after its own (stop_unknown: never raises). remove_unrecorded takes only an
+            # order with an id: such an order rested on unwatched, its fills unread, until a controller was made again
+            await handed.stop_unknown(until)
             gone = self.preopen_left_said(handed)
         except Exception:
             gone = "撤单情况不明，请到 Predict 核对"

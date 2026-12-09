@@ -5444,6 +5444,18 @@ class Controller:
             await self.remove_unrecorded(until)
         await self.stop_unknown(until)  # 1.155.14 (an outside audit, 12-07: A3)
 
+    @staticmethod
+    def read_cooling(api: Any) -> float:
+        """Seconds ``api``'s rate-limit cooldown still holds an order read back (≤ 0: it goes): its cooling's figure for a GET,
+        its blocked_until where it has no cooling (the tests' clients). 1.155.18 (the sixth outside audit, P2-06: stop_unknown)."""
+        try:
+            cooling = getattr(api, "cooling", None)
+            if callable(cooling):
+                return float(cooling("GET", "/orders"))
+            return float(getattr(api, "blocked_until", 0.0) or 0.0) - time.monotonic()
+        except Exception:
+            return 0.0
+
     async def stop_unknown(self, until: float) -> None:
         """1.155.14 (an outside audit, 12-07: A3): on the way out (on_stop), the orders that may rest with no id to withdraw them by
         (unknown_orders: a placement whose answer went missing, or still on its way) looked up by their hash and withdrawn here —
@@ -5469,6 +5481,16 @@ class Controller:
                 left = until - time.monotonic()
                 if left <= 0:
                     break
+                cool = self.read_cooling(self.cancel_api)
+                if cool > 0:
+                    # 1.155.18 (the sixth outside audit, P2-06): every look-up is a read the key's cooldown refuses — each pair's failed
+                    # at once, and the whole pass was over in a millisecond with its budget unused (STOP_CANCEL_S: a minute), every
+                    # order left as it was. The cooldown waited out first while the budget allows it; else nothing more can be read
+                    if cool >= left:
+                        LOG.warning("开盘前预挂停止：Key 冷却还要 %.0f 秒，超过剩下的 %.0f 秒，按哈希核对就此停下", cool, left)
+                        break
+                    await asyncio.sleep(cool)
+                    left = until - time.monotonic()
                 try:
                     await asyncio.wait_for(self.cancel_pair(pair, pair.get("reason") or "预挂模式停止，撤销预挂单", record=False), left)
                 except Exception as error:  # (a look-up refused, a timeout, the bound: the next pair all the same)
@@ -5816,7 +5838,12 @@ class Controller:
                 market = {**(await self.through(self.api, lambda api: api.market(pairs[0]["market_id"]))), "categorySlug": pairs[0].get("window") or window_of(pairs[0])}
                 self.note_open(market)
                 status, trading = str(market.get("status") or "").upper(), str(market.get("tradingStatus") or "").upper()
-                if status != "REGISTERED" or trading not in {"OPEN", "MATCHING_NOT_ENABLED"}:
+                # 1.155.18 (the sixth outside audit, P2-06): the pairs still active once the read is in — another pass may have taken one
+                # meanwhile (its cancel time, a card's hold, an operator's stop; even closed it), or be placing it again. cancel_many
+                # wrote "closing" and this reason over each: a closed pair opened again, a free withdrawal made the window's own
+                # failure (counts_against). One being placed is the placement's (place_pair withdraws what it must); the next read takes it
+                pairs = [p for p in pairs if p["phase"] == "active" and p["slug"] not in self.placing]
+                if pairs and (status != "REGISTERED" or trading not in {"OPEN", "MATCHING_NOT_ENABLED"}):
                     await self.cancel_many(pairs, f"市场状态 {status or '?'} / {trading or '?'}")
                 # 1.154.42: nothing is saved for the read itself. What it leaves on a record is meta_ms — when the market was last
                 # read: pacing, as checked_ms is (monitor_pair, Audit PRE-MONITOR-SAVES) — in the same dicts the ledger holds, so
@@ -5960,7 +5987,15 @@ class Controller:
                 text = core.clean_error(error) or type(error).__name__
                 status = live.http_status(error)
                 definite = isinstance(error, live.OrderRejected) or live.refused_status(status)  # (1.154.76: not a 408, P2-1)
-                if status == 429 or "限流冷却中" in text:
+                if order["state"] != "placing" or order.get("id"):
+                    # 1.155.18 (the sixth outside audit, P2-06): another pass found this order by its hash while the request was out
+                    # (an operator's stop, a card's hold: cancel_pair) and settled it — removed, filled, final, perhaps its pair
+                    # accounted. The answer that failed knows less than that pass did: written over with "unknown", a settled order
+                    # was taken for one that may rest (its money held, a pair accounted with an order "on the book" — Ledger.unsure
+                    # three days), as the success branch above already kept it (1.154.76, P0-4)
+                    LOG.warning("开盘前预挂 %s %s：下单应答出错（%s），这张单已被另一路核对为 %s，按那边的结果", pair["slug"], side, text, order["state"])
+                    pair["phase"] = "closing"
+                elif status == 429 or "限流冷却中" in text:
                     # the rate limiter refused the request before it was processed (429), or the shared cooldown kept it in: not placed
                     order.update(state="rejected" if status == 429 else "not_sent", error=text, limited=True)
                 elif definite and status != 409 and not any(w in text.lower() for w in DUPLICATE_WORDS):

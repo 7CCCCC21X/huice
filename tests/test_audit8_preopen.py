@@ -368,9 +368,137 @@ class Batches(unittest.IsolatedAsyncioTestCase):
         self.assertIn([pair["slug"]], batches)
 
 
+import test_audit7_preopen_a as A7  # noqa: E402  (answers_lost: a pair whose sides' answers went missing)
+
+
+class PlacingAndStopping(unittest.IsolatedAsyncioTestCase):
+    """P2-06: a placement's answer that failed keeps what another pass settled meanwhile; the way out's look-ups by hash wait a
+    cooldown out; a hand-over whose new controller cannot be made looks up the orders known by their hash alone; a market's
+    read takes over no pair another pass took while it was out."""
+
+    async def asyncSetUp(self):
+        self.ctl, self.api, self.clock = T.controller()
+
+    async def asyncTearDown(self):
+        await T.PreopenTests.finish(None, self.ctl)
+
+    async def test_a_failed_answer_keeps_what_another_pass_settled(self):
+        ctl, api = self.ctl, self.api
+        plain, calls, seen = api.create_order, [], {}
+
+        async def create_order(body):
+            calls.append(1)
+            got = await plain(body)
+            if len(calls) == 1:  # Up: on the book — and found by its hash meanwhile by another pass, which settled it
+                digest = body["data"]["order"]["hash"]
+                for pair in ctl.ledger.rows.values():
+                    for o in pair["orders"].values():
+                        if o.get("hash") == digest:
+                            o.update(state="final", id=got["order_id"], note="另一路核对完")
+                await asyncio.sleep(0.05)  # (Down answered meanwhile: confirmed, as in answers_lost)
+                raise m.RemoteError("网络错误 (TimeoutError)")
+            return got
+        api.create_order = create_order
+
+        async def cancel_pair(pair, reason, **kw):  # (the withdrawal that follows: what the answers left, seen as it starts)
+            seen.update({s: o["state"] for s, o in pair["orders"].items()})
+        ctl.cancel_pair = cancel_pair
+        c = P.candidate(T.market(), T.NOW, ctl.owner.config, ctl.settings)
+        with self.assertLogs("preopen", level="WARNING") as logs:
+            self.assertEqual(await ctl.place_pair({**c, "market": T.market(), "read_ms": T.NOW}), "")
+        self.assertEqual(seen, {"up": "final", "down": "open"}, "the settled side not written over with unknown")
+        up = ctl.ledger.rows[c["slug"]]["orders"]["up"]
+        self.assertEqual((up["state"], up.get("note"), up.get("error")), ("final", "另一路核对完", None))
+        self.assertTrue(any("另一路核对为 final" in line for line in logs.output), logs.output)
+
+    async def unknown_up(self):
+        """Up's answer lost (its id 77 on the book), Down confirmed and withdrawn: a pair with an order known by its hash alone —
+        the placement's own look-up by hash refused meanwhile (a cooldown)."""
+        api, plain = self.api, self.api.order
+
+        async def refused(oid, digest=""):
+            raise m.RemoteError(A7.COOLING, 20)
+        api.order = refused
+        try:
+            pair, _ = await A7.answers_lost(self.ctl, api, ("up",))
+        finally:
+            api.order = plain
+        self.assertEqual((pair["orders"]["up"]["state"], bool(pair["orders"]["up"].get("id"))), ("unknown", False))
+        self.assertIn("77", A7.on_book(api))
+        return pair, None
+
+    async def test_the_way_outs_look_ups_wait_a_cooldown_out(self):
+        ctl, api = self.ctl, self.api
+        pair, _ = await self.unknown_up()
+        plain, looked = api.order, []
+
+        async def order(oid, digest=""):
+            looked.append(round(api.blocked_until - time.monotonic(), 2))
+            if time.monotonic() < api.blocked_until:
+                raise m.RemoteError(A7.COOLING, 20)
+            return await plain(oid, digest)
+        api.order = order
+        api.blocked_until = time.monotonic() + 0.3  # a read's 429 a moment ago: its cooldown
+        await ctl.stop_unknown(time.monotonic() + 5)
+        self.assertEqual(len(looked), 1, "looked up once, after the cooldown")
+        self.assertLessEqual(looked[0], 0)
+        self.assertEqual((pair["orders"]["up"]["id"], pair["orders"]["up"]["state"]), ("77", "removed"))
+        self.assertNotIn("77", A7.on_book(api))
+
+    async def test_a_cooldown_past_the_budget_ends_the_look_ups(self):
+        ctl, api = self.ctl, self.api
+        pair, _ = await self.unknown_up()
+        looked = []
+
+        async def order(oid, digest=""):
+            looked.append(digest)
+            raise m.RemoteError(A7.COOLING, 20)
+        api.order = order
+        api.blocked_until = time.monotonic() + 20
+        began = time.monotonic()
+        with self.assertLogs("preopen", level="WARNING") as logs:
+            await ctl.stop_unknown(time.monotonic() + 0.5)
+        self.assertLess(time.monotonic() - began, 0.4, "not waited for nothing")
+        self.assertEqual(looked, [])
+        self.assertTrue(any("冷却还要" in line for line in logs.output), logs.output)
+        self.assertEqual(pair["orders"]["up"]["state"], "unknown")
+
+    async def test_a_failed_hand_over_looks_up_the_orders_known_by_hash(self):
+        ctl, api = self.ctl, self.api
+        pair, _ = await self.unknown_up()
+        notes = []
+        bot = types.SimpleNamespace(preopen_handed=ctl, preopen_start_tries=0, PREOPEN_RETRY_S=45.0,
+                                    live_note_error=lambda text: notes.append(("error", text)),
+                                    live_notify=lambda text, key=None: notes.append(("notify", text)),
+                                    preopen_left_said=L.LiveBot.preopen_left_said,
+                                    preopen_retry=lambda seconds, why: notes.append(("retry", why)))
+        with self.assertLogs(L.LOG, level="ERROR"):
+            await L.LiveBot.preopen_start_failed(bot, RuntimeError("disk I/O error"))
+        self.assertEqual(A7.on_book(api), [], "both sides withdrawn: the one with an id and the one known by its hash")
+        self.assertEqual(pair["orders"]["up"]["id"], "77")
+        self.assertIn("本模式的挂单已撤", next(text for kind, text in notes if kind == "notify"))
+
+    async def test_a_market_read_takes_over_no_pair_taken_meanwhile(self):
+        ctl, api, clock = self.ctl, self.api, self.clock
+        c = P.candidate(T.market(), T.NOW, ctl.owner.config, ctl.settings)
+        self.assertEqual(await ctl.place_pair({**c, "market": T.market(), "read_ms": T.NOW}), "")
+        pair = ctl.ledger.rows[c["slug"]]
+        pair["meta_ms"] = 0
+        plain = api.market
+
+        async def market(mid):
+            got = await plain(mid)
+            # its cancel time came while the read was out: the loop withdrew it, free
+            pair.update(phase="closing", reason="到时撤单或真实交易暂停", free=True)
+            return {**got, "status": "RESOLVED"}
+        api.market = market
+        await ctl.refresh_active()
+        self.assertEqual((pair["phase"], pair["reason"], pair.get("free")), ("closing", "到时撤单或真实交易暂停", True))
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches):
+    for case in (SharedCooldownKinds, PairWithdrawal, LossLineLatch, Batches, PlacingAndStopping):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)
