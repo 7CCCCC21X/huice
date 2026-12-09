@@ -216,11 +216,25 @@ def who_asks() -> None:
     assert of(xff("203.0.113.9"), Peer("::ffff:100.64.0.7")) == "203.0.113.9"
     assert of(xff("6.6.6.6, 203.0.113.9"), Peer("100.127.255.254")) == "203.0.113.9", "the entry the proxy appended"
     # a line of the client's own ahead of the proxy's: every line in order, the last entry (1.154.84: the client's 6.6.6.6)
-    assert of(xff("6.6.6.6", "203.0.113.9"), Peer("10.0.0.5")) == "203.0.113.9"
+    import os
+    kept = os.environ.get("WEB_TRUST_PROXY")
+    os.environ["WEB_TRUST_PROXY"] = "on"  # (1.155.18, P2-15: a private peer is the proxy only where one is known to be: here, said so)
+    try:
+        assert of(xff("6.6.6.6", "203.0.113.9"), Peer("10.0.0.5")) == "203.0.113.9"
+        assert of(xff(""), Peer("10.0.0.5")) == "10.0.0.5"
+    finally:
+        if kept is None:
+            os.environ.pop("WEB_TRUST_PROXY", None)
+        else:
+            os.environ["WEB_TRUST_PROXY"] = kept
     assert of(xff("6.6.6.6, 7.7.7.7", "203.0.113.9"), Peer("100.64.0.2")) == "203.0.113.9"
-    # as before: a peer that is no proxy is itself, whatever the header says; no header — the peer; a private proxy's header honoured
+    # as before: a peer that is no proxy is itself, whatever the header says; no header — the peer
     assert of(xff("6.6.6.6"), Peer("8.8.4.4")) == "8.8.4.4" and of("Host: x\r\n", Peer("100.64.0.2")) == "100.64.0.2"
-    assert of(xff("203.0.113.9"), Peer("127.0.0.1")) == "203.0.113.9" and of(xff(""), Peer("10.0.0.5")) == "10.0.0.5"
+    assert of(xff("203.0.113.9"), Peer("127.0.0.1")) == "203.0.113.9"
+    # 1.155.18 (the sixth outside audit, P2-15): ...and a private peer, not on Railway nor told: itself — a viewer on the same LAN, whose
+    # own X-Forwarded-For was taken (a new address at each guess, past the per-address lock)
+    if not m.WebServer.private_proxy():
+        assert of(xff("6.6.6.6"), Peer("10.0.0.5")) == "10.0.0.5" and of(xff("6.6.6.6"), Peer("172.17.0.2")) == "172.17.0.2"
 
 
 async def lock_for_all() -> None:

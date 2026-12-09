@@ -9380,9 +9380,23 @@ async def ws_connect(url: str, headers: dict[str, str]) -> Any:
         from websockets.asyncio.client import connect
     except ImportError as error:
         raise RemoteError("websockets 包未安装（requirements.txt 已列出）") from error
+    if not isinstance(connect, type):  # (the tests' offline stand-in: a function that connects nowhere)
+        return await connect(url, additional_headers=headers)
+
+    class Kept(connect):
+        """1.155.18 (the sixth outside audit, P2-15): a redirect followed only to the same host and port, never down from wss — the
+        library followed any (up to ten), the headers given (x-api-key: Predict's key) sent along to wherever the answer pointed."""
+
+        def process_redirect(self, exc: Exception) -> Exception | str:
+            got = super().process_redirect(exc)
+            if isinstance(got, str):
+                old, new = urllib.parse.urlsplit(url), urllib.parse.urlsplit(got)
+                if ((new.hostname or "").lower(), new.port) != ((old.hostname or "").lower(), old.port) or (old.scheme == "wss" and new.scheme != "wss"):
+                    return RemoteError(f"WebSocket 服务器要求跳转到 {new.hostname or '?'}，不跟随（连接带的 Key 只发给原地址）")
+            return got
     # close_timeout: the closing handshake waits this long at most for the server (its default of ten seconds held a stop)
-    return await connect(url, additional_headers=headers, open_timeout=15, close_timeout=1, ping_interval=20, ping_timeout=20,
-                         max_size=4 * 1024 * 1024)
+    return await Kept(url, additional_headers=headers, open_timeout=15, close_timeout=1, ping_interval=20, ping_timeout=20,
+                      max_size=4 * 1024 * 1024)
 
 
 class PredictStream:
@@ -18603,6 +18617,12 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
 // (no prompt, no 5 s re-polls; a click on the title reads again) instead of asking after every value typed
 let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false,whySig="";
 function whyKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -18623,7 +18643,7 @@ async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实
 const WHY_TIMEOUT_MS=8000;
 async function whyFetch(){  // [status, the answer's JSON or null] of one read of why.json, within WHY_TIMEOUT_MS
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),WHY_TIMEOUT_MS),key=whyKey();
-  try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
+  try{const r=await fetch(location.pathname.replace(/\\/$/,"")+"/why.json",{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
     let j=null;try{j=await r.json()}catch(e){if(e.name==="AbortError")throw e}
     return[r.status,j]}
   finally{clearTimeout(timer)}}
@@ -19479,7 +19499,7 @@ async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e)
 // until the page was reloaded. ``read`` takes the answer (its body read under the deadline too); headOnly — an export's file, once it
 // flows, is not cut off however long it takes
 async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
-  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});if(headOnly)clearTimeout(timer);return await read(r)}
+  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);if(headOnly)clearTimeout(timer);return await read(r)}
   catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
   finally{clearTimeout(timer)}}
 const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
@@ -20287,6 +20307,12 @@ function two(n){return String(n).padStart(2,"0")}
 function clock(ms){clock.f=clock.f||new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});  // 1.155.2: Beijing time (it was the device's)
   return clock.f.format(new Date(ms))}
 function ctlKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -20311,7 +20337,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
   if(dead||load.busy||load.keyBad)return;load.busy=true;let again=false;
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),20000);
   const wantAll=allLoaded||!!load.more;
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(wantAll?"?all=1":""),{cache:"no-store",headers:key?{"X-Control-Key":key}:{},signal:ctl.signal});
+  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(wantAll?"?all=1":""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
       if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;throw new Error(j.message||("HTTP "+r.status))}
     if(!r.ok)throw await oops(r);const j=await r.json();  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
@@ -20831,6 +20857,12 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 </div><button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button><div id="toast" hidden></div>
 <script>
 const base=location.pathname.replace(/\/control\/?$/,"");
+function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
+// 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
+// console's lock for all after many wrong keys lets it by whatever the address
+function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
+function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
 let data=null,busy="",folded=false,detailOpen={},checksFolded=false;  // (busy: the name of the ordinary action in flight, 1.154.89)
@@ -20903,7 +20935,7 @@ function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)ag
   loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
 async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
-  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:k?{"X-Control-Key":k}:{},signal:ctl.signal});
+  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
     if(r.status===404){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
@@ -20959,7 +20991,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
   if(urgent)stopping=true;else busy=name;
   const was=data.live||{},ms=SLOW.has(body.action)?ACT_MS.slow:ACT_MS.plain,ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
   let ok=false,lost="",reload=false;
-  try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,...body}),signal:ctl.signal});
+  try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null;try{j=await r.json()}catch(e){}
     if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
@@ -21479,6 +21511,8 @@ class WebBusy(Exception):
 # in the rule taker's priority period too (WebServer.busy): the owner chose a few seconds of the taker's loop for it. One request's
 # own flag (a contextvar: set around that request's route alone)
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
+# 1.155.18 (the sixth outside audit, P2-15): the trust mark the request's answer carries (WebServer.control_key_ok: a right key), "" for none
+CONTROL_TRUST_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_trust_give", default="")
 
 FILE_LIMIT_WANTED = 65536  # the open files asked for when the system sets no ceiling (raise_file_limit)
 
@@ -21920,6 +21954,12 @@ class WebServer:
     PROXY_SHARED = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598's shared address space: Railway's edge reaches us from there
 
     @staticmethod
+    def private_proxy() -> bool:
+        """Whether a private peer is the proxy in front of this server (client_of): on Railway (its variables set), or WEB_TRUST_PROXY=on."""
+        return (any(os.environ.get(name) for name in ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PROJECT_ID"))
+                or os.environ.get("WEB_TRUST_PROXY", "").strip().lower() in {"1", "on", "true", "yes"})
+
+    @staticmethod
     def client_of(head: str, writer: asyncio.StreamWriter | None) -> str:
         """Who is asking, for the per-client lock: the last address in X-Forwarded-For (the one the proxy in front of
         us appended; earlier entries are whatever the client sent), honoured only when the peer is that proxy (a
@@ -21933,7 +21973,10 @@ class WebServer:
         try:
             ip = ipaddress.ip_address(peer_ip) if peer_ip else None
             ip = getattr(ip, "ipv4_mapped", None) or ip  # (::ffff:a.b.c.d: the IPv4 address it carries)
-            proxied = ip is None or ip.is_private or ip.is_loopback or ip in WebServer.PROXY_SHARED
+            # 1.155.18 (the sixth outside audit, P2-15): a private peer is a proxy only where one is known to be in front — on Railway, or
+            # WEB_TRUST_PROXY=on. Run elsewhere (a container on a LAN, reached directly), any viewer on that network is a private
+            # address: its own X-Forwarded-For was taken — a new address at each guess, past the per-address lock and the streams' cap
+            proxied = ip is None or ip.is_loopback or ip in WebServer.PROXY_SHARED or (ip.is_private and WebServer.private_proxy())
         except ValueError:
             proxied = False
         lines = re.findall(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]*)", head)
@@ -21972,7 +22015,7 @@ class WebServer:
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now):
+        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return 429, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试"
         if now < self.control_lock_until.get(client, 0.0):
             return 429, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试"
@@ -22018,15 +22061,37 @@ class WebServer:
             return not self.account_private()
         return self.key_check(head, client) is None
 
-    def control_trusted(self, client: str, now: float) -> bool:
-        """Whether ``client`` gave the right key within CONTROL_TRUST_SECONDS (1.154.85): the lock for all (CONTROL_GLOBAL_TRIES) does
-        not shut it out — its own lock (CONTROL_TRIES) does, and its key is still checked."""
-        return now - self.control_known.get(client, -1e18) < self.CONTROL_TRUST_SECONDS
+    def control_trusted(self, client: str, now: float, head: str = "") -> bool:
+        """Whether ``client`` gave the right key within CONTROL_TRUST_SECONDS (1.154.85), or the request carries this server's trust mark
+        (X-Control-Trust: control_trust_mark — 1.155.18, the sixth outside audit, P2-15): the lock for all (CONTROL_GLOBAL_TRIES) does not
+        shut it out — its own lock (CONTROL_TRIES) does, and its key is still checked. The address alone was lost with a restart (the
+        memory) and with the owner's network (Wi-Fi to mobile): fifty wrong keys from anyone holding the page link then kept the right
+        one out of the console, the emergency stop included, ten minutes at a time, again and again."""
+        if now - self.control_known.get(client, -1e18) < self.CONTROL_TRUST_SECONDS:
+            return True
+        found = re.search(r"(?im)^x-control-trust:[ \t]*([0-9a-f]{16,128})[ \t]*\r?$", head) if head else None
+        mark = self.control_trust_mark()
+        return bool(found and mark and hmac.compare_digest(found.group(1), mark))
+
+    def control_trust_mark(self) -> str:
+        """The mark a browser that gave the right key keeps (the pages: localStorage) and sends with its key (X-Control-Trust): an HMAC of
+        the configured key under a secret of this server's own, kept in the store (a restart keeps it). Not to be guessed — 256 bits,
+        nothing a guess of the key gives — and bound to the key: a new WEB_CONTROL_KEY makes the old marks worthless. "" with no key."""
+        configured = self.bot.config.web_control_key
+        if not configured:
+            return ""
+        secret = self.bot.store.get("web:trust_secret") or ""
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.bot.store.put("web:trust_secret", secret)
+        return hmac.new(secret.encode(), ("control-trust:" + configured).encode(), "sha256").hexdigest()
 
     def control_key_ok(self, client: str, now: float) -> None:
-        """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on."""
+        """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on — and the answer
+        carries the trust mark (X-Control-Trust, 1.155.18: the browser's own, whatever its address later)."""
         self.control_failures.pop(client, None)
         self.control_known[client] = now
+        CONTROL_TRUST_GIVE.set(self.control_trust_mark())
         if len(self.control_known) > 64:  # (only the right key adds one: the owner's few addresses; the oldest go)
             for old in sorted(self.control_known, key=self.control_known.get)[:-64]:
                 self.control_known.pop(old, None)
@@ -22088,7 +22153,7 @@ class WebServer:
                 or (site and site.group(1).strip().lower() not in {"same-origin", "none"})):
             return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now):
+        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
         if now < self.control_lock_until.get(client, 0.0):
             return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
@@ -22111,6 +22176,7 @@ class WebServer:
         return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""))
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > self.MAX_HEADER_BYTES:
@@ -22153,7 +22219,9 @@ class WebServer:
                 self.bot.log_limited("web", f"web gzip failed: {clean_error(error) or type(error).__name__}")
         reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
+        trust = CONTROL_TRUST_GIVE.get()
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
+                   + (f"X-Control-Trust: {trust}\r\n" if trust else "") +
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                    "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)

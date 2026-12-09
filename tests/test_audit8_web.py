@@ -153,9 +153,99 @@ class CancelSoon(unittest.TestCase):
         self.assertFalse(soon(15_000), "an accounted record: nothing out")
 
 
+class KeptKeys(unittest.IsolatedAsyncioTestCase):
+    """P2-15: a WebSocket redirect to another host is not followed (the key the connection carries stays with the address it was
+    meant for); the console's lock for all lets by a request carrying this server's trust mark, which a right key's answer gives."""
+
+    async def test_a_redirect_elsewhere_is_not_followed(self):
+        import asyncio
+        got = []
+
+        async def thief(reader, writer):
+            got.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.close()
+        other = await asyncio.start_server(thief, "127.0.0.1", 0)
+        port2 = other.sockets[0].getsockname()[1]
+
+        async def redirector(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(f"HTTP/1.1 302 Found\r\nLocation: ws://127.0.0.1:{port2}/steal\r\nContent-Length: 0\r\n\r\n".encode())
+            await writer.drain()
+            writer.close()
+        first = await asyncio.start_server(redirector, "127.0.0.1", 0)
+        port1 = first.sockets[0].getsockname()[1]
+        # the library's own connect, for this test alone (offline.py puts a stand-in that connects nowhere in its place)
+        import importlib.util
+        import websockets.asyncio.client as client
+        spec = importlib.util.find_spec("websockets.asyncio.client")
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        stand_in, client.connect = client.connect, fresh.connect
+        try:
+            with self.assertRaises(m.RemoteError) as caught:
+                await m.ws_connect(f"ws://127.0.0.1:{port1}/ws", {"x-api-key": "SECRET-KEY"})
+            self.assertIn("不跟随", str(caught.exception))
+            await asyncio.sleep(0.05)
+            self.assertEqual(got, [], "nothing reached the address the redirect pointed to — the key least of all")
+        finally:
+            client.connect = stand_in
+            for server in (first, other):
+                server.close()
+                await server.wait_closed()
+
+    def web(self):
+        bot, _, _ = make_bot()
+        bot.config = m.dataclasses.replace(bot.config, web_control_key=KEY)
+        return m.WebServer(bot, 0, TOKEN)
+
+    def test_the_trust_mark_passes_the_lock_for_all(self):
+        web = self.web()
+        now = time.monotonic()
+        for i in range(web.CONTROL_GLOBAL_TRIES):  # fifty wrong keys from ten addresses: the lock for all
+            web.control_key_failed(f"198.51.100.{i % 10}", now)
+        self.assertGreater(web.control_global_lock_until, now)
+        head = lambda mark="": f"Host: x\r\nX-Control-Key: {KEY}\r\n" + (f"X-Control-Trust: {mark}\r\n" if mark else "")
+        owner = "203.0.113.9"  # the owner, on a network not seen before (or after a restart): the right key all the same
+        self.assertEqual(web.key_check(head(), owner)[0], 429)
+        mark = web.control_trust_mark()
+        self.assertEqual(len(mark), 64)
+        self.assertEqual(web.key_check(head("0" * 64), owner)[0], 429, "a mark not the server's: the lock")
+        self.assertIsNone(web.key_check(head(mark), owner), "the server's own mark: let by, the key checked as ever")
+        wrong = f"Host: x\r\nX-Control-Key: {'x' * 16}\r\nX-Control-Trust: {mark}\r\n"
+        self.assertEqual(web.key_check(wrong, "203.0.113.10")[0], 403, "the mark is no key")
+        # bound to the key: a new WEB_CONTROL_KEY makes the old mark worthless; the secret kept in the store (a restart keeps it)
+        self.assertEqual(web.control_trust_mark(), mark)
+        web.bot.config = m.dataclasses.replace(web.bot.config, web_control_key=KEY + "-new")
+        self.assertNotEqual(web.control_trust_mark(), mark)
+
+    async def test_a_right_keys_answer_gives_the_mark(self):
+        import asyncio
+        web = self.web()
+        web.bot.control_payload = lambda: {"ok": True}
+
+        async def ask(key: str) -> bytes:
+            reader = asyncio.StreamReader()
+            reader.feed_data(f"GET /p/{TOKEN}/control.json HTTP/1.1\r\nHost: x\r\nX-Control-Key: {key}\r\n\r\n".encode())
+            reader.feed_eof()
+            out = bytearray()
+            writer = types.SimpleNamespace(write=out.extend, drain=lambda: asyncio.sleep(0), close=lambda: None,
+                                           wait_closed=lambda: asyncio.sleep(0), get_extra_info=lambda name: ("127.0.0.1", 1))
+            await web.handle(reader, writer)
+            return bytes(out)
+        right = await ask(KEY)
+        self.assertIn(f"X-Control-Trust: {web.control_trust_mark()}\r\n".encode(), right)
+        self.assertNotIn(b"X-Control-Trust", await ask("x" * 16), "a wrong key's answer: none")
+        # the pages keep it and send it with the key (each page's fetches with the key, the console's POST too)
+        for page in (m.WEB_PAGE, m.JOURNAL_PAGE, m.CONTROL_PAGE):
+            self.assertIn('function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}', page)
+            self.assertNotIn('"X-Control-Key":k}:{}', page)
+            self.assertNotIn('"X-Control-Key":key}:{}', page)
+        self.assertEqual(m.CONTROL_PAGE.count("});keepTrust(r);"), 2)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (Exports, TallyFills, CancelSoon):
+    for case in (Exports, TallyFills, CancelSoon, KeptKeys):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner().run(suite)
     if not result.wasSuccessful(): raise SystemExit(1)
