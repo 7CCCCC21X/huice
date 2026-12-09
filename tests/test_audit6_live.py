@@ -366,7 +366,7 @@ async def test_verdict_and_leftovers():
     world["markets"] = [hsi(0.70, [("0.55", "300")], [("0.58", "400")], NOW)]
     got = await bot.live_control("test", {})
     assert got["ok"] and "3/4 撤单：已撤" in got["message"] and "⚠️" not in got["message"], got
-    assert bot.store.get(bot.LIVE_TEST_OPEN) is None  # nothing left behind: nothing kept
+    assert not bot.store.get(bot.LIVE_TEST_OPEN)  # nothing left behind: nothing kept (1.155.14, D3: {} — the hash is written there before the request)
     # refused: "1/4 下单失败" on the second line — not ok
     fake.fail_create = "HTTP 400: order value below minimum"
     got = await bot.live_control("test", {})

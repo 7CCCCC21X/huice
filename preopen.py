@@ -987,7 +987,7 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
         holidays = config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()
         if not rolling.exists(start, holidays):
             return "不在交易时段内"
-        if shut := market_shut(rolling, start):
+        if shut := market_shut(rolling, start, settings):  # (1.155.14: the hours the settings keep a US stock card to)
             return shut
         if lean := leaning_window(rolling, start):
             return lean
@@ -1029,16 +1029,27 @@ def open_quiet_ms(settings: Any) -> int:
     return max(int(getattr(settings, "open_quiet_minutes", 0) or 0), OPEN_FIRST_MINUTES) * 60_000
 
 
-def session_opening(rolling: Any, start_ms: int, holidays: frozenset, quiet_ms: int) -> bool:
+def card_hours(rolling: Any, settings: Any = None) -> str:
+    """The shut stretches a card's windows keep out of in this mode (core.market_shuts): its own ``hours`` — but a US stock card's
+    ("us", the regular session) are Predict's 23 hours ("us23": core.us23_session) under PREOPEN_US_HOURS=23h, the default
+    (1.155.14 (美股 23 小时)). No ``settings``: the card's own, as the model trader keeps them (core.window_hours_hold)."""
+    hours = getattr(rolling, "hours", "")
+    if hours == "us" and settings is not None and getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT) == "23h":
+        return "us23"
+    return hours
+
+
+def session_opening(rolling: Any, start_ms: int, holidays: frozenset, quiet_ms: int, settings: Any = None) -> bool:
     """Whether a stock card's window starts within ``quiet_ms`` of one of its exchange's session segments' open (the day's
     open, the afternoon's): the opening auction's indicative price and the break's news are public before the index moves,
     so that window's direction is no coin toss (1.135.1: not quoted, PREOPEN_OPEN_QUIET_MINUTES). A card with ``hours``
     within ``quiet_ms`` of the end of one of its shut stretches likewise — gold's and oil's reopen at 18:00 New York time
     (1.150.1: 11-16's 18:00–18:15 ET window had its Up side swept hours ahead), a US stock's 09:30 open (1.151.0): what
-    happened while shut is out before the index moves."""
+    happened while shut is out before the index moves. 1.155.14 (美股 23 小时): the hours ``settings`` keep the card to (card_hours) —
+    a US stock's reopen at 21:00 New York time under PREOPEN_US_HOURS=23h: each evening's, Sunday's, the one after a holiday."""
     if quiet_ms <= 0:
         return False
-    if hours := getattr(rolling, "hours", ""):
+    if hours := card_hours(rolling, settings):
         return core.reopened_within(hours, start_ms, quiet_ms)
     if not rolling.exchange:
         return False
@@ -1047,18 +1058,47 @@ def session_opening(rolling: Any, start_ms: int, holidays: frozenset, quiet_ms: 
     return any(seg_open <= start_ms < seg_open + quiet_ms for seg_open, _ in core.session_segments(rolling.exchange, day, holidays))
 
 
-SHUT_TEXT = core.SHUT_TEXT  # the shut stretches, in words (1.150.1, 1.151.0)
+SHUT_TEXT = core.SHUT_TEXT  # the shut stretches, in words (1.150.1, 1.151.0; 1.155.14: us23)
 
 
-def market_shut(rolling: Any, start_ms: int) -> str:
+def us_auction(start_ms: int) -> str:
+    """1.155.14 (美股 23 小时): the regular session's auction a US stock card's window starting at ``start_ms`` begins with, as the
+    reason it is not quoted over Predict's 23 hours ("" for none): the one starting at the open (09:30 New York time, us_session)
+    or at the close (16:00; a half day's 13:00 is where Predict's hours end anyway — market_shut says that first). The opening
+    and the closing cross print at that instant and the index moves with them, and the exchanges publish the auction's
+    imbalance before the window starts, while this mode's bids rest until seconds before it. (Under PREOPEN_US_HOURS=regular
+    the 09:30 one is the reopen's first, session_opening, and the 16:00 one in the shut.) Looked up by the UTC day
+    (core.us_auction_starts, cached): the discovery asks it of every window."""
+    if start_ms not in core.us_auction_starts(core.UNIX_ORDINAL + start_ms // core.DAY_MS):
+        return ""
+    session = core.us_session(core.et_date(start_ms))
+    return (f"{'开盘' if session and start_ms == session[0] else '收盘'}竞价那一场（纽约 {core.et_clock(start_ms):%H:%M} 开始）不挂："
+            "竞价在开场那一刻成交、指数跟着跳，买卖失衡开场前就公开了")
+
+
+def market_shut(rolling: Any, start_ms: int, settings: Any = None) -> str:
     """Why a window of a card with ``hours`` is not quoted ("" when it may be): it starts in or runs into one of the card's
     shut stretches (core.market_shuts). Gold's and oil's index stands still while CME is shut, and Predict lists those
     windows all the same: 11-16 each of 17:00–18:00 ET had the mode's Down bids filled hours before it began, the Up ones
-    left (1.150.1); a CME holiday's early halt likewise, and a US stock's index outside the regular session (1.151.0)."""
-    hours = getattr(rolling, "hours", "")
+    left (1.150.1); a CME holiday's early halt likewise, and a US stock's index outside the regular session (1.151.0).
+    1.155.14 (美股 23 小时): the hours ``settings`` keep the card to (card_hours) — a US stock's outside Predict's 23 hours under
+    PREOPEN_US_HOURS=23h, and there its regular session's two auction windows too (us_auction). The candidate check, the
+    discovery (window_starts) and the check of what rests at a start (Controller.differs) all ask here."""
+    hours = card_hours(rolling, settings)
     if hours and core.market_shuts(hours, start_ms, rolling.end_of(start_ms)):
         return f"{rolling.coin}休市（{SHUT_TEXT[hours]}）"
+    if hours == "us23" and (auction := us_auction(start_ms)):
+        return f"{rolling.coin}{auction}"
     return ""
+
+
+def us_hours_words(settings: Any, quiet: int) -> str:
+    """1.155.14 (美股 23 小时): the hours the US stock cards are quoted in (PREOPEN_US_HOURS), as the status says them after the cards'
+    names; ``quiet``: the minutes after a reopen in force (open_quiet_ms)."""
+    if getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT) == "23h":
+        return (f"挂 Predict 开的 23 小时（纽约时间 21:00 到次日 20:00，半日市到 13:00；每天 20:00–21:00、周末、美国假日不挂），"
+                f"重开后头 {quiet} 分钟、09:30 开盘和 16:00 收盘那一场不挂")
+    return f"只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历），开盘后头 {quiet} 分钟的不挂"
 
 
 # 1.154.19 — a window whose outcome is known to lean is not one to bid on both sides of. The rule taker's windows this mode leaves
@@ -1147,7 +1187,8 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
     """The windows this mode looks for now: each configured card's quarter hours from PREOPEN_ENTRY_SECONDS ahead to
     PREOPEN_AHEAD_MINUTES ahead, whatever the day, on the card's exchange session, a stock card's first windows after each
     session open left out (session_opening), gold's and oil's in CME's shut too (market_shut), the weekend's when
-    PREOPEN_WEEKEND is off — (card, start_ms), soonest first."""
+    PREOPEN_WEEKEND is off — (card, start_ms), soonest first. 1.155.14 (美股 23 小时): a US stock card's over the hours
+    PREOPEN_US_HOURS says (card_hours), its two auction windows left out under 23h (market_shut)."""
     out = []
     quiet_ms = open_quiet_ms(settings)
     for rolling in core.preopen_cards():
@@ -1157,7 +1198,8 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
         start = rolling.first_start(now_ms + timed.entry_cutoff * 1000)
         while start <= now_ms + timed.ahead_minutes * 60_000:
-            if (rolling.exists(start, holidays) and not market_shut(rolling, start) and not session_opening(rolling, start, holidays, quiet_ms)
+            if (rolling.exists(start, holidays) and not market_shut(rolling, start, settings)
+                    and not session_opening(rolling, start, holidays, quiet_ms, settings)
                     and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)):  # (1.154.86: btc)
                 out.append((rolling, start))
             start = rolling.next_start(start)  # a quarter hour, five minutes, an hour, a day (noon ET to noon ET: 23 or 25 hours over a switch)
@@ -1243,7 +1285,7 @@ async def category_market(api: Any, slug: str) -> dict | None:
     """A window's market, by its category (GET /categories/<slug>: the read the bot's feed has always used for these
     markets), and then its details (GET /markets/<id>) unless the category's own market object carries every field the
     order needs (listing_complete); the slug put on it, ``_from`` saying which; None when the category is not listed (404).
-    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs, as GraphQL does."""
+    1.125.1: the market listing (/markets?marketVariant=…) answers 403 where the bot runs."""
     try:
         answer = await api.call("GET", f"/categories/{core.urllib.parse.quote(slug)}")
     except core.RemoteError as error:
@@ -2529,6 +2571,18 @@ def ev_line(qs: list[dict]) -> dict:
                     "pnl": round(sum(w["excess_pnl"] for w in one), 4)}}
 
 
+def has_fill(pair: dict) -> bool:
+    """Whether a record holds a fill at all, counted as quote_made counts it (its ``filled`` > 0), without making the quote.
+    1.155.15 (the owner's /diag, 12-09 00:27: "主循环最长卡 1602 ms：preopen.quote_made ← quote_of ← ev_bets"): the hourly EV check
+    (core.Bot.sim_ev_check, on the event loop, outside a build of the review page: no quote is kept there, quotes_kept) made
+    every record's quote, twice — ev_bets, then ev_pending — to use the few in a hundred that had filled: 0.9 s at 60,000
+    records where measured, 1.6 s where the bot runs, and nothing placed or withdrawn meanwhile (a cancel due 2 s before a
+    window's start waits it out). Both want the records with a fill alone: the others are left out before their quote is made
+    (60 ms at 60,000) — the bets and the pending windows the very same."""
+    orders = pair.get("orders") or {}
+    return float((orders.get("up") or {}).get("filled") or 0) + float((orders.get("down") or {}).get("filled") or 0) > 0
+
+
 def ev_bets(rows: list[dict]) -> list[dict]:
     """The mode's settled fills as bets for the review page's 模型 EV 对实际盈亏 (core.sim_ev_timeline, 1.140.0): each accounted
     pair (one window) is one bet at the pair's price over its filled sides — EV = (0.5 − price) × the shares filled, P&L the
@@ -2551,6 +2605,8 @@ def ev_bets(rows: list[dict]) -> list[dict]:
     for pair in rows:
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
+        if not pair.get("accounted") or not has_fill(pair):
+            continue  # (not settled — quote_of: accounted with a fill — said without making the quote: has_fill)
         q = quote_of(pair)
         if not q["settled"]:
             continue
@@ -2583,6 +2639,8 @@ def ev_pending(rows: list[dict]) -> list[dict]:
     for pair in rows:
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
+        if pair.get("accounted") or not has_fill(pair):
+            continue  # (not pending — quote_of: a fill, not accounted — said without making the quote: has_fill)
         q = quote_of(pair)
         if q["pending"] and q["window"] not in out and q.get("start_ms"):
             day = dt.datetime.fromtimestamp(int(q["start_ms"]) / 1000, core.BEIJING).date().isoformat()
@@ -4764,7 +4822,7 @@ class Controller:
                 active = [p for p in self.ledger.rows.values() if p["phase"] == "active" and p.get("key") == rolling.key
                           and p["start_ms"] - now_ms <= CARD_HOLD_NEAR_MS]  # the next hour's windows: a day's quotes are not thrown away over a halt
                 if active:
-                    await self.cancel_many(active, why, free=True)
+                    await self.cancel_many(active, why, free=True, patient=False)  # (1.155.14, A2: inside the loop's turn — one try each, as there)
             else:
                 self.card_holds.pop(rolling.key, None)
 
@@ -5091,14 +5149,17 @@ class Controller:
             return None
         rolling = next((r for r in core.preopen_cards() if r.key == pair["key"]), None)
         if rolling is None or session_opening(rolling, int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()),
-                                              open_quiet_ms(self.settings)):
+                                              open_quiet_ms(self.settings), self.settings):
             return None  # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
         if not rolling.exists(int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()):
             # 1.155.10 (outside audits, 12-04: R09): a window no session holds now — a holiday put into the calendar since it was
             # quoted (candidate_problem's 不在交易时段内): withdrawn, as PREOPEN.md says of 休市 (it rested on to its cancel time)
             return None
-        if market_shut(rolling, int(pair["start_ms"])):
-            return None  # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn
+        if market_shut(rolling, int(pair["start_ms"]), self.settings):
+            # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn. 1.155.14 (美股 23 小时): and a US stock
+            # card's outside the hours PREOPEN_US_HOURS says now — the night's, the pre-market's, the after-hours' with it switched to
+            # regular — or one of its regular session's two auction windows under 23h
+            return None
         if leaning_window(rolling, int(pair["start_ms"])):
             return None  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
         if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
@@ -5310,7 +5371,8 @@ class Controller:
         if self.owner.stopping.is_set() or self.keep_on_stop:
             LOG.info("开盘前预挂：%d 场挂单留在簿上（签名到期兜底，重启后接管）", resting)
             return
-        if not resting and not any(removable_ids(p) for p in self.ledger.rows.values() if p["phase"] != "closed"):
+        if (not resting and not any(removable_ids(p) for p in self.ledger.rows.values() if p["phase"] != "closed")
+                and not self.unknown_orders(self.now())):  # (1.155.14, A3: an order known by its hash alone may rest too — stop_unknown)
             return  # nothing left to withdraw (a wind-down that finished)
         until = time.monotonic() + STOP_CANCEL_S  # the whole way out, the fallback below included: STOP_CANCEL_S at most
         try:  # 1.141.0: in batches, a rate limit waited out (was cut after 12 s: a book of thousands mostly stayed)
@@ -5327,6 +5389,45 @@ class Controller:
             LOG.error("开盘前预挂停止时撤单出错：%s；改为不写记录直接撤", why)
             self.error = f"停止时撤单出错：{why}；改为不写记录直接撤（下次启动时按 Predict 核对）"
             await self.remove_unrecorded(until)
+        await self.stop_unknown(until)  # 1.155.14 (an outside audit, 12-07: A3)
+
+    async def stop_unknown(self, until: float) -> None:
+        """1.155.14 (an outside audit, 12-07: A3): on the way out (on_stop), the orders that may rest with no id to withdraw them by
+        (unknown_orders: a placement whose answer went missing, or still on its way) looked up by their hash and withdrawn here —
+        each such pair's cancel_pair awaited in turn, the soonest window first, until ``until`` (time.monotonic). cancel_all
+        only started their reconciles (launch_reconcile: tasks, reconcile_gate's few at a time), and run() cancels every such
+        task the moment on_stop returns: a crashed controller left such an order resting, unwatched and its fills unread, to its
+        signed expiry — unless an account snapshot had found it by its hash first. The reconciles under way are cancelled first
+        (as run() would a moment on): one of them holds its pair (cancelling) while it runs. Never raises — what is left is
+        logged; run()'s way out goes on."""
+        try:
+            now = self.now()
+            pairs = sorted((p for p in self.ledger.rows.values() if p["phase"] != "closed"
+                            and now < (int(p.get("expires") or 0) * 1000 or int(p.get("start_ms") or 0))
+                            and any(not o.get("id") and o.get("state") in {"unknown", "placing"} for o in (p.get("orders") or {}).values())),
+                           key=lambda p: (int(p.get("cancel_ms") or p.get("start_ms") or 0), str(p.get("slug") or "")))  # (unknown_orders' own)
+            if not pairs:
+                return
+            running = [task for key, task in self.settling.items() if key.startswith("cancel:") and not task.done()]
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            for pair in pairs:
+                left = until - time.monotonic()
+                if left <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self.cancel_pair(pair, pair.get("reason") or "预挂模式停止，撤销预挂单", record=False), left)
+                except Exception as error:  # (a look-up refused, a timeout, the bound: the next pair all the same)
+                    LOG.warning("开盘前预挂停止时按哈希核对 %s 没成：%s", pair.get("slug"), core.clean_error(error) or type(error).__name__)
+            try:  # (1.155.14, an independent re-check: what the look-ups found kept for the next start, when the ledger takes it)
+                self.ledger.save_many(pairs)
+            except Exception as error:
+                LOG.warning("开盘前预挂停止时按哈希核对的结果没写进记录（%s）；下次启动时按 Predict 核对", core.clean_error(error) or type(error).__name__)
+            if k := self.unknown_orders(self.now()):
+                LOG.warning("开盘前预挂停止：还有 %d 张下单结果未知的挂单没核对到（没有订单号；各自到期前仍可能挂着）", k)
+        except Exception as error:
+            LOG.error("开盘前预挂停止时核对结果未知的挂单出错：%s", core.clean_error(error) or type(error).__name__)
 
     async def remove_unrecorded(self, until: float) -> None:
         """on_stop's fallback (Audit PRE-CRASH-WITHDRAW): every order of this mode that may still rest (an id, not ended,
@@ -5917,6 +6018,31 @@ class Controller:
         pair["pnl"] = pnl
         LOG.warning("开盘前预挂 %s：结算后又读到成交 %.2f 份，按原结果重算盈亏 %+.2f（变动 %+.2f，计入 %s）",
                     pair.get("slug"), float(order.get("filled") or 0), pnl, change, today)
+        if change < 0:
+            # 1.155.14 (an outside audit, 12-07: A4): the day's loss stop judged on it now (loss_booked) — the record indexed as it
+            # stands first (the day's figure reads the indexes; a change noted on a later day is in them only from its save), and
+            # written by the caller's save, as hold's records are
+            if self.ledger.rows.get(pair.get("slug")) is pair:
+                self.ledger.hold(pair)
+            self.loss_booked(change)
+
+    def loss_booked(self, change: float) -> None:
+        """1.155.14 (an outside audit, 12-07: A4): a loss this mode booked — a settlement (settle_pair), a fill read after one
+        (late_fill) — judged against the account's day loss cap (LIVE_MAX_DAILY_LOSS_USD: live_check_kill, over the model
+        trader's day, this mode's and the rule taker's) at once, as the rule taker judges its own losing settlement (rules). It
+        was judged at the model trader's next step only: the stop's notice, its record for the day and the model trader's
+        resting orders withdrawn came up to a step late. The owner's count of settlements moves too (live_pnl_epoch): the rule
+        taker sums its day figure again at once (pnl_mark), not up to PNL_FRESH_MS on. Never raises."""
+        if change > -1e-9:
+            return
+        owner = self.owner
+        held = getattr(owner, "__dict__", None)
+        if isinstance(held, dict):
+            held["live_pnl_epoch"] = held.get("live_pnl_epoch", 0) + 1
+        check = getattr(owner, "live_check_kill", None)
+        if callable(check) and getattr(getattr(owner, "config", None), "live_max_daily_loss_usd", 0):
+            with contextlib.suppress(Exception):
+                check(owner.sim_trades(), self.now())
 
     def gave_up(self, pair: dict) -> bool:
         """Past the window's start by GIVE_UP_MS: an order Predict cannot show cannot fill any more (it expired before
@@ -5996,16 +6122,34 @@ class Controller:
         return (now >= pair["cancel_ms"] and now < pair["expires"] * 1000
                 and any(o["state"] in {"open", "placing", "unknown"} for o in pair["orders"].values()))
 
-    def bookkeep(self, pair: dict, save: bool = True) -> None:
+    def try_by(self, pair: dict, retry_ms: int) -> int:
+        """1.155.14 (an independent re-check of A2): a closing pair's next try ``retry_ms``, brought forward while an order of it
+        may still rest — SPRINT_MS on in its last stretch (in_sprint), and not past its cancel time before that. The loop's
+        last-stretch removals (sprint) take only the pairs whose try has come (due): a pair withdrawn early (a pause, a
+        card's hold) whose removal did not go out, booked RETRY_MS on and doubling — or RETRY_MAX_MS on while its
+        reconcile waited (book_due), the reconcile then failing in a cooldown — rested through its cancel time unasked."""
+        now = self.now()
+        if self.in_sprint(pair):
+            return min(retry_ms, now + SPRINT_MS)
+        cancel = int(pair.get("cancel_ms") or 0)
+        if now < cancel and any(o.get("state") in {"open", "placing", "unknown"} for o in pair["orders"].values()):  # (in_sprint's own)
+            return min(retry_ms, cancel)
+        return retry_ms
+
+    def bookkeep(self, pair: dict, save: bool = True, count: bool = True) -> None:
         """A closing or unverified pair's next try: SPRINT_MS on in the last stretch (in_sprint), else RETRY_MS after this one,
         doubling to RETRY_MAX_MS — and, with nothing left but its withdrawn orders' final fills, not before a read of their
         records can end them (finals_wait); closed once nothing is left to cancel; accounted (its money released) once
-        every order is verified and nothing filled."""
+        every order is verified and nothing filled.
+
+        ``count`` (1.155.14, a second re-check): False at the end of a reconcile whose try was counted as it began (book_due,
+        remove_pairs: launch_reconcile) — the next try booked from now on that count. A pass that failed counted twice: the
+        next try came 30 s on, then 120 s — not 15, 30, 60 (a pause met by a cooldown withdrew its last pairs half a minute late)"""
         if self.in_sprint(pair):
             pair["retry_ms"] = self.now() + SPRINT_MS
         else:
-            tries = int(pair.get("tries") or 0) + 1
-            pair["tries"], pair["retry_ms"] = tries, self.now() + min(RETRY_MS * 2 ** (tries - 1), RETRY_MAX_MS)
+            tries = int(pair.get("tries") or 0) + 1 if count else max(1, int(pair.get("tries") or 0))
+            pair["tries"], pair["retry_ms"] = tries, self.try_by(pair, self.now() + min(RETRY_MS * 2 ** (tries - 1), RETRY_MAX_MS))
         if pair["phase"] != "closed" and all(o["state"] in TERMINAL for o in pair["orders"].values()):
             pair["phase"] = "closed"
         pair["retry_ms"] = max(pair["retry_ms"], self.finals_wait(pair))  # (Audit PRE-LATE-FILL: the read that ends a withdrawn order is made LATE_FILL_MS after it left the book)
@@ -6065,10 +6209,15 @@ class Controller:
         while (self.placing or self.rereading) and time.monotonic() - began < FINALS_YIELD_S and not self.stopped():
             await asyncio.sleep(FINALS_YIELD_STEP_S)
 
-    async def cancel_pair(self, pair: dict, reason: str) -> None:
+    async def cancel_pair(self, pair: dict, reason: str, *, record: bool = True, counted: bool = False) -> None:
+        # ``record`` (1.155.14, an independent re-check of A3): False on the way out (stop_unknown) — nothing written as the pass
+        # goes: a controller that crashed on a ledger it cannot write raised at the first save below, before any look-up was made.
+        # ``counted`` (1.155.14, a second re-check): the pass's try was counted as it was booked (launch_reconcile) — its end books
+        # the next one from now without counting another (bookkeep)
         if pair["slug"] in self.cancelling:
             return
         self.cancelling.add(pair["slug"])
+        save = self.ledger.save if record else (lambda row: None)
         try:
             if self.fast() and self.finals_only(pair):
                 await self.cooled()  # (...not into a cooldown: see there)
@@ -6084,46 +6233,71 @@ class Controller:
                 for answer in answers:
                     if isinstance(answer, BaseException):
                         raise answer  # (the next try is booked already — book_due — and reads them again)
-                self.bookkeep(pair)
+                self.bookkeep(pair, save=record, count=not counted)
                 return
             pair.update(phase="closing" if pair["phase"] != "closed" else "closed", reason=reason)
-            self.ledger.save(pair)
-            for order in pair["orders"].values():
+            save(pair)
+            missed: Exception | None = None  # (1.155.14: a look-up by hash that failed — raised once the pass is done, below)
+            # 1.155.14 (an outside audit, 12-07: A1): the orders with an id first — their removal needs no look-up. In the sides' order,
+            # a look-up by Up's hash that failed (a cooldown refuses every read, a 5xx, a timeout) raised out of the pass before
+            # Down's removal was sent: a confirmed side rested on, every retry failing the same way while the cooldown lasted
+            for order in sorted(pair["orders"].values(), key=lambda o: not o.get("id")):
                 if order["state"] == "prepared":
                     order["state"] = "not_sent"
                     drop_signature(order)  # (never to be sent: 1.154.33, R24)
-                    self.ledger.save(pair)
+                    save(pair)
                     continue
                 if order["state"] in NEVER_PLACED or order["state"] == "final":
                     continue
                 if order["state"] == "removed":  # removed: its final fills, read once more (nothing is left to cancel)
                     if self.now() >= self.final_read_ms(order, pair):  # ...once that read can end it (ended), not before
                         await self.read_final(order, pair, late=not self.gave_up(pair))  # (1.154.54: behind the placements — not once its window is long over: the result's booking waits on it)
-                        self.ledger.save(pair)
+                        save(pair)
                     continue
                 # Unknown submissions are reconciled by their original hash.
                 if not order.get("id"):
-                    row = await self.cancel_api.order("", order["hash"])
-                    if row:
+                    try:
+                        row = await self.cancel_api.order("", order["hash"])
+                    except Exception as error:
+                        # 1.155.14 (an outside audit, 12-07: A1): noted, the pass goes on — the pair booked below (its next try) and the
+                        # error raised at the end, for the caller to note as before
+                        missed = missed or error
+                        continue
+                    if row and row.get("id") not in (None, ""):
                         order["id"] = str(row["id"])
                         self.apply_fill(order, row, pair)
+                    elif row:
+                        # 1.155.14 (an outside audit, 12-07: A1): a record found by the hash with no id in it (as read_final and the
+                        # account snapshot take one only when there): nothing to withdraw it by this pass. It raised a KeyError here —
+                        # the pass ended, the pair not booked, every try alike
+                        missed = missed or core.RemoteError("按哈希查到的订单记录没有订单号，这次撤不到")
+                        continue
                     elif self.gave_up(pair):
                         order.update(state="not_found", note="按哈希查不到，签名已过期：视为从未下单")
-                        self.ledger.save(pair)
+                        save(pair)
                         continue
                     else:
                         continue
                 pair.setdefault("cancel_sent_ms", self.now())
-                result = await self.cancel_now().remove_orders([order["id"]])
+                try:
+                    result = await self.cancel_now().remove_orders([order["id"]])
+                except Exception as error:
+                    # 1.155.14 (an independent re-check of A1): a removal that failed (a cooldown, a 5xx, a timeout) is noted as a
+                    # failed look-up is — the pair's other order still withdrawn this pass, the pair booked below (its next try:
+                    # it raised out before, the pair kept the try book_due had pushed RETRY_MAX_MS on while this pass waited)
+                    missed = missed or error
+                    continue
                 if order["id"] in result["removed"]:
                     self.off_book(order)
                     pair.setdefault("cancel_done_ms", self.now())
-                    self.ledger.save(pair)
+                    save(pair)
                     if self.now() < self.final_read_ms(order, pair):
                         continue  # the fills before the removal are read LATE_FILL_MS on, at the try bookkeep books: a read now could not end the order (ended)
                 await self.read_final(order, pair)  # not removed on Predict's word (it ended some other way, or rests on), or long past its window: what its record says now
-                self.ledger.save(pair)
-            self.bookkeep(pair)
+                save(pair)
+            self.bookkeep(pair, save=record, count=not counted)
+            if missed is not None:
+                raise missed  # (1.155.14, A1: the next try booked above; launch_reconcile's caller notes it in the status, a placement's worker in its own)
         finally:
             self.cancelling.discard(pair["slug"])
             if pair.pop("recancel", False):
@@ -6211,6 +6385,7 @@ class Controller:
             # settled pair walked by every withdrawal's scan and the cancellation loop's looks, never archivable
             pair["phase"] = "closed"
         self.ledger.save(pair)
+        self.loss_booked(float(pair["pnl"]))  # 1.155.14 (an outside audit, 12-07: A4): a loss, judged against the day's cap now
         if any(float(order.get("filled") or 0) > 0 and (up == 0.5 or (side == "up") == (up == 1.0)) for side, order in pair["orders"].items()):
             soon = getattr(self.owner, "live_redeem_soon", None)
             if callable(soon) and getattr(self.owner.config, "live_auto_redeem", False):
@@ -6355,11 +6530,14 @@ class Controller:
                          + (f"，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
         return named(f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度")
 
-    async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None) -> dict:
+    async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None,
+                          patient: bool | None = None) -> dict:
         """Bulk removals first; slow hash/fill reads never queue known IDs behind them. ``free``: a withdrawal that was not
         the window's doing — it does not count against its MAX_ATTEMPTS (counts_against). 1.141.0: the removals in batches
         at Predict's measured size (remove_pairs), a rate limit waited out when there are many. Returns remove_pairs' result
-        (1.150.0: withdraw_all's reply says what it could not withdraw)."""
+        (1.150.0: withdraw_all's reply says what it could not withdraw). ``patient``: remove_pairs' own (1.155.14, an outside
+        audit, 12-07: A2) — False from the cancellation loop's own turn (its windows at their cancel time, a card's hold):
+        one try each, whatever their number, what that leaves taken on as a closing pair's (sprint, bulk_task, reconciles)."""
         for pair in pairs:
             pair.update(phase="closing", reason=reason, **({"free": True} if free else {}))
             for order in pair["orders"].values():
@@ -6374,7 +6552,7 @@ class Controller:
             why = core.clean_error(error) or type(error).__name__
             LOG.warning("开盘前预挂：撤单前保存 %d 条记录失败（%s），照常撤单", len(pairs), why)
             self.error = f"撤单前记录写不进数据库（{why}）：照常撤单，改为不写记录直接撤（下次启动时按 Predict 核对）"
-        return await self.remove_pairs(pairs, deadline_s=deadline_s)
+        return await self.remove_pairs(pairs, patient=patient, deadline_s=deadline_s)
 
     def bulk_client(self) -> Any:
         """The client the batch withdrawals use: their own (bulk_api), unless the cancel client was put in from outside (the tests)."""
@@ -6440,7 +6618,8 @@ class Controller:
         self.bulk_slugs |= slugs
         limit = self.remove_limit()
         result: dict = {"removed": [], "noop": [], "unanswered": [], "failed": [], "left": [], "errors": [], "requests": 0, "limited": 0, "seconds": 0.0}
-        progress: dict | None = {} if patient and by_id else None
+        # (1.155.14, A2: and a big one the cancellation loop now sends one try each — the status says it, as when it went patient)
+        progress: dict | None = {} if by_id and (patient or len(by_id) > BULK_MIN_IDS) else None
         if progress is not None:
             self.bulk_progress = progress  # the status shows the latest one under way
         try:
@@ -6480,8 +6659,14 @@ class Controller:
         for pair in pairs:
             if pair.get("accounted") or pair["slug"] in self.cancelling:
                 continue
-            if patient and any(str(o.get("id") or "") in unsent for o in pair["orders"].values()):
-                continue  # not sent: the loop takes it on in batches again once its retry is due
+            if (patient or len(by_id) > BULK_MIN_IDS or result.get("halted") == "limited") and any(str(o.get("id") or "") in unsent for o in pair["orders"].values()):
+                # not sent: the loop takes it on in batches again once its retry is due (bulk_task), by its cancel time (try_by).
+                # 1.155.14 (an independent re-check of A2): a big withdrawal sent one try each (the cancellation loop's own) too —
+                # a 429 there left hundreds unsent, and each got a reconcile of its own: a save and a failed removal apiece in
+                # the cooldown, beside the loop's batches taking the same orders on. Nor after a rate limit, whatever the count: a
+                # reconcile in the cooldown fails as the batch did (the loop's own withdrawal hands these to bulk_task at once;
+                # a window in its last stretch is asked again every SPRINT_MS)
+                continue
             if self.now() < self.finals_wait(pair):
                 continue  # every order off the book this moment: their final fills are read LATE_FILL_MS on, at the try bookkeep booked (ended) — nothing to do now
             self.launch_reconcile(pair)  # the removed orders' final fills, the unknown ones' hashes: the reservation ends on what they show
@@ -6546,11 +6731,14 @@ class Controller:
         async def reconcile() -> None:
             async with self.reconcile_gate:
                 try:
-                    await self.cancel_pair(pair, pair.get("reason") or "撤单状态核对")
+                    await self.cancel_pair(pair, pair.get("reason") or "撤单状态核对", counted=True)  # (its try counted as booked: see there)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
                     self.error = core.clean_error(error)
+                    # 1.155.14 (an independent re-check of A2): a pass that failed before its booking (a save, a read) keeps no try
+                    # past the pair's cancel time while an order of it may rest (try_by: book_due pushed it RETRY_MAX_MS on)
+                    pair["retry_ms"] = self.try_by(pair, int(pair.get("retry_ms") or 0))
         self.settling[key] = asyncio.create_task(reconcile(), name=key)
 
     def book_due(self, pairs: list[dict]) -> None:
@@ -6569,7 +6757,7 @@ class Controller:
                     # two at a time: reconcile_gate) — nothing of the pair has changed, and launch_reconcile would start nothing.
                     # It used to be booked and written again at every try all the same: 9,000 waiting pairs, each a record in
                     # the pass's transaction every RETRY_MAX_MS. Looked at again that long on; the wait is not a save's worth
-                    pair["retry_ms"] = self.now() + RETRY_MAX_MS
+                    pair["retry_ms"] = self.try_by(pair, self.now() + RETRY_MAX_MS)  # (1.155.14: by its cancel time, every SPRINT_MS after it)
                     continue
                 self.bookkeep(pair, save=False)
                 booked.append(pair)
@@ -7461,8 +7649,16 @@ class Controller:
             due = self.due(now)
             if due:
                 active = [p for p in due if p["phase"] == "active"]
+                left: set = set()  # (1.155.14: the ids this turn's own withdrawal could not send — a rate limit)
                 if active:
-                    await self.cancel_many(active, "到时撤单或真实交易暂停", free=True)
+                    # 1.155.14 (an outside audit, 12-07: A2): one try each (patient=False), however many are due. More than BULK_MIN_IDS
+                    # went patient here, awaited by this loop: a cooldown waited out, a failed batch tried again and split, with no
+                    # deadline — and meanwhile no window in its last stretch was retried (sprint), no other cancel time looked at.
+                    # What one try leaves, the loop takes on as it always took on a closing pair's, from this turn on: a window in
+                    # its last stretch every SPRINT_MS (sprint, below), the rest in batches beside this loop (bulk_task) or each
+                    # by its own reconcile (remove_pairs, book_due)
+                    withdrawn = await self.cancel_many(active, "到时撤单或真实交易暂停", free=True, patient=False)
+                    left = set(withdrawn.get("left") or ())
                 # 1.141.1: a window in its last stretch (past its cancel time, before its signed expiry) with an order still out is
                 # removed from here, one try every SPRINT_MS — never queued behind the final reads a big withdrawal left
                 sprint = [p for p in due if p["phase"] != "active" and p["slug"] not in self.bulk_slugs and self.in_sprint(p) and removable_ids(p)]
@@ -7471,7 +7667,11 @@ class Controller:
                 done = {p["slug"] for p in sprint}
                 stale = [p for p in due if p["phase"] != "active" and p["slug"] not in done and p["slug"] not in self.cancelling and p["slug"] not in self.bulk_slugs]
                 heavy = [p for p in stale if removable_ids(p) and int(p.get("bulk_refused") or 0) < BULK_REFUSED_MAX]
-                if sum(len(removable_ids(p)) for p in heavy) > BULK_MIN_IDS:
+                # 1.155.14 (an independent re-check of A2): what a rate limit left of this turn's own withdrawal goes in batches at
+                # once, however few — a pause's far windows waited their retry (15, 30, 60 s on), a reconcile each failing in
+                # the cooldown meanwhile, where the patient withdrawal before A2 waited the cooldown out and sent them
+                pressed = bool(left) and any(oid in left for p in heavy for oid in removable_ids(p))
+                if pressed or sum(len(removable_ids(p)) for p in heavy) > BULK_MIN_IDS:
                     # 1.141.0: many closing pairs with orders out (a settings change withdrew them, a batch left them): in batches,
                     # beside this loop — the windows at their cancel time go on being withdrawn on time meanwhile
                     if self.bulk_task is None or self.bulk_task.done():
@@ -7760,8 +7960,7 @@ class Controller:
                    + (f"（北京时间 {when(cme_next[0], self.now())}–{when(cme_next[1], cme_next[0])}）" if cme_next else "") if shut_cards["cme"] else "")
                 + "".join(f"；{rules_of(key).name} 那一场不挂（结果偏{rules_of(key).word}）" for card, keys in LEANING_RULES.items()
                           if card in self.settings.markets for key in keys)
-                + (f"；{shut_cards['us']}只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历）"
-                   + f"，开盘后头 {quiet} 分钟的不挂" if shut_cards["us"] else "")  # the end's date only when not the start's
+                + (f"；{shut_cards['us']}{us_hours_words(self.settings, quiet)}" if shut_cards["us"] else "")  # the end's date only when not the start's
                 + self.weekend_line() + "\n"
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"

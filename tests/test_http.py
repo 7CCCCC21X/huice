@@ -2,7 +2,7 @@
 is retried once on a fresh one for a GET, for a POST only before anything was sent; HTTP errors mapped as before
 (status, the service's words, Retry-After, hints); redirects followed; gzip inflated; the pool bounded; a proxy or
 plain http takes the urllib way. All with a fake connection class: nothing touches the network."""
-import gzip, json, sys, time, urllib.request
+import email.message, gzip, io, json, sys, time, urllib.request, urllib.response
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
@@ -54,6 +54,27 @@ class FakeConn:
 
 class _Sock:
     def settimeout(self, t): self.timeout = t
+
+
+class Served(urllib.request.BaseHandler):
+    """urllib's way offline (1.155.14): http and https answered from ``answers`` (URL -> status, headers, body), ahead of
+    urllib's own handlers; ``asked``: (method, URL, headers) of each request it was handed, redirects' included."""
+    handler_order = 100
+
+    def __init__(self):
+        self.answers, self.asked = {}, []
+
+    def http_open(self, req):
+        self.asked.append((req.get_method(), req.full_url, dict(req.header_items())))
+        status, headers, body = self.answers[req.full_url]
+        info = email.message.Message()
+        for name, value in headers.items():
+            info[name] = value
+        response = urllib.response.addinfourl(io.BytesIO(body), info, req.full_url, status)
+        response.msg = "answer"
+        return response
+
+    https_open = http_open
 
 
 def run():
@@ -116,9 +137,9 @@ def run():
         assert m._http_get(f"https://{host}/old") == b"zipped" and [p for _, _, p, _ in LOG] == ["/old", "/moved"]
         assert m._http_get(f"https://{host}/next") == b"i" and LOG[-1][0] != LOG[-2][0], "the closed connection was not reused"
         # 7b. 1.154.26 (the audit of 11-18, 12): a redirect to another host is followed without the credentials — the API key and
-        # the sign-in's token went wherever a Location led; one within the host keeps them; one down to plain http loses them
-        # too (the urllib way: offline here, the guard answers — and the request it was handed carried none); a redirect that
-        # is not followed (a POST's, one with no Location) is an error, not an answer
+        # the sign-in's token went wherever a Location led; one within the host keeps them; one down to plain http is refused
+        # (1.155.14: it went on the urllib way, without them but in clear); a redirect that is not followed (a POST's, one with
+        # no Location) is an error, not an answer
         secret = {"x-api-key": "KEY", "Authorization": "Bearer JWT"}
         had = lambda headers: sorted(k for k in headers if k.lower() in m.SECRET_HEADERS)
         del SENT[:]
@@ -144,18 +165,35 @@ def run():
             raise OSError("offline")
         urllib.request.urlopen = urlopen
         try:
-            SCRIPT[host] = [Answer(301, b"", {"Location": "http://plain.example.test/x"})]
-            try:
-                m._http_get(f"https://{host}/v1/y", headers=secret); raise AssertionError("no error")
-            except m.RemoteError as error:
-                assert str(error) == "网络错误 (OSError)", error
-            assert handed[-1][0] == "http://plain.example.test/x" and had(handed[-1][1]) == [], handed
-            SCRIPT[host] = [Answer(301, b"", {"Location": f"http://{host}/v1/y"})]  # the same host, down to plain http: none either
-            try:
-                m._http_get(f"https://{host}/v1/y", headers=secret); raise AssertionError("no error")
-            except m.RemoteError as error:
-                assert str(error) == "网络错误 (OSError)", error
-            assert handed[-1][0] == f"http://{host}/v1/y" and had(handed[-1][1]) == [], handed
+            # 7c. 1.155.14 (outside audit E5): refused — down to plain http, the same host's or another's; an address of a private
+            # network or of the machine itself, however written (no DNS: a name is followed); one that is no http/https address.
+            # Nothing is sent there, and nothing goes the urllib way
+            inner, no_url = "去向是内网、本机或保留地址", "去向不是 http/https 网址"
+            refused = {"http://plain.example.test/x": "从 https 降为 http", f"http://{host}/v1/y": "从 https 降为 http",
+                       "https://169.254.169.254/latest/meta-data/": inner, "https://127.0.0.1/x": inner, "https://127.1/x": inner,
+                       "https://2130706433/x": inner, "https://0x7f.1/x": inner, "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/x": inner,
+                       "https://10.1.2.3/x": inner, "https://172.16.0.1/x": inner, "https://192.168.1.1:8443/x": inner, "https://100.64.0.1/x": inner,
+                       "https://0.0.0.0/x": inner, "https://224.0.0.1/x": inner, "https://240.0.0.1/x": inner, "https://[::1]/x": inner,
+                       "https://[fe80::1]/x": inner, "https://[fd00::1]/x": inner, "https://[fec0::1]/x": inner, "https://[::]/x": inner,
+                       "https://[::ffff:127.0.0.1]/x": inner, "https://[::ffff:a9fe:a9fe]/x": inner, "https://[64:ff9b::7f00:1]/x": inner,
+                       "https://localhost/x": inner, "https://LOCALHOST./x": inner, "https://app.localhost/x": inner,
+                       "ftp://ftp.example.test/x": no_url, "file:///etc/hostname": no_url, "https://[::1/x": no_url, f"https://{host}:99999/x": no_url}
+            for where, why in refused.items():
+                del SENT[:]
+                SCRIPT[host] = [Answer(301, b"", {"Location": where})]
+                try:
+                    m._http_get(f"https://{host}/v1/y", headers=secret); raise AssertionError("no error")
+                except m.RemoteError as error:
+                    assert str(error) == f"HTTP 301: 重定向没有跟随（{why}）", (where, error)
+                assert len(SENT) == 1, (where, SENT)  # the first request alone
+            assert handed == [], handed
+            # ...still followed: an address of the public internet, IPv4 or IPv6 (an IPv4 one mapped into IPv6 too)
+            for where, there in (("https://8.8.8.8/x", "8.8.8.8"), ("https://[2606:4700:4700::1111]/x", "2606:4700:4700::1111"),
+                                 ("https://[::ffff:8.8.8.8]/x", "::ffff:8.8.8.8")):
+                del SENT[:]
+                SCRIPT[host], SCRIPT[there] = [Answer(302, b"", {"Location": where})], [ok(b"public")]
+                assert m._http_get(f"https://{host}/v1/p", headers=secret) == b"public", where
+                assert [(h, had(headers)) for h, headers in SENT] == [(host, ["Authorization", "x-api-key"]), (there, [])], SENT
             # ...and the urllib way itself (a proxy): the credentials go with the request, marked as not to be carried over a redirect
             urllib.request.getproxies = lambda: {"https": "http://proxy:3128"}
             seen = []
@@ -169,6 +207,49 @@ def run():
             except m.RemoteError:
                 pass
             assert seen == [(["Authorization", "X-api-key"], [])], seen
+            # 7d. 1.155.14 (outside audit E5): urllib's own redirects (a proxy, plain http) by the same rule — _SafeRedirect, in the
+            # opener urlopen uses (installed, the one TLS context with it) — and a POST's not followed: urllib's handler replayed it
+            # as a GET to wherever it led. The credentials still not carried on; same-scheme and http -> https ones still followed
+            assert [type(h) for h in urllib.request._opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)] == [m._SafeRedirect]
+            assert [h._context for h in urllib.request._opener.handlers if isinstance(h, urllib.request.HTTPSHandler)] == [m.SSL_CONTEXT]
+            urllib.request.getproxies = lambda: {}
+            served = Served()
+            opener = urllib.request.build_opener(served, m._SafeRedirect)
+            urllib.request.urlopen = lambda req, *a, timeout=None, **k: opener.open(req, timeout=timeout)
+            plain = "http://plain.example.test"
+            served.answers.update({f"{plain}/a": (301, {"Location": "https://plain.example.test/b"}, b""), "https://plain.example.test/b": (200, {}, b"upgraded"),
+                                   f"{plain}/c": (302, {"Location": "/d?x=1"}, b""), f"{plain}/d?x=1": (200, {}, b"same scheme")})
+            assert m._http_get(f"{plain}/a", headers=secret) == b"upgraded" and m._http_get(f"{plain}/c", headers=secret) == b"same scheme"
+            assert [(u, had(h)) for _, u, h in served.asked] == [(f"{plain}/a", ["Authorization", "X-api-key"]), ("https://plain.example.test/b", []),
+                                                                  (f"{plain}/c", ["Authorization", "X-api-key"]), (f"{plain}/d?x=1", [])], served.asked
+            proxied = m._proxied
+            m._proxied = lambda h: True  # https the urllib way (a proxy)
+            try:
+                for url, payload, status, where, why in (("https://api.example.test/p", None, 302, "http://api.example.test/p", "从 https 降为 http"),
+                                                         (f"{plain}/e", None, 302, "ftp://ftp.example.test/x", no_url),
+                                                         (f"{plain}/f", None, 301, "http://169.254.169.254/latest/meta-data/", inner),
+                                                         (f"{plain}/g", None, 307, "http://[::1]:8080/x", inner),
+                                                         (f"{plain}/h", None, 302, "http://2130706433/x", inner),
+                                                         (f"{plain}/orders", {"a": 1}, 302, f"{plain}/login", "POST 不会重发"),
+                                                         (f"{plain}/orders", {"a": 1}, 303, f"{plain}/done", "POST 不会重发"),
+                                                         (f"{plain}/orders", {"a": 1}, 307, f"{plain}/orders2", "POST 不会重发")):
+                    del served.asked[:]
+                    served.answers[url] = (status, {"Location": where}, b"")
+                    try:
+                        m._http_get(url, payload, headers=secret); raise AssertionError("no error")
+                    except m.RemoteError as error:
+                        assert str(error) == f"HTTP {status}: 重定向没有跟随（{why}）", (url, where, error)
+                    assert [u for _, u, _ in served.asked] == [url], (where, served.asked)  # nothing sent where it pointed
+                # file: urllib's handler refuses before ours does (its own words): an error all the same, nothing opened
+                del served.asked[:]
+                served.answers[f"{plain}/i"] = (302, {"Location": "file:///etc/hostname"}, b"")
+                try:
+                    m._http_get(f"{plain}/i"); raise AssertionError("no error")
+                except m.RemoteError as error:
+                    assert str(error).startswith("HTTP 302: "), error
+                assert [u for _, u, _ in served.asked] == [f"{plain}/i"], served.asked
+            finally:
+                m._proxied = proxied
         finally:
             urllib.request.urlopen = real_urlopen
             urllib.request.getproxies = lambda: {}

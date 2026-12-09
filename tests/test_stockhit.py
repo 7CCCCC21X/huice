@@ -250,11 +250,8 @@ async def run():
     assert pinned.ranges["STRC-100"].end_ms == m.et_wall_ms(dt.date(2026, 11, 30), 23, 59)
 
     async def fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                return {"data": {"category": {"id": "9", "__typename": "SingleCategory"} if v["id"] == STRC.slug else None}}
-            return {"data": {"markets": {"edges": [{"node": {"id": "41", "conditionId": "0x41", "title": row.title, "question": row.question}}]}}}
+        if url.endswith("/categories/" + STRC.slug):  # (REST alone, 1.155.15: the category's record holds its market)
+            return {"data": {"id": 9, "markets": [{"id": "41", "conditionId": "0x41", "title": row.title, "question": row.question}]}}
         if url.endswith("/markets/41"):
             return {"data": {"id": "41", "status": "OPEN", "title": row.title, "question": row.question, "description": RULES,
                              "createdAt": "2026-06-18T00:16:20.693Z", "tradingStatus": "OPEN", "feeRateBps": 200,

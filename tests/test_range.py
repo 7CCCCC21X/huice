@@ -311,12 +311,8 @@ async def run():
              "29": (["0.10", "500"], ["0.12", "500"]), "30": ([], ["0.998", "50"]), "31": ([], [])}
 
     async def fetch(url, payload=None):
-        if url == m.PREDICT_GRAPHQL:
-            v = payload["variables"]
-            if "id" in v:
-                return {"data": {"category": {"id": "77", "__typename": "MultiCategory"} if v["id"] == BTC.slug else None}}
-            return {"data": {"markets": {"edges": [{"node": {"id": i, "conditionId": "0x" + i, "title": t, "question": qq}}
-                                                   for i, t, qq, _, _ in markets]}}}
+        if url.endswith("/categories/" + BTC.slug):  # (REST alone, 1.155.15: the category's record holds its markets)
+            return {"data": {"id": 77, "markets": [{"id": i, "conditionId": "0x" + i, "title": t, "question": qq} for i, t, qq, _, _ in markets]}}
         for i, t, qq, rules, first in markets:
             if url.endswith(f"/markets/{i}"):
                 names = [first, "No" if first == "Yes" else "Yes"]

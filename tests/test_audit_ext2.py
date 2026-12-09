@@ -398,7 +398,7 @@ def p1_14_cap_unread_after_end() -> None:
 
 # --- P1-15: a REST failure read as "not listed" ------------------------------------------------------------------------------------
 async def p1_15_find_rest_failure() -> None:
-    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "PREDICT_GRAPHQL": "off"}))
+    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}))
 
     async def fail(url, *a, **k):
         raise m.RemoteError("HTTP 500: internal error")

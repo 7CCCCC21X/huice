@@ -1234,8 +1234,12 @@ async def sent_note():
         assert bot.live_redeem_last["counts"] == {"sent": 1}, bot.live_redeem_last
         node.answers["eth_getTransactionByHash"] = {"hash": old}  # an hour on, still in the node's pool
         assert await bot.live_redeem(NOW + 61 * MIN) == [] and len(sends(node)) == 1 and bot.live_redeem_last["counts"] == {"sent": 1}
+        before = len(node.methods())
         report = await bot.live_redeem_report(NOW + 61 * MIN + 1000)
-        assert f"领取交易已发出、还没确认上链（下一轮先查回执，不会再发）：" in report and old in report and "节点里还在排队" not in report, report
+        assert f"领取交易已发出、还没确认上链（下一轮先查回执，不会再发）：" in report and old in report, report
+        # (1.155.14, a second re-check of D2: what the last real round's look at it said, said as that — the check reads no receipt)
+        assert "上一轮查到：节点里还在排队" in report, report
+        assert not {"eth_getTransactionReceipt", "eth_getTransactionByHash"} & set(node.methods()[before:]), node.methods()[before:]
         assert "结论：有领取交易已经发出、还没确认上链" in report and bot.store.get("live:redeem-sent:903:1")["tx"] == old, report  # (the check reads no receipt, writes nothing)
         node.answers["eth_getTransactionByHash"] = None  # dropped
         node.answers["eth_getTransactionReceipt"] = lambda params: None if params[0] == old else MINED  # (the new one is mined)

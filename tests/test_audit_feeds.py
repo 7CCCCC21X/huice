@@ -48,7 +48,7 @@ asyncio.run(feed_429_queued())
 # meta_errors (per market id): one entry per window, for the life of the process
 async def feed_cache_growth() -> None:
     import json
-    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "PREDICT_GRAPHQL": "off"}))
+    feed = m.PredictFeed(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}))
     listing: dict[str, dict] = {}
 
     def market(mid: int, slug: str) -> dict:
@@ -1298,7 +1298,7 @@ async def feed_close_book_orient() -> None:
     ENV = {"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "WEB_PORT": "8080",
            "SIM_WAYS": "both", "SIM_MARKETS": "close", "SIM_MAKER_MIN_BID": "0", "SIM_MAKER_EXIT_CENTS": "0", "SIM_MAKER_SESSION": "off",
            "SIM_MAKER_POINTS": "off", "SIM_MAKER_SPREAD_CENTS": "10", "SIM_TAKER_MAX_SHARES": "0", "SIM_TAKER_SWEEP_SHARES": "0",
-           "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "PREDICT_GRAPHQL": "off", "PREDICT_WS": "off"}
+           "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "PREDICT_WS": "off"}
     LIVE = {"LIVE": "on", "PREDICT_PRIVATE_KEY": "0x" + "a" * 64, "PREDICT_API_KEY": "k",  # the SDK test suite's key, never a real one
             "LIVE_MAX_ORDER_USD": "100", "LIVE_MAX_OPEN_USD": "250", "LIVE_MAX_DAILY_LOSS_USD": "50"}
 

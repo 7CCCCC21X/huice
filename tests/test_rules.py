@@ -949,11 +949,12 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
         orders that follow (a sum over the day's records of all three strategies — never made on an order's way), again once
         it was a second old. Whatever was settled within that second was not in it. The sum is now of a day and of the model
         trader's count of settlements (pnl_mark): made again at the next tick's end as soon as either moved — and at once
-        when this taker settles a window itself (test_real_orders_are_taken_and_their_rest_withdrawn)."""
+        when this taker settles a window itself (test_real_orders_are_taken_and_their_rest_withdrawn). 1.155.14 (B1): and on
+        an order's way when the count moved since (test_audit7_b)."""
         t, api, clock, x = taker("on")
         x.state.day = -10.0
         self.assertEqual((t.day_pnl_now(), t.block(0.0)), (-10.0, ""))
-        x.state.day = -150.0  # read again within PNL_FRESH_MS: the sum in hand (an order's own checks never sum)
+        x.state.day = -150.0  # read again within PNL_FRESH_MS, nothing counted since: the sum in hand (an order's own checks do not sum)
         clock.ms += 200
         self.assertEqual(t.day_pnl_now(), -10.0)
         await t.tick()

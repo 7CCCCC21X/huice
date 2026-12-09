@@ -7,9 +7,12 @@
   now (the known ones keep theirs), and a read with nothing new changes no cost;
 - NEW-02: a real taker whose cancel Predict confirmed, its fills still to be read (fills_pending) — moved to tid#n or not — is the side's
   one taker in flight: SIM_TAKER_MAX_SHARES (0: once a side) waits for that read (sim_taker_unread);
-- B-03: such a record is not pruned (LiveBot.prunable);
+- B-03: such a record is not pruned (LiveBot.prunable); 1.155.14 (an outside audit, 12-07: C5): nor once that mark ran out unread,
+  while the minute's positions check still looks back (fills_unread_at, LIVE_LATE_FILLS_WINDOW_MS) — what it filled lands on it;
 - NEW-01: an order of unknown state is not ended "filled nothing" while the market's other side lacks shares its records hold beyond
   this side's and beyond a fee — a fill of it merged into USDT (live_merged_away): it waits for Predict's record or /live release;
+  1.155.14 (C2): a local pre-settlement or a 0-share attempt lapsed no longer turns that look off — Predict's result or a redeem
+  does, and the verdict seen before stands (merged_seen);
 - X07: a minute missing from the minute data no longer reads as "no touch" / "no flip": a first-touch hour whose own bar reached a
   line is decided by that bar (a check by hand for both lines, or the opening hour); a gap before the deadline is a check by hand;
   a flip hour with a minute missing is not vouched for (no local No).
@@ -214,12 +217,31 @@ async def prune_unread() -> None:
     # twenty newer attempts of the slot that filled nothing: the one still to be read stays
     newer = []
     for n in range(2, 23):
-        rec = {**t, "opened": TNOW + n * 1_000, "live": {**st, "order_id": f"9{n}", "hash": f"0x9{n}", "fills_pending": None, "events": []}}
+        cap = round(0.50 - n * 0.005, 3)  # (re-takes at lower limits: the position's price names #1 below)
+        rec = {**t, "opened": TNOW + n * 1_000, "live": {**st, "order_id": f"9{n}", "hash": f"0x9{n}", "fills_pending": None, "events": [],
+                                                         "want": {**st["want"], "limit": cap, "cap": cap}}}
         newer.append((f"{TID}#{n}", rec))
     bot.sim_save(newer)
     gone = bot.sim_prune()
     trades = bot.sim_trades()
     assert f"{TID}#1" in trades and gone == 1 and f"{TID}#2" not in trades, (gone, sorted(trades))
+    # 1.155.14 (an outside audit, 12-07: C5): its mark run out unread (FILLS_PENDING_MAX_MS: live_fills_reread) — still kept while the
+    # minute's positions check looks back (LIVE_LATE_FILLS_WINDOW_MS), so what it filled lands on it, not on a sibling as a guess
+    st["fills_pending"] = int(time.time() * 1000) - m.FILLS_PENDING_MAX_MS - 1
+    at = TNOW + 11 * 60_000
+    bot.market.now = at
+    bot.live_fills_reread(at)
+    assert "fills_pending" not in st and st["fills_unread"] and st["fills_unread_at"] == at, st
+    assert bot.prunable(t) is False  # was True: pruned with the attempts past the newest twenty
+    assert bot.sim_prune() == 0 and f"{TID}#1" in bot.sim_trades()
+    bot.market.now = at + bot.LIVE_LATE_FILLS_WINDOW_MS
+    assert bot.prunable(t) is True  # (no longer looked at by that check: pruned as before)
+    bot.market.now = at
+    holding(bot, t, 100.0)  # the account holds the 100 it filled, at its 50¢ limit
+    bot.live.api.positions_rows[0]["averagePrice"] = "0.5"
+    await positions_checks(bot, at + 30 * 60_000)
+    got = {tid: r["shares"] for tid, r in bot.sim_trades().items() if float(r.get("shares") or 0) > 0}
+    assert got == {f"{TID}#1": 100.0} and t["status"] == "filled", (got, t["status"])
 
 
 # --- NEW-01: a fill merged away is no "filled nothing" -----------------------------------------------------------------------------
@@ -262,16 +284,65 @@ async def merged_away() -> None:
     bot.sim_save([(f"{TID}#5", rec_up)])
     positions(bot, 0, 40)  # 60 涨 recorded and 60 跌 merged with them: both short by 60
     assert await bot.live_unexplained(t) == 0.0, bot.live_positions_busy
-    # a market with a result in the records: a redeem empties both sides, the positions decide as before
+    # 1.155.14 (an outside audit, 12-07: C2): a record of the market settled by the bot's own pre-settlement (its close data:
+    # nothing redeemed, Predict's result not in) no longer turns the look off — the 跌 side lacks 40 beyond the pair: held
     positions(bot, 0, 0)
     down["status"], down["payout"] = "settled", 1.0
     bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
-    assert await bot.live_unexplained(t) == 0.0
-    # a surplus here is booked as before
+    assert await bot.live_unexplained(t) is None and "另一边的持仓比记录少 40 份" in bot.live_positions_busy, bot.live_positions_busy  # was 0.0
+    # ...nor a 0-share attempt that lapsed at its expiry
     down["status"] = "filled"
-    bot.sim_save([(f"{HSI_SLUG}|down|吃", down), (f"{TID}#5", {**rec_up, "shares": 0.0, "status": "cancelled"})])
+    bot.sim_save([(f"{HSI_SLUG}|down|吃", down), (f"{HSI_SLUG}|down|吃#3", {**down, "status": "expired", "shares": 0.0,
+                                                                         "live": {**down["live"], "order_id": "779", "hash": "0x779"}})])
+    assert await bot.live_unexplained(t) is None and "少 40 份" in bot.live_positions_busy, bot.live_positions_busy  # was 0.0
+    # a surplus here is booked as before
+    bot.sim_save([(f"{TID}#5", {**rec_up, "shares": 0.0, "status": "cancelled"})])
     positions(bot, 30, 100)
     assert await bot.live_unexplained(t) == 30.0
+
+
+async def merged_final() -> None:
+    """1.155.14 (an outside audit, 12-07: C2): the look is off only once a redeem may have emptied both sides — Predict's result named
+    (a record's ``final``: a redeem may follow at once), a redeem of the market booked or out — and the verdict seen before stands."""
+    bot, t = await taker()
+    down = unknown_bot_records(bot, t)
+    st = t["live"]
+    # before the result, nothing merged: 0, no verdict kept
+    positions(bot, 0, 100)
+    assert await bot.live_unexplained(t) == 0.0 and "merged_seen" not in st, bot.live_positions_busy
+    # Predict's result and a redeem of 跌 (the account empty on both sides), nothing seen before: the positions decide, as before
+    down.update(status="settled", payout=1.0, final={"up": 0.0, "name": "Down"})
+    bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
+    bot.store.put("live:redeemed:101:2", {"at": TNOW, "tx": "0x1", "amount": str(int(100 * WEI))})
+    positions(bot, 0, 0)
+    assert await bot.live_unexplained(t) == 0.0, bot.live_positions_busy
+    # a merge seen before the result stands after it...
+    down.update(status="filled")
+    down.pop("final")
+    bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
+    bot.store.delete_keys(["live:redeemed:101:2"])
+    assert await bot.live_unexplained(t) is None and st["merged_seen"] == 100.0, bot.live_positions_busy
+    down.update(status="settled", payout=1.0, final={"up": 0.0, "name": "Down"})
+    bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
+    assert await bot.live_unexplained(t) is None and "这个市场另一边的持仓比记录少 100 份" in bot.live_positions_busy, bot.live_positions_busy
+    st.pop("merged_seen")
+    assert await bot.live_unexplained(t) == 0.0, bot.live_positions_busy  # (Predict's result alone, none seen before: the positions decide)
+    # a redeem booked or out with no result in the records: the same — the verdict seen before stands; none seen, the positions decide
+    down.update(status="filled")
+    down.pop("final")
+    bot.sim_save([(f"{HSI_SLUG}|down|吃", down)])
+    assert await bot.live_unexplained(t) is None and st["merged_seen"] == 100.0, bot.live_positions_busy  # (the look on: seen again)
+    for key in ("live:redeemed:101:2", L.LiveBot.REDEEM_SENT + "101:2"):
+        bot.store.put(key, {"at": TNOW, "tx": "0x1", "amount": str(int(100 * WEI))})
+        assert await bot.live_unexplained(t) is None and "少 100 份" in bot.live_positions_busy, (key, bot.live_positions_busy)
+        st.pop("merged_seen")
+        assert await bot.live_unexplained(t) == 0.0, (key, bot.live_positions_busy)
+        bot.store.delete_keys([key])
+        assert await bot.live_unexplained(t) is None and st["merged_seen"] == 100.0, key  # (no redeem: the look is on again)
+    # a loser's mark is no redeem (nothing was emptied): the look stays on, its verdict follows the positions
+    bot.store.put("live:redeemed:101:1", {"at": TNOW, "lost": True})
+    positions(bot, 0, 100)
+    assert await bot.live_unexplained(t) == 0.0 and "merged_seen" not in st, bot.live_positions_busy
 
 
 # --- X07: a minute missing from the data -------------------------------------------------------------------------------------------
@@ -421,6 +492,7 @@ async def run() -> None:
     await taker_unread()
     await prune_unread()
     await merged_away()
+    await merged_final()
     await touch_gaps()
     await flip_gaps()
 

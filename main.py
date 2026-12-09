@@ -35,6 +35,7 @@ import pickle
 import re
 import secrets
 import signal
+import socket
 import sqlite3
 import ssl
 import threading
@@ -56,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.13"
+VERSION = "1.155.15"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -183,17 +184,34 @@ def age_text(seconds: float) -> str:
     return f"{int(seconds // 3600)} 小时前"
 
 
-def clean_error(error: BaseException | str) -> str:
-    # Telegram tokens must never appear in logs, chat messages or diagnostics.
-    text = str(error)
-    text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{15,}\b", "[TOKEN REDACTED]", text)
+def redact_secrets(text: str) -> str:
+    """``text`` with the secrets an error or a log line could carry replaced: what clean_error keeps out, without its cut to 280
+    characters (RedactingFormatter: every log line, tracebacks included, 1.155.14)."""
     # 1.155.10 (outside audits, 12-04: B P2-06): an Authorization header's value, a JWT (Predict's sign-in), a WebSocket URL and the
-    # web page's private path are kept out too — no error text carries one today, and none would reach a log or a chat if it did
+    # web page's private path are kept out too — no error text carries one today, and none would reach a log or a chat if it did.
+    # 1.155.14: a URL first, whole — each mark below has a space, and the URL rule after one cut its URL there and left the rest
+    # of it ("[URL] REDACTED]/sendMessage")
+    text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_.-]{16,}", "[JWT REDACTED]", text)
-    text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
-    text = re.sub(r"/p/[A-Za-z0-9_-]{8,}", "/p/[TOKEN]", text)
-    return text[:280]
+    # Telegram tokens must never appear in logs, chat messages or diagnostics. 1.155.14 (outside audit E4): not after a letter
+    # either — \b wanted a word's start, and the token in Telegram's own path (/bot123456789:AA…/sendMessage, with or without
+    # api.telegram.org before it) follows the t of /bot: that form went through untouched
+    text = re.sub(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{15,}", "[TOKEN REDACTED]", text)
+    return re.sub(r"/p/[A-Za-z0-9_-]{8,}", "/p/[TOKEN]", text)
+
+
+def clean_error(error: BaseException | str) -> str:
+    return redact_secrets(str(error))[:280]
+
+
+class RedactingFormatter(logging.Formatter):
+    """The log's lines through redact_secrets (1.155.14, outside audit E4): the message and whatever the line carries with it — an
+    exception's traceback (LOG.exception), a stack — after the formatting, so a secret that reached an exception's text, or a
+    library's own line, is kept out of Railway's log as clean_error keeps it out of a chat. Nothing cut."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 
 
 def parse_clock(env: dict[str, str], key: str, default: str) -> str:
@@ -735,6 +753,13 @@ PREOPEN_MIN_LIFE_S = 125
 PREOPEN_OWN = (("BTC-5M", "BTC5", "BTC 5 分钟", "预挂5"), ("BTC-15M", "BTC15", "BTC 15 分钟", "预挂15"),
                ("ETH-5M", "ETH5", "ETH 5 分钟", "预挂E5"), ("ETH-15M", "ETH15", "ETH 15 分钟", "预挂E15"),
                ("BNB-5M", "BNB5", "BNB 5 分钟", "预挂B5"), ("BNB-15M", "BNB15", "BNB 15 分钟", "预挂B15"))
+# 1.155.14 (美股 23 小时): PREOPEN_US_HOURS — the hours the twelve US stock cards are quoted in: 23h, every window Predict lists (it lists
+# them 23 hours a day since Sunday 2026-12-06: us23_session), or regular, the regular session alone (us_session, 1.151.0). Empty is the
+# default; 23h also as 23 / 23小时 (PREOPEN_US_HOURS_23H). Any other value reads as regular (1.155.14, a second re-check: a word not
+# understood keeps the cards to the hours they kept before — it read as the 23 hours, the wider of the two)
+PREOPEN_US_HOURS = ("23h", "regular")
+PREOPEN_US_HOURS_DEFAULT = "23h"
+PREOPEN_US_HOURS_23H = frozenset({"23h", "23", "23小时"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -797,7 +822,7 @@ class PreopenSettings:
     levels: tuple = ((D("0.49"), D("10")),)  # (price, shares) a side per level, the first = price × shares; PREOPEN_LEVELS adds deeper ones (1.129.0)
     deep_ahead_minutes: int = 1440  # PREOPEN_DEEP_AHEAD_MINUTES: the deeper levels are placed only this close to the start (the first keeps ahead_minutes)
     limit_gap_pct: float = 2.0  # PREOPEN_LIMIT_GAP_PCT: a stock card's windows are not quoted (resting ones withdrawn) within this of the day's limit, or halted; 0 = off
-    open_quiet_minutes: int = 15  # PREOPEN_OPEN_QUIET_MINUTES: a stock card's windows starting within this of a session segment's open (the day's, the afternoon's) are not quoted — the auction's indicative price, the break's news (1.135.1); gold's and oil's within this of CME's 18:00 ET reopen (1.150.1), a US stock card's of the 09:30 open (1.151.0); 1.151.1: at least the first window whatever it says (preopen.open_quiet_ms) — 0 is 15
+    open_quiet_minutes: int = 15  # PREOPEN_OPEN_QUIET_MINUTES: a stock card's windows starting within this of a session segment's open (the day's, the afternoon's) are not quoted — the auction's indicative price, the break's news (1.135.1); gold's and oil's within this of CME's 18:00 ET reopen (1.150.1), a US stock card's of the 09:30 open (1.151.0; 1.155.14 (美股 23 小时): of the 21:00 reopen under PREOPEN_US_HOURS=23h); 1.151.1: at least the first window whatever it says (preopen.open_quiet_ms) — 0 is 15
     markets: frozenset = frozenset({"BTC-15M"})  # PREOPEN_MARKETS: BTC alone by default; "all" = every 15-minute card
     exclusive: bool = False    # PREOPEN_EXCLUSIVE: on = the model trader opens nothing while this mode runs for real (off: both run, jointly capped)
     # 1.154.60: Predict's own limits for the app the mode's key is a token of, as its Rate limits page says them (requests a minute; both
@@ -819,6 +844,10 @@ class PreopenSettings:
     # what is signed into its orders — its price, its size, its place in the ladder, an expiry later than they say now — is not withdrawn
     # to be quoted again: it rests as placed until its window, and the settings hold for what is placed from now on (preopen.differs)
     keep_placed: bool = False  # PREOPEN_KEEP_PLACED
+    # 1.155.14 (美股 23 小时): PREOPEN_US_HOURS — "23h" (the default): a US stock card's windows over Predict's 23 hours (preopen.card_hours:
+    # "us23"), but for the first after each reopen and the regular session's two auction windows; "regular": inside 09:30–16:00 New York
+    # time alone, as from 1.151.0. A change is a change of the settings: the mode starts again, and what the new hours leave out is withdrawn
+    us_hours: str = PREOPEN_US_HOURS_DEFAULT
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
     # entry cut-off and horizon need not be a day card's or a quarter hour's (timing). 1.154.37 / 1.154.56: its own ladder — the whole
@@ -931,6 +960,8 @@ class PreopenSettings:
         # 1.155.4; 1.155.10 (outside audits, 12-04: B P3-02): on / 1 / true / yes, as the other switches read "on" (LIVE_TRADING_ALLOWED) —
         # "yes" read off
         keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() in {"on", "1", "true", "yes"}
+        us_hours = str(e.get("PREOPEN_US_HOURS") or "").strip().lower() or PREOPEN_US_HOURS_DEFAULT  # 1.155.14 (美股 23 小时)
+        us_hours = "23h" if us_hours in PREOPEN_US_HOURS_23H else "regular"  # (a word not understood: the narrower — see PREOPEN_US_HOURS)
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
             app = [int(str(e.get(name, "0")).strip() or 0) for name in ("PREOPEN_APP_TRADING_PER_MIN", "PREOPEN_APP_GENERAL_PER_MIN")]
@@ -1012,7 +1043,7 @@ class PreopenSettings:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
-                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, db=cls.db_of(e),
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, us_hours=us_hours, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
 
@@ -1326,6 +1357,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_WEEKEND_MARKETS", "周末挂哪几张卡", "北京时间周六 00:00 到周一 08:00 开始的场次只挂这里点亮的卡，可多选，全选 = all（默认：周末跟平时挂一样的卡）；“一键全关”= none：周末一张都不挂。"
      "比如周末只挂 BTC 5分和 BTC 15分：先点“一键全关”，再点亮 BTC 和 BTC 5分。只有在上面“预挂哪几张卡”里也点亮的卡才会挂；“周末也挂”选 btc 时只算这里点亮的 BTC 卡，选 off 时这里不起作用。"
      "周末里没点亮的卡不挂新场次、已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起照常（1.154.87）"),
+    ("PREOPEN_US_HOURS", "美股卡挂哪些时段", "美股 12 张卡（美光、闪迪、博通、SPCX、英伟达、谷歌、Meta、台积电、亚马逊、纳指ETF、标普ETF、微软）挂哪些时段。"
+     "23h（默认）= Predict 开的 23 小时：2026-12-06（周日）起 Predict 每天从纽约时间 21:00 到次日 20:00 每 15 分钟一场（北京时间冬令时 10:00 到次日 09:00，"
+     "夏令时 09:00 到次日 08:00），夜盘、盘前、盘后的场次一样分涨跌、指数一样在动，都挂。不挂的：每天 20:00–21:00、周五 20:00 到周日 21:00、"
+     "美国假日（前一天 20:00 到假日当天 21:00）、半日市 13:00 以后；每次重新开始后的第一场（21:00 那场，“开盘后几分钟内开始的场次不挂”可以再加长）；"
+     "常规时段的两场竞价：09:30 开始的那场（开盘竞价）和 16:00 开始的那场（收盘竞价）——竞价在开场那一刻成交、指数跟着跳，交易所开场前就公布了买卖失衡，"
+     "而我们的单要挂到开场前几秒。regular = 只挂常规时段（纽约 09:30–16:00）：跟以前一样，09:30 开盘后头几分钟的不挂。"
+     "留空 = 23h；填了别的值（不认识的）按 regular，挂得少的那种。"
+     "从 23h 改成 regular，已挂的夜盘、盘前、盘后场次按“设置不同”撤掉（不算再报价次数）。原策略不受影响：美股卡只在常规时段给建议。1.155.14"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_KEEP_PLACED", "改设置只对新挂的生效", "关（默认）= 改了某一档的价格或份数、去掉某一档、或把“签名开场前几秒到期”改大，已挂的单里跟新设置不一样的那些会撤掉、按新设置重挂"
      "（排队位置丢掉，一天的场次全部挂回要几个小时）。开 = 这些已挂的单一张都不撤：按挂出去时的价格、份数和签的到期时间留到开场前，新设置只管之后新挂的单；"
@@ -1339,7 +1378,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_PRICE_CENTS", "预挂价格（¢）", "1～50：涨跌两边都按这个价挂买单（默认 49）"),
     ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 15 档，如 48x20,47x40：每场每边在第一档之下再挂这些买单，每档一条记录；空 = 只挂第一档"),
     ("PREOPEN_DEEP_AHEAD_MINUTES", "第 2 档起只挂几分钟内开始的场次", "3～提前范围：第一档按“只挂几分钟内开始的场次”挂（排队靠前），更深的档位离开场这么近才挂，少占资金；0 = 和第一档一样"),
-    ("PREOPEN_OPEN_QUIET_MINUTES", "开盘后几分钟内开始的场次不挂", "15～120：海力士、宇树、智谱每个交易时段（开盘、午后）开始后，黄金、原油休市后重新开盘（纽约时间 18:00，周末和节假日之后也算）后，美股卡 09:30 开盘后，这么多分钟内开始的场次不挂。集合竞价的参考价（韩交所 08:30 起、港交所 09:00 起、上交所 09:15 起）、午休和休市期间的消息在指数动之前就已公开，这几场的方向不是五五开，49¢ 的买单正好给知道方向的人接。1.151.1 起开盘后第一场（15 分钟）固定不挂，这里只能再加长，填 0 也按 15 算；默认 15"),
+    ("PREOPEN_OPEN_QUIET_MINUTES", "开盘后几分钟内开始的场次不挂", "15～120：海力士、宇树、智谱每个交易时段（开盘、午后）开始后，黄金、原油休市后重新开盘（纽约时间 18:00，周末和节假日之后也算）后，美股卡重新开始后（“美股卡挂哪些时段”选 23h 时是纽约时间 21:00，周末和美国假日之后也算；选 regular 时是 09:30 开盘），这么多分钟内开始的场次不挂。集合竞价的参考价（韩交所 08:30 起、港交所 09:00 起、上交所 09:15 起）、午休和休市期间的消息在指数动之前就已公开，这几场的方向不是五五开，49¢ 的买单正好给知道方向的人接。1.151.1 起开盘后第一场（15 分钟）固定不挂，这里只能再加长，填 0 也按 15 算；默认 15"),
     ("PREOPEN_LIMIT_GAP_PCT", "股票卡距涨跌停不足几 % 时不挂", "0～20：海力士、宇树（智谱在港交所没有涨跌停，只看临停）的交易所现价离当日涨停或跌停（按前收盘价算：科创板 ±20%、韩交所 ±30%）不到这么多时不新挂、撤掉已挂的；交易时段里成交时间 3 分钟没动（临停、VI）同样处理；0 = 不管（默认 2）"),
     ("PREOPEN_AHEAD_MINUTES", "只挂几分钟内开始的场次", "3～1440：默认 1440 = 24 小时内已发布的全部场次，发布一场挂一场、最近的先；想少占资金就调小"),
     ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "2～900，至少比“签名开场前几秒到期”多 1 秒（默认 20）：到点发出撤单，之后到到期前每 2 秒催一次。"
@@ -1520,7 +1559,6 @@ class Config:
     predict: bool = True     # Fetch the matching Predict.fun up/down orderbooks and compare them with the model.
     predict_slugs: dict[str, str] = field(default_factory=dict)  # HSI/KOSPI/SSE/symbol -> Predict slug stem
     predict_api_key: str = field(default="", repr=False)  # Optional x-api-key for api.predict.fun (REST orderbook).
-    predict_graphql: bool = True  # PREDICT_GRAPHQL: ask graphql.predict.fun at all (the category lookup, the start price); off = REST alone (1.112.0)
     predict_poll: int = 10   # seconds between orderbook refreshes (PREDICT_POLL_SECONDS)
     predict_ws: bool = True  # PREDICT_WS: Predict's WebSocket beside the REST rounds, the hot markets' books pushed as they change (PredictStream); off = REST only
     predict_cold_poll: int = 30  # ...for the markets nothing is near on (PREDICT_COLD_POLL_SECONDS; under PREDICT_STALE_MS; 1.94.1: 30, was 60)
@@ -1628,7 +1666,8 @@ class Config:
     live_key: str = field(default="", repr=False)  # PREDICT_PRIVATE_KEY: the signing wallet's private key (never logged)
     live_account: str = ""             # PREDICT_ACCOUNT: the Predict account (smart wallet / deposit address) the key controls; "" = the key's own address
     live_chain: int = 56               # PREDICT_CHAIN_ID: 56 = BNB mainnet, 97 = BNB testnet
-    live_rpc: str = ""                 # BSC_RPC_URL: JSON-RPC node for balances, allowances, approvals, redeeming; "" = the chain's public node
+    live_rpc: str = field(default="", repr=False)  # BSC_RPC_URL: JSON-RPC node for balances, allowances, approvals, redeeming; "" = the chain's public node
+    # (repr=False, 1.155.14 — outside audit E4: a provider's node URL can carry its key, as the secrets above are kept out of the repr)
     live_taker_wait: int = 60          # LIVE_TAKER_WAIT_SECONDS: a taker's LIMIT order (capped at the dearest acceptable price) is cancelled after this
     live_taker_price: str = "book"     # LIVE_TAKER_PRICE: a taker's LIMIT price — book = the dearest level its quote walks, cap = the dearest acceptable price
     live_retry: int = 300              # LIVE_RETRY_SECONDS: a market and side whose order Predict refused (or whose send broke) waits this long
@@ -1789,7 +1828,6 @@ class Config:
             predict=e.get("PREDICT", "on").strip().lower() not in {"off", "0", "false", "no"},
             predict_slugs=parse_predict_slugs(e.get("PREDICT_SLUGS", DEFAULT_PREDICT_SLUGS)),
             predict_api_key=e.get("PREDICT_API_KEY", "").strip(),
-            predict_graphql=not off(e.get("PREDICT_GRAPHQL", "on")),
             predict_poll=bounded_int(e, "PREDICT_POLL_SECONDS", 10, 1, 3600),
             predict_ws=e.get("PREDICT_WS", "on").strip().lower() not in {"off", "0", "false", "no"},
             predict_cold_poll=bounded_int(e, "PREDICT_COLD_POLL_SECONDS", 30, 3, 80),
@@ -2818,18 +2856,87 @@ def _http_get(url: str, payload: dict | None = None, timeout: int = 15,
 SECRET_HEADERS = frozenset({"authorization", "x-api-key", "cookie", "proxy-authorization"})
 
 
+def public_host(host: str) -> bool:
+    """Whether a redirect may lead to ``host`` (a URL's, as urlsplit gives it): a name — not resolved, no DNS here: what a name
+    stands for is the network's ("localhost" aside) — or an address of the public internet. Not one of a private network or of
+    the machine itself: loopback, a link's (169.254/16: a cloud's metadata service), carrier-grade NAT's (100.64/10), the
+    reserved, documentation and multicast ranges, nor IPv6's like of them (an IPv4 address mapped into IPv6 judged as itself);
+    an address written another way that the connection still reads as one (127.1, 2130706433, 0x7f.1, full-width digits)
+    judged as the address it is (1.155.14, outside audit E5)."""
+    try:  # as the connection hands it to the resolver: socket encodes a name as IDNA, which reads full-width digits as digits
+        host = (host or "").encode("idna").decode("ascii").rstrip(".").lower()
+    except UnicodeError:
+        return False  # no name a connection could be made to
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ip: Any = ipaddress.ip_address(host)
+    except ValueError:
+        try:  # the short and numeric IPv4 forms, as inet_aton (the resolver) reads them
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            return True  # a name
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    # (is_global alone lets multicast, IPv6's site-local fec0::/10 and NAT64's 64:ff9b::/96 — reserved — through)
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False))
+
+
+def redirect_refused(was: str, to: str, method: str = "GET") -> str:
+    """Why a redirect from ``was`` to ``to`` is not followed ("" = it is) — both ways of a request: the kept-alive one
+    (_http_keepalive) and urllib's (_SafeRedirect). 1.155.14 (outside audit E5): a redirect led wherever its Location said —
+    down from https to plain http (the request and its answer then in clear: anyone on the way could answer it), to an
+    address of a private network or of the machine itself (a cloud's metadata service, a port of the bot's own host, read
+    as if the API had answered), and urllib's own handler replayed a redirected POST as a GET, to ftp:// too."""
+    if method not in ("GET", "HEAD"):
+        return f"{method} 不会重发"
+    try:
+        split = urllib.parse.urlsplit(to)
+        host, _ = split.hostname, split.port  # (a port that does not read: no address either)
+    except ValueError:
+        return "去向不是 http/https 网址"
+    if split.scheme not in ("http", "https") or not host:
+        return "去向不是 http/https 网址"
+    if split.scheme == "http" and urllib.parse.urlsplit(was).scheme == "https":
+        return "从 https 降为 http"
+    if not public_host(host):
+        return "去向是内网、本机或保留地址"
+    return ""
+
+
+class RedirectRefused(urllib.error.HTTPError):
+    """A redirect _SafeRedirect did not follow: why in ``msg`` (redirect_refused), the redirect's own status in ``code``."""
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib's redirect handler, following what the kept-alive path follows (redirect_refused) and no more; the credentials
+    still not carried on (_http_urllib adds them unredirected: the handler's new request copies the others alone). 1.155.14."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if why := redirect_refused(req.full_url, newurl, req.get_method()):
+            raise RedirectRefused(req.full_url, code, why, headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# 1.155.14 (outside audit E5): the opener urlopen uses when given no context — _http_urllib's: this handler for redirects, the one
+# TLS context (SSL_CONTEXT). urlopen with a context builds an opener of its own each time, with urllib's default handler
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=SSL_CONTEXT), _SafeRedirect))
+
+
 def _http_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: int, host: str) -> bytes:
     req = urllib.request.Request(url, data=data, headers={k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS})
     for name, value in hdrs.items():
         if name.lower() in SECRET_HEADERS:
             req.add_unredirected_header(name, value)  # with this request alone: urllib's redirect handler does not carry these on
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:  # (the installed opener: _SafeRedirect, SSL_CONTEXT)
             note_limit_headers(host, hdrs, getattr(response, "status", 200), response, req.get_method(), urllib.parse.urlsplit(url).path)  # 1.154.57 (never raises)
             raw = _read_body(response, timeout)
             return _inflate(raw, response.headers.get("Content-Encoding", ""))
     except urllib.error.HTTPError as error:
         note_limit_headers(host, hdrs, error.code, error, req.get_method(), urllib.parse.urlsplit(url).path)
+        if isinstance(error, RedirectRefused):  # (1.155.14: as the kept-alive path says it)
+            raise RemoteError(f"HTTP {error.code}: 重定向没有跟随（{error.msg}）") from None
         raw = b""
         with contextlib.suppress(Exception):
             raw = error.read(4096)
@@ -2847,7 +2954,7 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
     """The request on a pooled connection (see _http_get). A pooled connection the server had closed: the request is
     sent again on a fresh one when nothing was sent yet, or, for a GET, when no answer came — once, on a new connection;
     a POST that may have been taken is never repeated (the caller treats it as "result unknown"). Redirects of a GET are
-    followed (3 at most), to http or https alone."""
+    followed (3 at most), to https alone, and not to a private network's address (redirect_refused, 1.155.14)."""
     host, port = split.hostname, split.port or 443
     path = (split.path or "/") + (f"?{split.query}" if split.query else "")
     method = "POST" if data is not None else "GET"
@@ -2908,19 +3015,21 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
                     _pool_put(host, port, conn)
                 else:
                     conn.close()
-                url = urllib.parse.urljoin(url, location)
-                split = urllib.parse.urlsplit(url)
+                try:
+                    to = urllib.parse.urljoin(url, location)
+                except ValueError:  # (one urlsplit cannot read — "https://[::1" — is no address: refused below, 1.155.14)
+                    to = ""
                 # 1.155.10 (outside audits, 12-04: B P2-04): followed to an http or https address alone — anything else (file://,
                 # data:, ftp://) went to urllib's urlopen, whose default handlers read a local file (8 MB at most) into the
-                # caller's parser: urllib's own redirect handler refuses that, this path did not
-                if split.scheme not in ("http", "https") or not split.hostname:
+                # caller's parser: urllib's own redirect handler refuses that, this path did not. 1.155.14 (outside audit E5): nor
+                # down to plain http (it went on the urllib way, in clear), nor to an address of a private network or of the
+                # machine itself (redirect_refused) — an https address it is, then
+                if why := redirect_refused(url, to):
                     conn = None  # (handed back above: not this error's to close)
-                    raise RemoteError(f"HTTP {status}: 重定向没有跟随（去向不是 http/https 网址）")
-                if split.scheme != "https" or (split.hostname, split.port or 443) != (host, port):
-                    hdrs = {k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS}  # another host, or not https: no credentials (SECRET_HEADERS)
-                if split.scheme != "https" or not split.hostname:
-                    conn = None  # (handed back above: an error of the request below is not this connection's to be closed for)
-                    return _http_urllib(url, data, hdrs, timeout, split.hostname or "")
+                    raise RemoteError(f"HTTP {status}: 重定向没有跟随（{why}）")
+                url, split = to, urllib.parse.urlsplit(to)
+                if (split.hostname, split.port or 443) != (host, port):
+                    hdrs = {k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS}  # another origin: no credentials (SECRET_HEADERS)
                 host, port = split.hostname, split.port or 443
                 path = (split.path or "/") + (f"?{split.query}" if split.query else "")
                 continue
@@ -6956,7 +7065,6 @@ class VolBook:
 # --- Predict.fun orderbook vs model ---------------------------------------------------------------
 # Each daily "X up or down on <date>" market has one orderbook, quoted for 涨 (Up) on a 0–1 scale.
 # Buying 跌 at p is the same as selling 涨 at 1 − p, so for 跌 the prices are 1 − 卖1 (maker) / 1 − 买1 (taker).
-PREDICT_GRAPHQL = "https://graphql.predict.fun/graphql"
 PREDICT_REST = "https://api.predict.fun/v1"
 PREDICT_SITE = "https://predict.fun/zh-cn/market/"
 PREDICT_ITEMS = (("HSI", "恒生指数", "hk"), ("KOSPI", "KOSPI", "kr"), ("SSE", "上证指数", "sh"))
@@ -7828,12 +7936,12 @@ PREDICT_META_KEEP_SECONDS = 86400  # FEED-CACHE-GROWTH: a market no card follows
 PREDICT_REWARD_SECONDS = 60    # price-ladder reward metadata is refreshed every minute
 PREDICT_REWARD_STALE_SECONDS = 120  # allows the normal refresh to finish across a 60-second alert confirmation
 PREDICT_POINTS_STALE_SECONDS = 3 * PREDICT_META_SECONDS  # other markets' points (read with the fee) are shown this long
-PREDICT_STRIKE_SECONDS = 300   # a known target price is re-read this often (the site may correct it)
+PREDICT_STRIKE_SECONDS = 300   # a known target price is looked at again this often — and kept as it is: the read that could change it was
+                               # GraphQL's alone (gone in 1.155.15; refused since 2026-11, and never made with PREDICT_GRAPHQL=off). A
+                               # figure Predict corrects is taken at a restart, with the card's next slug, or by /market
 PREDICT_MISS_SECONDS = 60      # an unknown slug is looked up again after this long (new markets show up within a minute)
 PREDICT_STRIKE_EAGER_SECONDS = 5  # a missing start price is asked for again this soon when asked eagerly (a window just started: Bot.updown_strike)
 PREDICT_LIST_SECONDS = 600     # a category's market list is read again this often: levels and deadlines Predict adds later
-PREDICT_GRAPHQL_PAUSE_SECONDS = 1800  # after a 403 from the GraphQL endpoint (a region it does not serve) it is left alone this long: REST carries on
-PREDICT_MARKETS_PAGE = 20      # markets per GraphQL page: a category answering this many may hold more (the REST category is read too)
 PREDICT_DEPTH = 20            # levels kept per side: a fill for the trade size is judged on these (a book "too thin" at
 #                               5 levels was often only cut off there), the page and the evidence show the top of them
 PREDICT_SHOW_DEPTH = 10       # levels sent to the page per side (it recomputes the edges for the viewer's trade size)
@@ -7868,8 +7976,10 @@ def predict_slug(stem: str, day: dt.date) -> str:
 
 
 def predict_url(slug: str, ref: str = "") -> str:
-    """Market page link, with the referral code when one is configured."""
-    return PREDICT_SITE + slug + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
+    """Market page link, with the referral code when one is configured. 1.155.14 (outside audit E8): the slug as one path segment —
+    it is Predict's (its API's), and a "/", "?" or "#" in one led the link elsewhere on the site; a slug as they are (letters,
+    digits, -) reads the same."""
+    return PREDICT_SITE + urllib.parse.quote(slug, safe="") + (f"?ref={urllib.parse.quote(ref)}" if ref else "")
 
 
 def predict_levels(rows: Any, bids: bool) -> tuple[tuple[D, D], ...]:
@@ -7971,7 +8081,7 @@ def json_price_fields(data: Any, limit: int = 20) -> list[str]:
 
 
 def predict_markets(data: Any) -> list[dict]:
-    """Market records ({id, conditionId, title}) anywhere in a GraphQL / REST answer."""
+    """Market records ({id, conditionId, title}) anywhere in a REST answer."""
     found: list[dict] = []
 
     def walk(node: Any, depth: int = 0) -> None:
@@ -7990,6 +8100,14 @@ def predict_markets(data: Any) -> list[dict]:
                 walk(value, depth + 1)
     walk(data)
     return list({m["id"]: m for m in found}.values())
+
+
+def category_record(data: Any) -> bool:
+    """Whether a REST answer to /categories/<slug> is a category's record at all — with markets in it or with none: a JSON
+    object that carries the category under "data" (as Predict sends it) and does not say success: false. Anything else under
+    HTTP 200 — an error in an envelope, null, a list, a string — says nothing of the category: a read that failed, not "not
+    listed" (PredictFeed.find, /diag's probe; the review of 1.155.15)."""
+    return isinstance(data, dict) and data.get("success") is not False and isinstance(data.get("data"), dict) and bool(data["data"])
 
 
 @dataclass(frozen=True)
@@ -8404,7 +8522,13 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
 
 
 class PredictFeed:
-    """Resolves each day's Predict.fun slug to its market and polls the orderbook (GraphQL + REST, read-only)."""
+    """Resolves each day's Predict.fun slug to its market and polls the orderbook (REST, read-only).
+
+    1.155.15 (the owner, 12-09, of /diag's "GraphQL：HTTP 403": "这个功能不能用了 可以删除"): the GraphQL lookups are gone — the
+    category's type and first page of markets, the start price by the type's marketData — with their switch (PREDICT_GRAPHQL),
+    the half-hour pause after a 403 and /diag's probe. Predict retired graphql.predict.fun in 2026-11 (HTTP 403 from every
+    region tried); since then every answer had come from REST, after one refused request a lookup each half hour. What is
+    left is what PREDICT_GRAPHQL=off ran (1.112.0): the category's REST record for the markets and the start price."""
 
     def __init__(self, config: Config):
         self.config = config
@@ -8414,14 +8538,10 @@ class PredictFeed:
         self.books: dict[str, PredictBook] = {}                  # item key -> latest book
         self.errors: dict[str, str] = {}
         self.slugs: dict[str, str] = {}                          # item key -> slug currently followed
-        self.types: dict[str, str] = {}                          # slug -> GraphQL category type
         self.strikes: dict[str, tuple[D | None, float]] = {}     # slug -> (target price shown on the site, when)
-        self.no_strike: set[str] = set()                         # category types without marketData.startPrice
         self.category_raw: dict[str, tuple[Any, float]] = {}    # slug -> (the REST category answer, when): the start price may sit in it (1.112.0)
         self.strike_seen: dict[str, float] = {}                 # slug stem -> when REST last gave a start price for a market of the kind (strike_possible)
         self.strike_tried: dict[str, int] = {}                  # ...and the reads asked eagerly since that found none (strike_unlikely, 1.154.26)
-        self.graphql_until = 0.0                                 # monotonic: after a 403 from GraphQL, no GraphQL request before this
-        self.graphql_error = ""                                  # the refusal
         self.info: dict[str, dict] = {}                          # slug -> {"outcomes": [...], "created_ms": int}
         self.want_info: set[str] = set()                         # slugs whose outcome names / creation time matter
         self.market_lists: dict[str, tuple[list[dict] | None, float]] = {}  # slug -> every market of the category
@@ -8520,7 +8640,7 @@ class PredictFeed:
         (t0, n0), (t1, n1) = self.rate_samples[0], self.rate_samples[-1]
         return (n1 - n0) / (t1 - t0) if t1 - t0 >= 5 else None
 
-    async def fetch(self, url: str, payload: dict | None = None, ahead: bool = False) -> Any:
+    async def fetch(self, url: str, ahead: bool = False) -> Any:
         """One Predict request, at most PREDICT_PARALLEL at a time; a 429 (or any retry_after) pauses them all. 1.154.21: a
         REST read goes out on the rule taker's key while that one is idle and has a token to spare (lent_key); refused there
         before anything was read — that key's limit, a 401 / 403 — it is asked once more on the feed's own key, and nothing
@@ -8534,13 +8654,13 @@ class PredictFeed:
         lent = self.lent_key() if rest and not ahead else ""
         if lent:
             try:
-                return await self.fetch_with(url, payload, lent)
+                return await self.fetch_with(url, lent)
             except LentBack:
                 pass  # (1.154.47: the key was taken back while this read waited for its token there: on the feed's own)
             except RemoteError as error:
                 if not self.lent_refusal(error, lent):
                     raise
-        return await self.fetch_with(url, payload, self.api_key(), ahead)
+        return await self.fetch_with(url, self.api_key(), ahead)
 
     def lent_refusal(self, error: RemoteError, key: str) -> bool:
         """Whether a read's failure on the borrowed key is that key's refusal of it (fetch): its limit — the rule taker's
@@ -8558,8 +8678,10 @@ class PredictFeed:
                 return True
         return False
 
-    async def fetch_with(self, url: str, payload: dict | None, key: str, ahead: bool = False) -> Any:
-        """fetch, with ``key`` in x-api-key (the feed's own, or the borrowed one): the key's budget, the gate, the request."""
+    async def fetch_with(self, url: str, key: str, ahead: bool = False) -> Any:
+        """fetch, with ``key`` in x-api-key (the feed's own, or the borrowed one): the key's budget, the gate, the request.
+        (1.155.15: a GET alone — the payload was the GraphQL request's. ``rest`` stays: the key goes to Predict's REST host and
+        to no other, whatever address a caller hands in.)"""
         rest = url.startswith(PREDICT_REST)
         if rest:
             # the key's budget, shared with the trading clients (1.154.0) unless the feed has its own (1.154.5); behind their reads
@@ -8584,7 +8706,7 @@ class PredictFeed:
                 if not self.rate_samples or time.monotonic() - self.rate_samples[-1][0] >= 1:
                     self.rate()  # sampled as the reads go, so /diag has a minute of them
             try:
-                raw = await predict_blocking(_http_get, url, payload, SOURCE_TIMEOUT, ({"x-api-key": key} if key else {}) if rest else {})
+                raw = await predict_blocking(_http_get, url, None, SOURCE_TIMEOUT, ({"x-api-key": key} if key else {}) if rest else {})
             except RemoteError as error:
                 if (error.retry_after or "429" in str(error)) and key == self.api_key():  # (the borrowed key's limit is not this feed's: lent_refusal)
                     self.blocked_until = max(self.blocked_until, time.monotonic() + max(error.retry_after, PREDICT_BACKOFF_SECONDS))
@@ -8597,32 +8719,10 @@ class PredictFeed:
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise RemoteError("Predict 接口未返回有效 JSON") from None
 
-    async def graphql(self, query: str, variables: dict) -> Any:
-        """A GraphQL query; refused outright (403: a region the endpoint does not serve, 1.104.1) it is not asked again for
-        PREDICT_GRAPHQL_PAUSE_SECONDS — the market lists come from REST meanwhile, as they did after each refusal, without
-        the refused request first."""
-        if not self.config.predict_graphql:
-            raise RemoteError("Predict GraphQL 已关闭（PREDICT_GRAPHQL=off）")
-        left = self.graphql_until - time.monotonic()
-        if left > 0:
-            raise RemoteError(f"Predict GraphQL 已暂停（{self.graphql_error}；{int(left) + 1} 秒后再试）")
-        try:
-            data = await self.fetch(PREDICT_GRAPHQL, {"query": query, "variables": variables})
-        except RemoteError as error:
-            if "403" in str(error):
-                self.graphql_until, self.graphql_error = time.monotonic() + PREDICT_GRAPHQL_PAUSE_SECONDS, "HTTP 403"
-            raise
-        if isinstance(data, dict) and data.get("errors"):
-            raise RemoteError("Predict GraphQL 错误：" + clean_error(json.dumps(data["errors"], ensure_ascii=False))[:120])
-        return data.get("data") if isinstance(data, dict) else None
-
     def strike_possible(self, slug: str) -> bool:
-        """Whether a start price can come for this slug at all: its category type is known (GraphQL answered the lookup) and
-        has the field, and GraphQL is not paused (1.111.1: in a region the endpoint refuses, the type is never learnt and
-        the market's REST details carry no price — a card waiting for the figure would wait for nothing)."""
-        kind = self.types.get(slug, "")
-        via_graphql = self.config.predict_graphql and bool(kind) and kind not in self.no_strike and self.graphql_until - time.monotonic() <= 0
-        return via_graphql or time.monotonic() - self.strike_seen.get(slug.rsplit("-", 1)[0], -1e18) < 86_400  # REST gave one lately: it comes
+        """Whether a start price can come for this slug at all: REST gave one for a market of its kind within a day (1.111.1:
+        where the records carry no price, a card waiting for the figure would wait for nothing)."""
+        return time.monotonic() - self.strike_seen.get(slug.rsplit("-", 1)[0], -1e18) < 86_400
 
     STRIKE_TRIES = 12  # eager reads of a kind's start price with none found (a minute of them) before the kind is taken for one that has none
 
@@ -8631,15 +8731,6 @@ class PredictFeed:
         and STRIKE_TRIES eager reads since the start, or since the last one found, found none. Not merely "none seen yet": after
         a restart nothing has been seen for any kind, and the first window's figure is asked for as eagerly as ever."""
         return not self.strike_possible(slug) and self.__dict__.get("strike_tried", {}).get(slug.rsplit("-", 1)[0], 0) >= self.STRIKE_TRIES
-
-    def graphql_note(self) -> str:
-        """The pause (or the switch), for /diag: "" while GraphQL is asked."""
-        if not self.config.predict_graphql:
-            return "GraphQL 已关闭（PREDICT_GRAPHQL=off）：市场列表和起点价都走 REST"
-        left = self.graphql_until - time.monotonic()
-        if left <= 0:
-            return ""
-        return (f"GraphQL 已暂停（{self.graphql_error}，{int(left) // 60 + 1} 分钟后再试；市场列表走 REST，目标价只在市场详情里带有时才核对）")
 
     async def resolve(self, slug: str) -> dict | None:
         """slug -> its (first) market; see find()."""
@@ -8674,46 +8765,22 @@ class PredictFeed:
         return found
 
     async def find(self, slug: str) -> list[dict]:
-        """slug -> markets via GraphQL category(id: slug) → markets(categoryId); REST /categories/<slug> as fallback.
-        [] = not listed; network trouble raises (and is not cached as "not listed")."""
-        found: list[dict] = []
-        errors = []  # only failures that leave the answer unknown; "no such category" is an answer
-        if self.config.predict_graphql:  # (off: REST alone, 1.112.0 — Predict retired the endpoint for some regions, then for all)
-            try:
-                data = await self.graphql("query($id: ID!) { category(id: $id) { id __typename } }", {"id": slug})
-                category = (data or {}).get("category") or {}
-                if re.fullmatch(r"[A-Za-z_]\w*", str(category.get("__typename") or "")):
-                    self.types[slug] = category["__typename"]
-                if category.get("id") is not None:
-                    data = await self.graphql(
-                        f"query($f: MarketFilterInput!) {{ markets(filter: $f, pagination: {{ first: {PREDICT_MARKETS_PAGE} }}) "
-                        "{ edges { node { id conditionId title question } } } }", {"f": {"categoryId": str(category["id"])}})
-                    found = predict_markets(data)
-            except (RemoteError, TimeoutError, OSError) as error:
-                errors.append(clean_error(error))
-        if not found or len(found) >= PREDICT_MARKETS_PAGE:
-            # nothing from GraphQL — or a full page, which may be the first of several (1.83.0: a category's markets past
-            # the twentieth were never seen): the REST category, its markets added to the page's
-            try:
-                raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
-                self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
-                rest = predict_markets(raw)
-                merged = {m["id"]: m for m in found}
-                for market in rest:
-                    merged.setdefault(market["id"], market)
-                found = list(merged.values())
-            except (RemoteError, TimeoutError, OSError) as error:
-                if found:
-                    pass  # the GraphQL page stands
-                elif "HTTP 404" in str(error):
-                    errors.clear()  # REST answered "no such category" (404)
-                elif errors or not self.config.predict_graphql:
-                    # neither answered. 1.154.76 (an outside audit, P1-15): with GraphQL off REST is the only word, and its 500 or
-                    # timeout read as "not listed" — cached as such (PREDICT_MISS_SECONDS), the market missing from the step
-                    errors.append(clean_error(error))
-                # (else GraphQL answered "no such category": that stands)
-        if not found and errors:
-            raise RemoteError("；".join(errors))  # network trouble: not cached as "not listed"
+        """slug -> the markets of its REST category (/categories/<slug>, every one of them: 1.83.0). [] = not listed: HTTP
+        404, or the category's record with no market in it. Any other failure raises, and is not cached as "not listed"
+        (1.154.76, an outside audit, P1-15: REST's 500 or timeout read as "not listed" — cached as such for
+        PREDICT_MISS_SECONDS, the market missing from the step) — an answer under HTTP 200 that is no category's record among
+        them (category_record; the review of 1.155.15: an error in an envelope, null or a list read as "not listed" once the
+        GraphQL lookup's own failure no longer stood beside it)."""
+        try:
+            raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+        except (RemoteError, TimeoutError, OSError) as error:
+            if "HTTP 404" in str(error):
+                return []  # REST answered "no such category"
+            raise RemoteError(clean_error(error) or type(error).__name__) from None  # (a bare timeout has no words of its own)
+        found = predict_markets(raw)
+        if not found and not category_record(raw):
+            raise RemoteError("Predict 的类别应答里没有类别记录")
+        self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
         return found
 
     async def orderbook(self, market: dict) -> tuple[tuple, tuple, str]:
@@ -8740,38 +8807,18 @@ class PredictFeed:
         raise RemoteError(last or "订单簿获取失败")
 
     async def strike(self, slug: str, market_id: str, eager: bool = False) -> D | None:
-        """The market's target price (目标价 / price to beat: the close it settles against), from GraphQL
-        category.marketData.startPrice. Best effort: None when the category type has no such field. ``eager`` (1.110.1: a
-        window that just started, whose figure appears seconds after): a missing one is asked for again after
+        """The market's target price (目标价 / price to beat: the close it settles against), from the category's REST record
+        (marketData.startPrice, 1.112.0), else the market's details. Best effort: None when neither carries one. ``eager``
+        (1.110.1: a window that just started, whose figure appears seconds after): a missing one is asked for again after
         PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too."""
         cached = self.strikes.get(slug)
         miss = PREDICT_STRIKE_EAGER_SECONDS if eager else PREDICT_MISS_SECONDS
         if cached and time.monotonic() - cached[1] < (PREDICT_STRIKE_SECONDS if cached[0] is not None else miss):
             return cached[0]
-        kind = self.types.get(slug, "")
         value = cached[0] if cached else None
-        if kind and kind not in self.no_strike:
-            try:
-                data = await self.graphql(f"query($id: ID!) {{ category(id: $id) {{ ... on {kind} "
-                                          "{ marketData { marketId startPrice } } } }", {"id": slug})
-                rows = ((data or {}).get("category") or {}).get("marketData") or []
-                rows = [r for r in rows if isinstance(r, dict) and r.get("startPrice") not in (None, "", 0)]
-                # (1.154.99: a lone row named for another market is that market's figure, not this one's)
-                row = next((r for r in rows if str(r.get("marketId")) == market_id),
-                           rows[0] if len(rows) == 1 and not rows[0].get("marketId") else None)
-                if row:
-                    value = D(str(row["startPrice"]))
-                    value = value if value > 0 else None
-            except RemoteError as error:
-                if "Cannot query field" in str(error) or "Unknown type" in str(error):
-                    self.no_strike.add(kind)  # schema answer: never ask this type again
-            except (TimeoutError, OSError, ValueError, TypeError, decimal.InvalidOperation):
-                pass
-        via_graphql = self.config.predict_graphql and bool(kind) and kind not in self.no_strike and self.graphql_until - time.monotonic() <= 0
-        if value is None and not via_graphql:
-            # the category's REST record (1.112.0: GraphQL retired — the figure Predict's page shows must come from REST): kept
-            # from the lookup, read when missing, and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly.
-            # (Where GraphQL still answers for the type, it is the source: no REST read beside it.)
+        if value is None:
+            # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read when missing,
+            # and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly
             raw = self.category_raw.get(slug)
             if raw is None or (eager and time.monotonic() - raw[1] >= PREDICT_STRIKE_EAGER_SECONDS):
                 with contextlib.suppress(Exception):  # best effort, as the details read below
@@ -9190,7 +9237,7 @@ class PredictFeed:
         # FEED-CACHE-GROWTH: category_raw too (strike() reads it only for the current slug and re-reads it when missing;
         # /market writes it afresh right before reading it). A 5/15-minute window card gets a new slug every window, so
         # without this the whole REST category answer of every past window stayed for the life of the process.
-        for table in (self.markets, self.market_lists, self.strikes, self.types, self.info, self.category_raw):
+        for table in (self.markets, self.market_lists, self.strikes, self.info, self.category_raw):
             for slug in [s for s in table if s not in keep]:
                 table.pop(slug, None)
         now = time.monotonic()
@@ -9819,7 +9866,8 @@ class PushStream:
             since, frames_before, pushed_before = time.monotonic(), self.frames, self.pushed
             self.ws, self.connected_at, self.last_frame, self.connects, self.url = ws, since, since, self.connects + 1, url
             self.last_data, self.sub_error_at = since, 0.0
-            LOG.info("%s已连接（第 %d 次）：%s", self.NAME, self.connects, url.partition("?")[0])
+            # 1.155.14 (outside audit E4): the host alone in the log — a relay's path (BINANCE_WS_URL) can carry its key
+            LOG.info("%s已连接（第 %d 次）：%s", self.NAME, self.connects, self.host())
             why = ""
             try:
                 await self.opened(ws)
@@ -9843,11 +9891,16 @@ class PushStream:
             if pushed == 0:
                 self.host_index += 1  # a mute connection: the next address (the other endpoint, the other host)
             LOG.warning("%s断开：%s（本次连接 %s %.0f 秒，收到 %d 帧、%d 次行情；%.0f 秒后重连）", self.NAME, self.closed_why,
-                        self.address(), lasted, frames, pushed, self.backoff)
+                        self.host(), lasted, frames, pushed, self.backoff)
             await PredictStream.pause(stopping, self.backoff)
 
     def address(self) -> str:
         return self.url.partition("?")[0]
+
+    def host(self) -> str:
+        """The address's host (and port) alone: what the log says of it (1.155.14). /diag keeps the address (its path tells the
+        raw endpoint from the combined one) — the owner's chat, not a log."""
+        return urllib.parse.urlsplit(self.url).netloc.rpartition("@")[2]
 
     async def session(self, ws: Any, stopping: asyncio.Event) -> str:
         reader = asyncio.create_task(self.read(ws), name=f"{self.NAME}-read")
@@ -10992,14 +11045,60 @@ def us_shuts(from_ms: int, to_ms: int) -> list[tuple[int, int]]:
     return [s for s in us_stretches(first, last) if s[0] < to_ms and from_ms < s[1]]
 
 
+# 1.155.14 (美股 23 小时): since Sunday 2026-12-06 21:00 New York time Predict lists the US stock cards' windows 23 hours a day — every
+# quarter hour from 21:00 to 20:00 the next day, none 20:00–21:00 (until the week before, inside the regular session alone). Those of
+# the night, the pre-market and the after-hours resolve Up or Down like the others: the index moves in them. A New York trading date's
+# day of them begins at 21:00 the evening before. (Friday's end is not seen yet: taken for 20:00 — where Predict lists less, the
+# pre-open mode finds nothing more to quote.)
+US23_OPEN_HOUR, US23_CLOSE_HOUR = 21, 20
+
+
+def us23_session(day: dt.date) -> tuple[int, int] | None:
+    """(first window's start, last window's end) in ms of Predict's 23 hours for the US stock cards on a New York trading date
+    (us_session not None): 21:00 New York time the evening before to 20:00 on it, 13:00 on a half day (US_HALF_DAYS: the
+    regular session's early close ends it); None on a weekend or a holiday — the day before's ends at 20:00 all the same."""
+    if us_session(day) is None:
+        return None
+    return et_wall_ms(day - dt.timedelta(days=1), US23_OPEN_HOUR, 0), et_wall_ms(day, 13 if day in US_HALF_DAYS else US23_CLOSE_HOUR, 0)
+
+
+@functools.lru_cache(maxsize=512)
+def us23_stretches(first: int, last: int) -> tuple[tuple[int, int], ...]:
+    """The time between Predict's 23-hour days of the US stock cards (us23_session) of the New York dates of the ordinals
+    ``first``..``last``, a week each side for the days around them: (a day's end, the next one's 21:00) — 20:00–21:00 Monday
+    to Thursday, Friday 20:00 to Sunday 21:00, a holiday from 20:00 the evening before to 21:00 on it, a half day from 13:00."""
+    sessions = [s for o in range(first - 7, last + 8) if (s := us23_session(dt.date.fromordinal(o)))]
+    return tuple((a[1], b[0]) for a, b in zip(sessions, sessions[1:]))
+
+
+def us23_shuts(from_ms: int, to_ms: int) -> list[tuple[int, int]]:
+    """The stretches outside Predict's 23 hours of the US stock cards that overlap [from_ms, to_ms), as (end, the next 21:00) in
+    ms: the pre-open mode's under PREOPEN_US_HOURS=23h (1.155.14 (美股 23 小时); us_shuts under regular, the model trader's)."""
+    first, last = UNIX_ORDINAL + from_ms // DAY_MS - 1, UNIX_ORDINAL + max(from_ms, to_ms - 1) // DAY_MS
+    return [s for s in us23_stretches(first, last) if s[0] < to_ms and from_ms < s[1]]
+
+
+@functools.lru_cache(maxsize=64)
+def us_auction_starts(ordinal: int) -> frozenset:
+    """1.155.14 (美股 23 小时): the instants in ms the regular session opens and closes (us_session) on the New York dates that fall
+    in the UTC day ``ordinal`` — its own and the one before (a New York date begins at 04:00 or 05:00 UTC). The windows starting
+    then hold its opening and closing auctions (preopen.us_auction); cached by day, as the discovery asks it of every window."""
+    return frozenset(ms for o in (ordinal - 1, ordinal) for ms in us_session(dt.date.fromordinal(o)) or ())
+
+
 def market_shuts(hours: str, from_ms: int, to_ms: int) -> list[tuple[int, int]]:
     """The shut stretches that overlap [from_ms, to_ms) of a card's ``hours`` (WindowUpDownSpec.hours): "cme" (cme_shuts), "us"
-    (us_shuts); none for a card without (round the clock, or a stock exchange's session its windows already follow)."""
-    return cme_shuts(from_ms, to_ms) if hours == "cme" else us_shuts(from_ms, to_ms) if hours == "us" else []
+    (us_shuts); none for a card without (round the clock, or a stock exchange's session its windows already follow). And "us23"
+    (us23_shuts, 1.155.14 (美股 23 小时)): no card's own — the pre-open mode keeps a "us" card to it under PREOPEN_US_HOURS=23h
+    (preopen.card_hours)."""
+    return (cme_shuts(from_ms, to_ms) if hours == "cme" else us_shuts(from_ms, to_ms) if hours == "us"
+            else us23_shuts(from_ms, to_ms) if hours == "us23" else [])
 
 
 SHUT_TEXT = {"cme": "纽约时间每天 17:00–18:00、周五 17:00 到周日 18:00，CME 节假日从 12:00 起",  # 1.150.1; the holidays 1.151.0
-             "us": "美股常规交易时段以外：纽约时间 09:30–16:00 以外、周末、美国假日，半日市 13:00 后"}  # 1.151.0
+             "us": "美股常规交易时段以外：纽约时间 09:30–16:00 以外、周末、美国假日，半日市 13:00 后",  # 1.151.0
+             # 1.155.14 (美股 23 小时)
+             "us23": "Predict 的 23 小时以外：纽约时间每天 20:00–21:00、周五 20:00 到周日 21:00，美国假日从前一天 20:00 到当天 21:00，半日市 13:00 后"}
 OPEN_FIRST_MINUTES = 15  # 1.151.1: the first window after an open or a reopen is never traded on a card with hours, never quoted ahead by the pre-open mode
 
 
@@ -11013,7 +11112,9 @@ def window_hours_hold(spec: "UpDownSpec") -> str:
     window touches its market's shut — gold's and oil's index stands still while CME is shut, the model's 50/50 there is the
     one view the market does not share (11-16: every window of the shut hour had one side swept) — or it is the first after
     a reopen, what happened while shut being out before the index moves. The pre-open mode's rule (preopen.market_shut,
-    session_opening), applied while the window runs: the model trader trades a window only once it has started."""
+    session_opening), applied while the window runs: the model trader trades a window only once it has started. A US stock
+    card's by its own hours ("us", the regular session) whatever PREOPEN_US_HOURS says: the pre-open mode's 23 hours (1.155.14
+    (美股 23 小时)) are that mode's alone."""
     card = next((c for c in WINDOW_UPDOWN_MARKETS if c.key == spec.key and c.hours), None)
     if card is None:
         return ""
@@ -11083,7 +11184,7 @@ class WindowUpDownSpec:
     venue: str = "futures"  # the Binance venue the price comes from: a contract's index (IndexUpDownMarket) or a spot pair's trades (SpotWindowMarket, 1.109.0)
     limit_pct: float = 0.0  # the exchange's daily price limit on the stock (STAR 0.20, KRX 0.30; 1.130.0): the pre-open mode stands aside near it; 0 = none
     model: bool = True      # whether the model trader trades the card unless told otherwise: False puts it on SIM_SKIP's default — the pre-open mode's alone until restored on the page (1.135.0)
-    hours: str = ""         # whose shut stretches the windows keep out of (market_shuts): "cme" — CME Globex (1.150.1), "us" — the US regular session (1.151.0); the pre-open mode quotes no window touching one, nor the reopen's first
+    hours: str = ""         # whose shut stretches the windows keep out of (market_shuts): "cme" — CME Globex (1.150.1), "us" — the US regular session (1.151.0); the pre-open mode quotes no window touching one, nor the reopen's first (1.155.14 (美股 23 小时): a "us" card's over Predict's 23 hours instead, "us23", under PREOPEN_US_HOURS=23h — preopen.card_hours)
     ROLL_WAIT_MS = 60_000  # the card waits this long past a window's end for the end's index, then moves on regardless
     SCHEDULE_DAYS = 40     # how far current / before look for a trading day (the longest closure, Lunar New Year, is nine days)
 
@@ -11222,6 +11323,9 @@ WINDOW_UPDOWN_MARKETS: tuple[WindowUpDownSpec, ...] = (
     # alone by default (model=False: SIM_SKIP's default), the pre-open mode quotes them when PREOPEN_MARKETS names them.
     # 1.151.0: hours="us" — the pre-open mode quotes only windows inside the regular session (us_session: holidays, half days),
     # and not the open's first: the night's news and the pre-market are public before the 09:30 print moves the index
+    # 1.155.14 (美股 23 小时): Predict lists them 23 hours a day since 2026-12-06 — the pre-open mode quotes those hours by default
+    # (PREOPEN_US_HOURS=23h: us23_session, but for the reopen's first and the regular session's two auction windows); regular as before.
+    # The model trader keeps to the regular session either way
     WindowUpDownSpec("MU-15M", "mu", "MUUSDT", "美光", model=False, hours="us"),
     WindowUpDownSpec("SNDK-15M", "sndk", "SNDKUSDT", "闪迪", model=False, hours="us"),
     WindowUpDownSpec("AVGO-15M", "avgo", "AVGOUSDT", "博通", model=False, hours="us"),
@@ -14942,6 +15046,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_15M": {"kind": "choice", "group": "预挂", "options": [["off", "off 关"], ["on", "on 开（需要 LIVE=on）"]]},
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none", "options": [["btc", "BTC"], ["eth", "ETH"], ["bnb", "BNB"], ["btc5", "BTC 5分"], ["eth5", "ETH 5分"], ["bnb5", "BNB 5分"], ["btc1h", "BTC 小时"], ["eth1h", "ETH 小时"], ["bnb1h", "BNB 小时"], ["btc1d", "BTC 日"], ["eth1d", "ETH 日"], ["bnb1d", "BNB 日"], ["xau", "黄金"], ["cl", "原油"], ["skhynix", "SK 海力士"], ["unitree", "宇树"], ["zhipu", "智谱"], ["mu", "美光"], ["sndk", "闪迪"], ["avgo", "博通"], ["spcx", "SPCX"], ["nvda", "英伟达"], ["googl", "谷歌"], ["meta", "Meta"], ["tsm", "台积电"], ["amzn", "亚马逊"], ["qqq", "纳指ETF"], ["spy", "标普ETF"], ["msft", "微软"]]},  # 1.130.7: pick the cards one by one; 1.134.0: 黄金、原油、智谱; 1.135.0: 美股 12 张; 1.136.0: "none" = the page's 一键全关
     "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["btc", "btc 周末只挂 BTC"], ["off", "off 周末不挂"]]},  # (btc: 1.154.86)
+    "PREOPEN_US_HOURS": {"kind": "choice", "group": "预挂", "options": [["23h", "23h Predict 开的 23 小时"], ["regular", "regular 只挂常规时段（纽约 09:30–16:00）"]]},  # 1.155.14 (美股 23 小时)
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
     "PREOPEN_KEEP_PLACED": {"kind": "choice", "group": "预挂", "options": [["off", "off 不一样的撤掉重挂"], ["on", "on 已挂的不动，新挂的按新设置"]]},  # 1.155.4
     "PREOPEN_APP_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 自动（照 Predict 报的）"], ["off", "off 不自动"]]},  # 1.154.64
@@ -17155,6 +17260,20 @@ def journal_week(value: str) -> str:
     return value if value in JOURNAL_WEEKS else ""
 
 
+def journal_day(value: str, now_ms: int) -> str:
+    """A query's day as Bot.journal_rows reads it, written one way: "today" → that Beijing date, a date that reads → it as
+    2026-12-07, anything else → "" (any day — what journal_rows makes of it). 1.155.14 (outside audit E3): journal.json?rows kept
+    its body by the raw text, so every word that is no date was a build of its own — every record of the card walked and sent,
+    seconds of the event loop each, and one of the 64 kept bodies — as many as a link cared to ask."""
+    text = str(value or "").strip()
+    if text.lower() == "today":
+        return dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date().isoformat()
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+
+
 def at_week(ms: int, week: str) -> bool:
     """Whether a moment (a record's order, a window's start) belongs to ``week`` (preopen.week_keep: the weekend as PREOPEN_WEEKEND
     draws it, Saturday 00:00 to Monday 08:00 Beijing)."""
@@ -17228,8 +17347,10 @@ CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")  # a cell beginning with one of the
 def csv_safe(value: Any) -> Any:
     """A cell of an export as a spreadsheet app reads it as text (1.155.10, outside audits, 12-04: B P1-14): one that begins like a
     formula (=, +, -, @, a tab, a carriage return) and is not a number gets a leading ' — a market's title, a note or a link's
-    filter written in as =HYPERLINK(…) ran when the owner opened the file in Excel. A number written as text (-0.234568) stays."""
-    if not isinstance(value, str) or not value.startswith(CSV_RISKY):
+    filter written in as =HYPERLINK(…) ran when the owner opened the file in Excel. A number written as text (-0.234568) stays.
+    1.155.14 (outside audit E8): the same behind leading blanks (" =1+1", a line break, a full-width space), which a spreadsheet
+    app can drop before it reads the cell."""
+    if not isinstance(value, str) or not (value.startswith(CSV_RISKY) or value.lstrip().startswith(CSV_RISKY)):
         return value
     try:
         float(value)
@@ -21555,7 +21676,7 @@ class WebServer:
             # 模型 EV 对实际盈亏 over a span (1.154.70): the same presets, days, or since a version
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week)))
         if flag("rows"):  # the records of a card (the filter) opened on a day, as list rows: under a line of 今日按市场 (1.114.0); or over a range (1.151.0)
-            flt, day, lean = self.filter_of(params), arg("day"), flag("lean")
+            flt, day, lean = self.filter_of(params), journal_day(arg("day"), self.bot.market.now_ms()), flag("lean")  # (one key a day: 1.155.14)
             # 1.154.82 (an outside audit, 11-28): ...or since a version, as 按市场's line above it (journal_span) — the page sends
             # since= for a line's records under a version chosen, and it was read as no days at all: every record of the card ever
             ranged, since_ms = bool(arg("from") or arg("range") or since), 0
@@ -21605,13 +21726,16 @@ class WebServer:
         """A real account is behind the data: a real-trading key is configured, or the records hold real orders (a
         database kept after the key was removed). Its account, orders, positions and trade records are then shown only
         with the control key, and data.json, which the page link alone opens, goes without the trader's own lines
-        (page_payload)."""
+        (page_payload). 1.155.14 (outside audit E2): what the link alone still shows of it, by design (README, 控制台): the
+        模拟交易 card's totals — counts, P&L, cost and open cost, real orders included (sim_report(public=True)) — never a
+        trade, a position or an order of it."""
         return bool(getattr(self.bot.config, "live_key", "")) or self.bot.sim_has_real()
 
     def journal_locked(self) -> bool:
         """The review data (every trade with its fills, costs and real order records) needs the control key once a
         real-trading key is configured, or the records hold real orders (a database kept after the key was removed):
-        the page token alone shows the odds, never an account's activity. 1.150.0: this holds with WEB_CONTROL_KEY unset
+        the page token alone shows the odds and the 模拟交易 card's totals (account_private), never a trade, an order or a
+        position (1.155.14: it said "never an account's activity", which those totals are). 1.150.0: this holds with WEB_CONTROL_KEY unset
         too (the data is then refused, see key_check), where before the lock was off and anyone with the page link read
         the account's whole trade history."""
         return self.account_private()
@@ -21623,7 +21747,7 @@ class WebServer:
         if not configured:
             # 1.150.0: no key to check. A paper bot's view-only console stays open; a real account's data fails closed
             # (no failure counted: nobody guessed wrong, there is nothing to guess), since the page token alone must
-            # never show an account, its orders or its trades.
+            # never show an account, its orders or its trades (the 模拟交易 card's totals aside: account_private, 1.155.14).
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
@@ -21893,6 +22017,7 @@ class WebServer:
 
 DIAG_TIMEOUT = 12      # seconds per probe
 DIAG_PARALLEL = 4      # probes in flight at once (gentle on free feeds that drop bursts)
+DIAG_PREDICT_BOOKS = 3  # Predict's probe: the books asked for at most, one after another, while each answers "no book" (HTTP 404)
 
 
 @dataclass(frozen=True)
@@ -22367,7 +22492,7 @@ COMMANDS: tuple[Command, ...] = (
             "不写卡 = 全部卡合计；15分 = 所有 15 分钟卡；范围：今天、昨天、7d、30d、14天、2026-11-20 2026-11-25（默认 7 天）"),
     Command("markout", "成交后市场走向（文字）：全部 / 挂单 / 吃单，15 分钟市场再按下单时离结束的分钟数和窗口开始的整点分组", "海力士 挂",
             "筛选词和 /journal 一样；1 / 5 / 30 分钟后盘口中间价 − 成交价、模型公平价的变化，持续为负 = 挂单被信息领先的对手吃掉"),
-    Command("market", "看 Predict 对一张卡当前市场的说法：市场号、类别类型、结果名称、状态、起点价（startPrice）、详情里和价格有关的字段，以及卡片定价用的起点", "btc15分涨跌"),
+    Command("market", "看 Predict 对一张卡当前市场的说法：市场号、结果名称、状态、起点价（startPrice）、详情里和价格有关的字段，以及卡片定价用的起点", "btc15分涨跌"),
     Command("sim", "模拟交易：净优势 ≥10¢ 时买 100 份，看长期是赚还是亏（只记账，不下单）"),
     Command("live", "真实交易（LIVE=on）：钱包、余额、真实订单、持仓与风控；暂停/恢复/撤单/领取；fills 把账户持仓和记录逐项核对", "pause|resume|cancel all|redeem|redeem check|redeem forget 市场号|check|fills",
             "LIVE=on 时模拟交易的每个决定都会在 Predict 真实下单；/live pause 停止开新仓，/live resume 恢复"),
@@ -24925,7 +25050,7 @@ class Bot:
         return (slug, k) if slug else ("", f"{names[0]} 现在没有对应的 Predict 市场")
 
     async def cmd_market(self, req: Request) -> Any:
-        """/market <卡片名 | slug>: what Predict says about a card's current market (1.110.1) — its id, category type,
+        """/market <卡片名 | slug>: what Predict says about a card's current market (1.110.1) — its id,
         outcomes, status, the start price (startPrice) and the price-like fields its details carry, and the line the
         card prices on — for checking a new market type's figures against the card."""
         if not req.args:
@@ -24944,8 +25069,7 @@ class Bot:
         if market is None:
             return "\n".join(lines + [f"Predict 上没有这个市场（{slug}）"])
         mid = str(market["id"])
-        kind = self.predict.types.get(slug) or "未知"
-        lines.append(f"市场 #{mid}：{market.get('title') or market.get('question') or ''}；类别类型 {kind}")
+        lines.append(f"市场 #{mid}：{market.get('title') or market.get('question') or ''}")
         try:
             details = await self.predict.market_details(mid)
             self.predict.market_meta[mid] = (details, time.monotonic())
@@ -24965,7 +25089,6 @@ class Bot:
             lines.append("类别 REST 里和价格有关的字段：" + ("、".join(found[:12]) + ("…" if len(found) > 12 else "") if found else "没有"))
         except Exception as error:
             lines.append(f"类别 REST 读取失败：{clean_error(error) or type(error).__name__}")
-        lines.append(self.predict.graphql_note() or "GraphQL 可用")
         self.predict.strikes.pop(slug, None)  # asked afresh
         try:
             strike = await self.predict.strike(slug, mid, eager=True)
@@ -24973,7 +25096,7 @@ class Bot:
             strike = None
             lines.append(f"起点价查询失败：{clean_error(error) or type(error).__name__}")
         lines.append(f"Predict 起点价（startPrice）：{strike:,.4f}" if strike is not None
-                     else "Predict 起点价（startPrice）：没有" + (f"（类型 {kind} 没有这个字段）" if kind in self.predict.no_strike else ""))
+                     else "Predict 起点价（startPrice）：没有")
         mkt = self.updowns.get(key) if key else next((u for u in self.updowns.values() if u.spec.slug == slug), None)
         if isinstance(mkt, IndexUpDownMarket) and mkt.spec.slug == slug:
             mkt.strike = strike
@@ -26459,7 +26582,7 @@ class Bot:
             if (index and not hold and not odds.settled and mkt.STRIKE_WAIT_MS and now_ms < mkt.spec.start_ms + 60_000 + mkt.STRIKE_WAIT_MS
                     and self.predict.strike_possible(mkt.spec.slug)):
                 # 1.110.0: a spot window's line is the settlement source's own figure, which Predict relays: waited for a while —
-                # when it can come at all (1.111.1: GraphQL refused, the type unknown: the candle is the line, at once)
+                # when it can come at all (1.111.1: where REST gives none for the kind, the candle is the line, at once)
                 return f"等 Predict 公布这个窗口的起点价（最多 {mkt.STRIKE_WAIT_MS // 1000} 秒）", ""
             return hold, ""
         # (percent: in %) the daily close is the very number Predict shows; an index window's start is Chainlink's report at
@@ -29961,7 +30084,7 @@ class Bot:
                 "modes": [{"name": name, **sim_stats_of(part)} for name, maker in (("挂单", True), ("吃单", False))
                           if (part := [c for c in figures if c[SIM_STAT_MAKER] == maker])]}
 
-    def sim_text(self) -> str:
+    def sim_text(self, link: bool = True) -> str:
         r = self.sim_report(recent=10)
         t, edge, shares = r["total"], r["edge"] * 100, f"{r['shares']:g}"
         how = [f"吃单：算出仍留足净优势的最高价位（封顶价），盘口在它之下有多少买多少，最多 {shares} 份"] if r["ways"] != "只挂单" else []
@@ -30066,7 +30189,10 @@ class Bot:
         lines += [f"{x['opened']} {x['item']} {x['label']} {x['price'] * 100:.1f}¢×{x['shares']:g} → {x['text']}"
                   + (f"·{x['state']}" if x["state"] else "") for x in r["rows"]]
         if self.config.web_port and self.web_token:
-            lines.append(f"\n完整复盘（每笔的判断依据、来源、成交与结算证据，可导出）：{self.web_url()}/journal")
+            # 1.155.14 (outside audit E1): the link's path carries the private page token — given only where /web gives it (cmd_sim:
+            # not in a group, whoever is in it); there this line says where to ask instead
+            lines.append(f"\n完整复盘（每笔的判断依据、来源、成交与结算证据，可导出）：{self.web_url()}/journal" if link
+                         else "\n完整复盘的链接含私密令牌，不在群里发：请在和机器人的私聊里发 /sim 或 /web。")
         return "\n".join(lines)
 
     def sim_risk_lines(self, r: dict) -> list[str]:
@@ -30920,7 +31046,8 @@ class Bot:
     def cmd_sim(self, req: Request) -> "Reply":
         if not self.config.sim or not self.config.predict:
             return Reply("模拟交易已关闭（SIM=off 或 PREDICT=off）。")
-        return Reply(self.sim_text(), html=True)
+        # 1.155.14 (outside audit E1): the review page's link (the private page token) in a private chat alone — /web's rule (cmd_web)
+        return Reply(self.sim_text(link=req is None or req.chat >= 0), html=True)
 
     def cmd_rules(self, req: Request) -> Any:
         return "规则吃单在真实交易模块里：设置 PREDICT_PRIVATE_KEY 启动真实交易模块后，控制台“规则吃单”一组开启（RULE_TAKER=paper 只记录、on 真实吃单）"
@@ -31540,8 +31667,8 @@ class Bot:
             return
         # The review page's link carries the private page token, which (with WEB_CONTROL_KEY unset) opens control.json
         # and the journal, real orders included. /web calls it private ("请勿转发"), so the unprompted daily push carries
-        # it only to the admin's private chat; group topics get the same report without it. /sim still answers with the link
-        # wherever the admin types it; /web, typed in a group, asks for the private chat (1.155.10). Each variant is built at most once per call.
+        # it only to the admin's private chat; group topics get the same report without it. /web, typed in a group, asks for the
+        # private chat (1.155.10); /sim there answers without the link (1.155.14). Each variant is built at most once per call.
         texts: dict[bool, str] = {}
         for sub_id, sub in due:
             key = f"{day_key}:{sub_id}"
@@ -32195,6 +32322,7 @@ class Bot:
                   "PREOPEN_WEEKEND_MARKETS": ("all" if c.preopen.weekend_pick is None else "none" if not c.preopen.weekend_pick
                                               else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.weekend_pick)),  # 1.154.87
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
+                  "PREOPEN_US_HOURS": c.preopen.us_hours,  # 1.155.14 (美股 23 小时)
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
                   "PREOPEN_BTC5_CANCEL_SECONDS": str(c.preopen.btc5_cancel_seconds), "PREOPEN_BTC5_EXPIRY_SECONDS": str(c.preopen.btc5_expiry_seconds),
@@ -32907,29 +33035,80 @@ class Bot:
                 return "、".join(f"{c} {fmt(found[c].mark)}" for c in coins)
             probes.append(("Hyperliquid", f"dex {dex or '主市场'}", lambda payload=payload: http_json(Hyperliquid.URL, payload), check_hl))
 
-        if self.config.predict:  # Predict itself: one orderbook (the first market known) and the GraphQL endpoint, timed
-            known = next(iter(self.predict.books.values()), None)
-            if known is not None:
-                def check_book(data: Any, mid: str = str(known.market_id), key: str = known.key) -> str:
-                    book = data.get("data", data) if isinstance(data, dict) else {}
-                    if not isinstance(book, dict) or ("bids" not in book and "asks" not in book):
-                        raise ValueError("订单簿格式异常")
-                    bids, asks = book.get("bids") or [], book.get("asks") or []
-                    top = lambda rows: f"{float(rows[0][0]) * 100:.1f}¢×{float(rows[0][1]):g}" if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) >= 2 else "无"
-                    return f"{key} 市场 {mid}：买1 {top(bids)}｜卖1 {top(asks)}"
-                # (1.154.25: ahead of the key's queue — the feed's reads wait last of all there, and with the key at its pace the
-                # probe timed out unsent: "Predict 整组全部失败" while every book was being pushed and orders went through)
-                def read_book(mid: str = str(known.market_id)) -> Any:
-                    url, fetch = f"{PREDICT_REST}/markets/{urllib.parse.quote(mid)}/orderbook", self.predict.fetch
-                    return fetch(url, ahead=True) if "ahead" in inspect.signature(fetch).parameters else fetch(url)  # (a stand-in's fetch may not take it)
-                probes.append(("Predict", "REST 订单簿", read_book, check_book))
+        if self.config.predict:  # Predict itself: one orderbook, timed
+            # 1.155.15 (the owner's /diag, 12-09 00:27: "REST 订单簿：HTTP 404: Orderbook not found", and with the GraphQL probe's
+            # 403 beside it "🚨 整组全部失败：Predict" — while 24 books were being pushed): the probe read the first book the feed
+            # ever stored, whichever market that was, and a market with no book now (ended, or not yet matching: the feed
+            # itself takes that 404 for an answer, absent_at) failed it. Now the books the feed read or was pushed last, of the
+            # markets it does not hold absent: the freshest first — of those stamped together (a heartbeat restarts every live
+            # book's age at once, PredictStream.touch: by max() that was the first stored again) the one stored last — and a
+            # market that answers "no book" all the same (ended since the feed's last look: the feed learns that at its own
+            # next read, as late as PREDICT_PUSH_CHECK_SECONDS on) passes the probe on to the next, DIAG_PREDICT_BOOKS of them
+            # at most (the review of this release)
+            fresh = sorted(reversed([book for key, book in self.predict.books.items() if key not in self.predict.absent_at]),
+                           key=lambda book: int(book.fetched_ms or 0), reverse=True)[:DIAG_PREDICT_BOOKS]
+            followed = next(iter(self.predict.slugs.values()), "")
+            seen: dict[str, Any] = {"book": None, "gone": []}  # what read_books settled on, for check_books
 
-            def check_gql(data: Any) -> str:
-                if not isinstance(data, dict) or "data" not in data:
-                    raise ValueError("GraphQL 格式异常")
-                return "GraphQL 正常"
-            if self.config.predict_graphql:  # (PREDICT_GRAPHQL=off: not asked, not probed)
-                probes.append(("Predict", "GraphQL", lambda: self.predict.fetch(PREDICT_GRAPHQL, {"query": "{ __typename }", "variables": {}}), check_gql))
+            def ahead(url: str) -> Any:
+                # (1.154.25: ahead of the key's queue — the feed's reads wait last of all there, and with the key at its pace the
+                # probe timed out unsent: "Predict 整组全部失败" while every book was being pushed and orders went through. The
+                # category's read goes the same way — the review of 1.155.15: queued as a feed's read it was never sent either)
+                fetch = self.predict.fetch
+                return fetch(url, ahead=True) if "ahead" in inspect.signature(fetch).parameters else fetch(url)  # (a stand-in's fetch may not take it)
+
+            async def read_category() -> Any:
+                # the category of a market followed — the request the feed finds its markets with: with no book to read (none
+                # yet: the first round since a start; every market's held absent; none of those asked had one) Predict is probed
+                # all the same (the GraphQL probe was that until 1.155.15). "Not listed" (HTTP 404) is Predict answering: None
+                try:
+                    return await ahead(f"{PREDICT_REST}/categories/{urllib.parse.quote(followed)}")
+                except RemoteError as error:
+                    if "HTTP 404" not in str(error):
+                        raise
+                    return None
+
+            def check_category(data: Any) -> str:
+                if data is None:
+                    return f"{followed}：Predict 有应答（这个市场还没上线）"
+                if found := predict_markets(data):
+                    return f"{followed}：{len(found)} 个市场"
+                if category_record(data):  # (as find() reads it: the category's record, no market in it yet)
+                    return f"{followed}：Predict 有应答（类别里还没有市场）"
+                raise ValueError("类别应答里没有类别记录")
+
+            async def read_books() -> Any:
+                seen["book"], seen["gone"] = None, []
+                for book in fresh:
+                    try:
+                        data = await ahead(f"{PREDICT_REST}/markets/{urllib.parse.quote(str(book.market_id))}/orderbook")
+                    except RemoteError as error:
+                        if "HTTP 404" not in str(error):
+                            raise
+                        seen["gone"].append(book)  # an answer, and of this market alone: the next one says how Predict is
+                        continue
+                    seen["book"] = book
+                    return data
+                if not followed:
+                    raise RemoteError(f"试的 {len(seen['gone'])} 个市场，Predict 都答没有盘口（HTTP 404）")
+                return await read_category()  # none of them had a book: Predict answered each time — and what it says of a category
+
+            def check_books(data: Any) -> str:
+                known = seen["book"]
+                if known is None:
+                    gone = "、".join(f"{b.key} {b.market_id}" for b in seen["gone"])
+                    return f"试的 {len(seen['gone'])} 个市场（{gone}）Predict 都答没有盘口（HTTP 404，多半刚结束）；{check_category(data)}"
+                book = data.get("data", data) if isinstance(data, dict) else {}
+                if not isinstance(book, dict) or ("bids" not in book and "asks" not in book):
+                    raise ValueError("订单簿格式异常")
+                bids, asks = book.get("bids") or [], book.get("asks") or []
+                top = lambda rows: f"{float(rows[0][0]) * 100:.1f}¢×{float(rows[0][1]):g}" if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) >= 2 else "无"
+                return f"{known.key} 市场 {known.market_id}：买1 {top(bids)}｜卖1 {top(asks)}"
+
+            if fresh:
+                probes.append(("Predict", "REST 订单簿", read_books, check_books))
+            elif followed:
+                probes.append(("Predict", "REST 类别", read_category, check_category))
 
         for name, url in FxRates.SOURCES:
             def check_fx(data: Any) -> str:
@@ -33112,8 +33291,6 @@ class Bot:
                     with contextlib.suppress(Exception):  # (a note: never the reason /diag has no feed line)
                         if note := self.follow_note(self.market.now_ms()):
                             detail += "｜" + note
-                    if note := self.predict.graphql_note():
-                        detail += "｜" + note
                 lines.append(f"  {mark} {name}：{what}｜上次用时 {state['ms'] / 1000:.1f}s｜共 {state['runs']} 轮{busy}{detail}{err}")
                 requotes = getattr(self, "live_requote_lines", None)
                 if name == "模拟交易" and requotes:  # 1.154.49: the re-quotes of the last minutes, by reason and by slot — what the keys' budget goes on
@@ -33839,8 +34016,8 @@ class Bot:
         start = mkt.spec.start_ms + 60_000
         if value is None and self.config.predict and start <= now_ms < start + self.STRIKE_EAGER_MS:
             market = (self.predict.markets.get(slug) or (None,))[0]
-            # 1.154.26: every 5 s only where the figure may come (GraphQL answering for the kind, REST gave one within a day — or
-            # the kind has not been asked a minute's worth yet: strike_unlikely). 11-18 20:55: GraphQL refused (403) and the REST
+            # 1.154.26: every 5 s only where the figure may come (REST gave one for the kind within a day — or the kind has
+            # not been asked a minute's worth yet: strike_unlikely). 11-18 20:55: GraphQL refused (403, since removed) and the REST
             # records carrying none, twenty-odd cards read their market's details — and their category — every 5 s for three
             # minutes after each quarter hour: 48 of the 118 reads a minute the feed made on a key at its pace (a round of
             # books took 23 s behind them). Three reads a window keep finding out
@@ -34437,7 +34614,29 @@ async def check_market(config: Config) -> int:
     return int(failed)
 
 
+def private_state(*paths: str) -> None:
+    """The state databases (``paths``), their -wal and -shm with them, made the owner's alone (0600) where the group or others
+    could read them: those made before 1.155.14 were 0644 (the container's umask, 022), and SQLite gives a new -wal or -shm
+    the database's own mode whatever the umask. Once, at the start, best effort (1.155.14, outside audit E7): a file that cannot
+    be changed is said in the log, and the bot starts all the same."""
+    for path in paths:
+        if not path or path == ":memory:":
+            continue
+        for name in (path, f"{path}-wal", f"{path}-shm"):
+            try:
+                if os.stat(name).st_mode & 0o077:
+                    os.chmod(name, 0o600)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                LOG.warning("状态文件 %s 未能改为仅所有者可读写：%s", name, clean_error(error))
+
+
 def main() -> int:
+    # 1.155.14 (outside audit E7): what the bot writes — the state database and the pre-open ledger, their -wal and -shm, a folder
+    # made for them — its owner's alone (0600, 0700): the container runs as root with a umask of 022, which left them readable to
+    # any other user or process in it. Before anything is opened
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只诊断币安最新价和昨日日 K；不发送 TG")
     parser.add_argument("--diag", action="store_true", help="逐个检测全部数据源并打印报告（同 /diag）；不发送 TG")
@@ -34445,7 +34644,10 @@ def main() -> int:
     parser.add_argument("--live-check", action="store_true", help="检查真实交易配置：登录 Predict、余额、授权、开放订单与持仓；不发送 TG")
     parser.add_argument("--approve", action="store_true", help="发送交易所授权交易（USDT 额度、结果代币操作权），签名钱包需有 BNB 付 gas")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # 1.155.14 (outside audit E4): every line through redact_secrets — LOG.exception's tracebacks and the libraries' lines too
+    handler = logging.StreamHandler()
+    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     store = None
     try:
         config = Config.from_env()
@@ -34469,6 +34671,7 @@ def main() -> int:
             return asyncio.run(live.live_approve(config) if args.approve else live.live_check(config))
         if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", config.token):
             raise ValueError("请在 Railway Variables 配置 TELEGRAM_BOT_TOKEN，不要写进代码或提交到 GitHub")
+        private_state(config.db_path, config.preopen.db)  # (1.155.14: the files made before the umask above, before they are opened)
         store = Store(config.db_path)
         if config.live_key:
             # the real-trading module whenever a key is configured; LIVE (off / pause / on) is switched while running
