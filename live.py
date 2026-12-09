@@ -3605,13 +3605,17 @@ class LiveBot(core.Bot):
         if not self.sim_in_scope(mk) or self.config.sim_ways == ("taker" if trade.get("maker") else "maker"):
             # 1.122.0: SIM_MARKETS / SIM_SKIP / SIM_WAYS changed since the decision: it is not this strategy's order any more
             return f"策略范围已变（SIM_MARKETS / SIM_SKIP / SIM_WAYS），{age // 1000} 秒前的{word}决定作废", False
+        if mk.hold:
+            # 1.155.18 (the sixth outside audit, P2-04): a resting order's decision too. Not sent yet, it is a new order, and no new order
+            # is decided on a card that holds its suggestion (sim_maker_gate); judged as a resting one (below), a held card's order
+            # "stands" (sim_requote_reason: its fair price in doubt) — so a bid decided before the hold and held back by a cooldown went
+            # out into it: a target price that disagrees, an A50 an hour old, a title the card cannot read, 15¢ over the fair price
+            return f"卡片暂不建议（{mk.hold}），{age // 1000} 秒前的{word}决定作废", False
         if trade.get("maker"):
             # 1.110.0: a resting order decided a while ago (held by a cooldown, a sign-in) is judged on the book now, as a
             # taker is — the rules that would withdraw or re-quote it resting apply before it goes out
             why = self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
             return (f"盘口变了：{why}，{age // 1000} 秒前的挂单决定作废", False) if why else ("", False)
-        if mk.hold:
-            return f"卡片暂不建议（{mk.hold}），{age // 1000} 秒前的吃单决定作废", False
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
         # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower
         cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK), self.live_unit_cap(trade)

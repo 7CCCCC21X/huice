@@ -1663,7 +1663,8 @@ async def stale_hold_hsi_unsent(strike: str | None = None):
     assert not [c for c in api.calls if c[0] == "create"] and not api.open, api.calls  # before: sent, open on Predict at 58¢
     (t,) = bot.sim_trades().values()
     note = t.get("note") or (t.get("withdrawn") or {}).get("why", "")
-    assert (t["status"], t["live"]["state"]) == ("cancelled", "done") and f"{SH_STUCK}，撤单" in note and note.endswith("35 秒前的挂单决定作废"), (
+    # (1.155.18, the sixth outside audit, P2-04: voided for the card's hold, as a taker's decision is — before, by the rule withdrawing a resting one)
+    assert (t["status"], t["live"]["state"]) == ("cancelled", "done") and f"卡片暂不建议（{SH_STUCK}）" in note and note.endswith("35 秒前的挂单决定作废"), (
         t["status"], t["live"]["state"], note)
 
 

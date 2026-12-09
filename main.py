@@ -25932,7 +25932,10 @@ class Bot:
                           f"{ref_note}·{close.source}",
                           f"A50 {fmt(a50.last)} / {base_note} {fmt(base)} → {percent(a50.last, base):+.3f}% × {beta_note}",
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
-        return dataclasses.replace(odds, warn=warn) if warn else odds
+        # 1.155.18 (the sixth outside audit, P2-04): an A50 silent past its staleness (10 to 60 minutes while it trades) is also too old
+        # to leave an order resting on — withdrawn (stale → SimMarket.price_problem), as the HSI card's still futures are. The hold
+        # alone kept new orders off and left the one resting to SIM_NO_ODDS_WITHDRAW_MINUTES: a bid for whoever saw A50 move
+        return dataclasses.replace(odds, warn=warn, stale=warn) if warn else odds
 
     @staticmethod
     def kospi_close_ms(q: IndexQuote) -> int:
@@ -26783,14 +26786,38 @@ class Bot:
                 # when it can come at all (1.111.1: where REST gives none for the kind, the candle is the line, at once)
                 return f"等 Predict 公布这个窗口的起点价（最多 {mkt.STRIKE_WAIT_MS // 1000} 秒）", ""
             return hold, ""
+        if wrong := self.updown_strike_problem(mkt, odds):
+            return hold or f"{wrong}，请核实；暂不给建议", ""
+        return hold, "；与 Predict 目标价一致"
+
+    def updown_strike_problem(self, mkt: "UpDownMarket", odds: UpDownOdds) -> str:
+        """How Predict's target price for ``mkt``'s window disagrees with the line the card reads ("" when it agrees, or Predict
+        shows none): updown_hold's hold, and (1.155.18) a resting order's withdrawal (updown_line_problem)."""
+        strike = (self.predict.strikes.get(mkt.spec.slug) or (None,))[0]
+        if strike is None:
+            return ""
+        index = isinstance(mkt, IndexUpDownMarket)
         # (percent: in %) the daily close is the very number Predict shows; an index window's start is Chainlink's report at
         # that second against the index candle closing then — within 0.1%, or the window was read a quarter hour off. An
         # index card prices on the shown figure once it agrees (line_used): judged against the candle, not against itself
         against = (mkt.close_of("start") if index else None) or odds.line
         if abs(percent(strike, against)) > (D("0.1") if index else D("0.005")):
             shown = (lambda x: f"{x:,.4f}") if index else (lambda x: f"{x:,.2f}")
-            return hold or f"Predict 目标价 {shown(strike)} 与{'起点' + mkt.WORD if index else '币安起点'} {shown(against)} 不一致，请核实；暂不给建议", ""
-        return hold, "；与 Predict 目标价一致"
+            return f"Predict 目标价 {shown(strike)} 与{'起点' + mkt.WORD if index else '币安起点'} {shown(against)} 不一致"
+        return ""
+
+    def updown_line_problem(self, mkt: "UpDownMarket", odds: UpDownOdds) -> str:
+        """1.155.18 (the sixth outside audit, P2-04): why an order resting on an up/down card stands on a line that is not the
+        market's — Predict's target price disagrees with the one the card read, or a 15-minute card's question names another
+        window — "" when neither (or the market is settled). The card holds for either (updown_hold), and a held card's resting
+        order stands (sim_requote_reason): left for SIM_NO_ODDS_WITHDRAW_MINUTES — half an hour, the whole of a 15-minute
+        window — priced against the wrong line. Withdrawn instead (SimMarket.price_problem), as on a price too old to trade
+        on; nothing is placed while the card holds, and the card quotes afresh once the two agree."""
+        if odds.settled:
+            return ""
+        if isinstance(mkt, IndexUpDownMarket) and self.window_title_problem(mkt.spec):
+            return "Predict 市场写的时间段和按链接推算的窗口对不上"
+        return self.updown_strike_problem(mkt, odds)
 
     def window_title_problem(self, spec: UpDownSpec) -> str:
         """A 15-minute market's question names its time range ("… 10:00PM-10:15PM ET"): when it does, it must start where
@@ -27297,7 +27324,7 @@ class Bot:
                                      self.edge_need(mkt.model_swing(odds)), self.updown_hold(mkt, odds, now_ms)[0], ("涨", "跌"),
                                      self.updown_settle(mkt.spec),
                                      self.evidence(lambda mkt=mkt, odds=odds: self.market_evidence("updown", now_ms, mkt=mkt, odds=odds)),
-                                     price_problem="" if odds.settled else mkt.price_problem(now_ms)))
+                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.updown_line_problem(mkt, odds))))
         for fm in self.flips.values():
             if only is not None and fm.spec.key != only:
                 continue

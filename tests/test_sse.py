@@ -348,6 +348,9 @@ async def run():
     # a short silence still prices from the last print, flagged, with no trade suggestion; an hour of it pauses the odds
     o = bot.sse_odds(bj(2026, 9, 28, 20, 51))
     assert isinstance(o, m.CloseOdds) and o.warn == "A50 11 分钟未更新，按 20:40 报价估算", o
+    # 1.155.18 (the sixth outside audit, P2-04): ...and an order resting on the card is withdrawn for it (stale → SimMarket.price_problem),
+    # as on the HSI card's still futures — the hold alone left it standing SIM_NO_ODDS_WITHDRAW_MINUTES. A fresh print withdraws nothing
+    assert o.stale == o.warn and bot.sse_odds(bj(2026, 9, 28, 20, 45)).stale == "", o.stale
     assert "⚠️ A50 11 分钟未更新" in "\n".join(o.detail())
     sb = m.PredictBook("SSE", "s", "1", "t", ((D("0.10"), D("5")),), ((D("0.12"), D("5")),), bj(2026, 9, 28, 20, 51))
     assert "⚠️ A50 11 分钟未更新" in "\n".join(m.book_lines(sb, "", o, bj(2026, 9, 28, 20, 51))) and "👉" not in "\n".join(m.book_lines(sb, "", o, bj(2026, 9, 28, 20, 51)))

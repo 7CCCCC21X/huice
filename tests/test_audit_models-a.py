@@ -491,9 +491,28 @@ assert lb.live_taker_recheck(_pending(True, 0.36), W4) == ("", False) and lb.liv
 assert lb.live_taker_stale(_pending(False, 0.37), _mk(lb, "BTC-15M", W4), W4) == ""
 _priced(card, WLINE, W4 - 8_000)  # ...the price 8 s old at the send: neither does
 stale = "现货价 8 秒未更新，超过离结束 4.0 分钟时的上限 5 秒"
-assert lb.live_taker_recheck(_pending(True, 0.36), W4) == (f"盘口变了：{stale}，撤单，3 秒前的挂单决定作废", False)
+# (1.155.18, the sixth outside audit, P2-04: the resting order's decision voided by the card's hold, as the taker's — before by the stale price
+# withdrawing a resting one, "盘口变了：…，撤单")
+assert lb.live_taker_recheck(_pending(True, 0.36), W4) == (f"卡片暂不建议（{stale}；暂不给建议），3 秒前的挂单决定作废", False)
 assert lb.live_taker_recheck(_pending(False, 0.37), W4) == (f"卡片暂不建议（{stale}；暂不给建议），3 秒前的吃单决定作废", False)
 assert lb.live_taker_stale(_pending(False, 0.37), _mk(lb, "BTC-15M", W4), W4) == f"卡片暂不建议（{stale}；暂不给建议），剩余吃单撤掉"
+# 1.155.18 (the sixth outside audit, P2-04): the card held for something other than its price's age — Predict's target price off the line
+# it reads (the window read wrongly), the price itself fresh. A resting order's decision that waited no longer goes out into the hold
+# (before: judged as a resting one, "a held card's order stands" sent it), and an order already resting there is withdrawn
+# (price_problem), not left the half hour SIM_NO_ODDS_WITHDRAW_MINUTES gives a hold — the whole of the window
+_priced(card, WLINE, W4 - 1_000)
+lb.predict.strikes[spec.slug] = (D("100200.00"), 0.0)
+wrong = "Predict 目标价 100,200.0000 与起点现货 100,000.0000 不一致"
+held = _mk(lb, "BTC-15M", W4)
+assert (held.hold, held.price_problem) == (wrong + "，请核实；暂不给建议", wrong), (held.hold, held.price_problem)
+assert lb.live_taker_recheck(_pending(True, 0.36), W4) == (f"卡片暂不建议（{held.hold}），3 秒前的挂单决定作废", False)
+assert lb.live_taker_recheck(_pending(False, 0.37), W4) == (f"卡片暂不建议（{held.hold}），3 秒前的吃单决定作废", False)
+assert lb.sim_requote_reason({**_pending(True, 0.36), "live": {"state": "resting", "order_id": "9"}}, held, W4) == wrong + "，撤单"
+lb.predict.info[spec.slug]["question"] = "BTC Up or Down - November 3, 9:45PM-10:00PM ET"  # ...or its question another window
+lb.predict.strikes.pop(spec.slug)
+assert _mk(lb, "BTC-15M", W4).price_problem == "Predict 市场写的时间段和按链接推算的窗口对不上"
+lb.predict.info[spec.slug]["question"] = "BTC Up or Down - November 3, 10:00PM-10:15PM ET"
+assert _mk(lb, "BTC-15M", W4).price_problem == ""
 
 
 # --- MOD-NVDA-FROZEN-INDEX: NVDA 先触 $160 / $210 (StockTouchMarket) takes Binance's NVDAUSDT futures index as its live price
@@ -1282,7 +1301,10 @@ async def _nvc_live() -> None:
     assert (rec["live"]["state"], rec["live"]["final"], rec["live"]["cancel_why"], rec["withdrawn"]["why"]) == ("done", "cancelled", NVC_WHY, NVC_WHY), rec["live"]
     assert api.closed["101"]["status"] == "CANCELLED" and api.closed["101"]["amountFilled"] == "0"
     # ...and not once the bell has rung: decided at 15:59:58, sent at 16:00:01 — void, no new order on the close
-    assert lb.live_taker_recheck(_nvc_pending(lb, NVC_CLOSE - 2_000), NVC_CLOSE + 1_000) == (f"盘口变了：{NVC_WHY}，3 秒前的挂单决定作废", False)
+    # (1.155.18, the sixth outside audit, P2-04: void for the card's hold over the bell, as a taker's decision — before, by the close's rule)
+    why, wait = lb.live_taker_recheck(_nvc_pending(lb, NVC_CLOSE - 2_000), NVC_CLOSE + 1_000)
+    held = next(x for x in lb.sim_markets(NVC_CLOSE + 1_000) if x.key == "NVDA-2027").hold
+    assert held and (why, wait) == (f"卡片暂不建议（{held}），3 秒前的挂单决定作废", False), (why, held)
     for at, bid, ask in ((NVC_CLOSE + 5_000, 0.44, 0.47), (NVC_CLOSE + 20 * 60_000, 0.14, 0.16), (NVC_CLOSE + 31 * 60_000, 0.14, 0.16)):
         assert await _nvc_look(lb, card, at, bid, ask) == got and api.calls == [("create", "101"), ("remove", ["101"])] and not api.open, (at - NVC_CLOSE, api.calls)
 
