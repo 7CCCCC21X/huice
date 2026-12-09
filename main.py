@@ -7964,9 +7964,9 @@ PREDICT_META_KEEP_SECONDS = 86400  # FEED-CACHE-GROWTH: a market no card follows
 PREDICT_REWARD_SECONDS = 60    # price-ladder reward metadata is refreshed every minute
 PREDICT_REWARD_STALE_SECONDS = 120  # allows the normal refresh to finish across a 60-second alert confirmation
 PREDICT_POINTS_STALE_SECONDS = 3 * PREDICT_META_SECONDS  # other markets' points (read with the fee) are shown this long
-PREDICT_STRIKE_SECONDS = 300   # a known target price is looked at again this often — and kept as it is: the read that could change it was
-                               # GraphQL's alone (gone in 1.155.15; refused since 2026-11, and never made with PREDICT_GRAPHQL=off). A
-                               # figure Predict corrects is taken at a restart, with the card's next slug, or by /market
+PREDICT_STRIKE_SECONDS = 300   # a target price is read again from its category's REST record this often, known or not (1.155.18: a
+                               # known one was kept as first read, so a figure Predict corrected stood until a restart, the card's next
+                               # slug or /market; a missing one looked again at the record kept from the market's lookup alone)
 PREDICT_MISS_SECONDS = 60      # an unknown slug is looked up again after this long (new markets show up within a minute)
 PREDICT_STRIKE_EAGER_SECONDS = 5  # a missing start price is asked for again this soon when asked eagerly (a window just started: Bot.updown_strike)
 PREDICT_LIST_SECONDS = 600     # a category's market list is read again this often: levels and deadlines Predict adds later
@@ -8838,32 +8838,44 @@ class PredictFeed:
         """The market's target price (目标价 / price to beat: the close it settles against), from the category's REST record
         (marketData.startPrice, 1.112.0), else the market's details. Best effort: None when neither carries one. ``eager``
         (1.110.1: a window that just started, whose figure appears seconds after): a missing one is asked for again after
-        PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too."""
+        PREDICT_STRIKE_EAGER_SECONDS rather than PREDICT_MISS_SECONDS, and the market's details are read afresh for it too.
+
+        1.155.18 (the operator's call, and the sixth outside audit's P2-03): the category's record is read afresh once it is
+        PREDICT_STRIKE_SECONDS old, the figure known or not. A known figure was kept as first read (the read that could change
+        it was GraphQL's, gone in 1.155.15) — one Predict corrected stood until a restart, the card's next market or /market;
+        and a missing one asked without ``eager`` looked only at the record kept from the market's lookup (resolve keeps the
+        market for good, so that record was never read again): a daily card whose start price Predict fills in after its
+        window's first minutes — past updown_strike's eager reads — went the whole day without its official line, and so
+        without the check that stops it when that line is 5% off its own (settle_on_strike). A read that fails, or carries
+        no figure, keeps the one known; a figure that changes is logged."""
         cached = self.strikes.get(slug)
         miss = PREDICT_STRIKE_EAGER_SECONDS if eager else PREDICT_MISS_SECONDS
         if cached and time.monotonic() - cached[1] < (PREDICT_STRIKE_SECONDS if cached[0] is not None else miss):
             return cached[0]
-        value = cached[0] if cached else None
-        if value is None:
-            # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read when missing,
-            # and read afresh every PREDICT_STRIKE_EAGER_SECONDS while asked eagerly
-            raw = self.category_raw.get(slug)
-            if raw is None or (eager and time.monotonic() - raw[1] >= PREDICT_STRIKE_EAGER_SECONDS):
-                with contextlib.suppress(Exception):  # best effort, as the details read below
-                    raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}"), time.monotonic())
-            if raw is not None:
-                value = json_start_price(raw[0], market_id)
-                if value is not None:
-                    self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+        known, value = (cached[0] if cached else None), None
+        # the category's REST record (1.112.0: the figure Predict's page shows): kept from the lookup, read afresh once it is
+        # PREDICT_STRIKE_SECONDS old — every PREDICT_STRIKE_EAGER_SECONDS while a missing one is asked for eagerly
+        raw = self.category_raw.get(slug)
+        every = PREDICT_STRIKE_EAGER_SECONDS if eager and known is None else PREDICT_STRIKE_SECONDS
+        if raw is None or time.monotonic() - raw[1] >= every:
+            with contextlib.suppress(Exception):  # best effort, as the details read below
+                raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}"), time.monotonic())
+        if raw is not None:
+            value = json_start_price(raw[0], market_id)
         if value is None:  # the market's details (read for the fee every PREDICT_META_SECONDS) may carry it: no request of its own
             meta = self.market_meta.get(str(market_id))
-            if eager and (not meta or time.monotonic() - meta[1] >= PREDICT_STRIKE_EAGER_SECONDS):
+            if eager and known is None and (not meta or time.monotonic() - meta[1] >= PREDICT_STRIKE_EAGER_SECONDS):
                 with contextlib.suppress(Exception):  # best effort: the details may carry the figure under another name (market_start_price)
                     details = await self.market_details(market_id)
                     meta = self.market_meta[str(market_id)] = (details, time.monotonic())
             if meta and isinstance(meta[0], dict) and meta[0].get("start_price"):
                 value = meta[0]["start_price"]
-                self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+        if value is not None:
+            self.strike_seen[slug.rsplit("-", 1)[0]] = time.monotonic()
+            if known is not None and value != known:
+                LOG.warning("Predict 目标价变了：%s %s → %s", slug, known, value)
+        else:
+            value = known  # a read that failed, or that carries no figure, does not take back the one known
         self.strikes[slug] = (value, time.monotonic())
         if eager:  # (strike_unlikely: how often a kind was asked this way and gave nothing)
             tried, stem = self.__dict__.setdefault("strike_tried", {}), slug.rsplit("-", 1)[0]
@@ -15303,13 +15315,29 @@ def sim_in_flight(trade: Mapping) -> bool:
 FILLS_PENDING_MAX_MS = 10 * 60_000  # fills_pending: a cancelled order's fills count as "not read yet" this long at most (a read that keeps failing must not reserve forever)
 
 
+def fills_mark_live(st: Mapping) -> bool:
+    """A real order Predict confirmed cancelled whose fills read is still due (live_fills_reread, live_cancel_fills_read): its
+    mark (fills_pending, the wall clock) set within FILLS_PENDING_MAX_MS — a read that keeps failing is not asked for ever."""
+    at = st.get("fills_pending") if isinstance(st, Mapping) else None
+    return bool(at) and time.time() * 1000 - float(at) < FILLS_PENDING_MAX_MS
+
+
 def fills_pending(st: Mapping) -> bool:
     """A real order Predict confirmed cancelled whose fills are not read back yet (live.py sets fills_pending, the wall
     clock, until the read): the shares it may have filled just before the cancel stay counted by the caps and the
     reservation (1.122.0: the cancel confirmed, the whole reservation was freed and the slot quoted again at once, the
-    fills read a moment later — 90 of 100 shares filled before the cancel had let a second full-size order through)."""
-    at = st.get("fills_pending") if isinstance(st, Mapping) else None
-    return bool(at) and time.time() * 1000 - float(at) < FILLS_PENDING_MAX_MS
+    fills read a moment later — 90 of 100 shares filled before the cancel had let a second full-size order through).
+
+    1.155.18 (the sixth outside audit, P2-09): held past the mark's FILLS_PENDING_MAX_MS too (its reads stop then:
+    fills_mark_live) until it is closed unread (fills_unread, live_fills_reread) and the positions check has looked at its
+    outcome since (fills_unread_checked: live_late_fills, run in the step the mark is closed — what the account holds of it
+    is booked onto it there): twice FILLS_PENDING_MAX_MS at the most. At the tenth minute the reservation and the share caps
+    let go of it at once, before that check: the slot was quoted again on shares the account may hold, and an unknown
+    record's release on the outcome (live_unexplained) took them as its own fill, at its own limit."""
+    if not isinstance(st, Mapping):
+        return False
+    at = st.get("fills_pending") or (None if st.get("fills_unread_checked") else st.get("fills_unread"))
+    return bool(at) and time.time() * 1000 - float(at) < 2 * FILLS_PENDING_MAX_MS
 
 
 def sim_open_order(trade: Mapping) -> bool:
@@ -15594,7 +15622,8 @@ def trade_open(trade: Mapping) -> bool:
     if status == "cancelled" and trade.get("shares"):
         return True
     st = trade.get("live")
-    return isinstance(st, dict) and (st.get("state") != "done" or bool(st.get("fills_pending")))
+    return isinstance(st, dict) and (st.get("state") != "done" or bool(st.get("fills_pending"))
+                                     or bool(st.get("fills_unread") and not st.get("fills_unread_checked")))  # (1.155.18, P2-09: fills_pending)
 
 
 def trade_order_keys(trade: Mapping) -> tuple[str, str] | None:

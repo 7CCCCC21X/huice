@@ -198,7 +198,10 @@ async def taker_unread() -> None:
     t["live"].update(state="done", final="cancelled", fills_pending=int(time.time() * 1000))
     t.update(status="filled", shares=40.0, unfilled=60.0)
     assert bot.sim_taker_room(bot.sim_trades(), mk, "up", 100.0) == (0.0, 40.0)  # was (100, 40): 300 − 40 left, the 60 unread aside
-    t["live"]["fills_pending"] = int(time.time() * 1000) - m.FILLS_PENDING_MAX_MS - 1  # (a read that keeps failing holds nothing for good)
+    t["live"]["fills_pending"] = int(time.time() * 1000) - m.FILLS_PENDING_MAX_MS - 1
+    # (1.155.18, P2-09: its reads over, held still till it is closed and the positions check has looked — twice FILLS_PENDING_MAX_MS at most)
+    assert bot.sim_taker_room(bot.sim_trades(), mk, "up", 100.0) == (0.0, 40.0)
+    t["live"]["fills_pending"] = int(time.time() * 1000) - 2 * m.FILLS_PENDING_MAX_MS - 1  # (a read that keeps failing holds nothing for good)
     assert bot.sim_taker_room(bot.sim_trades(), mk, "up", 100.0) == (100.0, 40.0)
 
 
@@ -230,6 +233,7 @@ async def prune_unread() -> None:
     st["fills_pending"] = int(time.time() * 1000) - m.FILLS_PENDING_MAX_MS - 1
     at = TNOW + 11 * 60_000
     bot.market.now = at
+    bot.live_fills_tried[str(st["order_id"])] = at  # (1.155.18, P2-09: this process asked for its fills once already — closed, not read again)
     bot.live_fills_reread(at)
     assert "fills_pending" not in st and st["fills_unread"] and st["fills_unread_at"] == at, st
     assert bot.prunable(t) is False  # was True: pruned with the attempts past the newest twenty

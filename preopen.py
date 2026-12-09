@@ -870,7 +870,10 @@ class KeyLending:
 
     def refused(self, until: float, limited: bool = True) -> None:
         """The key answered a borrowed request with its limit (the orderbook feed's: PredictFeed.fetch): the rule taker's
-        client pauses until ``until`` (monotonic) as it would on a 429 of its own, and the borrowing pauses."""
+        client pauses until ``until`` (monotonic) as it would on a 429 of its own, and the borrowing pauses. 1.155.18 (the
+        sixth outside audit, P1-01): as the General answer it is — those are reads — so it holds no cancel of the taker's
+        (live.PredictApi.cooling); it held them all for its twenty seconds."""
+        self.note_bucket("general_until", until)
         self.blocked_until = until
         self.off("那把 Key 被限流（429）" if limited else "那把 Key 要求稍后再试")
 
@@ -884,6 +887,15 @@ class KeyLending:
         api = getattr(self.taker(), "api", None)
         if api is not None and value > float(getattr(api, "blocked_until", 0.0) or 0.0):
             api.blocked_until = value
+
+    def bucket_until(self, kind: str) -> float:
+        """Which kind of answer began the rule taker's client's cooldown (1.155.18, P1-01: live.PredictApi.bucket_until)."""
+        get = getattr(getattr(self.taker(), "api", None), "bucket_until", None)
+        return float(get(kind) or 0.0) if callable(get) else 0.0
+
+    def note_bucket(self, kind: str, until: float) -> None:
+        if callable(note := getattr(getattr(self.taker(), "api", None), "note_bucket", None)):
+            note(kind, until)
 
 
 class Attempts:
@@ -932,6 +944,17 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
             self.__dict__["_blocked_until"] = value
             if shared is not None and value > getattr(shared, "blocked_until", 0.0):
                 shared.blocked_until = value
+
+        def bucket_until(self, kind: str) -> float:
+            """Which kind of answer began the cooldown, shared as the cooldown is (1.155.18, the sixth outside audit, P1-01: a
+            read's 429 on a sibling held this client's cancels, live.PredictApi.cooling knowing its own kinds alone)."""
+            own, other = super().bucket_until(kind), getattr(shared, "bucket_until", None)
+            return max(own, float(other(kind) or 0.0)) if callable(other) else own
+
+        def note_bucket(self, kind: str, until: float) -> None:
+            super().note_bucket(kind, until)
+            if callable(note := getattr(shared, "note_bucket", None)):
+                note(kind, until)
 
         async def send(self, method: str, path: str, payload: Any, timeout: int) -> bytes:
             if path == "/orders" and method == "POST" and before_send is not None:
@@ -4548,14 +4571,28 @@ class Controller:
     def cancel_now(self) -> Any:
         """The client a window's cancel at its time goes out on: the mode's own (cancel_api) — or, while that key waits out a
         429's cooldown, one of its further keys' (1.154.59): a cancel does not stand twenty seconds for one key when another
-        can carry it (the orders are the account's, whichever key asks). The tests' own cancel client: that one."""
+        can carry it (the orders are the account's, whichever key asks). The tests' own cancel client: that one. 1.155.18 (the
+        sixth outside audit, P1-01): "waits out" as a cancel waits (live.cancel_cooling — a read's 429 holds none), and a
+        further key is passed by as its own cancel client would be held (more_cancel_ready), not as its reads are."""
+        import live
         home = self.cancel_api
-        if home is not self.cancel_made or getattr(home, "blocked_until", 0.0) - time.monotonic() <= 0:
+        if home is not self.cancel_made or live.cancel_cooling(home) <= 0:
             return home
-        for client in self.more_ready():
-            if (other := self.more_cancel.get(id(client))) is not None:
-                return other
-        return home
+        ready = self.more_cancel_ready()
+        return ready[0] if ready else home
+
+    def more_cancel_ready(self) -> list[Any]:
+        """The further keys' cancel clients a cancel can go out on now (cancel_now, bulk_now): as more_ready, but a cooldown
+        passes one by only where it would hold that cancel (live.cancel_cooling: a read's 429 there does not) — 1.155.18."""
+        import live
+        if not self.more:
+            return []
+        now, stand_in = time.monotonic(), self.api is not getattr(self, "api_made", None)
+        return [other for client in self.more
+                if (other := self.more_cancel.get(id(client))) is not None
+                and not (stand_in and any(client is made for made in self.more_made))
+                and live.cancel_cooling(client) <= 0 and live.cancel_cooling(other) <= 0 and getattr(client, "jwt", "signed")
+                and self.more_off.get(id(client), (0.0, ""))[0] <= now]
 
     def more_keep_warm(self) -> None:
         """The further keys' clients signed in, and their tokens renewed before they expire, beside the loop (as the fresh
@@ -4877,10 +4914,15 @@ class Controller:
         an order of an ended record still on the account's list as any stray one (known() names every record's, ended or not)."""
         ids: set[str] = set()
         hashes: set[str] = set()
+        now = self.now()
         for pair in self.ledger.pending():
             for o in (pair.get("orders") or {}).values():
                 if o.get("state") in TERMINAL and o.get("state") != "removed":
                     continue  # (a removal not read final yet is still this mode's to confirm)
+                if o.get("state") == "removed" and int(o.get("gone_ms") or 0) and now >= self.final_read_ms(o, pair) + LATE_FILL_MS:
+                    # 1.155.18 (the sixth outside audit, P2-01): ...for a while: one its final read should have ended a minute ago and
+                    # the account's list still names (a removal Predict confirmed that did not take) is withdrawn by the command too
+                    continue
                 if o.get("id"):
                     ids.add(str(o["id"]))
                 hashes.update(str(o[k]).lower() for k in ("hash", "api_hash") if o.get(k))
@@ -6192,6 +6234,18 @@ class Controller:
                 self.ended(order, pair)
             elif self.gave_up(pair):  # a record Predict still shows open past the give-up: its signature expired long ago, nothing more can fill
                 order.update(state="final", note="开始后 15 分钟记录仍不是终态，签名早已过期：按已知成交记账")
+            elif order["state"] == "removed" and self.now() >= self.final_read_ms(order, pair) and str(row.get("status") or "").upper() == "OPEN":
+                # 1.155.18 (the sixth outside audit, P2-01): Predict confirmed its removal, yet its record still shows it on the book
+                # LATE_FILL_MS on — an order that "removed" (terminal) kept from every withdrawal: this mode's (cancel_pair,
+                # withdraw_all, the cancel time's), /live cancel account (following) and the orphan sweep (known) alike, resting
+                # into its window's start. Back among the orders on the book, withdrawn again by the pass now under way (or at
+                # once by the next one: recancel)
+                order["state"] = "open"
+                order.pop("gone_ms", None)
+                if pair.get("phase") == "closed":
+                    pair["phase"] = "closing"
+                pair["recancel"] = True
+                LOG.warning("开盘前预挂 %s：Predict 回复撤单成功，但 %d 秒后订单记录仍是挂单状态，重新撤单", pair.get("slug"), LATE_FILL_MS // 1000)
         elif self.gave_up(pair):
             if order.get("id"):
                 order.update(state="final", note="撤单后按编号查不到记录，按已知成交记账")
@@ -6241,8 +6295,12 @@ class Controller:
             missed: Exception | None = None  # (1.155.14: a look-up by hash that failed — raised once the pass is done, below)
             # 1.155.14 (an outside audit, 12-07: A1): the orders with an id first — their removal needs no look-up. In the sides' order,
             # a look-up by Up's hash that failed (a cooldown refuses every read, a 5xx, a timeout) raised out of the pass before
-            # Down's removal was sent: a confirmed side rested on, every retry failing the same way while the cooldown lasted
-            for order in sorted(pair["orders"].values(), key=lambda o: not o.get("id")):
+            # Down's removal was sent: a confirmed side rested on, every retry failing the same way while the cooldown lasted.
+            # 1.155.18 (the sixth outside audit, P1-04): and the ones off the book already ("removed": only their final read is
+            # left) last of all — such a read, before the other side's removal, held it back behind the placements (late: up to
+            # FINALS_YIELD_S) and, failing (a read's cooldown that holds no cancel, a 5xx), raised out of the pass before it; so
+            # did the read after a removal Predict answered "nothing to remove". Each read's failure is noted as a look-up's is
+            for order in sorted(pair["orders"].values(), key=lambda o: (o["state"] == "removed", not o.get("id"))):
                 if order["state"] == "prepared":
                     order["state"] = "not_sent"
                     drop_signature(order)  # (never to be sent: 1.154.33, R24)
@@ -6252,9 +6310,15 @@ class Controller:
                     continue
                 if order["state"] == "removed":  # removed: its final fills, read once more (nothing is left to cancel)
                     if self.now() >= self.final_read_ms(order, pair):  # ...once that read can end it (ended), not before
-                        await self.read_final(order, pair, late=not self.gave_up(pair))  # (1.154.54: behind the placements — not once its window is long over: the result's booking waits on it)
+                        try:
+                            await self.read_final(order, pair, late=not self.gave_up(pair))  # (1.154.54: behind the placements — not once its window is long over: the result's booking waits on it)
+                        except Exception as error:
+                            missed = missed or error  # (1.155.18, P1-04: noted, the pass goes on)
+                            continue
                         save(pair)
-                    continue
+                    if order["state"] != "open":
+                        continue
+                    # (1.155.18, P2-01: read back still on the book — read_final put it back among the open ones: withdrawn below)
                 # Unknown submissions are reconciled by their original hash.
                 if not order.get("id"):
                     try:
@@ -6294,7 +6358,11 @@ class Controller:
                     save(pair)
                     if self.now() < self.final_read_ms(order, pair):
                         continue  # the fills before the removal are read LATE_FILL_MS on, at the try bookkeep books: a read now could not end the order (ended)
-                await self.read_final(order, pair)  # not removed on Predict's word (it ended some other way, or rests on), or long past its window: what its record says now
+                try:
+                    await self.read_final(order, pair)  # not removed on Predict's word (it ended some other way, or rests on), or long past its window: what its record says now
+                except Exception as error:
+                    missed = missed or error  # (1.155.18, P1-04: the other side's removal is not given up for it)
+                    continue
                 save(pair)
             self.bookkeep(pair, save=record, count=not counted)
             if missed is not None:
@@ -6569,10 +6637,8 @@ class Controller:
         home = self.bulk_client()
         if home is not self.bulk_api or live.cancel_cooling(home) <= 0:
             return home
-        for client in self.more_ready():
-            if (other := self.more_cancel.get(id(client))) is not None:
-                return other
-        return home
+        ready = self.more_cancel_ready()  # (1.155.18, P1-01: a further key whose reads cool down can still cancel)
+        return ready[0] if ready else home
 
     def remove_limit(self) -> Any:
         """Predict's measured removal batch (live.RemoveLimit): the owner's, kept in its store across restarts; else this controller's own."""

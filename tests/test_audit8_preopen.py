@@ -1,0 +1,267 @@
+"""1.155.18 — the sixth outside audit (12-09), the pre-open mode's cancels (preopen.py) and the Predict client's cooldowns:
+P1-01 the kind of a 429 (a read's or a Trading one) shared along with the cooldown, so a read's 429 on one client of a key holds
+no sibling's cancel (preopen.safe_api, live.LentApi, preopen.KeyLending; cancel_now / bulk_now on a further key);
+P1-04 a withdrawn pair's other leg cancelled whatever a leg's final read does; P2-01 a leg Predict called removed but still
+shows open is cancelled again; P2-05 the batch withdrawals' bookkeeping (bulk_slugs) and the halt/limit check's leftovers;
+P2-06 a leg claimed final while its placing went unanswered, the stop's reads in a cooldown, a failed hand-over's unknown legs.
+Offline.
+
+Run: python tests/test_audit8_preopen.py
+"""
+import asyncio
+import json
+import pathlib
+import sys
+import time
+import types
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import offline  # noqa: F401  (blocks real HTTP)
+import main as m
+import live as L
+import preopen as P
+
+BASE_URL = "https://api.example/v1"
+
+
+class Http:
+    """m._http_get stood in for: ``refuse`` paths answer 429; a removal removes; anything else a market's details."""
+
+    def __init__(self):
+        self.sent, self.refuse = [], set()
+
+    def __call__(self, url, payload=None, timeout=15, headers=None):
+        path = url.split("/v1", 1)[-1]
+        self.sent.append(path)
+        if path in self.refuse:
+            raise m.RemoteError("HTTP 429: Too Many Requests")
+        if path == "/orders/remove":
+            return json.dumps({"success": True, "data": {"removed": payload["data"]["ids"], "noop": []}}).encode()
+        return json.dumps({"success": True, "data": {"id": 1, "outcomes": []}}).encode()
+
+
+def signed(api):
+    api.jwt, api.jwt_exp = "t", 0
+    return api
+
+
+def client(shared=None, key="k"):
+    return signed(P.safe_api(BASE_URL, key, None, None, shared))
+
+
+async def refused(call):
+    try:
+        await call
+    except m.RemoteError:
+        return
+    raise AssertionError("no 429")
+
+
+class SharedCooldownKinds(unittest.IsolatedAsyncioTestCase):
+    """P1-01: a read's 429 on one client of a key holds no cancel on the others; a Trading 429 holds them all."""
+
+    def setUp(self):
+        self.http, self.real = Http(), m._http_get
+        m._http_get = self.http
+
+    def tearDown(self):
+        m._http_get = self.real
+
+    async def remove(self, api):
+        return await L.remove_in_batches(api, ["55"], L.RemoveLimit(), workers=1, patient=False, deadline=time.monotonic() + 0.5)
+
+    async def test_the_pre_open_modes_clients_on_one_key(self):
+        # the mode's own key: its placements' client the root, the snapshot's and the cancels' sharing its cooldown
+        root = client()
+        snap, cancel, bulk = client(root), client(root), client(root)
+        self.http.refuse.add("/markets/7")
+        await refused(snap.market("7"))  # the snapshot's read meets the key's limit
+        self.assertGreater(cancel.blocked_until - time.monotonic(), 15, "the cooldown is the key's: every client waits")
+        for api in (root, cancel, bulk):
+            self.assertLessEqual(L.cancel_cooling(api), 0, "a read's 429: no cancel held")
+        self.http.sent.clear()
+        out = await self.remove(cancel)
+        self.assertEqual((out["removed"], self.http.sent), (["55"], ["/orders/remove"]))
+        with self.assertRaisesRegex(m.RemoteError, "限流冷却中"):
+            await cancel.market("8")  # ...a read still waits it out
+        # an order's 429 on any of them holds every cancel
+        root2 = client()
+        place, cancel2 = client(root2), client(root2)
+        self.http.refuse.add("/orders")
+        await refused(place.create_order({"data": {"order": {"hash": "0xh"}}}))
+        for api in (root2, place, cancel2):
+            self.assertGreater(L.cancel_cooling(api), 15)
+        self.http.sent.clear()
+        out = await self.remove(cancel2)
+        self.assertEqual((out["left"], self.http.sent), (["55"], []))
+
+    async def test_the_borrowed_key(self):
+        """The rule taker's key lent (KeyLending): the feed's 429 there, the pre-open mode's and the bot's clients on it."""
+        taker_api = client(key="rule-key")
+        owner = types.SimpleNamespace(rules=types.SimpleNamespace(api=taker_api, alive=True), config=types.SimpleNamespace())
+        lending = P.KeyLending(owner)
+        lending.off = lambda why, seconds=0: None  # (the lending's own pause: not what is looked at here)
+        # the orderbook feed's read refused on the borrowed key (PredictFeed.lent_refusal → KeyLending.refused)
+        lending.refused(time.monotonic() + 20)
+        self.assertGreater(taker_api.blocked_until - time.monotonic(), 15)
+        self.assertLessEqual(L.cancel_cooling(taker_api), 0, "the feed's reads: no cancel of the taker's held")
+        # the pre-open mode's client on that key (safe_api shared with the lending) — a read's 429, then an order's
+        taker2 = client(key="rule-key")
+        owner.rules.api = taker2
+        lent = client(lending, key="rule-key")
+        self.http.refuse.add("/markets/7")
+        await refused(lent.market("7"))
+        self.assertGreater(taker2.blocked_until - time.monotonic(), 15)
+        self.assertLessEqual(L.cancel_cooling(taker2), 0)
+        owner.rules.api = taker2b = client(key="rule-key")  # (a key out of its cooldown: the order goes out, and meets the limit)
+        lent2 = client(lending, key="rule-key")
+        self.http.refuse.add("/orders")
+        await refused(lent2.create_order({"data": {"order": {"hash": "0xh"}}}))
+        self.assertIn("/orders", self.http.sent, "sent, and answered 429")
+        self.assertGreater(L.cancel_cooling(taker2b), 15, "an order's 429 there holds the taker's cancels")
+        # the bot's own client on the lent key (live.LentApi, ReadRelief)
+        taker3 = client(key="rule-key")
+        owner.rules.api = taker3
+        bot_lent = signed(L.LentApi(BASE_URL, "rule-key", None, lending))
+        await refused(bot_lent.market("7"))
+        self.assertGreater(taker3.blocked_until - time.monotonic(), 15)
+        self.assertLessEqual(L.cancel_cooling(taker3), 0)
+        self.assertLessEqual(L.cancel_cooling(bot_lent), 0)
+        # ...and a cooldown begun on the lender's side (the feed's read refused there): the bot's client there holds no cancel either
+        owner.rules.api = client(key="rule-key")
+        bot_lent2 = signed(L.LentApi(BASE_URL, "rule-key", None, lending))
+        lending.refused(time.monotonic() + 20)
+        self.assertGreater(bot_lent2.blocked_until - time.monotonic(), 15)
+        self.assertLessEqual(L.cancel_cooling(bot_lent2), 0)
+
+    async def test_a_cancel_on_a_further_key(self):
+        """cancel_now / bulk_now: the first key in an order's cooldown, a further key whose reads cool down — its cancel goes."""
+        home = client(key="pre-key")
+        e2 = client(key="k2")
+        c2 = client(e2, key="k2")
+        ctl = types.SimpleNamespace(cancel_api=home, cancel_made=home, bulk_api=home, api=home, api_made=home, more=[e2],
+                                    more_made=[e2], more_cancel={id(e2): c2}, more_off={})
+        ctl.more_cancel_ready = types.MethodType(P.Controller.more_cancel_ready, ctl)
+        ctl.bulk_client = types.MethodType(P.Controller.bulk_client, ctl)
+        self.assertIs(P.Controller.cancel_now(ctl), home)
+        self.http.refuse.update({"/orders", "/markets/7"})
+        await refused(home.create_order({"data": {"order": {"hash": "0xh"}}}))  # the first key: an order's 429
+        await refused(e2.market("7"))                                             # the further key: a read's
+        self.assertEqual(ctl.more_cancel_ready(), [c2], "its cancel client: no cancel held there")
+        self.assertIs(P.Controller.cancel_now(ctl), c2)
+        self.assertIs(P.Controller.bulk_now(ctl), c2)
+        # a read's 429 on the first key alone: the cancel stays there (it is not held)
+        home2 = client(key="pre-key2")
+        ctl.cancel_api = ctl.cancel_made = ctl.bulk_api = home2
+        await refused(home2.market("7"))
+        self.assertIs(P.Controller.cancel_now(ctl), home2)
+        self.assertIs(P.Controller.bulk_now(ctl), home2)
+        # the further key in an order's cooldown too: none ready, the first key's own (it waits, as before)
+        e3 = client(key="k3")
+        c3 = client(e3, key="k3")
+        ctl.more, ctl.more_made, ctl.more_cancel = [e3], [e3], {id(e3): c3}
+        ctl.cancel_api = ctl.cancel_made = ctl.bulk_api = home
+        await refused(e3.create_order({"data": {"order": {"hash": "0xi"}}}))
+        self.assertEqual(ctl.more_cancel_ready(), [])
+        self.assertIs(P.Controller.cancel_now(ctl), home)
+
+
+import test_preopen as T  # noqa: E402  (its controller, its fake Predict: a suite of its own, run only as __main__)
+
+
+class PairWithdrawal(unittest.IsolatedAsyncioTestCase):
+    """P1-04 / P2-01: cancel_pair withdraws every side it can whatever a final read does; a removal that did not take is sent again."""
+
+    async def asyncSetUp(self):
+        self.ctl, self.api, self.clock = T.controller()
+        c = P.candidate(T.market(), T.NOW, self.ctl.owner.config, self.ctl.settings)
+        self.assertEqual(await self.ctl.place_pair({**c, "market": T.market(), "read_ms": T.NOW}), "")
+        self.pair = self.ctl.ledger.rows[c["slug"]]
+        self.up, self.down = self.pair["orders"]["up"], self.pair["orders"]["down"]
+        self.assertEqual((self.up["state"], self.down["state"]), ("open", "open"))
+        self.events, real_order, real_remove = [], self.api.order, self.api.remove_orders
+        self.fail_reads = set()
+
+        async def order(oid, digest=""):
+            self.events.append(("read", digest))
+            if digest in self.fail_reads:
+                raise m.RemoteError("Predict 接口限流冷却中（20 秒后重试）", 20)
+            return await real_order(oid, digest)
+
+        async def remove_orders(ids):
+            self.events.append(("remove", tuple(ids)))
+            return await real_remove(ids)
+        self.api.order, self.api.remove_orders = order, remove_orders
+
+    async def asyncTearDown(self):
+        await T.PreopenTests.finish(None, self.ctl)
+
+    def removed_earlier(self, side):
+        """The side withdrawn a while ago, its removal confirmed (off_book), its final read due."""
+        order = self.pair["orders"][side]
+        order.update(state="removed", gone_ms=self.clock.ms - P.LATE_FILL_MS - 10_000)
+        self.api.rows[order["hash"]]["status"] = "CANCELLED"
+
+    async def test_a_removed_sides_read_that_fails(self):
+        self.removed_earlier("up")
+        self.fail_reads.add(self.up["hash"])
+        with self.assertRaisesRegex(m.RemoteError, "限流冷却中"):
+            await self.ctl.cancel_pair(self.pair, "测试")  # (the failure raised at the end, for the caller to note)
+        self.assertIn(("remove", (self.down["id"],)), self.events, "the open side withdrawn all the same")
+        self.assertEqual(self.down["state"], "removed")
+        self.assertLess(self.events.index(("remove", (self.down["id"],))), self.events.index(("read", self.up["hash"])),
+                        "the removal first, the read of the side already off the book last")
+        self.assertGreater(self.pair["retry_ms"], 0, "the next try booked")
+
+    async def test_the_read_after_a_nothing_to_remove(self):
+        self.api.stuck.add(self.up["id"])        # Predict answers "nothing to remove" for Up...
+        self.fail_reads.add(self.up["hash"])     # ...and the read that follows fails
+        with self.assertRaises(m.RemoteError):
+            await self.ctl.cancel_pair(self.pair, "测试")
+        self.assertIn(("remove", (self.down["id"],)), self.events)
+        self.assertEqual(self.down["state"], "removed")
+
+    async def test_the_reads_order_when_they_go_well(self):
+        self.removed_earlier("up")
+        await self.ctl.cancel_pair(self.pair, "测试")
+        self.assertEqual([e[0] for e in self.events], ["remove", "read"], self.events)
+        self.assertEqual((self.up["state"], self.down["state"]), ("final", "removed"))
+
+    async def test_a_removal_that_did_not_take(self):
+        """P2-01: Up's removal confirmed a while ago, its record still OPEN at its final read: withdrawn again, in the same pass."""
+        self.removed_earlier("up")
+        self.api.rows[self.up["hash"]]["status"] = "OPEN"
+        self.removed_earlier("down")
+        with self.assertLogs(P.LOG, "WARNING") as logged:
+            await self.ctl.cancel_pair(self.pair, "测试")
+        self.assertIn(("remove", (self.up["id"],)), self.events, "sent again")
+        self.assertEqual(self.up["state"], "removed")
+        self.assertEqual(self.up["gone_ms"], self.clock.ms, "off the book from this removal: its final read a minute on")
+        self.assertEqual(self.down["state"], "final")
+        self.assertTrue(any("重新撤单" in line for line in logged.output))
+        self.assertEqual(self.pair["retry_ms"], 0, "and looked at again at once (recancel)")
+        # ...and a record still OPEN before the final read is due: left as it is (the minute a record may lag)
+        self.events.clear()
+        self.api.rows[self.up["hash"]]["status"] = "OPEN"
+        await self.ctl.cancel_pair(self.pair, "测试")
+        self.assertNotIn(("remove", (self.up["id"],)), self.events)
+
+    async def test_following_lets_the_command_take_a_removal_that_did_not_take(self):
+        self.removed_earlier("up")
+        ids, _ = self.ctl.following()
+        self.assertIn(self.up["id"], ids, "its final read only just due: still the mode's to confirm")
+        self.up["gone_ms"] = self.clock.ms - 2 * P.LATE_FILL_MS - 10_000
+        ids, hashes = self.ctl.following()
+        self.assertNotIn(self.up["id"], ids, "a minute past it: /live cancel account withdraws it if the account still lists it")
+        self.assertIn(self.down["id"], ids)
+
+
+if __name__ == "__main__":
+    suite = unittest.TestSuite()
+    for case in (SharedCooldownKinds, PairWithdrawal):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+    result = unittest.TextTestRunner().run(suite)
+    if not result.wasSuccessful(): raise SystemExit(1)
+    print("AUDIT8_PREOPEN_OK")
