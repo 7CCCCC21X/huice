@@ -3705,6 +3705,388 @@ async def probe(api: Any, config: Any, settings: Settings, now_ms: int, hours: f
     return lines
 
 
+# --- 1.155.21: 对账 — the account's fills on Predict against this mode's records, every hour ----------------------------------------
+# The owner, 12-10: a check of /export 预挂 against the account's fills on Predict (its public match events, the windows of 12-04 to
+# 12-10) found every window the records list right to the cent — and 5 windows of 12-04 15:15–15:25 that Predict filled (8 orders,
+# 240 shares, −$55.20) and the records lack. Shown what an automatic check would cost, the owner chose "只提醒、不改账": the account's
+# fills read every hour (GET /v1/orders/matches by the account's address: its resting orders' and its takers' alike) and each window,
+# once started and its records final, held against them; what Predict filled and the records lack — or record otherwise — said on
+# /preopen and once to the administrator. Nothing is written into the records, the review or the stops. Beside it Predict's own
+# maker rebates (GET /v1/maker-rebates, the signed-in account's) for the same windows, against the estimate (maker_rebate).
+RECONCILE_EVERY_S = 3600              # between reads
+RECONCILE_FIRST_S = 300               # the first read this long after a start (the adoption and the first account snapshot first)
+RECONCILE_BACK_MS = 32 * 3_600_000    # a start reads back this far: an order rests up to a day before its window starts, and a window
+#                                       waits up to RECONCILE_WAIT_MS for its records — those of the hours before a restart judged too
+RECONCILE_WHOLE_MS = 25 * 3_600_000   # ...a window's fills are all read once the reads cover this long before its start
+RECONCILE_OVERLAP_MS = 20 * 60_000    # a read goes back this much past where the last one stopped (Predict's bounds are exclusive; what it
+#                                       lists a little late is read the next pass — a fill or a rebate read twice is one)
+RECONCILE_LAG_MS = 2 * 60_000         # ...and stops this long before now
+RECONCILE_SETTLE_MS = 30 * 60_000     # a window is judged this long after its start (its cancel, final reads and give-up are done by then)
+RECONCILE_WAIT_MS = 6 * 3_600_000     # ...one whose records are still not final is judged as they stand this long after its start
+RECONCILE_PAGES = 200                 # pages a read at most (12-03..12-10: 2,127 events in the busiest 26 hours, 46 an hour on average);
+#                                       a read with more is not taken in at all, and read again the next hour
+RECONCILE_PAGE = 50                   # match events a page: each carries its market whole (150 a page: 1.4–1.9 MB, 21 ms of parsing on the
+#                                       event loop; 50: a third of it)
+RECONCILE_REBATE_PAGE = 150           # rebate rows a page (small ones: Predict's largest page)
+RECONCILE_KEEP_MS = 3 * 86_400_000    # a mismatch stays listed (and is told once) this long
+RECONCILE_SHOW = 5                    # mismatches named on /preopen and in a notice
+RECONCILE_TOL = 0.01                  # shares within this are the same figure
+RECONCILE_TOLD_KEY = "reconcile_told"  # the ledger's kept value: the mismatches told already (their key -> when), across starts
+RECONCILE_NOTE_KEY = "preopen:reconcile"  # the notice's key (LiveBot.LIVE_NOTE_MUST: said whatever LIVE_NOTIFY says)
+
+
+def wei_units(raw: Any) -> float:
+    """An amount or a price as Predict's API gives it: an integer is in wei (10^18 a unit — the match events' amounts and prices,
+    the rebates'), a decimal plain."""
+    text = str(raw if raw is not None else "").strip()
+    try:
+        return int(text) / 10 ** 18 if text.lstrip("-").isdigit() else float(text or 0)  # (int / int: rounded once, exactly)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def iso_ms(text: Any) -> int:
+    """An API time (ISO 8601) in ms; 0 for none."""
+    try:
+        return int(dt.datetime.fromisoformat(str(text).strip().replace("Z", "+00:00")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
+
+
+def own_fills(events: Iterable[dict], account: str) -> list[dict]:
+    """The account's fills in match events (GET /v1/orders/matches): one for each entry the account signed, the taker's or a
+    maker's — its order's hash (lower case), the market's category slug (a window's slug) and id, the outcome's index set, a buy
+    or a sell, the shares and the order's price, the transaction (lower case), when it executed, and its key (the transaction,
+    its taker's order, the entry's place: the same fill read twice is one)."""
+    who = str(account or "").lower()
+    out = []
+    for m in events:
+        if not isinstance(m, dict) or not who:
+            continue
+        market, taker = m.get("market") or {}, m.get("taker") or {}
+        tx = str(m.get("transactionHash") or "").lower()
+        base = f"{tx}|{str(taker.get('hash') or '').lower()}|{taker.get('amount') or ''}"
+        at = iso_ms(m.get("executedAt"))
+        for n, x in enumerate([taker, *(m.get("makers") or [])]):
+            if not isinstance(x, dict) or str(x.get("signer") or "").lower() != who:
+                continue
+            out.append({"key": f"{base}|{n}", "hash": str(x.get("hash") or "").lower(), "window": str(market.get("categorySlug") or ""),
+                        "market": str(market.get("id") or ""), "index": int((x.get("outcome") or {}).get("indexSet") or 0),
+                        "buy": str(x.get("quoteType") or "").lower() != "ask", "shares": wei_units(x.get("amount")),
+                        "price": wei_units(x.get("price")), "tx": tx, "at": at})
+    return out
+
+
+def rebate_rows(rows: Iterable[dict], in_usdt: bool) -> list[dict]:
+    """Predict's maker rebates (GET /v1/maker-rebates): each its transaction (lower case: the fill's own — Predict pays the rebate
+    in the trade), its worth — USDT as paid, outcome shares at the price Predict gives with them — when, and its key (a row read
+    twice is one)."""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        amount, tx = wei_units(r.get("amount")), str(r.get("transactionHash") or "").lower()
+        out.append({"key": f"rebate|{tx}|{r.get('takerFeeTokenId') or ''}|{r.get('amount') or ''}|{r.get('tokenId') or ''}|{int(in_usdt)}",
+                    "tx": tx, "worth": amount if in_usdt else amount * wei_units(r.get("price")), "at": iso_ms(r.get("createdAt"))})
+    return out
+
+
+def judge_window(fills: list[dict], rows: list[dict], others: set[str]) -> dict:
+    """One window's fills on Predict (own_fills, every one of them: the reads cover the window whole) against its records
+    (Ledger.window_rows, every level and attempt): {"found": what does not match, "ok": the orders that do, "alone": the fills left
+    to another strategy (``others``: the model trader's and the rule taker's orders' hashes), "txs": the transactions of the fills
+    of this mode's orders (their rebates: Reconcile)}.
+
+    A fill is this mode's when its order's hash is one a record's order carries (its own, or Predict's answer at the placement:
+    api_hash) — "shares" when the record has another figure. A buy whose hash no record learned is matched to a record of the
+    window that quoted that side at that price and holds no fill of Predict's ("twin": the 12-04 15:15–15:25 kind, an order the
+    records end as never placed); a fill neither is "unknown" — in no record of this bot's (a manual order, or a record lost). A
+    record's fill that Predict does not show is "missing"."""
+    orders, by_hash = [], {}
+    for p in rows:
+        for side, o in (p.get("orders") or {}).items():
+            if not isinstance(o, dict):
+                continue
+            orders.append((p, side, o))
+            for digest in {str(o[k]).lower() for k in ("hash", "api_hash") if o.get(k)}:
+                by_hash.setdefault(digest, []).append((p, side, o))  # (two holders of one hash: a cloned record — the first one's figure, as Ledger.holder)
+    got: dict[str, list[dict]] = {}
+    for f in fills:
+        got.setdefault(f["hash"], []).append(f)
+    found, ok, alone, used, txs = [], 0, 0, set(), set()
+
+    def miss(kind: str, f: dict, shares: float, p: dict | None, side: str, o: dict | None) -> dict:
+        return {"kind": kind, "key": f"{kind}|{f.get('hash') or ''}|{(o or {}).get('hash') or ''}", "window": f.get("window") or window_of(p or {}),
+                "name": str((p or {}).get("name") or f.get("window") or ""), "side": side, "buy": f.get("buy", True),
+                "price": round(float(f.get("price") or 0), 4), "predict": round(shares, 4), "recorded": round(float((o or {}).get("filled") or 0), 4),
+                "state": str((o or {}).get("state") or ""), "hash": f.get("hash") or str((o or {}).get("hash") or "")}
+    rest = []
+    for digest, fs in got.items():  # the fills of known orders first: a twin is looked for among the orders none of Predict's fills is of
+        shares = sum(f["shares"] for f in fs)
+        hit = by_hash.get(digest)
+        if hit is None:
+            if digest in others:
+                alone += len(fs)
+            else:
+                rest.append((digest, fs, shares))
+            continue
+        p, side, o = hit[0]
+        used.update(id(h[2]) for h in hit)
+        txs.update(f["tx"] for f in fs if f.get("tx"))
+        if abs(shares - float(o.get("filled") or 0)) > RECONCILE_TOL:
+            found.append(miss("shares", fs[0], shares, p, side, o))
+        else:
+            ok += 1
+    for digest, fs, shares in rest:
+        f0 = fs[0]
+        twin = None
+        if f0.get("buy", True):
+            twin = next(((p, side, o) for p, side, o in orders if id(o) not in used and int(o.get("index_set") or 0) == f0["index"]
+                         and abs(pair_quote(p)[0] - f0["price"]) < 0.005), None)
+        if twin is not None:
+            p, side, o = twin
+            used.add(id(o))
+            found.append(miss("twin", f0, shares, p, side, o))
+        else:
+            side = next((s for p, s, o in orders if int(o.get("index_set") or 0) == f0["index"]), "")
+            found.append(miss("unknown", f0, shares, rows[0] if rows else None, side, None))
+    for p, side, o in orders:
+        if id(o) not in used and float(o.get("filled") or 0) > RECONCILE_TOL:
+            found.append(miss("missing", {"window": window_of(p), "price": pair_quote(p)[0], "hash": str(o.get("hash") or "").lower()}, 0.0, p, side, o))
+    return {"found": found, "ok": ok, "alone": alone, "txs": txs}
+
+
+def mismatch_text(x: dict) -> str:
+    """A mismatch (judge_window) in a line."""
+    side = {"up": "涨", "down": "跌"}.get(x.get("side") or "", "")
+    head = " ".join(s for s in (str(x.get("name") or x.get("window") or ""), side, core.cents(float(x.get("price") or 0))) if s)
+    if x["kind"] == "shares":
+        return f"{head}：Predict 成交 {x['predict']:g} 份，记录 {x['recorded']:g} 份"
+    if x["kind"] == "twin":
+        return f"{head}：Predict 成交 {x['predict']:g} 份，单号和记录里这一档的对不上（记录记了 {x['recorded']:g} 份，状态 {x['state'] or '没写'}）"
+    if x["kind"] == "missing":
+        return f"{head}：记录有成交 {x['recorded']:g} 份，Predict 上这张单没有成交"
+    sold = "" if x.get("buy", True) else "卖出 "
+    return f"{head}：Predict {sold}成交 {x['predict']:g} 份，这张单不在本程序的任何记录里（手动下的，或者记录丢了）"
+
+
+class Reconcile:
+    """对账 (1.155.21): the account's fills on Predict, read every hour, held against this mode's records window by window, and
+    Predict's own maker rebates for those fills beside the estimate. Reports only: nothing it finds changes a record, the review or
+    a stop."""
+    def __init__(self, ctl: Any) -> None:
+        self.ctl = ctl
+        self.pending: dict[str, list[dict]] = {}   # window slug -> the account's fills on it, not judged yet
+        self.seen: dict[str, int] = {}             # a fill's or a rebate's key -> when (the reads overlap)
+        self.read_from = 0                         # the fills are read without a gap from here (ms) ...
+        self.read_to = 0                           # ... to here
+        self.rebate_to = 0                         # Predict's rebates read up to here
+        self.rebate_error = ""
+        self.rebate_tx: dict[str, list[float]] = {}  # a transaction -> [Predict's rebates in it, when]: those not of a judged window yet
+        self.tx_judged: dict[str, dict] = {}       # a judged window's fills' transactions -> its entry in judged (a rebate read late joins it)
+        self.judged: collections.deque = collections.deque(maxlen=5000)  # {"at", "window", "ok", "estimate", "paid"} a window judged
+        self.done: dict[str, int] = {}             # the windows judged or passed over -> their start
+        self.found: list[dict] = []                # what did not match, the newest last (RECONCILE_KEEP_MS)
+        self.alone = 0                             # fills left to another strategy since the start
+        self.error = ""
+        self.last_ms = 0
+        told = ctl.ledger.kept(RECONCILE_TOLD_KEY)
+        self.told: dict[str, int] = {str(k): int(v) for k, v in told.items()} if isinstance(told, dict) else {}
+
+    def account(self) -> str:
+        """The account the orders are made for (live.Wallet.maker: the Predict account, else the signing wallet)."""
+        return str(getattr(getattr(getattr(self.ctl.owner, "live", None), "wallet", None), "maker", "") or "")
+
+    async def pages(self, path: str, query: dict, size: int, signed: bool = False) -> tuple[list[dict], bool]:
+        """Every page of a list, read on the mode's own key (RECONCILE_PAGES at most): (its rows, whether its end was reached)."""
+        rows, cursor = [], ""
+        for _ in range(RECONCILE_PAGES):
+            url = f"{path}?{core.urllib.parse.urlencode({**query, 'first': size, **({'after': cursor} if cursor else {})})}"
+            data = await (self.ctl.api.authed("GET", url) if signed else self.ctl.api.call("GET", url))
+            page = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(page, list):
+                raise core.RemoteError(f"Predict 的 {path} 没有返回列表")
+            rows.extend(page)
+            cursor = str(data.get("cursor") or "")
+            if not page or not cursor:
+                return rows, True
+        return rows, False
+
+    async def run(self, now: int) -> None:
+        """One pass: the account's fills since the last read, Predict's rebates likewise, each window due judged, the mismatches not
+        told yet told (once)."""
+        account = self.account()
+        if not account:
+            self.error = "不知道 Predict 账户地址，没法对账"
+            return
+        start = max(self.read_to - RECONCILE_OVERLAP_MS if self.read_to else 0, now - RECONCILE_BACK_MS)
+        end = now - RECONCILE_LAG_MS
+        events, whole = await self.pages("/orders/matches", {"signerAddress": account, "executedAfter": start, "executedBefore": end},
+                                         RECONCILE_PAGE)
+        if not whole:  # (nothing of it taken: read again whole the next pass)
+            self.error = f"要读的成交超过 {RECONCILE_PAGES * RECONCILE_PAGE:,} 笔，这次没读完，下个小时再读"
+            return
+        if not self.read_to or start > self.read_to:  # the first read, or one after a gap: the reads cover from here on
+            self.read_from = start
+        for f in own_fills(events, account):
+            if f["key"] not in self.seen:
+                self.seen[f["key"]] = f["at"] or now
+                self.pending.setdefault(f["window"], []).append(f)
+        self.read_to = end
+        try:
+            await self.read_rebates(now)
+            self.rebate_error = ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.rebate_error = core.clean_error(error) or type(error).__name__
+        self.judge(now)
+        self.prune(now)
+        self.last_ms, self.error = now, ""
+        self.tell(now)
+
+    async def read_rebates(self, now: int) -> None:
+        """Predict's maker rebates since the last read (the signed-in account's), each joined to the window its fill is of."""
+        start = max(self.rebate_to - RECONCILE_OVERLAP_MS if self.rebate_to else 0, now - RECONCILE_BACK_MS)
+        end = now - RECONCILE_LAG_MS
+        for in_usdt in (True, False):
+            rows, whole = await self.pages("/maker-rebates", {"fee_in_collateral": "true" if in_usdt else "false",
+                                                              "occurred_after": start, "occurred_before": end}, RECONCILE_REBATE_PAGE, signed=True)
+            if not whole:
+                raise core.RemoteError(f"返佣记录超过 {RECONCILE_PAGES * RECONCILE_REBATE_PAGE:,} 条，这次没读完")
+            alike: collections.Counter = collections.Counter()
+            for r in rebate_rows(rows, in_usdt):
+                # rows alike in every field within one read are each a rebate (two of the account's orders filled alike in one trade:
+                # Predict's rows carry no place of their own); read again by an overlapping read, the same ones
+                alike[r["key"]] += 1
+                key = f"{r['key']}#{alike[r['key']]}"
+                if key in self.seen:
+                    continue
+                self.seen[key] = r["at"] or now
+                entry = self.tx_judged.get(r["tx"])
+                if entry is not None:  # (its window judged before Predict listed it)
+                    entry["paid"] += r["worth"]
+                else:
+                    held = self.rebate_tx.setdefault(r["tx"], [0.0, 0])
+                    held[0] += r["worth"]
+                    held[1] = max(held[1], r["at"] or now)
+        self.rebate_to = end
+
+    def other_hashes(self) -> set[str]:
+        """The model trader's and the rule taker's orders' hashes (LiveBot.live_other_hashes): their fills are theirs."""
+        get = getattr(self.ctl.owner, "live_other_hashes", None)
+        try:
+            return set(get()) if callable(get) else set()
+        except Exception:
+            return set()
+
+    def candidates(self, now: int) -> set[str]:
+        """The windows a record of which has a fill, started RECONCILE_SETTLE_MS to RECONCILE_WAIT_MS (and an hour) ago: judged even
+        with no fill of Predict's read on them (a record's fill Predict does not show)."""
+        ledger = self.ctl.ledger
+        if not ledger.in_step():
+            ledger.reindex()
+        lo, hi = now - RECONCILE_WAIT_MS - 3_600_000, now - RECONCILE_SETTLE_MS
+        return {window_of(p) for p in list(ledger.filled.values()) if lo <= int(p.get("start_ms") or 0) <= hi}
+
+    def judge(self, now: int) -> None:
+        """Each window due — started RECONCILE_SETTLE_MS ago with every order of its records at its final word, or RECONCILE_WAIT_MS
+        ago whatever they show — and read whole (the reads began RECONCILE_WHOLE_MS before its start): judge_window. A window with
+        no record of this mode's is another strategy's; one that began too soon after the reads did is passed over."""
+        others: set[str] | None = None
+        ledger = self.ctl.ledger
+        for window in sorted((set(self.pending) | self.candidates(now)) - set(self.done)):
+            rows = ledger.window_rows(window)
+            if not rows:
+                self.alone += len(self.pending.pop(window, ()))
+                continue
+            begin = min(int(p.get("start_ms") or 0) for p in rows)
+            if begin - RECONCILE_WHOLE_MS < self.read_from:  # (its orders may have filled before the reads began)
+                self.pending.pop(window, None)
+                self.done[window] = begin
+                continue
+            final = all(o.get("state") in NEVER_PLACED or o.get("state") == "final"
+                        for p in rows for o in (p.get("orders") or {}).values() if isinstance(o, dict))
+            if now < begin + RECONCILE_SETTLE_MS or (not final and now < begin + RECONCILE_WAIT_MS):
+                continue
+            if others is None:
+                others = self.other_hashes()
+            verdict = judge_window(self.pending.pop(window, []), rows, others)
+            self.alone += verdict["alone"]
+            for x in verdict["found"]:
+                if all(y["key"] != x["key"] for y in self.found):
+                    self.found.append({**x, "at": now})
+            entry = {"at": now, "window": window, "ok": verdict["ok"], "estimate": sum(pair_rebate(p) for p in rows),
+                     "paid": sum(self.rebate_tx.pop(tx, [0.0])[0] for tx in verdict["txs"])}
+            for tx in verdict["txs"]:
+                self.tx_judged[tx] = entry
+            self.judged.append(entry)
+            self.done[window] = begin
+
+    def prune(self, now: int) -> None:
+        cut = now - RECONCILE_BACK_MS - 3_600_000
+        self.seen = {k: at for k, at in self.seen.items() if at >= cut}
+        self.rebate_tx = {tx: v for tx, v in self.rebate_tx.items() if v[1] >= cut}
+        self.tx_judged = {tx: e for tx, e in self.tx_judged.items() if e["at"] >= now - 2 * core.DAY_MS}
+        self.pending = {w: fs for w, fs in self.pending.items() if any(f["at"] >= cut for f in fs)}
+        self.done = {w: begin for w, begin in self.done.items() if begin >= now - RECONCILE_WAIT_MS - 3 * 3_600_000}
+        self.found = [x for x in self.found if x["at"] >= now - RECONCILE_KEEP_MS]
+
+    def tell(self, now: int) -> None:
+        """The mismatches not told yet, in one notice to the administrator (said whatever LIVE_NOTIFY says: LIVE_NOTE_MUST); each told
+        once — across starts too (the ledger's kept value) — and said again the next pass when no chat took it."""
+        self.told = {k: at for k, at in self.told.items() if at >= now - RECONCILE_KEEP_MS}
+        new = [x for x in self.found if x["key"] not in self.told]
+        if not new:
+            return
+        more = f"（共 {len(new)} 处，只列前 {RECONCILE_SHOW} 处，其余见 /preopen）" if len(new) > RECONCILE_SHOW else ""
+        text = ("⚠️ 预挂对账：Predict 上的成交和预挂记录对不上" + more + "。只是提醒，记录、复盘和止损都没改：\n"
+                + "\n".join("· " + mismatch_text(x) for x in new[:RECONCILE_SHOW]))
+        if not self.ctl.notify(text, key=RECONCILE_NOTE_KEY):
+            return  # (no chat took it: the next pass says it)
+        keys = [x["key"] for x in new]
+        for k in keys:
+            self.told[k] = now
+        self.keep_told()
+        back = getattr(self.ctl.owner, "live_note_given_back", None)
+        if callable(back):  # (sent, but no chat took it after its tries: untold, said the next pass)
+            back(RECONCILE_NOTE_KEY, lambda: self.untell(keys))
+
+    def untell(self, keys: list[str]) -> None:
+        for k in keys:
+            self.told.pop(k, None)
+        self.keep_told()
+
+    def keep_told(self) -> None:
+        with contextlib.suppress(Exception):
+            self.ctl.ledger.kept(RECONCILE_TOLD_KEY, self.told)
+
+    def line(self, on: bool = True) -> str:
+        """/preopen's line: when it last read, the windows of the last day judged and what did not match (the last three days'),
+        Predict's rebates for those windows beside the estimate."""
+        head = "\n对账（每小时拿 Predict 上这个账户的成交和预挂记录逐张单对，只提醒、不改账）："
+        if not on:
+            return head + "关（PREOPEN_RECONCILE=off）"
+        if not self.last_ms:
+            return head + (f"还没对成：{self.error}" if self.error else f"还没对过（启动 {RECONCILE_FIRST_S // 60} 分钟后第一次，之后每小时一次）")
+        day = [j for j in self.judged if j["at"] >= self.last_ms - core.DAY_MS]
+        text = head + f"{hms(self.last_ms)} 对过；近 24 小时对了 {len(day)} 场、{sum(j['ok'] for j in day)} 张单"
+        if self.found:
+            shown = "；".join(mismatch_text(x) for x in self.found[-RECONCILE_SHOW:])
+            text += f"，有 {len(self.found)} 处对不上（近 3 天，最近的：{shown}" + ("…" if len(self.found) > RECONCILE_SHOW else "") + "）"
+        else:
+            text += "，全部对上"
+        if day:
+            estimate = sum(j["estimate"] for j in day)
+            if self.rebate_to and not self.rebate_error:
+                text += f"；这些场次的返佣：预估 +${estimate:,.2f}，Predict 实发 +${sum(j['paid'] for j in day):,.2f}（发的份额按 Predict 给的价格折成美元）"
+            else:
+                text += f"；这些场次的返佣预估 +${estimate:,.2f}" + (f"（Predict 实发的没读成：{self.rebate_error}）" if self.rebate_error else "")
+        if self.error:
+            text += f"；上次没对成：{self.error}"
+        return text
+
+
 class Controller:
     """Discovery and cancellation run independently; a placement backlog cannot delay cancels."""
     def __init__(self, owner: Any):
@@ -3712,6 +4094,7 @@ class Controller:
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
         self.ledger = Ledger(self.settings.db)
+        self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)  # (ms, text): the last problems (the error setter)
         self._error = ""
         self.error = ""
@@ -3945,12 +4328,32 @@ class Controller:
             # out: a 429 made a dozen messages in its twenty seconds (a simulation of the limits given too high: 130 in ten minutes)
             self.notify(f"⚠️ 开盘前预挂：{text}", key="preopen:error:" + NOTICE_FIGURES.sub("#", text)[:40])
 
-    def notify(self, text: str, key: str = "") -> None:
-        """A line to the administrator's chats (LiveBot.live_notify: a keyed notice repeats at most every LIVE_NOTE_SECONDS)."""
+    def notify(self, text: str, key: str = "") -> bool:
+        """A line to the administrator's chats (LiveBot.live_notify: a keyed notice repeats at most every LIVE_NOTE_SECONDS); whether a
+        chat was given it (1.155.21: the reconcile's notice is told again when none was)."""
         send = getattr(self.owner, "live_notify", None)
         if send is not None:
             with contextlib.suppress(Exception):
-                send(text, key=key)
+                return bool(send(text, key=key))
+        return False
+
+    def reconciling(self) -> bool:
+        """1.155.21: whether the hourly reconcile runs (PREOPEN_RECONCILE, on unless set off)."""
+        return bool(getattr(self.owner.config, "preopen_reconcile", True))
+
+    async def reconcile_loop(self) -> None:
+        """1.155.21 对账: Reconcile.run an hour apart, the first RECONCILE_FIRST_S after the start (the adoption and the first account
+        snapshot go first). A pass that fails is said on /preopen and the next one reads again; it never ends the mode."""
+        await asyncio.sleep(RECONCILE_FIRST_S)
+        while not self.stopped():
+            try:
+                await self.recon.run(self.now())
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.recon.error = core.clean_error(error) or type(error).__name__
+                LOG.warning("预挂对账没对成：%s", self.recon.error)
+            await asyncio.sleep(RECONCILE_EVERY_S)
 
     def archive(self, now_ms: int) -> None:
         """The old finished quotes that filled nothing leave the working records (Ledger.archive_old, Audit
@@ -8103,7 +8506,8 @@ class Controller:
                         asyncio.create_task(self.refresh_loop(), name="preopen-refresh"),
                         asyncio.create_task(self.cancellation_loop(), name="preopen-cancel"),
                         asyncio.create_task(self.sniff_loop(), name="preopen-sniff"),  # 1.154.93
-                        *(asyncio.create_task(self.placement_worker(), name=f"preopen-place-{i}") for i in range(self.workers_started))]
+                        *(asyncio.create_task(self.placement_worker(), name=f"preopen-place-{i}") for i in range(self.workers_started)),
+                        *([asyncio.create_task(self.reconcile_loop(), name="preopen-reconcile")] if self.reconciling() else [])]  # 1.155.21
                 if self.auto_pending():  # 1.154.64: Predict's limits from the first answers (the snapshot's first page, a probe)
                     self.auto_task = asyncio.create_task(self.auto_limits(), name="preopen-auto-limits")
                 stops = [asyncio.create_task(self.owner.stopping.wait()), asyncio.create_task(self.stop.wait())]
@@ -8330,6 +8734,7 @@ class Controller:
                 + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
+                + self.recon.line(self.reconciling())
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
                 + self.room_line()
                 + self.finals_line()

@@ -8032,10 +8032,11 @@ class LiveBot(core.Bot):
     # 1.150.0 (audit RDM-NOTIFY-GATES): the notices only the owner can act on — send BNB to the signer, a redeem keeps failing —
     # are said whatever LIVE_NOTIFY says (it silences the orders' and fills' notices), and to the administrator's private chat
     # when no chat is subscribed (never /subscribe'd, /pause'd, suspended); each sendMessage tried up to LIVE_NOTE_TRIES times
-    LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out"})  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
-    #                                                                                          redeem:out, 1.155.14: every winner held behind one transaction)
+    LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
+                                "preopen:reconcile"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
+    #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
-                       "redeem:out": 6 * 3600}  # a key's own pace (the others: LIVE_NOTE_SECONDS)
+                       "redeem:out": 6 * 3600, "preopen:reconcile": 60}  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
     LIVE_NOTE_TRIES = 3
 
     def live_notify(self, text: str, key: str = "") -> bool:
@@ -10330,6 +10331,21 @@ class LiveBot(core.Bot):
                 continue
             for o in rec.get("orders") or ():
                 if not o.get("id") and not o.get("paper") and o.get("state") not in rules.FINAL_STATES and not o.get("removed"):
+                    out.update(str(o[k]).lower() for k in ("hash", "api_hash") if o.get(k))
+        return out
+
+    def live_other_hashes(self) -> set[str]:
+        """1.155.21: the hashes (lower case) of every real order the model trader and the rule taker hold a record of — the fills
+        the pre-open mode's reconcile (preopen.Reconcile) leaves alone on a window it shares with them. The model trader's records
+        with a fill are never pruned (sim_prune_attempts takes those that filled nothing), the rule taker's are its own."""
+        out: set[str] = set()
+        for t in self.sim_trades().values():
+            st = t.get("live") if isinstance(t, dict) else None
+            if isinstance(st, dict):
+                out.update(str(st[k]).lower() for k in ("hash", "local_hash") if st.get(k))
+        for rec in self.rules_records().values():
+            for o in rec.get("orders") or ():
+                if isinstance(o, dict):
                     out.update(str(o[k]).lower() for k in ("hash", "api_hash") if o.get(k))
         return out
 
