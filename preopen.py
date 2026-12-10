@@ -7618,9 +7618,16 @@ class Controller:
         (core.PREDICT_ORDERS_OF), else the orders' (trade_pace): the account snapshot's pages and the withdrawn orders' final reads."""
         return core.PREDICT_ORDERS_OF.get(str(getattr(self.owner.config, "preopen_api_key", "") or ""), 0.0) or self.trade_pace
 
+    def orders_apart(self) -> bool:
+        """Whether this mode's order reads take their tokens from a pacer of their own — as the requests go (core.predict_pacer_for:
+        the key's order reads have a pace of theirs, PREDICT_ORDERS_OF), whatever that pace is. 1.155.22: the status took them apart
+        only when that pace differed from the orders' (orders_pace() != trade_pace) — at Predict's 4,000 for both, 1,600 each here,
+        12-10 18:07 /preopen said "下单、撤单和读订单 0 次" for a minute in which the key sent 757 of them (its own /diag: 812 reads)."""
+        return bool(core.PREDICT_ORDERS_OF.get(str(getattr(self.owner.config, "preopen_api_key", "") or "")))
+
     def trade_words(self) -> str:
-        """What the orders' bucket holds, said: the order reads too unless they have a pace of their own (1.154.97)."""
-        return "下单和撤单" if self.orders_pace() != self.trade_pace else "下单、撤单和读订单"
+        """What the orders' bucket holds, said: the order reads too unless they have a pacer of their own (1.154.97; orders_apart)."""
+        return "下单和撤单" if self.orders_apart() else "下单、撤单和读订单"
 
     def fast_reads(self) -> int:
         """Reads in flight at once on the mode's low client and the fresh listings' (PredictApi.READ_PARALLEL where not fast) — by
@@ -7804,7 +7811,7 @@ class Controller:
                        + "）：")
                     + (f"下单和撤单每分钟最多 {self.trade_pace:g} 次、读订单另算最多 {self.orders_pace():g} 次（Predict 报的读订单限额 "
                        f"{core.predict_group_said(str(getattr(self.owner.config, 'preopen_api_key', '') or ''), '订单')} 用到 {core.PREOPEN_APP_SHARE:.0%}、扣掉下单撤单的），"
-                       if self.orders_pace() != self.trade_pace else f"下单、撤单和读订单每分钟最多 {self.trade_pace:g} 次，")
+                       if self.orders_apart() else f"下单、撤单和读订单每分钟最多 {self.trade_pace:g} 次，")
                     + f"其他请求（市场、分类、登录）最多 {self.read_pace:g} 次——各用到限额的 {core.PREOPEN_APP_SHARE:.0%}，再扣掉机器人别的 Key 可能用的份额；"
                     + ("" if not (loose := core.preopen_writes_uncapped(self.owner.config)) else
                        f"Predict 报的下单撤单 {loose[1]} 不是每分钟的上限（这把 Key 一分钟里被放行过 {loose[0]} 张下单、近 1 小时没被拒），按填的 Trading 跑，一被拒就退回；")
@@ -7882,7 +7889,7 @@ class Controller:
             if self.fast() and pace > 0:  # 1.154.60: Predict's two buckets, each against its own pace
                 sent = trade.last_minute() if trade is not None else 0
                 full = lambda n, most: "，跑满了" if n >= SPEED_FULL * most else ""
-                reads = core.PREDICT_ORDERS_PACERS.get(key) if self.orders_pace() != self.trade_pace else None  # (1.154.97: apart)
+                reads = (core.PREDICT_ORDERS_PACERS.get(key) or core.PredictPacer(self.orders_pace())) if self.orders_apart() else None  # (1.154.97: apart; 1.155.22: whatever their pace — a pacer not made yet: none read)
                 usage = (f"{name}最近 1 分钟：{self.trade_words()} {sent} 次（节拍每分钟 {self.trade_pace:g}{full(sent, self.trade_pace)}）、"
                          + (f"读订单 {reads.last_minute()} 次（节拍 {self.orders_pace():g}{full(reads.last_minute(), self.orders_pace())}）、" if reads is not None else "")
                          + f"其他请求 {used} 次（节拍 {pace:g}{full(used, pace)}）")
