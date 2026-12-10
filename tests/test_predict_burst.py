@@ -185,6 +185,24 @@ class Burst(unittest.TestCase):
                     self.assertEqual((ctl.trade_pace, ctl.orders_pace()), (1600.0, 1600.0))
                     words = ctl.pace_line()
                     self.assertIn("按 Predict 后台给这个 App 的限额跑（Trading 2000、General 2000 次/分钟，PREOPEN_APP_*）", words)
+                    # 1.155.22: the order reads apart at the orders' own pace (1,600 each: the owner's 12-10 setup) — said apart, and
+                    # counted apart (they were folded into "下单、撤单和读订单" and left out of its count: 0 for 757 sent)
+                    self.assertTrue(ctl.orders_apart())
+                    self.assertEqual(ctl.trade_words(), "下单和撤单")
+                    self.assertIn("下单和撤单每分钟最多 1600 次、读订单另算最多 1600 次（Predict 报的读订单限额 4000 用到 80%、扣掉下单撤单的）", words)
+                    api.api_key = "pre-key"
+                    for pacers in (m.PREDICT_PACERS, m.PREDICT_TRADE_PACERS, m.PREDICT_ORDERS_PACERS):
+                        pacers.pop("pre-key", None)
+                    now = time.monotonic()
+                    m.predict_pacer("pre-key").sent.extend([now] * 182)
+                    m.predict_pacer_for("pre-key", "POST", "/orders").sent.extend([now] * 58)
+                    m.predict_pacer_for("pre-key", "GET", "/orders?status=OPEN").sent.extend([now] * 812)
+                    self.assertIs(m.predict_pacer_for("pre-key", "GET", "/orders/0xabc"), m.PREDICT_ORDERS_PACERS["pre-key"], "the reads' own pacer")
+                    line = ctl.speed_line()
+                    self.assertIn("预挂专用 Key 最近 1 分钟：下单和撤单 58 次（节拍每分钟 1600）、读订单 812 次（节拍 1600）、其他请求 182 次（节拍 1600）", line)
+                    # no read made yet on their pacer: said, at 0
+                    m.PREDICT_ORDERS_PACERS.pop("pre-key", None)
+                    self.assertIn("下单和撤单 58 次（节拍每分钟 1600）、读订单 0 次（节拍 1600）、其他请求 182 次", ctl.speed_line())
                     self.assertIn("Predict 应答里下单撤单报的 320 是每秒的突发上限、不是每分钟的，不拿它压填的 Trading；", words)
                     self.assertNotIn("比 Predict 报的大，按报的", words)
                     await tp.PreopenTests.finish(None, ctl)
