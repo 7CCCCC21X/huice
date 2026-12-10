@@ -339,7 +339,8 @@ async def run():
     # (1.154.80: 周末数据's own loader the eighth — tests/test_weekend.py)
     # (1.155.10: six of them through readJ, under fetchTimed's deadline — the list's own read and the export's keep theirs)
     assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE
-    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 8 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
+    # (1.155.19: 预挂按价格档位's picked cards' read the ninth — tests/test_level_pick.py)
+    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 9 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
     assert '(Date.now()-(data.server_ms||Date.now())>120000?"（"+Math.round((Date.now()-data.server_ms)/60000)+" 分钟前算的：' in m.JOURNAL_PAGE
     assert 'load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);' in m.JOURNAL_PAGE and "setInterval(load,60000)" not in m.JOURNAL_PAGE
     assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});' in m.JOURNAL_PAGE

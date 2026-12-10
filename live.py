@@ -10027,12 +10027,13 @@ class LiveBot(core.Bot):
         rows, share = self.preopen_range("按市场")
         return cards_between(rows, first, last, share, since_ms, week) if rows is not None else []
 
-    def preopen_levels(self, first: str, last: str, since_ms: int = 0, week: str = "") -> dict | None:
+    def preopen_levels(self, first: str, last: str, since_ms: int = 0, week: str = "", pick: tuple = ()) -> dict | None:
         """The review page's 预挂按价格档位 over the Beijing dates ``first``..``last`` (preopen.levels_between, 1.154.35) — under
-        按市场, on its days: as preopen_cards reads them. None when the mode has no record at all (the block is not shown)."""
+        按市场, on its days: as preopen_cards reads them; 1.155.19: the cards ``pick`` names alone (its market picker), every card
+        when empty. None when the mode has no record at all (the block is not shown)."""
         from preopen import levels_between
         rows, share = self.preopen_range("按价格档位")
-        return levels_between(rows, first, last, share, since_ms, week) if rows else None
+        return levels_between(rows, first, last, share, since_ms, week, pick=pick) if rows else None
 
     def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
         """The review page's 预挂按开始小时 over the Beijing dates ``first``..``last`` (preopen.hours_between, 1.154.86) — under 按市场,
