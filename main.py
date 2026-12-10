@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.20"
+VERSION = "1.155.21"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1764,6 +1764,8 @@ class Config:
     #                                    Chain runs at 0.05–1); 0 = no cap (1.155.10, outside audits 12-04: B P1-06)
     live_notify: bool = True           # LIVE_NOTIFY: Telegram lines for orders, fills and failures
     live_orphan_cancel: bool = True    # LIVE_ORPHAN_CANCEL: an unrecorded open order on one of the bot's own markets is withdrawn after two minutes (1.136.2)
+    preopen_reconcile: bool = True     # PREOPEN_RECONCILE (1.155.21): the pre-open mode's fills on Predict held against its records every hour
+    #                                    (preopen.Reconcile) — a mismatch said on /preopen and once to the administrator; nothing changed by it
     web_control_key: str = field(default="", repr=False)  # WEB_CONTROL_KEY: the control page's secret; "" = the page is read-only
     env: dict = field(default_factory=dict, repr=False, compare=False)  # the variables this was read from (runtime changes re-read it)
     preopen: PreopenSettings = field(default_factory=PreopenSettings)  # the pre-open quoting mode (preopen.py), the control page's values included
@@ -1999,6 +2001,7 @@ class Config:
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
             live_notify=not off(e.get("LIVE_NOTIFY", "on")),
             live_orphan_cancel=not off(e.get("LIVE_ORPHAN_CANCEL", "on")),
+            preopen_reconcile=not off(e.get("PREOPEN_RECONCILE", "on")),
             web_control_key=control_key, env={k: v for k, v in e.items() if isinstance(k, str) and isinstance(v, str)},
             web_base=(e.get("WEB_BASE_URL", "").strip().rstrip("/")
                       or (f"https://{e['RAILWAY_PUBLIC_DOMAIN'].strip()}" if e.get("RAILWAY_PUBLIC_DOMAIN", "").strip() else "")),
