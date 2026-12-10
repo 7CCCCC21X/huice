@@ -1836,24 +1836,29 @@ def hours_between(rows: Iterable[dict], first: str, last: str, since_ms: int = 0
 
 
 def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShare | None = None, since_ms: int = 0, week: str = "",
-                   scope: str = "") -> dict:
+                   scope: str = "", pick: Iterable[str] = ()) -> dict:
     """The review page's 预挂按价格档位 over the Beijing dates ``first``..``last`` (ISO; by the window's start) — under 按市场
     and on its days (1.154.35; the user, of 1.154.34's table: "这个也可以用时间选择，给这个查看方式往上调"): each level's line
     as review() makes it (review_summary with its ev_line, the highest bid first) over the windows of those days, and the
     whole's ev_line and settled P&L. ``old``: the archived records (ArchiveShare: finished quotes that filled nothing, moved
     out two days on) counted in by their kept counts — a level's records and windows on each date (ldate), never a fill.
     1.154.80: ``week`` and ``scope`` as cards_between's — but the archive keeps a level's counts by date alone, not by card: under
-    scope "crypto" they are left out (``archived``, said with a scope: False — the windows counted are the working records', two days of them)."""
-    keep = scope_keep(scope)
-    qs = [q for q in (quote_of(p) for p in rows if any(o.get("state") not in NEVER_PLACED for o in (p.get("orders") or {}).values())
-                      and int(p.get("start_ms") or 0) >= since_ms)  # 1.154.70: from a version's first run (since_day for the archive)
-          if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"])]
+    scope "crypto" they are left out (``archived``, said with a scope: False — the windows counted are the working records', two days of them).
+    1.155.19 (the owner, of this table: "旁边加一个可以自定义市场选择的"): ``pick`` — the cards to count (level_card keys), every card when
+    empty; ``cards`` — every card with a record in the span, for the picker (level_cards). The archive's counts, by date alone, are
+    left out under a pick as under scope "crypto"; ``archive_left`` says when that cost the span some (its older days' windows)."""
+    keep, picked = scope_keep(scope), frozenset(pick or ())
+    spanned = [q for q in (quote_of(p) for p in rows if any(o.get("state") not in NEVER_PLACED for o in (p.get("orders") or {}).values())
+                           and int(p.get("start_ms") or 0) >= since_ms)  # 1.154.70: from a version's first run (since_day for the archive)
+               if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"])]
+    qs = [q for q in spanned if level_card(q) in picked] if picked else spanned
     levels: dict[tuple[float, float], list[dict]] = {}
     for q in qs:
         levels.setdefault((q["price"], q["shares"]), []).append(q)
     after = since_day(since_ms)
     counts = old is not None and scope != "crypto"
-    archived = sorted(key for key in old.lines["ldate"] if first <= key[1] <= last and key[1] > after and date_week(key[1], week)) if counts else []
+    in_range = sorted(key for key in old.lines["ldate"] if first <= key[1] <= last and key[1] > after and date_week(key[1], week)) if counts else []
+    archived = [] if picked else in_range
     for k, _ in archived:
         levels.setdefault(k, [])
     out = []
@@ -1865,7 +1870,62 @@ def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
                 r = old.counted(r, "ldate", key, [q for q in group if q["date"] == key[1]])
         out.append({**r, "price": k[0], "size": k[1], **ev_line(group)})
     total = review_summary("全部", qs)
-    return {"levels": out, "ev": ev_line(qs), "pnl": total["pnl"], "settled": total["settled"], **({"archived": counts} if scope else {})}
+    cards = level_cards(spanned, old if counts else None, first, last, after, week)
+    return {"levels": out, "ev": ev_line(qs), "pnl": total["pnl"], "settled": total["settled"], "cards": cards,
+            **({"archived": counts and not picked} if scope or picked else {}),
+            **({"pick": sorted(picked), "archive_left": bool(in_range)} if picked else {})}
+
+
+def card_keys() -> dict[str, str]:
+    """The review's card names (BTC 5分涨跌, 英伟达 15分涨跌: quote_of's card) to the cards' keys (BTC-5M), every pre-open card's."""
+    global CARD_KEYS
+    if CARD_KEYS is None:
+        CARD_KEYS = {r.window_spec(r.first_start(1_800_000_000_000)).name.rsplit(" ", 1)[0]: r.key for r in core.preopen_cards()}
+    return CARD_KEYS
+
+
+CARD_KEYS: dict[str, str] | None = None  # card_keys, made once
+
+
+def level_card(q: dict) -> str:
+    """A record's card as 预挂按价格档位's picker names it (1.155.19): its key (BTC-5M) — by its card's name for a record kept without
+    one (card_keys), the name itself for a card no longer quoted."""
+    return q["key"] or card_keys().get(q["card"]) or q["card"]
+
+
+LEVEL_GROUPS = (("crypto", "加密"), ("us", "美股"), ("other", "其他"))  # level_cards: the picker's quick picks, in their order
+
+
+def level_cards(qs: list[dict], old: ArchiveShare | None = None, first: str = "", last: str = "", after: str = "", week: str = "") -> list[dict]:
+    """The cards with records in 预挂按价格档位's span, for its market picker (1.155.19): ``key`` (level_card), ``label`` — the
+    chip's name on the control page (PREOPEN_MARKETS: BTC 5分, 英伟达), else the review's card name — ``group`` (LEVEL_GROUPS:
+    crypto, the round-the-clock coins; us, the US stock cards; other), the ``records`` in the span — with ``old``, the archived
+    ones of its dates too (kept by card and date: ``cdate``) — and the ``settled`` ones (a fill priced by the result; an archived
+    record has none); in the control page's chip order, cards it does not list after them."""
+    cards = {r.key: r for r in core.preopen_cards()}
+    order = [code for code, _ in core.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]]
+    labels = dict(core.CONTROL_FORMS["PREOPEN_MARKETS"]["options"])
+    coins = round_clock_coins()
+    seen: dict[str, dict] = {}
+
+    def entry(key: str, card: str) -> dict:
+        c = seen.get(key)
+        if c is None:
+            rolling = cards.get(key)
+            code = str(getattr(rolling, "short", "") or "")
+            group = "us" if getattr(rolling, "hours", "") == "us" else "crypto" if crypto_card(card, coins) else "other"
+            c = seen[key] = {"key": key, "label": labels.get(code) or card, "group": group, "records": 0, "settled": 0,
+                             "_at": order.index(code) if code in order else len(order)}
+        return c
+    for q in qs:
+        c = entry(level_card(q), q["card"])
+        c["records"] += 1
+        c["settled"] += 1 if q["settled"] else 0
+    if old is not None:
+        for (card, date), line in old.lines["cdate"].items():
+            if first <= date <= last and date > after and date_week(date, week):
+                entry(card_keys().get(card) or card, card)["records"] += line.records
+    return [{k: v for k, v in c.items() if k != "_at"} for c in sorted(seen.values(), key=lambda c: (c["_at"], c["label"]))]
 
 
 LEAD_BUCKETS = ((0.0, "撤单后才读到（成交时刻不详）"), (1.0, "开场前 1 分钟内"), (10.0, "开场前 1–10 分钟"), (60.0, "开场前 10–60 分钟"),

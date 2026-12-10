@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.18"
+VERSION = "1.155.19"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -17481,6 +17481,17 @@ def journal_week(value: str) -> str:
     return value if value in JOURNAL_WEEKS else ""
 
 
+LEVEL_PICK_MAX = 40  # level_pick: the cards a query may name at the most
+
+
+def level_pick(raw: str) -> tuple:
+    """预挂按价格档位's picked cards as journal.json?levels=1&cards=… names them (1.155.19): the pre-open cards' keys (BTC-5M,
+    preopen.level_card), each once, sorted; any other word dropped (the answers are kept by these words: a link's own words make
+    no body of their own), LEVEL_PICK_MAX at the most. () = every card."""
+    known = {rolling.key for rolling in preopen_cards()}
+    return tuple(sorted({w.strip() for w in str(raw or "")[:2000].split(",") if w.strip() in known})[:LEVEL_PICK_MAX])
+
+
 def journal_day(value: str, now_ms: int) -> str:
     """A query's day as Bot.journal_rows reads it, written one way: "today" → that Beijing date, a date that reads → it as
     2026-12-07, anything else → "" (any day — what journal_rows makes of it). 1.155.14 (outside audit E3): journal.json?rows kept
@@ -19380,6 +19391,8 @@ table{border-collapse:collapse;font-size:12.5px;width:100%;font-variant-numeric:
 .tbl tr.sub td{color:var(--muted)}.tbl tr.sub td:first-child{padding-left:22px}.tbl tr.sub.way td{font-size:11.5px}.tbl tr.sub.way td:first-child{padding-left:38px}.tbl tr.all td{font-weight:700;border-top:2px solid var(--line)}.tbl tr.dayrow td{cursor:pointer}.tbl tr.dayrow td:first-child{font-weight:600}.tbl tr.dayrow.open td{background:var(--chip)}#s-detail,#d-detail{margin-top:10px}#s-detail .day,#d-detail .day{margin:6px 2px}.tbl tr.grp td{font-weight:650;border-top:2px solid var(--line);background:var(--chip)}.tbl tr.rec td{cursor:pointer}.tbl tr.rec.open td{background:var(--chip)}.tbl tr.det>td{white-space:normal;padding:0;background:var(--chip)}.tbl tr.det:hover td{background:var(--chip)}#scat{font-weight:400;margin-left:4px}
 td,th{border-bottom:1px solid var(--line2);padding:6px 10px;text-align:left;vertical-align:top;white-space:nowrap}
 th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.03em;background:var(--chip)}tr:last-child td{border-bottom:0}tr:hover td{background:var(--chip)}td.wrap{white-space:normal;min-width:160px}
+.plchips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.plpk{margin-left:6px;vertical-align:baseline}
+@media (max-width:600px){.plchips{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:2px 0}.plchips::-webkit-scrollbar{display:none}.plchips .chip,.plchips .sep{flex:none}}
 .filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px}.filters .cardchips{display:contents}
 @media (max-width:600px){.filters .cardchips{display:flex;flex:0 0 100%;min-width:0;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:2px 0}.filters .cardchips::-webkit-scrollbar{display:none}.filters .cardchips .chip{flex:none;white-space:nowrap}.filters .sep.pre{display:none}}
 .search{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:14px 0 0}.search input{flex:1 1 240px;max-width:460px;font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--text);transition:box-shadow .15s}
@@ -19446,7 +19459,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <div class="tiles" id="tiles"></div>
 <div class="rangebar" id="rangebar"><div class="tbar" id="cbar"><span class="rlab">日期</span><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><p class="small mut rnote">下面的按市场、模型 EV 对实际盈亏、预挂按价格档位 / 开始小时都按这里选的日子（北京时间）</p></div>
 <section class="box" id="mktbox"><div class="hd" id="mkthd"><h2>按市场</h2><span class="sum" id="scrng">今天</span><button type="button" class="lnk" id="foldmkt">收起</button></div>
-<div class="body" id="mktbody"><div class="note fline" id="mktfilt" hidden></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span></h3><div id="p-levels"></div></div><div id="phbox" hidden><h3>预挂按开始小时 · <span id="phrng">今天</span> <span class="small mut" style="font-weight:normal">（北京时间，全部卡合在一起）</span></h3><div id="p-hours"></div></div></div></section>
+<div class="body" id="mktbody"><div class="note fline" id="mktfilt" hidden></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span><button type="button" class="lnk plpk" id="plpk" aria-expanded="false" aria-controls="plchips">市场：全部 ▾</button></h3><div class="plchips" id="plchips" role="group" aria-label="预挂按价格档位：选市场" hidden></div><div id="p-levels"></div></div><div id="phbox" hidden><h3>预挂按开始小时 · <span id="phrng">今天</span> <span class="small mut" style="font-weight:normal">（北京时间，全部卡合在一起）</span></h3><div id="p-hours"></div></div></div></section>
 <section class="box" id="h-ev" hidden><div class="hd" id="evhd"><h2>模型 EV 对实际盈亏</h2><span class="sum" id="evrng">今天</span><button type="button" class="lnk" id="foldev">收起</button></div>
 <div class="body" id="evbody"><div class="note fline" id="evfilt" hidden></div><div id="a-ev" hidden></div><details class="hint" id="p-ev" hidden><summary>说明</summary><p>模型：预挂在开场前挂单，那时这一场的价格基准还没定，每一边按 50% 胜率——47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 × 成交份数 − 成本；原策略按下单时的公平价：模型 EV = (公平价 − 买价) × 份数（吃单扣手续费）。实际 = 已结算的盈亏。</p><p>阴影是运气能解释的范围（模型 ±2σ）：一场只买到一边，要么全赢要么全输；同一场两边都成交，两边互相对冲，只算多出来的那部分；同一个市场的几笔由同一个结果结算、一起赢一起输，算一场。实际曲线在阴影里：和模型分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比模型说的少——预挂就是被知道方向的人吃了单，原策略就是模型把优势看高了（激进）；冲到阴影上面：比模型好（保守）。少于 30 场不下结论。近 7 天跌出下沿时 Telegram 每天最多提醒一次。</p><p>曲线按每场开场的时间（原策略按下单时间）一场一场累计，同一时刻开场的几个市场合成一个点，点太多时按时间均匀抽取（最后一个点总在）；右边写的是最后的累计数。原策略按下单日、预挂按场次开始日（北京时间）；日子跟着最上面的日期栏，和按市场一样（今天、昨天、近 7 天、近 30 天、全部、自定义日期，或“版本更新起”——从某个版本第一次运行的那一刻到现在，看改了以后怎么样）；筛选条选了市场、类型、挂/吃时只算原策略的记录。</p></details></div></section>
 <section class="box" id="sumbox"><div class="hd" id="sumhd"><h2>每日汇总</h2><span class="sum" id="sumsum"></span><button type="button" class="lnk" id="foldsum">收起</button></div>
@@ -19823,13 +19836,47 @@ function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owne
     hint("按场次开始的小时（北京时间）合在一起：所有卡、选的这几天里同一个小时算一行。预期 = 按五五开一份值 50¢ 减买价（47¢ 一份预期赚 3¢）；实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。"
       +"两边都成交的场次配成对的部分稳赚 1 − 两边价格；只成交一边：那边赢的场次 / 只成交一边的场次，赢的比例要高过保本线（买价）才赚。没成交就撤掉的单不在这里（归档只按日期记，分不出小时），所以没有成交率。"));
   el.replaceChildren(...kids)}
+// 1.155.19 (the owner, of 预挂按价格档位: "旁边加一个可以自定义市场选择的"): the cards its table counts — every card, or those picked
+// (the span's cards as chips, 加密 / 美股 / 其他 at a tap), kept in this browser; the picked ones' table read for them (journal.json?levels=1&…)
+let plPick=(()=>{try{const v=JSON.parse(localStorage.getItem("jrnplpick")||"[]");return Array.isArray(v)?v.filter(x=>typeof x==="string").slice(0,40):[]}catch(e){return[]}})(),plOpen=false;
+const lvCache={},lvBusy=new Set();
+function plSet(keys){plPick=keys;try{localStorage.setItem("jrnplpick",JSON.stringify(keys))}catch(e){}summary()}
+async function loadLevels(q){const at=okAt;if(lvBusy.has(q))return;lvBusy.add(q);
+  try{lvCache[q]={at,data:await fetchTimed(base+"/journal.json?"+q,readJ)}}
+  catch(e){lvCache[q]={at,error:e.message||"读取失败",data:(lvCache[q]||{}).data}}  // a failed re-read keeps what was shown
+  finally{lvBusy.delete(q)}
+  summary()}
+function plPicker(cards,pick){  // the button beside the heading says what is counted; the chips under it (shown on a tap) pick
+  const btn=document.getElementById("plpk"),row=document.getElementById("plchips"),names=cards.filter(c=>pick.includes(c.key)).map(c=>c.label);
+  const PL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],grp=PL_GROUPS.find(([g])=>{const ks=cards.filter(c=>c.group===g);return ks.length>1&&ks.length===pick.length&&ks.every(c=>pick.includes(c.key))});
+  btn.textContent="市场："+(!pick.length?"全部":grp?grp[1]+"（"+pick.length+" 张）":names.length<=2?names.join("、"):names.slice(0,2).join("、")+" 等 "+names.length+" 张")+(plOpen?" ▴":" ▾");
+  btn.setAttribute("aria-expanded",String(plOpen));row.hidden=!plOpen||!cards.length;
+  if(row.hidden){row.replaceChildren();return}
+  const at=row.scrollLeft,chip=(t,n,on,fn,title)=>{const b=$("button","chip"+(on?" on":""));b.type="button";b.append(t);if(n!=null)b.append($("span","n",num(n)));
+    b.title=title;b.setAttribute("aria-pressed",String(on));b.addEventListener("click",fn);return b};
+  const kids=[chip("全部",null,!pick.length,()=>plSet([]),"每张卡都算")];
+  PL_GROUPS.forEach(([g,t])=>{const ks=cards.filter(c=>c.group===g).map(c=>c.key);if(!ks.length||ks.length===cards.length)return;
+    const on=pick.length===ks.length&&ks.every(k=>pick.includes(k));kids.push(chip(t,null,on,()=>plSet(on?[]:ks),"只算"+t+"的 "+ks.length+" 张卡"))});
+  kids.push($("i","sep"));
+  cards.forEach(c=>{const on=pick.includes(c.key);
+    kids.push(chip(c.label,c.settled,on,()=>plSet(on?pick.filter(k=>k!==c.key):[...pick,c.key]),c.label+"：这段时间 "+num(c.records)+" 条记录，"+num(c.settled)+" 条已结算（数字）"))});
+  row.replaceChildren(...kids);if(at)row.scrollLeft=at}
 function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the user: "这个也可以用时间选择，给这个查看方式往上调"): under 按市场, on its days — each price level's settled fills against a coin toss (preopen.levels_between)
   const box=document.getElementById("plbox"),el=document.getElementById("p-levels");
   if(wait){if(!box.hidden)el.replaceChildren($("p","small mut",wait));return}  // (the days' figures on their way: the block keeps its place)
   if(!pl){box.hidden=true;el.replaceChildren();return}  // no pre-open mode (or the filter bar on: the mode's records are not the filter's)
   box.hidden=false;document.getElementById("plrng").textContent=label;
-  const d=$("dl");poEvRows(pl.ev,pl.pnl).forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
-  el.replaceChildren(...(d.children.length?[d]:[]),(pl.levels||[]).length?poLevels(pl.levels):$("p","small mut","这段时间预挂没有记录"),hint(PO_LEVEL_HINT))}
+  // 1.155.19: the cards picked (those of the span: a pick of none of them, or of all, counts every card)
+  const cards=pl.cards||[],have=new Set(cards.map(c=>c.key)),pick=plPick.filter(k=>have.has(k));plPicker(cards,pick);
+  let shown=pl,note=null;
+  if(pick.length&&pick.length<cards.length){
+    const q=["levels=1",...cardsRange(),"cards="+pick.map(encodeURIComponent).join(",")].join("&"),c=lvCache[q];if(!c||c.at!==okAt)loadLevels(q);
+    if(!c||!c.data){el.replaceChildren($("p","small "+(c&&c.error?"bad":"mut"),c&&c.error?"读取失败："+c.error:"读取中…"));return}
+    shown=c.data.preopen_levels||{levels:[]};
+    note=c.error?$("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"):$("p","small mut","只算选中的 "+pick.length+" 张卡"
+      +(shown.archive_left?"；两天前已撤、没成交的单归档时不分市场，较早日子的“场次”会偏少（有成交的、盈亏都不受影响）":"")+"。")}
+  const d=$("dl");poEvRows(shown.ev,shown.pnl).forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
+  el.replaceChildren(...(note?[note]:[]),...(d.children.length?[d]:[]),(shown.levels||[]).length?poLevels(shown.levels):$("p","small mut",pick.length?"选中的卡这段时间预挂没有记录":"这段时间预挂没有记录"),hint(PO_LEVEL_HINT))}
 async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.add(q);
   try{cardsCache[q]={at,data:await fetchTimed(base+"/journal.json?"+q,readJ)}}  // (1.155.10: fetchTimed)
   catch(e){cardsCache[q]={at,error:e.message||"读取失败",data:(cardsCache[q]||{}).data}}  // a failed re-read keeps what was shown
@@ -20682,6 +20729,7 @@ document.getElementById("wkbody").hidden=!wkOpen;document.getElementById("foldwk
 document.getElementById("tcard").addEventListener("change",e=>{tallyKey=e.target.value;try{localStorage.setItem("jrntallykey",tallyKey)}catch(err){}tallyLoad(0)});
 document.querySelectorAll("#tallybody .tq").forEach(b=>b.addEventListener("click",()=>{tallyRng=b.dataset.r;tallyLoad(0)}));
 document.querySelectorAll("#cbar .tq[data-r]").forEach(b=>b.addEventListener("click",()=>cardsPick(b.dataset.r)));  // 按市场's days (1.151.0)
+document.getElementById("plpk").addEventListener("click",()=>{plOpen=!plOpen;summary()});  // 1.155.19: 预挂按价格档位's market picker
 document.querySelectorAll("#cweek .tq").forEach(b=>b.addEventListener("click",()=>{cardWeek=b.dataset.w;cardOpen="";  // 1.154.80: 仅周末 / 仅工作日
   document.querySelectorAll("#cweek .tq").forEach(x=>x.classList.toggle("on",x===b));summary();analysis()}));  // (1.155.3: 模型 EV too)
 document.getElementById("cver").addEventListener("change",e=>{const v=e.target.value;if(v)cardsPick("","","",v);else cardsPick("today")});  // 1.154.70: since a version
@@ -21987,6 +22035,12 @@ class WebServer:
             first, last, since_ms, label = weekend_span(span, arg("from"), arg("to"), since, self.bot.market.now_ms())
             name = f"journal.json?weekend&span={span}&from={first}&to={last}&since={since_ms}&label={label}&scope={scope}"
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope)))
+        if flag("levels"):  # 1.155.19: 预挂按价格档位 over 按市场's span, the cards picked alone (level_pick) — kept as 按市场's bodies are
+            pick = level_pick((params.get("cards") or [""])[0])
+            first, last, since_ms, label = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS)
+            rng = arg("range") if not since_ms and (arg("range") in JOURNAL_RANGES or arg("range") == "all") else ""
+            name = f"journal.json?levels&range={rng}&from={first}&to={last}&since={since_ms}&label={label}&week={week}&cards={','.join(pick)}"
+            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_levels(arg("from"), arg("to"), arg("range"), since, week, pick)))
         if flag("cards") or flag("ev"):  # 按市场 over a range of days (1.151.0): today, yesterday, 7d, 30d, all, or from..to — or since a version (1.154.70)
             flt, what = self.filter_of(params), "cards" if flag("cards") else "ev"
             first, last, since_ms, label = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS)
@@ -30878,9 +30932,20 @@ class Bot:
         """The pre-open mode's 按市场 rows over the Beijing dates ``first``..``last`` (LiveBot.preopen_cards); none here."""
         return []
 
-    def preopen_levels(self, first: str, last: str, since_ms: int = 0, week: str = "") -> dict | None:
+    def preopen_levels(self, first: str, last: str, since_ms: int = 0, week: str = "", pick: tuple = ()) -> dict | None:
         """The pre-open mode's 预挂按价格档位 over those dates (LiveBot.preopen_levels, 1.154.35); None here: the block is not shown."""
         return None
+
+    def journal_levels(self, frm: str = "", to: str = "", rng: str = "", since: str = "", week: str = "", pick: tuple = ()) -> dict:
+        """journal.json?levels=1&range=… | from=…&to=… | since=…&week=…&cards=KEY,KEY — 预挂按价格档位 over 按市场's span, the cards
+        picked alone (1.155.19, the owner: "旁边加一个可以自定义市场选择的"). Every card's table comes with 按市场's own rows
+        (journal_cards) and today's with the analysis; this one is read only when the picker holds some of the span's cards."""
+        now_ms = self.market.now_ms()
+        d0, d1, since_ms, label = journal_span(frm, to, rng, since, now_ms, CARDS_MAX_DAYS, self.version_starts())
+        week = journal_week(week)
+        label += f" · {JOURNAL_WEEKS[week]}" if week else ""
+        return {"version": VERSION, "server_ms": now_ms, "from": d0.isoformat(), "to": d1.isoformat(), "label": label, "week": week,
+                "pick": list(pick), "preopen_levels": self.preopen_levels(d0.isoformat(), d1.isoformat(), since_ms, week, pick)}
 
     def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
         """The pre-open mode's 预挂按开始小时 over those dates (LiveBot.preopen_hours, 1.154.86); None here: the block is not shown."""
