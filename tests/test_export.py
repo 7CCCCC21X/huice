@@ -316,7 +316,9 @@ async def the_preopen_files() -> None:
     first = col(recs[1])
     assert first == {"场次": rows[0]["slug"].split("@")[0], "卡片": "BTC 5分涨跌", "场次名": "BTC 5分涨跌 11-0x", "开场时间": "2026-11-07 00:50:00", "星期": "周六",
                      "档位价": "0.47", "每边份数": "100.0", "第几次挂": "1", "状态": "已结算", "挂出涨": "1", "挂出跌": "1", "成交涨": "100.0", "成交跌": "0.0", "成交份数": "100.0",
-                     "成交额": "47.0", "结果": "涨", "盈亏": "53.0", "涨边盈亏": "53.0", "跌边盈亏": "", "按五五开预期": "3.0", "挂出时距开场（分钟）": "1433.3",
+                     "成交额": "47.0", "结果": "涨", "盈亏": "53.0", "涨边盈亏": "53.0", "跌边盈亏": "", "按五五开预期": "3.0",
+                     "返佣预估": "0.235",  # (1.155.20: 25% of its takers' fee, 2% × 47¢ a share: 100 × 0.0094 × 0.25)
+                     "挂出时距开场（分钟）": "1433.3",
                      "首次成交距开场（分钟）": "10.0", "撤单用时（秒）": "0.6",
                      **{c: "" for c in m.Bot.PREOPEN_RECORD_COLUMNS[-m.Bot.PREOPEN_LISTING_CELLS:]}}, first  # (1.154.90: not placed at its listing — none of 发布就挂's)
     assert [col(r)["开场时间"] for r in recs[1:]] == sorted(col(r)["开场时间"] for r in recs[1:]), "the earliest window first"
@@ -389,6 +391,12 @@ async def the_preopen_files() -> None:
     assert (float(sides["涨"]["成交份数"]), float(sides["跌"]["成交份数"]), round(float(sides["涨"]["盈亏"]) + float(sides["跌"]["盈亏"]), 4)) == (280.0, 260.0, float(total["盈亏"])), sides
     assert (sides["涨"]["盈亏"], sides["跌"]["盈亏"], sides["跌"]["赢"], sides["跌"]["输"]) == ("91.9", "-69.8", "1", "2"), sides  # (down: two losses to "up", the 50/50 a gain of 3)
     assert {cell(r)["行"] for r in tabs[1:] if r[0] == "按天"} == {"11-07", "11-08"}
+    # 1.155.20 (the owner: "加上个返佣预估"): the maker rebate, 25% of the takers' fee (2% × min(p, 1 − p) a share; no rate on these
+    # orders: 200 bps) — on the review's lines the settled fills' (0.235 + 0.0705 + 0.47 + 0.129 + 0.235), on a window's every fill's
+    assert (total["返佣预估"], sides["涨"]["返佣预估"], sides["跌"]["返佣预估"], levels[1]["返佣预估"]) == ("1.1395", "0.5405", "0.599", "0.129"), (total, sides, levels)
+    assert (two["返佣预估"], w["00:20:00"]["返佣预估"], w["00:50:00"]["返佣预估"]) == ("0.599", "0.1175", "0.235"), "a window's: its fills', settled or not"
+    assert (card["返佣预估"], d[("按天（含累计）", "2026-11-08 周日")]["返佣预估"]) == ("1.1395", "0.834"), card
+    assert [r for r in recs[1:] if col(r)["状态"] == "待结算"][0][recs[0].index("返佣预估")] == "0.1175"
     # nothing recorded: said
     bot.preopen_rows = lambda: []
     bot.preopen_review = lambda: None

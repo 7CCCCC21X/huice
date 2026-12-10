@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.19"
+VERSION = "1.155.20"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -19834,7 +19834,8 @@ function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owne
     if(up.length)kids.push(line("赚得最多：",pick(up,3)));if(down.length)kids.push(line("亏得最多：",pick(down,3)))}
   kids.push(ph.length?wkTable(ph,"开始（北京时间）",false):$("p","small mut","这段时间预挂没有有成交的场次"),
     hint("按场次开始的小时（北京时间）合在一起：所有卡、选的这几天里同一个小时算一行。预期 = 按五五开一份值 50¢ 减买价（47¢ 一份预期赚 3¢）；实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。"
-      +"两边都成交的场次配成对的部分稳赚 1 − 两边价格；只成交一边：那边赢的场次 / 只成交一边的场次，赢的比例要高过保本线（买价）才赚。没成交就撤掉的单不在这里（归档只按日期记，分不出小时），所以没有成交率。"));
+      +"两边都成交的场次配成对的部分稳赚 1 − 两边价格；只成交一边：那边赢的场次 / 只成交一边的场次，赢的比例要高过保本线（买价）才赚。没成交就撤掉的单不在这里（归档只按日期记，分不出小时），所以没有成交率。"
+      +"返佣预估 = 吃单方手续费的 25%（Predict 给挂单方的返佣），不算在实际里。"));
   el.replaceChildren(...kids)}
 // 1.155.19 (the owner, of 预挂按价格档位: "旁边加一个可以自定义市场选择的"): the cards its table counts — every card, or those picked
 // (the span's cards as chips, 加密 / 美股 / 其他 at a tap), kept in this browser; the picked ones' table read for them (journal.json?levels=1&…)
@@ -19875,7 +19876,7 @@ function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the use
     shown=c.data.preopen_levels||{levels:[]};
     note=c.error?$("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"):$("p","small mut","只算选中的 "+pick.length+" 张卡"
       +(shown.archive_left?"；两天前已撤、没成交的单归档时不分市场，较早日子的“场次”会偏少（有成交的、盈亏都不受影响）":"")+"。")}
-  const d=$("dl");poEvRows(shown.ev,shown.pnl).forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
+  const d=$("dl");[...poRebate(shown),...poEvRows(shown.ev,shown.pnl)].forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
   el.replaceChildren(...(note?[note]:[]),...(d.children.length?[d]:[]),(shown.levels||[]).length?poLevels(shown.levels):$("p","small mut",pick.length?"选中的卡这段时间预挂没有记录":"这段时间预挂没有记录"),hint(PO_LEVEL_HINT))}
 async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.add(q);
   try{cardsCache[q]={at,data:await fetchTimed(base+"/journal.json?"+q,readJ)}}  // (1.155.10: fetchTimed)
@@ -19984,15 +19985,20 @@ function poEvRows(e,pnl){  // 预期对实际 and 差在哪 (1.154.34): the sett
   return [["预期对实际",["按五五开预期 ",poPn(e.ev),"，实际 ",poPn(pnl),"，差 ",poPn(pnl-e.ev),e.z!=null?"（偏离 "+(e.z>=0?"+":"−")+Math.abs(e.z).toFixed(1)+"σ）":""]],
     // 1.154.82 (an outside audit, 11-28): ev_line splits an unequal window — its pairs under 两边都成交, its excess under 只成交一边
     ["差在哪",(b.windows?"两边都成交 "+b.windows+" 场（配成对的部分）"+money(b.pnl)+" · ":"")+(o.windows?"只成交一边（含两边不等时多出的）"+o.windows+" 场 "+money(o.pnl)+"，成交那边赢 "+o.won+" 场（"+Math.round(o.won*100/o.windows)+"%）":"没有只成交一边的场次")]]}
-const PO_LEVEL_HINT="按价格档：预期 = (50¢ − 买价) × 已结算的成交份数，按五五开算，47¢ 一份预期赚 3¢；实际 − 预期就是结果给的或拿走的，偏离在 ±2σ 以内可以是运气。只成交一边时，成交那边赢的占比要高过买价（47¢ 要赢过 47%）才赚钱，明显低于保本线就是被挑着吃；两边都成交的那几场，配成对的部分是对冲，每对赚 1 − 两边价格，两边份数不等时多出的部分是单边押注，算在只成交一边里。";
+const PO_LEVEL_HINT="按价格档：预期 = (50¢ − 买价) × 已结算的成交份数，按五五开算，47¢ 一份预期赚 3¢；实际 − 预期就是结果给的或拿走的，偏离在 ±2σ 以内可以是运气。只成交一边时，成交那边赢的占比要高过买价（47¢ 要赢过 47%）才赚钱，明显低于保本线就是被挑着吃；两边都成交的那几场，配成对的部分是对冲，每对赚 1 − 两边价格，两边份数不等时多出的部分是单边押注，算在只成交一边里。"
+  +"返佣预估：Predict 给挂单方的返佣，涨跌类市场是吃单方手续费的 25%（手续费 = 2% × 两边价格里小的那个，49¢ 一份吃单付 0.98¢，返你 0.245¢），成交那一刻就发；"
+  +"这里按成交时的价值估，不算在盈亏里。返佣大多以对面那边的份额发，那边赢了才变成钱，实际到手一般比估的略少几个百分点。";
+// 1.155.20 (the owner, 12-10: "加上个返佣预估"): Predict pays a resting order's maker 25% of the fee its taker paid (up/down markets) —
+// the settled fills' share of it beside their P&L (preopen.maker_rebate: 25% × the market's rate × min(p, 1 − p) a share), never in it
+const poRebate=r=>r&&r.settled&&r.rebate?[["返佣预估",[money(r.rebate)," · 盈亏 + 返佣 ",poPn(r.pnl+r.rebate)]]]:[];
 function poLevels(rows,key){  // 按价格档位 (1.154.34; the user: "47 抽 3 个点，期望值盈利跟实际盈利对比"): each level's settled fills against a coin toss (preopen.ev_line) — worth 50¢ − the price a share at the order, what they made, and where the gap came from
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s},zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—";
-  return table(["档位","有成交 / 场次","已结算","已结算份数","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
+  return table(["档位","有成交 / 场次","已结算","已结算份数","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","返佣预估","两边都成交","只成交一边：那边赢"],
     rows.map(r=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{};
       return [r.name,num(r.windows_filled??r.filled_windows??0)+" / "+num(r.windows),r.settled||"—",sh?num(sh):"—",sh?per(0.5-r.price)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",
-        sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
-        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算","已结算份数"],key})}
+        sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",sh?sk(money(r.rebate||0)+"（每份 "+per((r.rebate||0)/sh)+"）",r.rebate||0):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
+        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}),{first:["实际","实际 − 预期（偏离）","返佣预估","预期","每份：预期 → 实际","已结算","已结算份数"],key})}
 function dayDetail(rows){  // under the daily summary (1.115.0): the opened day's records (the filter's; journal.json?rows=1&day=…), by card with each card's figures first
   const el=document.getElementById("d-detail"),r=dayOpen&&rows?rows.find(x=>x.day===dayOpen):null;if(!r){el.replaceChildren();el.hidden=true;return}
   const fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{dayOpen="";summary()});
@@ -20055,13 +20061,14 @@ function versions(a){  // 按设置版本: one table per setting that changed, a
     b.addEventListener("click",()=>{verAll=!verAll;versions(a)});vb.append(b)}}
 const poPn=x=>{const b=$("b","",money(x));b.className=tone(x);return b},poWl=r=>r.settled?r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）":"—";
 function poTable(rows,key){  // the pre-open mode's summary table: a row per day / card / start hour (1.155.10: key — each its own sort, sortable)
-  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.withdrawn||"—"]),{first:["盈亏","已结算","待结算"],key})}
+  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","返佣预估","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.settled?sk(money(r.rebate||0),r.rebate||0):"—",r.withdrawn||"—"]),{first:["盈亏","返佣预估","已结算","待结算"],key})}
 function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledger — the totals, by day / card / start hour / side, the windows that filled
   const el=document.getElementById("a-preopen");el.replaceChildren();
   const t=po.total,d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};
   p("场次",t.windows+"（记录 "+t.records+"，挂着 "+t.resting+" 场、预留 "+usd(po.resting_usd)+"，没成交撤掉 "+t.withdrawn+"）");
   p("有成交",(t.windows_filled??t.filled_windows)+" 场 · "+num(t.filled)+" 份 · "+usd(t.volume)+(t.pending?" · 待结算 "+t.pending+" 场":""));
   p("已结算",t.settled?[t.settled+" 场（赢 "+t.wins+" 输 "+t.losses+(t.ties?" 平 "+t.ties:"")+"）盈亏 ",poPn(t.pnl)," · 平均每场 ",poPn(t.pnl/t.settled)]:"还没有结算的场次");
+  poRebate(t).forEach(([k,v])=>p(k,v));  // 1.155.20
   poEvRows(po.ev,t.pnl).forEach(([k,v])=>p(k,v));  // 1.154.34: the settled fills against a coin toss, and where the gap came from
   if(po.archive_note)el.append($("p","small warn","⚠️ "+po.archive_note));  // 1.154.53: the archive's records not counted in yet (being counted in the background)
   el.append(d,...bigTable("按日期",poTable(po.days||[],"days"),(po.days||[]).length),$("div","sub","按标的"),poTable(po.cards||[],"cards"));
@@ -20069,7 +20076,7 @@ function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledge
   el.append(...bigTable("按开始时间",poTable(po.hours||[],"hours"),(po.hours||[]).length));
   if((po.weekly||[]).length){const go=$("button","lnk","看完整的周末数据 ↑");go.type="button";go.addEventListener("click",()=>{wkFold(true);document.getElementById("wkbox").scrollIntoView({block:"start"})});
     const h=$("div","sub","周末 vs 工作日（按场次开始时间；周末 = 北京时间周六 00:00 到周一 08:00，和“周末也挂”的开关同一区间） ");h.append(go);el.append(h,poTable(po.weekly,"weekly"))}  // 1.154.80: the whole of it above
-  el.append($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏"],(po.sides||[]).map(r=>[r.name,r.records,r.filled_windows||"—",num(r.filled),usd(r.volume),poWl(r),r.settled?poPn(r.pnl):"—"]),{first:["盈亏","已结算"]}));
+  el.append($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏","返佣预估"],(po.sides||[]).map(r=>[r.name,r.records,r.filled_windows||"—",num(r.filled),usd(r.volume),poWl(r),r.settled?poPn(r.pnl):"—",r.settled?money(r.rebate||0):"—"]),{first:["盈亏","返佣预估","已结算"]}));
   if((po.recent||[]).length){const res=x=>x==="up"?"涨":x==="down"?"跌":x==="split"?"平":"未出";
     const fl=m=>sk(m==null?"—":m<0?"撤单后才读到":m>=120?(m/60).toFixed(1)+" 小时":m.toFixed(0)+" 分钟",m==null||m<0?null:m);  // 1.151.0: the first fill seen, this long before the start
     el.append(...bigTable("有成交的场次（最近 "+po.recent.length+" 场，新的在前）",table(["开始","场次","涨成交","跌成交","价格","成交额","结果","盈亏","状态","挂上时距开场","成交时距开场","撤单确认","第几次报价"],
@@ -20650,11 +20657,11 @@ async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);
 function wkTable(rows,head,denom,opt){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones (1.155.10: opt.key, opt.ord as anaTable's)
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
-  return table([head,denom?"有成交 / 场次（成交率）":"有成交场次","已结算份数","成交额","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","两边都成交","只成交一边：那边赢"],
+  return table([head,denom?"有成交 / 场次（成交率）":"有成交场次","已结算份数","成交额","每份：预期 → 实际","预期","实际","实际 − 预期（偏离）","返佣预估","两边都成交","只成交一边：那边赢"],
     rows.map((r,i)=>{const sh=r.settled_shares||0,b=r.both||{},o=r.one||{},fw=r.windows_filled??r.filled_windows??0;  // 1.154.82: windows with a fill, not records (past 100%)
       return [opt&&opt.ord?sk(r.name,i):r.name,denom?num(fw)+" / "+num(r.windows||0)+"（"+pc(fw,r.windows||0)+"）":num(fw),sh?num(sh):"—",r.volume?usd(r.volume):"—",
-        sh?per(r.ev/sh)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
-        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+(r.avg_price!=null?"，保本 "+Math.round(r.avg_price*100)+"%":"")+"）":"—"]}),{first:["实际","实际 − 预期（偏离）","预期","每份：预期 → 实际","已结算份数"],key:opt&&opt.key})}
+        sh?per(r.ev/sh)+" → "+per(r.pnl/sh):"—",sh?money(r.ev):"—",sh?poPn(r.pnl):"—",sh?span(poPn(r.pnl-r.ev),zt(r.z)):"—",sh?sk(money(r.rebate||0),r.rebate||0):"—",b.windows?span(b.windows+" 场 ",poPn(b.pnl)):"—",
+        o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+(r.avg_price!=null?"，保本 "+Math.round(r.avg_price*100)+"%":"")+"）":"—"]}),{first:["实际","实际 − 预期（偏离）","返佣预估","预期","每份：预期 → 实际","已结算份数"],key:opt&&opt.key})}
 function wkWeeks(rows){  // ② a line a weekend, the newest first; a line opened shows that weekend's cards and stretches
   if(!rows.length)return [$("p","small mut","这段时间没有周末的记录")];
   if(wkPickSat&&!rows.some(r=>r.sat===wkPickSat))wkPickSat="";
@@ -24680,7 +24687,7 @@ class Bot:
     #                         every card over a month would leave TALLY_KEEP_CHUNKS of them, 50 MB, for a page that looks at a card at a time)
     TALLY_LINES = 15      # /tally over several cards: this many cards' own lines (the most filled windows first), the rest counted
     PREOPEN_RECORD_COLUMNS = ("场次", "卡片", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "状态", "挂出涨", "挂出跌", "成交涨", "成交跌",
-                              "成交份数", "成交额", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "按五五开预期", "挂出时距开场（分钟）",
+                              "成交份数", "成交额", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "按五五开预期", "返佣预估", "挂出时距开场（分钟）",
                               "首次成交距开场（分钟）", "撤单用时（秒）",
                               # 1.154.90 (/preopen 排队): a record placed the moment its window was listed — the moments around the listing,
                               # and what stood ahead on the book as it rested (preopen.look_queue); empty on the others
@@ -24696,14 +24703,14 @@ class Bot:
                            "首次成交距开场（秒）", "涨边首次成交距开场（秒）", "跌边首次成交距开场（秒）", "首次成交时刻", "首次成交时标的价", "起点价", "终点价",
                            "首次成交到开场标的涨跌（%）", "场内涨跌（%）", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "挂出时距开场（分钟）")
     PREOPEN_SUMMARY_COLUMNS = ("表", "行", "挂出记录", "场次", "还挂着", "有成交记录", "成交份数", "成交额", "待结算记录", "待结算成本", "已结算记录", "赢", "输", "平",
-                               "盈亏", "已撤没成交", "档位价", "每边份数", "已结算份数", "按五五开预期", "偏离σ", "两边都成交场次", "两边都成交盈亏",
+                               "盈亏", "返佣预估", "已撤没成交", "档位价", "每边份数", "已结算份数", "按五五开预期", "偏离σ", "两边都成交场次", "两边都成交盈亏",
                                "只成交一边场次", "只成交一边赢", "只成交一边盈亏")
     # 1.154.87 (the owner: "导出数据……再弄的详细一点 后面方便复盘"): /export 预挂's 每场 — a window a row, its levels and re-quotes together
     # (preopen.window_lines) — and 复盘明细, the tables of preopen.detail_tables over the export's days
     PREOPEN_WINDOW_COLUMNS = ("场次", "卡片", "开场时间", "星期", "开始小时", "周末", "挂出档位", "有成交档位", "成交涨", "成交跌", "涨边均价", "跌边均价", "成本",
-                              "两边都成交", "配对份数", "多出的一边", "多出份数", "先成交的一边", "结果", "盈亏", "盈亏率（%）", "按五五开预期", "实际−预期",
+                              "两边都成交", "配对份数", "多出的一边", "多出份数", "先成交的一边", "结果", "盈亏", "返佣预估", "盈亏率（%）", "按五五开预期", "实际−预期",
                               "首次成交距开场（分钟）", "状态")
-    PREOPEN_DETAIL_COLUMNS = ("表", "行", "有成交场次", "成交份数", "成交额", "已结算份数", "已结算成本", "盈亏", "盈亏率（%）", "按五五开预期", "实际−预期", "偏离σ",
+    PREOPEN_DETAIL_COLUMNS = ("表", "行", "有成交场次", "成交份数", "成交额", "已结算份数", "已结算成本", "盈亏", "返佣预估", "盈亏率（%）", "按五五开预期", "实际−预期", "偏离σ",
                               "两边都成交场次", "两边都成交盈亏", "只成交一边场次", "只成交一边赢", "只成交一边胜率（%）", "只成交一边盈亏", "均价（保本线）",
                               "待结算份数", "累计盈亏")
     # 1.154.88 (/export 周末时段): the weekend's half hours as three other traders' weekend_idle_combined.csv counts theirs — its first two
@@ -24934,7 +24941,8 @@ class Bot:
                 [w["window"], w["card"], when(w["start_ms"]).strftime("%Y-%m-%d %H:%M:%S"), WEEKDAYS[when(w["start_ms"]).weekday()], w["hour"],
                  "是" if w["weekend"] else "", w["levels"], w["levels_filled"], r4(w["up"]), r4(w["down"]), r4(w["avg_up"]), r4(w["avg_down"]), r4(w["cost"]),
                  "是" if w["both"] else "", r4(w["pairs"]) if w["both"] else "", side.get(w["heavy"], ""), r4(w["excess"]) if w["heavy"] else "",
-                 side.get(w["first"], ""), result.get(w["result"], ""), r4(w["pnl"]), "" if w["roi"] is None else w["roi"], r4(w["ev"]),
+                 side.get(w["first"], ""), result.get(w["result"], ""), r4(w["pnl"]), r4(w["rebate"]) if w["up"] > 0 or w["down"] > 0 else "",
+                 "" if w["roi"] is None else w["roi"], r4(w["ev"]),
                  "" if w["pnl"] is None or w["ev"] is None else r4(w["pnl"] - w["ev"]), r4(w["fill_lead_min"]), w["status"]] for w in windows])
             filled = sum(1 for w in windows if w["up"] > 0 or w["down"] > 0)
             out.append(Document(f"preopen-windows-{self.export_stamp()}.csv", data,
@@ -24947,7 +24955,7 @@ class Bot:
                 for r in lines:
                     both, one = r["both"], r["one"]
                     rows.append([table, r["name"], r["windows_filled"], r4(r["filled"]), r4(r["volume"]), r4(r["settled_shares"]), r4(r["settled_cost"]),
-                                 r4(r["pnl"]), "" if r["roi"] is None else r["roi"], r4(r["ev"]), r4(r["pnl"] - r["ev"]), "" if r["z"] is None else r["z"],
+                                 r4(r["pnl"]), r4(r["rebate"]), "" if r["roi"] is None else r["roi"], r4(r["ev"]), r4(r["pnl"] - r["ev"]), "" if r["z"] is None else r["z"],
                                  both["windows"], r4(both["pnl"]), one["windows"], one["won"], "" if r["one_rate"] is None else r["one_rate"], r4(one["pnl"]),
                                  r4(r["avg_price"]), r4(r["pending_shares"]) if r["pending_shares"] else "", r4(r["running"]) if "running" in r else ""])
             out.append(Document(f"preopen-detail-{self.export_stamp()}.csv", await _blocking(self.export_csv, self.PREOPEN_DETAIL_COLUMNS, rows),
@@ -25112,6 +25120,7 @@ class Bot:
                                 r4(q["filled_up"]), r4(q["filled_down"]), r4(q["filled"]), r4(q["volume"]), result.get(q["result"], ""), r4(q["pnl"]),
                                 r4(q["side_pnl"]["up"]) if q["filled_up"] > 0 else "", r4(q["side_pnl"]["down"]) if q["filled_down"] > 0 else "",
                                 r4((0.5 - q["price"]) * q["filled"]) if q["filled"] > 0 else "",
+                                r4(q["rebate"]) if q["filled"] > 0 else "",  # 1.155.20 (preopen.maker_rebate)
                                 "" if q["lead_min"] is None else round(q["lead_min"], 1), "" if q["fill_lead_min"] is None else round(q["fill_lead_min"], 1),
                                 "" if q["cancel_s"] is None else round(q["cancel_s"], 1), *self.preopen_listing_cells(pair)]))
         out.sort(key=lambda x: x[0])
@@ -25163,7 +25172,7 @@ class Bot:
                               ("已结算记录", "settled"), ("赢", "wins"), ("输", "losses"), ("平", "ties"), ("已撤没成交", "withdrawn")):
                 if key in r:
                     row[col[name]] = r[key]
-            for name, key in (("成交份数", "filled"), ("成交额", "volume"), ("待结算成本", "pending_cost"), ("盈亏", "pnl"), ("档位价", "price"), ("每边份数", "size")):
+            for name, key in (("成交份数", "filled"), ("成交额", "volume"), ("待结算成本", "pending_cost"), ("盈亏", "pnl"), ("返佣预估", "rebate"), ("档位价", "price"), ("每边份数", "size")):
                 if key in r:
                     row[col[name]] = r4(r[key])
             ev = ev if ev is not None else r if "settled_shares" in r else None

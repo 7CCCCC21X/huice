@@ -875,7 +875,8 @@ async def browser_check(bot, data):
                      "47¢×30", "+3.0¢ → +3.0¢", "+$3.60", "1/2（50%，保本 47%）", "43¢×80", "+7.0¢ → −43.0¢", "+$5.60", "−$34.40", "−$40.00（−1.0σ）", "0/1（0%，保本 43%）"):
             assert want in ltxt, (want, ltxt)
         heads = await page.locator("#plbox .tbl th").all_inner_texts()
-        assert heads == ["档位", "实际", "实际 − 预期（偏离）", "预期", "每份：预期 → 实际", "已结算", "已结算份数", "有成交 / 场次", "两边都成交", "只成交一边：那边赢"], heads  # (1.155.3)
+        assert heads == ["档位", "实际", "实际 − 预期（偏离）", "返佣预估", "预期", "每份：预期 → 实际", "已结算", "已结算份数", "有成交 / 场次", "两边都成交",
+                         "只成交一边：那边赢"], heads  # (1.155.3; 1.155.20: 返佣预估 among the first)
         assert await page.evaluate("!!(document.getElementById('s-cards').compareDocumentPosition(document.getElementById('plbox'))&Node.DOCUMENT_POSITION_FOLLOWING)")
         assert await page.evaluate("!!(document.getElementById('plbox').compareDocumentPosition(document.getElementById('anabody'))&Node.DOCUMENT_POSITION_FOLLOWING)"), "above 复盘分析"
         gold = page.locator("#s-cards tr.dayrow", has_text="黄金 15分涨跌")

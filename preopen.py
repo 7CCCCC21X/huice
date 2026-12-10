@@ -563,6 +563,12 @@ class Ledger:
             total += sum(x for _, p in sorted(late.items(), key=order) for d, x in late_entries(p) if d == day)
         return total
 
+    def day_rebate(self, day: str) -> float:
+        """1.155.20: the maker rebate (pair_rebate) on the fills of the records day_pnl sums — those accounted on a Beijing day."""
+        if not self.in_step():
+            self.reindex()
+        return sum(pair_rebate(p) for p in (self.scored.get(day) or {}).values() if p.get("accounted_day") == day)
+
     def holder(self, digest: str) -> dict | None:
         """The record one of whose orders has this hash (Controller.before_send). By the index: the walk it replaces went
         through every record from the oldest to the one being sent, the newest, four times a pair (Audit
@@ -1871,7 +1877,7 @@ def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
         out.append({**r, "price": k[0], "size": k[1], **ev_line(group)})
     total = review_summary("全部", qs)
     cards = level_cards(spanned, old if counts else None, first, last, after, week)
-    return {"levels": out, "ev": ev_line(qs), "pnl": total["pnl"], "settled": total["settled"], "cards": cards,
+    return {"levels": out, "ev": ev_line(qs), "pnl": total["pnl"], "settled": total["settled"], "rebate": total["rebate"], "cards": cards,
             **({"archived": counts and not picked} if scope or picked else {}),
             **({"pick": sorted(picked), "archive_left": bool(in_range)} if picked else {})}
 
@@ -2579,10 +2585,46 @@ def fill_trail(order: dict) -> list[tuple[int, float]]:
     return trail
 
 
+# 1.155.20 (the owner, 12-10: "加上个返佣预估"): Predict's maker rebate (docs.predict.fun, Maker Rebates) — the maker of a fill on an
+# eligible market is paid a share of the fee its taker paid on that fill, in the fill's own transaction, nothing to claim: UP/DOWN
+# 25%, Crypto 25% (Finance, Politics, Tech, Economics, Culture, Weather 30%). Every market this mode quotes is an up/down one. A
+# taker pays rate × min(p, 1 − p) a share (core.taker_fee): the taker of a pre-open fill buys the other side at 1 − p (nearly
+# always: 7,596 of 7,652 fills) or sells ours at p — min(p, 1 − p) either way. Checked on the owner's account over the windows of
+# 12-04 to 12-10 (Predict's match events, every taker's own fee): the takers' fees on this mode's fills $1,853.60, a quarter
+# $463.40; this estimate from the records alone $465.30. Paid mostly in the taker's shares — the other side's, $1 a share if that
+# side wins: $445.47 of it came to money. Predict calls the program a trial it may change or end: MAKER_REBATE_SHARE then.
+MAKER_REBATE_SHARE = 0.25
+REBATE_FEE_BPS = 200  # the taker rate where a record's order does not say it (an order whose request was not kept): the up/down markets', 12-10
+
+
+def order_fee_bps(order: dict | None) -> int:
+    """The taker rate a record's order was signed with (feeRateBps: the market's own, what its takers pay), REBATE_FEE_BPS where
+    the order says none."""
+    signed = (((order or {}).get("body") or {}).get("data") or {}).get("order") or {}
+    try:
+        bps = int(signed.get("feeRateBps"))
+    except (TypeError, ValueError):
+        return REBATE_FEE_BPS
+    return bps if 0 <= bps <= 1000 else REBATE_FEE_BPS
+
+
+def maker_rebate(price: float, shares: float, bps: int) -> float:
+    """What a resting buy at ``price`` that ``shares`` filled is paid back: MAKER_REBATE_SHARE of its takers' fee, in USDT at the fill."""
+    return MAKER_REBATE_SHARE * core.taker_fee(price, bps) * shares if shares > 0 else 0.0
+
+
+def pair_rebate(pair: dict) -> float:
+    """A record's maker rebate, both sides (quote_made's ``rebate``), without making its whole quote."""
+    price, _ = pair_quote(pair)
+    orders = pair.get("orders") or {}
+    return sum(maker_rebate(price, float((orders.get(side) or {}).get("filled") or 0), order_fee_bps(orders.get(side))) for side in ("up", "down"))
+
+
 def quote_made(pair: dict) -> dict:
     price, shares = pair_quote(pair)
     orders = pair.get("orders") or {}
     filled = {side: float((orders.get(side) or {}).get("filled") or 0) for side in ("up", "down")}
+    rebate = {side: maker_rebate(price, filled[side], order_fee_bps(orders.get(side))) for side in ("up", "down")}  # 1.155.20
     total = filled["up"] + filled["down"]
     accounted = bool(pair.get("accounted"))
     result = pair.get("result") if pair.get("result") in {"up", "down", "split"} else ""
@@ -2607,6 +2649,7 @@ def quote_made(pair: dict) -> dict:
             "price": price, "shares": shares, "volume": total * price, "settled": accounted and total > 0, "pending": total > 0 and not accounted,
             "pnl": float(pair.get("pnl") or 0) if accounted and total > 0 else None, "result": result,
             "side_pnl": {side: ((payout if side == "up" else 1 - payout) - price) * filled[side] if payout is not None else None for side in ("up", "down")},
+            "rebate": rebate["up"] + rebate["down"], "side_rebate": rebate,  # 1.155.20: the maker rebate its fills were paid (maker_rebate)
             "attempt": int(pair.get("attempt") or 0),
             "lead_min": (start - int(pair["created_ms"])) / 60_000 if pair.get("created_ms") else None,
             "fill_lead_min": (start - min(seen)) / 60_000 if seen else None,  # the first fill seen, this long before the start (negative: read after it)
@@ -2631,6 +2674,7 @@ def review_summary(name: str, qs: list[dict]) -> dict:
             "volume": round(sum(q["volume"] for q in qs), 4), "pending": sum(1 for q in qs if q["pending"]),
             "settled": len(settled), "wins": sum(1 for q in settled if q["pnl"] > 1e-9), "losses": sum(1 for q in settled if q["pnl"] < -1e-9),
             "ties": sum(1 for q in settled if abs(q["pnl"]) <= 1e-9), "pnl": round(sum(q["pnl"] for q in settled), 4),
+            "rebate": round(sum(q["rebate"] for q in settled), 4),  # 1.155.20: the maker rebate on the settled fills, beside their P&L
             "pending_cost": round(sum(q["volume"] for q in qs if q["pending"]), 4),
             "withdrawn": sum(1 for q in qs if q["accounted"] and q["filled"] <= 0)}
 
@@ -2651,7 +2695,8 @@ def review_side(name: str, side: str, qs: list[dict]) -> dict:
     return {"name": name, "records": len(sent), "filled_windows": len(filled), "filled": round(sum(q[f"filled_{side}"] for q in sent), 4),
             "volume": round(sum(q[f"filled_{side}"] * q["price"] for q in sent), 4), "settled": len(pnls),
             "wins": sum(1 for x in pnls if x > 1e-9), "losses": sum(1 for x in pnls if x < -1e-9), "ties": sum(1 for x in pnls if abs(x) <= 1e-9),
-            "pnl": round(sum(pnls), 4)}
+            "pnl": round(sum(pnls), 4),
+            "rebate": round(sum(q["side_rebate"][side] for q in filled if q["side_pnl"][side] is not None), 4)}  # 1.155.20: the settled side's
 
 
 def ev_line(qs: list[dict]) -> dict:
@@ -2919,7 +2964,7 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
     def brief(name: str, group: list[dict]) -> dict:  # a weekend's card or stretch: what filled and what it made
         r = week_line(name, group)
         return {k: r[k] for k in ("name", "records", "windows", "filled_windows", "windows_filled", "filled", "volume", "settled", "settled_shares",
-                                  "pnl", "ev", "sigma", "z", "both", "one", "avg_price")}
+                                  "pnl", "rebate", "ev", "sigma", "z", "both", "one", "avg_price")}  # (1.155.20: rebate — wkTable's column)
     on_date = lambda date: date_week(date, "weekend")
     # 1.154.82: the archive's windows of a date less those a working record of either line holds — a Monday's first hours' window
     # (a level filled: the weekend's) archived its other levels on that Monday, the weekdays' date: one window, counted in both
@@ -3067,6 +3112,7 @@ def window_lines(qs: Iterable[dict]) -> list[dict]:
                     "cost": round(cost, 4), "both": up > SHARE_EPS and down > SHARE_EPS, "pairs": round(min(up, down), 4),
                     "heavy": w["heavy"] if w["excess"] > 0 else "", "excess": round(w["excess"], 4), "first": first,
                     "result": next((q["result"] for q in group if q["result"]), ""), "pnl": pnl,
+                    "rebate": round(sum(q["rebate"] for q in group), 4),  # 1.155.20: what its fills were paid back (maker_rebate), settled or not
                     "roi": round(pnl / sum(q["volume"] for q in settled) * 100, 2) if pnl is not None and sum(q["volume"] for q in settled) > 1e-9 else None,
                     "ev": round(sum((0.5 - q["price"]) * q["filled"] for q in settled), 4) if settled else None,
                     "fill_lead_min": round(max(leads), 1) if leads else None, "status": status})
@@ -4477,7 +4523,9 @@ class Controller:
         line, cap, pnl = self.loss_line(), float(getattr(self.owner.config, "live_max_daily_loss_usd", 0) or 0), self.daily_pnl()
         own = ((f"预挂当日止损线 {usd_short(line)}" + ("（已触发：今天不再挂）" if self.loss_stop(pnl) else f"（预挂再亏 ${pnl + line:,.2f} 就停预挂）"))
                if line else "没设预挂当日止损线（控制台预挂一组“预挂当日止损线”）")
-        return (f"\n止损：预挂今日已结算 {live.money(pnl)}；{own}；"
+        day = dt.datetime.fromtimestamp(self.now() / 1000, core.BEIJING).date().isoformat()
+        rebate = self.ledger.day_rebate(day)  # 1.155.20: beside the P&L, not in it — the stop is the trades' own loss
+        return (f"\n止损：预挂今日已结算 {live.money(pnl)}" + (f"（另有挂单返佣预估 +${rebate:,.2f}）" if rebate >= 0.005 else "") + f"；{own}；"
                 + (f"总停机线 {usd_short(cap)}（风控里的“当日已结算亏损停机线”，原策略＋预挂＋规则吃单合计）" if cap else "总停机线不设"))
 
     def hold(self) -> str:
