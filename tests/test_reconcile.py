@@ -25,6 +25,7 @@ import pathlib
 import sys
 import tempfile
 import types
+import unittest.mock
 import urllib.parse
 from decimal import Decimal
 
@@ -136,6 +137,8 @@ def parsing() -> None:
     ev = event("btc-updown-5m-1", 501, "0xAbC1", NOW - HOUR, [entry("0xAAA1", 30, 0.49, 1), entry("0xother", 12, 0.49, 1, OTHER)])
     fills = P.own_fills([ev, ev], ACCOUNT.upper().replace("0X", "0x"))
     assert len(fills) == 2 and fills[0] == fills[1], "the same fill read twice: one key (Reconcile.run keeps one)"
+    two = P.own_fills([event("w", 501, "0x5", NOW, [entry("0xA", 10, 0.49, 1), entry("0xB", 10, 0.49, 1)])], ACCOUNT)
+    assert len(two) == 2 and two[0]["key"] != two[1]["key"], "two of the account's orders in one trade: two fills"
     f = fills[0]
     assert (f["hash"], f["window"], f["market"], f["index"], f["buy"], f["shares"], f["tx"], f["at"]) == (
         "0xaaa1", "btc-updown-5m-1", "501", 1, True, 30.0, "0xabc1", NOW - HOUR), f
@@ -259,6 +262,8 @@ async def a_day_of_passes() -> None:
         await r.run(NOW + HOUR)
         matches = [q for base, q in api.asked if base == "/orders/matches"]
         assert matches == [{"signerAddress": ACCOUNT, "executedAfter": str(NOW - 22 * MIN), "executedBefore": str(NOW + 58 * MIN), "first": "50"}], matches
+        asked = [q for base, q in api.asked if base == "/maker-rebates"]
+        assert {(q["occurred_after"], q["occurred_before"]) for q in asked} == {(str(NOW - 22 * MIN), str(NOW + 58 * MIN))}, asked
         assert [j["window"] for j in r.judged] == [W1, W2] and r.judged[1]["ok"] == 1
         assert near(r.judged[0]["paid"], 0.0367 + 0.03675 + 0.01), "the late rebate joined its window"
         assert len(notes) == 1 and len(r.found) == 1, "nothing new, nothing told again"
@@ -272,6 +277,10 @@ async def a_day_of_passes() -> None:
         assert len(ctl.ledger.kept(P.RECONCILE_TOLD_KEY)) == 1
         await r.run(S3 + 7 * HOUR)
         assert len(notes) == 3 and "Predict 成交 20 份，记录 0 份" in notes[2][1] and "48.0¢" not in notes[2][1]
+        # five days on: what is past keeping is let go — the mismatches (3 days), the fills and rebates read, the windows judged
+        await r.run(NOW + 5 * 86_400_000)
+        assert r.found == [] and r.seen == {} and r.pending == {} and r.done == {} and r.rebate_tx == {} and r.tx_judged == {}, r.__dict__
+        assert "全部对上" in r.line() and "近 24 小时对了 0 场" in r.line(), r.line()
         ctl.ledger.close()
         # a restart: the same mismatches found again, never told again
         again, clock, notes, given = make(PREOPEN_DB=db)
@@ -282,21 +291,70 @@ async def a_day_of_passes() -> None:
     print("A_DAY_OF_PASSES_OK")
 
 
-async def rebates_alike() -> None:
-    """Two rows alike in every field in one read (two of the account's orders filled alike in one trade): two rebates; read again by
-    the next, overlapping read: nothing more."""
+async def read_twice_counted_once() -> None:
+    """The next read goes 20 minutes back over the last: a fill and the rebates of those minutes read again count once. Two rows
+    alike in every field in one read (two of the account's orders filled alike in one trade): two rebates."""
     ctl, clock, notes, given = make()
     rows, events, _ = world()
     for p in rows:
         ctl.ledger.save(p)
-    same = [rebate("0xT1", S1 - 30 * MIN, 0.02, 1.0, True), rebate("0xT1", S1 - 30 * MIN, 0.02, 1.0, True)]
-    ctl.api = Api(events, same)
+    for e in events:
+        if e["transactionHash"] == "0xT4":
+            e["executedAt"] = iso(S2 - MIN)  # W2's fill: in the last 20 minutes of the first read
+    same = [rebate("0xT1", NOW - 10 * MIN, 0.02, 1.0, True), rebate("0xT1", NOW - 10 * MIN, 0.02, 1.0, True)]
+    api = ctl.api = Api(events, same)
     await ctl.recon.run(NOW)
     assert near(ctl.recon.judged[0]["paid"], 0.04), ctl.recon.judged[0]
-    await ctl.recon.run(S1 - 30 * MIN + 2 * MIN + 10 * MIN + P.RECONCILE_OVERLAP_MS // 2)  # (a read whose overlap takes them in again)
+    api.asked.clear()
+    await ctl.recon.run(NOW + HOUR)
+    asked = [q for base, q in api.asked]
+    assert all(int(q.get("executedAfter") or q.get("occurred_after")) < S2 - MIN for q in asked), "both read over again"
     assert near(ctl.recon.judged[0]["paid"], 0.04), ctl.recon.judged[0]
+    assert [(j["window"], j["ok"]) for j in ctl.recon.judged] == [(W1, 1), (W2, 1)] and len(ctl.recon.found) == 1, ctl.recon.found
     ctl.ledger.close()
-    print("REBATES_ALIKE_OK")
+    print("READ_TWICE_COUNTED_ONCE_OK")
+
+
+async def a_fill_predict_lacks() -> None:
+    """A record's fill with none of Predict's on its window at all: judged all the same (the records' side), said."""
+    ctl, clock, notes, given = make()
+    W5, S5 = "btc-updown-5m-5", NOW - 50 * MIN
+    ctl.ledger.save(record(W5, S5, 0, 0.49, order("0x5551", 30, 1), order("0x5552", 0, 2)))
+    ctl.api = Api([], [])
+    await ctl.recon.run(NOW)
+    assert [x["kind"] for x in ctl.recon.found] == ["missing"] and [j["window"] for j in ctl.recon.judged] == [W5]
+    assert notes[0][1].endswith("· BTC 5分涨跌 涨 49.0¢：记录有成交 30 份，Predict 上这张单没有成交"), notes
+    ctl.ledger.close()
+    print("A_FILL_PREDICT_LACKS_OK")
+
+
+async def started_with_the_mode() -> None:
+    """Controller.run starts the reconcile beside its other jobs; PREOPEN_RECONCILE=off: not at all."""
+    for env, expect in (({}, True), ({"PREOPEN_RECONCILE": "off"}, False)):
+        ctl, clock, notes, given = make(**env)
+
+        async def idle(*args, **kwargs) -> None:
+            await asyncio.Event().wait()
+
+        async def quiet() -> None:
+            return None
+        for name in ("account_loop", "discovery_loop", "refresh_loop", "cancellation_loop", "sniff_loop", "reconcile_loop"):
+            setattr(ctl, name, idle)
+        ctl.adopt, ctl.place_workers, ctl.on_stop = (lambda: None), (lambda: 0), quiet
+        names, real = [], asyncio.create_task
+
+        def counting(coro, **kw):
+            names.append(kw.get("name") or "")
+            return real(coro, **kw)
+        with unittest.mock.patch.object(asyncio, "create_task", counting):
+            task = real(ctl.run())
+            await asyncio.sleep(0.05)
+            ctl.stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert ("preopen-reconcile" in names) is expect, (env, names)
+        assert "preopen-discovery" in names
+        ctl.ledger.close()
+    print("STARTED_WITH_THE_MODE_OK")
 
 
 async def told_only_when_taken() -> None:
@@ -342,6 +400,20 @@ async def what_it_cannot_read() -> None:
     r2 = ctl2.recon
     assert [j["window"] for j in r2.judged] == [W1] and len(r2.found) == 1 and r2.rebate_error.startswith("Predict 接口限流冷却中")
     assert "这些场次的返佣预估 +$0.07（Predict 实发的没读成：Predict 接口限流冷却中（3 秒后重试））" in r2.line(), r2.line()
+    # the rebates more than RECONCILE_PAGES pages: said, the fills judged all the same
+    ctl4, clock, notes, given = make()
+    for p in rows:
+        ctl4.ledger.save(p)
+    many = [rebate("0xT1", NOW - HOUR + n, 0.001, 1.0, True) for n in range(301)]
+    ctl4.api = Api(events, many)
+    pages = P.RECONCILE_PAGES
+    P.RECONCILE_PAGES = 2  # (the fills: 57, two pages of 50; the rebates: 301, more than two of 150)
+    try:
+        await ctl4.recon.run(NOW)
+    finally:
+        P.RECONCILE_PAGES = pages
+    assert ctl4.recon.rebate_error == "返佣记录超过 300 条，这次没读完" and [j["window"] for j in ctl4.recon.judged] == [W1], ctl4.recon.rebate_error
+    ctl4.ledger.close()
     # no account address
     ctl3, clock, notes, given = make()
     ctl3.owner.live.wallet.maker = ""
@@ -418,7 +490,9 @@ async def main_() -> None:
     parsing()
     judging()
     await a_day_of_passes()
-    await rebates_alike()
+    await read_twice_counted_once()
+    await a_fill_predict_lacks()
+    await started_with_the_mode()
     await told_only_when_taken()
     await what_it_cannot_read()
     await the_loop_and_the_switch()
