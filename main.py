@@ -20289,7 +20289,11 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
     lines.forEach(l=>{if(l)x.append(typeof l==="string"?seg($("div","s"),l):l)});return x};
   const wl=r=>"赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"");
   const paper=r=>r&&r.settled?"模拟另计 "+money(r.pnl)+"（已结算 "+r.settled+" 笔）":"";
-  const add=rows=>rows.reduce((a,r)=>{["settled","wins","losses","ties","pnl","cost"].forEach(k=>{a[k]+=Number(r&&r[k])||0});return a},{settled:0,wins:0,losses:0,ties:0,pnl:0,cost:0});
+  const add=rows=>rows.reduce((a,r)=>{["settled","wins","losses","ties","pnl","cost","rebate"].forEach(k=>{a[k]+=Number(r&&r[k])||0});return a},{settled:0,wins:0,losses:0,ties:0,pnl:0,cost:0,rebate:0});
+  // 1.155.20 (the owner, of 今天 · 真实: "返佣在复盘那边看当天盈亏显示"): the pre-open fills' maker rebate — 25% of the takers' fee, paid in
+  // the fill's own transaction (preopen.maker_rebate) — under the parts, with the two together; beside the P&L, never in it
+  const reb=r=>{if(!r||!(Math.round(r.rebate*100)))return "";const s=$("div","s rebate"),a=$("span","sg"),b=$("span","sg");
+    a.append("预挂返佣预估 ",pn(r.rebate));b.append("盈亏 + 返佣 ",pn(r.pnl+r.rebate));s.append(a," · ",b);s.title="Predict 给挂单方的返佣：涨跌类市场是吃单方手续费的 25%，成交那一刻发；按成交时的价值估，不算在上面的盈亏里";return s};
   const rc=n=>(data.recent||[]).find(r=>r.name===n);
   const parts=V?V.parts:[{name:"",today:rc("今天"),week:rc("近 7 天"),total:data.total,open:data.total.open,open_cost:data.total.open_cost,resting:data.total.resting}];
   const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
@@ -20297,14 +20301,14 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   const split=pick=>{if(!several)return "";const xs=V.parts.filter(p=>pick(p)&&pick(p).settled);if(!xs.length)return "";
     const s=$("div","s");xs.forEach((p,i)=>{if(i)s.append(" · ");const g=$("span","sg");g.append(p.name+" ",pn(pick(p).pnl));s.append(g)});return s};
   const recent=(name,pick)=>{const r=add(parts.map(pick)),more=paper(pc[name]);
-    return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),more):tile(name+tag,"—","","没有结算的交易",more)};
+    return r.settled?tile(name+tag,money(r.pnl),r.pnl>=0?"ok":"bad","已结算 "+r.settled+" 笔 · "+wl(r),split(pick),reb(r),more):tile(name+tag,"—","","没有结算的交易",more)};
   const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
   const sub=seg($("div","s"),"已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(s.pnl>=0?"+":"")+(s.pnl/s.cost*100).toFixed(1)+"%":""));
   if(t0&&t0.mismatch)sub.append(" · ",$("span","bad sg","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn sg","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
   el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
-    tile("累计"+tag,money(s.pnl),s.pnl>=0?"ok":"bad",sub,split(p=>p.total),V?paper(po):""),
+    tile("累计"+tag,money(s.pnl),s.pnl>=0?"ok":"bad",sub,split(p=>p.total),reb(s),V?paper(po):""),
     tile("进行中"+tag,"持仓 "+sum("open"),"","成本 "+usd(sum("open_cost"))+(mt&&mt.marked?" · 浮动 "+money(mt.unrealized)+"（"+(several?"原策略 ":"")+mt.marked+" 笔有报价）":"")
       +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held))}
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
@@ -30762,7 +30766,8 @@ class Bot:
         def line(rows: list[Mapping]) -> dict:
             return {"settled": sum(int(r.get("settled") or 0) for r in rows), "wins": sum(int(r.get("wins") or 0) for r in rows),
                     "losses": sum(int(r.get("losses") or 0) for r in rows), "ties": sum(int(r.get("ties") or 0) for r in rows),
-                    "pnl": round(sum(float(r.get("pnl") or 0) for r in rows), 4)}
+                    "pnl": round(sum(float(r.get("pnl") or 0) for r in rows), 4),
+                    "rebate": round(sum(float(r.get("rebate") or 0) for r in rows), 4)}  # 1.155.20: the pre-open fills' maker rebate (preopen.maker_rebate)
         pre = self.preopen_review() or {}
         total = pre.get("total") or {}
         if total.get("records"):

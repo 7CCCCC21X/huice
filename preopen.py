@@ -2684,7 +2684,8 @@ def summary_shape(r: dict) -> dict:
     resting pairs its resting orders; nothing is marked."""
     return {"records": r["records"], "markets": r["windows"], "filled": r["filled"], "volume": r["volume"], "settled": r["settled"],
             "wins": r["wins"], "losses": r["losses"], "ties": r["ties"], "pnl": r["pnl"], "open": r["pending"], "open_cost": r["pending_cost"],
-            "resting": r["resting"], "marked": 0, "unrealized": 0.0}
+            "resting": r["resting"], "marked": 0, "unrealized": 0.0,
+            "rebate": r.get("rebate", 0.0)}  # 1.155.20: the maker rebate on the settled fills (the review page's tiles: Bot.real_more)
 
 
 def review_side(name: str, side: str, qs: list[dict]) -> dict:

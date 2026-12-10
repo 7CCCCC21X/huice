@@ -82,7 +82,8 @@ async def off_by_default() -> None:
     ctl.ledger.save(settled("a", clock.ms, -500.0))
     ctl.check_loss_stop(clock.ms)
     assert ctl.withdrawing() == "" and ctl.loss_stop() == "" and notes == [] and ctl.loss_rec == {}
-    assert "\n止损：预挂今日已结算 −$500.00；没设预挂当日止损线（控制台预挂一组“预挂当日止损线”）；总停机线不设" in ctl.status()
+    # (1.155.20: beside it the maker rebate on the day's fills — 20 Up at 49¢, 200 bps: 0.25 × 2% × 0.49 × 20 = $0.049)
+    assert "\n止损：预挂今日已结算 −$500.00（另有挂单返佣预估 +$0.05）；没设预挂当日止损线（控制台预挂一组“预挂当日止损线”）；总停机线不设" in ctl.status()
     await tp.PreopenTests.finish(None, ctl)
     # ...and the day's stop of all three as before (LIVE_MAX_DAILY_LOSS_USD $200 against −$500)
     ctl, api, clock, notes = make(LIVE_MAX_DAILY_LOSS_USD="200")
