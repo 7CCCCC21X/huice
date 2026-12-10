@@ -279,6 +279,7 @@ async def browser_check() -> None:
     for want in ("今天 · 真实", "近 7 天 · 真实", "累计 · 真实", "进行中 · 真实", "−$47.00", "-100.0%", "模拟另计 +$53.00（已结算 1 笔）", "模拟另计 持仓 1 · 挂单中 0"):
         assert want in tl, (want, tl)
     assert "真实" not in tp and "模拟另计" not in tp and "+$53.00" in tp, tp
+    assert "返佣" not in tl and "返佣" not in tp, (tl, tp)  # (1.155.20: no pre-open fill, no rebate line — not a "+$0.00" one)
     eth, btc = (next(t for t in result["diags"] if name in t) for name in ("ETH 5分涨跌", "BTC 5分涨跌"))
     for want in ("时刻不详（当时撤单后才读到）", "2 条 −$18.80", "不早于当时撤单时间的几档照实际算"):
         assert want in eth, (want, eth)

@@ -89,9 +89,10 @@ bot.rules_money = lambda now_ms: R.tile_money(recs, now_ms)
 more = bot.real_more(NOW)
 assert [p["name"] for p in more] == ["预挂", "规则吃单"], more
 pre = more[0]
-assert pre["today"] == {"settled": 2, "wins": 1, "losses": 1, "ties": 0, "pnl": -4.1}, pre["today"]
-assert pre["week"] == {"settled": 3, "wins": 2, "losses": 1, "ties": 0, "pnl": -2.9}, pre["week"]
-assert pre["total"] == {"settled": 4, "wins": 3, "losses": 1, "ties": 0, "pnl": 23.6, "cost": round(0.47 * (20 + 10 + 40 + 50), 4)}, pre["total"]
+# (1.155.20: with each the maker rebate on its settled fills — 0.25 × 2% × 47¢ = 0.235¢ a share: 30, 70 and 120 shares)
+assert pre["today"] == {"settled": 2, "wins": 1, "losses": 1, "ties": 0, "pnl": -4.1, "rebate": 0.0705}, pre["today"]
+assert pre["week"] == {"settled": 3, "wins": 2, "losses": 1, "ties": 0, "pnl": -2.9, "rebate": 0.1645}, pre["week"]
+assert pre["total"] == {"settled": 4, "wins": 3, "losses": 1, "ties": 0, "pnl": 23.6, "rebate": 0.282, "cost": round(0.47 * (20 + 10 + 40 + 50), 4)}, pre["total"]
 assert (pre["open"], pre["open_cost"]) == (1, round(30 * 0.47, 4)), pre
 assert more[1] == {"name": "规则吃单", **money}, more[1]
 assert m.Bot.rules_money(bot, NOW) is None
@@ -220,10 +221,13 @@ async def browser_check() -> None:
     res = r["res"]
     tp = res["pre"]  # no real 原策略 order: 预挂 −$4.10 + 规则吃单 −$2.00 today, and the paper record's +$53 apart
     for want in ("今天 · 真实", "−$6.10", "已结算 4 笔 · 赢 2 输 2", "预挂 −$4.10 · 规则吃单 −$2.00", "模拟另计 +$53.00（已结算 1 笔）",
-                 "累计 · 真实", "+$19.60", "预挂 +$23.60 · 规则吃单 −$4.00", "进行中 · 真实", "持仓 2", "成本 $20.10", "预挂 持仓 1 · 规则吃单 持仓 1"):
+                 "累计 · 真实", "+$19.60", "预挂 +$23.60 · 规则吃单 −$4.00", "进行中 · 真实", "持仓 2", "成本 $20.10", "预挂 持仓 1 · 规则吃单 持仓 1",
+                 # 1.155.20 (the owner: "返佣在复盘那边看当天盈亏显示"): the pre-open rebate under the parts, with the two together
+                 "预挂返佣预估 +$0.07 · 盈亏 + 返佣 −$6.03", "预挂返佣预估 +$0.16 · 盈亏 + 返佣 −$0.74", "预挂返佣预估 +$0.28 · 盈亏 + 返佣 +$19.88"):
         assert want in tp, (want, tp)
     ta = res["all"]  # with a real 原策略 order (−$47 today): all three
-    for want in ("−$53.10", "原策略 −$47.00 · 预挂 −$4.10 · 规则吃单 −$2.00", "−$27.40", "原策略 −$47.00 · 预挂 +$23.60 · 规则吃单 −$4.00", "模拟另计 +$53.00（已结算 1 笔）"):
+    for want in ("−$53.10", "原策略 −$47.00 · 预挂 −$4.10 · 规则吃单 −$2.00", "−$27.40", "原策略 −$47.00 · 预挂 +$23.60 · 规则吃单 −$4.00", "模拟另计 +$53.00（已结算 1 笔）",
+                 "预挂返佣预估 +$0.07 · 盈亏 + 返佣 −$53.03", "预挂返佣预估 +$0.28 · 盈亏 + 返佣 −$27.12"):
         assert want in ta, (want, ta)
     assert res["clock"] == "10:03:04", res["clock"]
     assert res["multi"] == ["12-02 10:12", "11-28 10:12"] and res["one"] == ["10:12", "09:05"], (res["multi"], res["one"])

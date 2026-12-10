@@ -3016,7 +3016,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         wide = p.levels_between(rows + older, "2026-11-04", "2026-11-05")
         self.assertEqual([(x["name"], x["records"], x["windows"], x["withdrawn"], x["settled_shares"], x["ev"], x["pnl"]) for x in wide["levels"]],
                          [("47¢×30", 9, 9, 4, 150.0, 4.5, -10.5), ("43¢×80", 1, 1, 0, 80.0, 5.6, -34.4)])
-        self.assertEqual(p.levels_between(rows, "2026-11-06", "2026-11-30"), {"levels": [], "ev": p.ev_line([]), "pnl": 0, "settled": 0, "cards": []})  # (1.155.19: cards, the picker's)
+        self.assertEqual(p.levels_between(rows, "2026-11-06", "2026-11-30"), {"levels": [], "ev": p.ev_line([]), "pnl": 0, "settled": 0, "rebate": 0, "cards": []})  # (1.155.19: cards, the picker's; 1.155.20: rebate)
         with tempfile.TemporaryDirectory() as folder:
             led = p.Ledger(str(Path(folder) / "x.preopen.sqlite3"))
             for row in rows + older:
