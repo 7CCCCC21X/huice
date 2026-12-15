@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.22"
+VERSION = "1.155.23"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -22904,7 +22904,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("edge", "优势提醒门槛：按栏目 / 市场 / 档位单独设置几¢才提醒", "恒指 4",
             "不带参数查看；/edge 6 改默认；/edge 价格阶梯 6、/edge 恒指 4、/edge BTC 2027前 150k 3；末尾 off 取消；/edge 清空"),
     Command("web", "获取概率网页链接（自动刷新）"),
-    Command("calib", "给日涨跌卡（三个指数和个股）的概率模型打分（Brier/校准/逐日向前）；/calib all 发两个文件：完整报告和模型快照"),
+    Command("calib", "给日涨跌卡（三个指数和个股）的概率模型打分（Brier/校准/逐日向前），发两个文件：回测报告和模型快照；/calib 文字 在聊天里直接看；/calib all 是全部市场的完整报告"),
     Command("samples", "导出模型样本 CSV：15 分钟 / 加密日涨跌每个市场在固定剩余时间记的公平价、盘口、σ 和结果"),
     Command("journal", "导出交易日记 CSV（一笔一行，和复盘页“导出 CSV”同一个文件）；可带筛选：市场名的一部分、挂 / 吃、类型名", "海力士 挂",
             "不带筛选是全部记录；/journal 海力士 吃 = SK 海力士 15 分钟的吃单"),
@@ -25764,20 +25764,38 @@ class Bot:
 
     PRED_FIELDS = frozenset({"key", "t", "target", "mode", "ref", "up", "move", "R", "beta", "sigma"})
 
-    def calibration_text(self, full: bool = True) -> str:
-        """/calib's report. full=False (1.149.0, plain /calib): the daily 涨跌 cards alone — the three indices and the
-        configured stock cards, each with its Predict market — without the all-market snapshots, the shadow samples and
-        the 15-minute windows (/calib all, and `--calib`, print everything)."""
+    def calibration_inputs(self, full: bool = True) -> tuple[list[dict], dict[str, float], str]:
+        """What /calib's report is scored on, read from the store: the snapshots carrying the fit's inputs (full=False: the
+        daily 涨跌 cards' alone — the three indices and the configured stock cards), the closes, and the note of old rows left out."""
         saved = [v for _, v in self.store.items("pred:") if isinstance(v, dict)]
         preds = [v for v in saved if self.PRED_FIELDS <= v.keys()]  # snapshots from before 1.14 lack the fit's inputs
         outcomes = {k.removeprefix("outcome:"): float(v) for k, v in self.store.items("outcome:")}
         skipped = f"（忽略 {len(saved) - len(preds)} 条旧格式快照）" if len(saved) > len(preds) else ""
+        if not full:
+            daily = set(PREDICT_KEYS.values()) | set(self.config.symbols)
+            preds = [p for p in preds if p.get("key") in daily]
+        return preds, outcomes, skipped
+
+    def calibration_joined(self, scored: list[str], skipped: str, full: bool) -> str:
+        """The report's text around calibration_report's lines (``scored``): the whole one's other parts read here."""
         if full:
-            return "\n".join([f"📐 概率模型回测（只评估，不会自动改参数）{skipped}"] + calibration_report(preds, outcomes) + self.mark_report() + self.shadow_report() + self.window_report())
-        daily = set(PREDICT_KEYS.values()) | set(self.config.symbols)
-        return "\n".join([f"📐 概率模型回测·日涨跌卡（只评估，不会自动改参数）{skipped}"]
-                         + calibration_report([p for p in preds if p.get("key") in daily], outcomes)
+            return "\n".join([f"📐 概率模型回测（只评估，不会自动改参数）{skipped}"] + scored + self.mark_report() + self.shadow_report() + self.window_report())
+        return "\n".join([f"📐 概率模型回测·日涨跌卡（只评估，不会自动改参数）{skipped}"] + scored
                          + ["", "全市场快照、15 分钟窗口和影子样本等其余部分：/calib all"])
+
+    def calibration_text(self, full: bool = True) -> str:
+        """/calib's report. full=False (1.149.0, plain /calib): the daily 涨跌 cards alone — the three indices and the
+        configured stock cards, each with its Predict market — without the all-market snapshots, the shadow samples and
+        the 15-minute windows (/calib all, and `--calib`, print everything)."""
+        preds, outcomes, skipped = self.calibration_inputs(full)
+        return self.calibration_joined(calibration_report(preds, outcomes), skipped, full)
+
+    async def calibration_text_later(self, full: bool = True) -> str:
+        """calibration_text for the commands (1.155.23): the same text, calibration_report — seconds of arithmetic, every day of
+        a walk-forward check scored over the days before it (24,000 snapshots: 3.4 s) — run in a worker thread on the rows read
+        here, the event loop free meanwhile: plain /calib held every order, cancel and book behind it for that long."""
+        preds, outcomes, skipped = self.calibration_inputs(full)
+        return self.calibration_joined(await asyncio.to_thread(calibration_report, preds, outcomes), skipped, full)
 
     def index_sigma_calibs(self) -> dict[tuple[str, str], tuple[float, int]]:
         """The σ factor of each index card and mode (盘中 / 盘后) from its scored snapshots (residual_factor), for
@@ -25842,27 +25860,51 @@ class Bot:
             return {**{k: v for k, v in self.vols.calib.items() if k[0] not in indices}, **self.index_sigma_calibs()}
         return {**{k: v for k, v in self.vols.calib.items() if k[0] != symbol}, **self.stock_sigma_calibs([symbol])}
 
+    CALIB_ALL = frozenset({"all", "全部", "full"})
+    CALIB_TEXT = frozenset({"text", "文字", "消息"})
+
     async def cmd_calib(self, req: Request) -> Any:
-        """/calib: the daily 涨跌 cards (the indices and stock cards), as text; /calib all: everything (1.149.0) — 1.154.68: as files
-        (calib_files), the whole report being too long for a message one can copy whole."""
-        if bool(req.args) and req.args[0].strip().lower() in {"all", "全部", "full"}:
-            return await self.calib_files()
-        return self.calibration_text(full=False)
+        """/calib: the daily 涨跌 cards' report (the indices and stock cards) and the snapshots it scores, as two files — 1.155.23,
+        the owner, 12-15, having pasted the report into a chat in six pieces: "给机器人发/calib 机器人直接发个可下载的文档";
+        /calib 文字: that report as text in the chat, as plain /calib answered before; /calib all: every market's (1.149.0; files
+        since 1.154.68). Each is seconds of arithmetic: held back while the rule taker goes first, as an export is (…强制: made
+        now — FORCE_WORDS), and scored off the event loop (calibration_text_later)."""
+        forced, words = self.take_force(req.args)
+        mode = words[0].lower() if words else ""
+        if forced:
+            await self.force_quiet("/calib " + " ".join(words))
+        elif not self.rules_clear(WebServer.HEAVY_CLEAR_S):
+            return self.export_busy("/calib", words)
+        if mode in self.CALIB_TEXT:
+            return await self.calibration_text_later(full=False)
+        return await self.calib_files(full=mode in self.CALIB_ALL)
 
     CALIB_COLUMNS = ("卡片", "代码", "快照时间", "目标日", "模式", "参考收盘", "原始参考", "目标价", "有效价", "模型涨", "原始模型涨", "盘口涨",
                      "代理涨跌（对数）", "β", "σ", "σ（未校准）", "校准系数", "放大", "剩余方差占比", "前半小时走向（对数）", "备选σ", "备选模型涨",
                      "收盘", "结果", "收盘对原始参考（对数）", "代理", "提醒", "市场", "各合约涨跌（对数，已折算）")
 
     def calib_csv(self) -> tuple[bytes, int, int]:
-        """/calib all's second file (1.154.68): every saved snapshot of the daily 涨跌 cards (pred:, kept PRED_KEEP_DAYS) a row, the
+        """/calib's second file (1.154.68): every saved snapshot of the daily 涨跌 cards (pred:, kept PRED_KEEP_DAYS) a row, the
         oldest first, beside the close it was a prediction of (outcome:) — what /calib scores, to fit σ and β against. 结果 is the
         close against the reference the card showed (Predict's target price where it used one); the log move against the raw
         reference, the one the σ residuals are taken on (index_sigma_calibs). (the file, its rows, those with a close)."""
-        titles = {key: title for title, key in PREDICT_KEYS.items()}
+        return self.calib_table(*self.calib_rows())
+
+    def calib_rows(self) -> tuple[list[dict], dict[str, float]]:
+        """calib_csv's rows as the store holds them: the snapshots, the oldest first, and the closes."""
         outcomes: dict[str, float] = {}
         for k, v in self.store.items("outcome:"):
             with contextlib.suppress(TypeError, ValueError):
                 outcomes[k.removeprefix("outcome:")] = float(v)
+        snaps = sorted((v for _, v in self.store.items("pred:") if isinstance(v, dict) and v.get("key") and str(v.get("t") or "").isdigit()),
+                       key=lambda v: (int(v["t"]), str(v["key"])))
+        return snaps, outcomes
+
+    @classmethod
+    def calib_table(cls, snaps: list[dict], outcomes: dict[str, float]) -> tuple[bytes, int, int]:
+        """calib_csv's file from its rows (calib_rows) — of them alone, so a command builds it in a worker thread (calib_files,
+        1.155.23: 24,000 rows, a second of the event loop). (the file, its rows, those with a close)."""
+        titles = {key: title for title, key in PREDICT_KEYS.items()}
         when = lambda ms: dt.datetime.fromtimestamp(int(ms) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M")
 
         def num(v: Any, places: int = 6) -> Any:
@@ -25871,8 +25913,6 @@ class Bot:
             except (TypeError, ValueError):
                 return ""
             return round(x, places) if math.isfinite(x) else ""
-        snaps = sorted((v for _, v in self.store.items("pred:") if isinstance(v, dict) and v.get("key") and str(v.get("t") or "").isdigit()),
-                       key=lambda v: (int(v["t"]), str(v["key"])))
         rows, scored = [], 0
         for p in snaps:
             key = str(p["key"])
@@ -25889,19 +25929,25 @@ class Bot:
                          num(p.get("widen"), 4), num(p.get("R"), 4), num(p.get("trend")), num(p.get("sigma_alt")), num(p.get("up_alt"), 4),
                          "" if close is None else close, result, moved, p.get("proxy", ""), p.get("warn", ""), p.get("slug", ""),
                          "；".join(f"{name}={num(move)}" for name, move in p["parts"].items()) if isinstance(p.get("parts"), dict) else ""])
-        return self.export_csv(self.CALIB_COLUMNS, rows), len(rows), scored
+        return cls.export_csv(cls.CALIB_COLUMNS, rows), len(rows), scored
 
-    async def calib_files(self) -> list:
+    async def calib_files(self, full: bool = True) -> list:
         """/calib all and /export 校准 (1.154.68): the whole report as a text file — Telegram splits a long message into pieces hard
-        to copy whole — and the snapshots it scores (calib_csv). Each reads every snapshot on the loop: a breath between them."""
+        to copy whole — and the snapshots it scores (calib_csv). full=False (plain /calib, 1.155.23): the daily 涨跌 cards' report
+        as the first file. Each reads every snapshot on the loop — a breath between them — and is made of them in a worker
+        thread (calibration_text_later, calib_table)."""
         stamp = self.export_stamp()
-        text = self.calibration_text()
+        text = await self.calibration_text_later(full)
         await asyncio.sleep(self.EXPORT_BREATH_S)
-        data, n, scored = self.calib_csv()
-        return [Document(f"calib-report-{stamp}.txt", ("\ufeff" + text).encode("utf-8"), "概率模型回测报告全文（/calib all）", "text/plain"),
-                Document(f"calib-snapshots-{stamp}.csv", data,
-                         f"日涨跌卡的模型快照 {n} 条（{scored} 条已有收盘）：每 30 分钟一条——当时的公平价、σ、β、盘口价，和后来的收盘"),
-                f"已发 2 个文件：①回测报告全文 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。只看日涨跌卡的简要回测：/calib"]
+        data, n, scored = await asyncio.to_thread(self.calib_table, *self.calib_rows())
+        snaps = Document(f"calib-snapshots-{stamp}.csv", data,
+                         f"日涨跌卡的模型快照 {n} 条（{scored} 条已有收盘）：每 30 分钟一条——当时的公平价、σ、β、盘口价，和后来的收盘")
+        if full:
+            return [Document(f"calib-report-{stamp}.txt", ("\ufeff" + text).encode("utf-8"), "概率模型回测报告全文（/calib all）", "text/plain"), snaps,
+                    f"已发 2 个文件：①回测报告全文 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。只看日涨跌卡的回测：/calib"]
+        return [Document(f"calib-daily-{stamp}.txt", ("\ufeff" + text).encode("utf-8"), "日涨跌卡的概率模型回测报告（/calib）", "text/plain"), snaps,
+                f"已发 2 个文件：①日涨跌卡的回测报告 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。"
+                "想在聊天里直接看文字：/calib 文字；全部市场的完整报告：/calib all"]
 
     async def kospi_anchor(self, kospi: IndexQuote, hl: HlQuote) -> None:
         """HL KR200 at the KOSPI 15:30 close, from the same perp as the live proxy, persisted across restarts.

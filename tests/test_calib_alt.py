@@ -126,7 +126,88 @@ whole = bot.calibration_text()
 assert "📐 OTHER·盘后" in whole and "其余部分" not in whole, whole
 req = lambda *args: m.Request("calib", list(args), 1, 0, 1)
 import asyncio
-assert asyncio.run(bot.cmd_calib(req())) == short
+import threading
+
+# --- 1.155.23: plain /calib is two files too — that report, and the snapshots — the text in the chat on /calib 文字 ---------------
+# (the owner, 12-15, having pasted the report in six pieces: "给机器人发/calib 机器人直接发个可下载的文档")
+bot.EXPORT_BREATH_S = 0
+rows_now = len([1 for _ in store.items("pred:")])
+daily, snaps_daily, said_daily = asyncio.run(bot.cmd_calib(req()))
+assert isinstance(daily, m.Document) and daily.filename.startswith("calib-daily-") and daily.filename.endswith(".txt") and daily.mime == "text/plain", daily
+assert daily.data.decode("utf-8-sig") == short and daily.caption == "日涨跌卡的概率模型回测报告（/calib）", daily.caption
+assert isinstance(snaps_daily, m.Document) and snaps_daily.filename.startswith("calib-snapshots-") and snaps_daily.mime == "text/csv", snaps_daily
+assert snaps_daily.data == bot.calib_csv()[0] and bot.calib_csv()[1:] == (rows_now, 3)
+assert said_daily == (f"已发 2 个文件：①日涨跌卡的回测报告 ②模型快照 {rows_now} 条（其中 3 条已有收盘结果）。"
+                      "想在聊天里直接看文字：/calib 文字；全部市场的完整报告：/calib all"), said_daily
+for word in ("文字", "text", "TEXT", "消息"):
+    assert asyncio.run(bot.cmd_calib(req(word))) == short, word  # as plain /calib answered before
+assert isinstance(asyncio.run(bot.cmd_calib(req("别的")))[0], m.Document)  # (a word it does not know: plain /calib)
+# seconds of arithmetic: held back while the rule taker goes first, as an export is — …强制: made now
+bot.rules_clear = lambda seconds: False
+assert asyncio.run(bot.cmd_calib(req())) == m.Bot.EXPORT_BUSY + "/calib 强制"
+assert asyncio.run(bot.cmd_calib(req("all"))) == m.Bot.EXPORT_BUSY + "/calib all 强制"
+assert asyncio.run(bot.cmd_calib(req("文字"))) == m.Bot.EXPORT_BUSY + "/calib 文字 强制"
+forced = asyncio.run(bot.cmd_calib(req("强制")))
+assert isinstance(forced[0], m.Document) and forced[0].filename.startswith("calib-daily-") and forced[0].data.decode("utf-8-sig") == short
+assert asyncio.run(bot.cmd_calib(req("文字", "强制"))) == short
+assert asyncio.run(bot.cmd_calib(req("all", "强制")))[0].filename.startswith("calib-report-")
+assert asyncio.run(bot.cmd_calib(req("强制", "all")))[0].filename.startswith("calib-report-"), "the force word wherever it stands"
+assert asyncio.run(bot.cmd_calib(req("强制", "文字"))) == short
+del bot.rules_clear
+# ...and scored off the event loop: the report (calibration_report) and the snapshots' table (calib_table) in a worker thread, the
+# loop running meanwhile (plain /calib scored 24,000 snapshots on it: 3.4 s with every order, cancel and book waiting)
+where, gate = [], threading.Event()
+real_report, real_table = m.calibration_report, bot.calib_table
+
+
+def slow_report(preds, outcomes):
+    where.append(("report", threading.current_thread() is threading.main_thread()))
+    assert gate.wait(3), "the event loop did not run while the report was scored"
+    return real_report(preds, outcomes)
+
+
+def noted_table(snaps, outcomes):
+    where.append(("table", threading.current_thread() is threading.main_thread()))
+    return real_table(snaps, outcomes)
+
+
+async def with_the_loop_running(*words):
+    gate.clear()
+    task = asyncio.create_task(bot.cmd_calib(req(*words)))
+    await asyncio.sleep(0.05)  # the loop's own turn, while the scoring waits in its thread
+    gate.set()
+    return await task
+m.calibration_report, bot.calib_table = slow_report, noted_table
+try:
+    answer = asyncio.run(with_the_loop_running())
+    assert where == [("report", False), ("table", False)] and answer[0].data.decode("utf-8-sig") == short, where
+    del where[:]
+    assert asyncio.run(with_the_loop_running("文字")) == short and where == [("report", False)], where
+    del where[:]
+    assert asyncio.run(with_the_loop_running("all"))[0].data.decode("utf-8-sig") == whole and where == [("report", False), ("table", False)], where
+    del where[:]
+    gate.set()
+    assert bot.calibration_text(full=False) == short and where == [("report", True)], "the plain function (the tests', --calib's) as before: here"
+finally:
+    m.calibration_report = real_report
+    del bot.calib_table
+# a breath between the two files, as /export's
+bot.EXPORT_BREATH_S = 0.123
+slept, real_sleep = [], asyncio.sleep
+
+
+async def noted_sleep(seconds, *args, **kwargs):
+    slept.append(seconds)
+    await real_sleep(0)
+asyncio.sleep = noted_sleep
+try:
+    asyncio.run(bot.cmd_calib(req()))
+finally:
+    asyncio.sleep = real_sleep
+assert slept == [0.123], slept
+bot.EXPORT_BREATH_S = 0
+menu = next(c.description for c in m.COMMANDS if c.name == "calib")
+assert "发两个文件：回测报告和模型快照" in menu and "/calib 文字" in menu and "/calib all" in menu and len(menu) <= 256, menu
 
 # --- 1.154.68: /calib all (and /export 校准) as two files — the whole report, and the snapshots it scores beside their closes ---------
 bot.EXPORT_BREATH_S = 0
