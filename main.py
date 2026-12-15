@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.23"
+VERSION = "1.155.24"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -263,6 +263,21 @@ def parse_bounded(env: dict[str, str], key: str, default: str, low: float, high:
     if not (low <= value <= high and math.isfinite(value)):
         raise ValueError(f"{key} 必须在 {low:g}～{high:g} 之间")
     return value
+
+
+def preopen_card_lines(env: Mapping, picked: frozenset) -> tuple[tuple[str, float], ...]:
+    """1.155.24: the daily loss lines the cards picked to have settings of their own set for themselves — (card key, line), a card
+    whose own is 0 or empty (every card's line holds for it) left out. PREOPEN_<stem>_MAX_DAILY_LOSS_USD, 0～100000000; a card not
+    picked (PREOPEN_OWN_MARKETS) has nothing of its own in force: what is saved or set for it stays as it is, unread."""
+    out = []
+    for key, stem, _, _ in preopen_own_table():
+        if key not in picked:
+            continue
+        name = f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD"
+        line = parse_bounded({name: str(env.get(name, "") or "").strip() or "0"}, name, "0", 0, 100_000_000)
+        if line:
+            out.append((key, line))
+    return tuple(out)
 
 
 def preopen_rate_of(env: Mapping) -> float:
@@ -1232,6 +1247,16 @@ class RuleSettings:
                    tuple(live.items()), lead, tail == "on")
 
 
+def preopen_own_loss_key(stem: str, name: str) -> tuple[str, str, str]:
+    """1.155.24 (the owner: "加个各个市场的止损，防止被操控"): a card's own daily loss line on the control page, the eighth of its own
+    settings (PREOPEN_<stem>_MAX_DAILY_LOSS_USD) — 0 = every card's (PREOPEN_CARD_MAX_DAILY_LOSS_USD)."""
+    return (f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD", f"{name}：当日止损线（$）",
+            f"只管 {name}卡（1.155.24）；0 = 跟所有卡一样（“预挂”一组里的“每张卡的当日止损线”）。这张卡北京时间当天预挂已结算亏到这个数，就只停它："
+            f"今天开场的挂单撤掉、今天不再挂，别的卡照常，明天开场的场次留着。想当天恢复：把它改大（比原来的线和这张卡今天已亏的数都大），保存后马上恢复；"
+            f"不改的话北京时间 0 点自动恢复。想让这张卡不受“每张卡的当日止损线”管，填一个很大的数（比如 1000000）"
+            + ("。日卡一天只有一场：这条线基本停不到它" if stem.endswith("1D") else ""))
+
+
 def preopen_own_control_keys(stem: str, name: str, since: str = "1.154.75") -> tuple[tuple[str, str, str], ...]:
     """A card's own pre-open settings on the control page (1.154.75: ETH 5- and 15-minute's, as BTC 5-minute's — PREOPEN_OWN;
     1.155.5: BTC 15-minute's and BNB 5- and 15-minute's; 1.155.17: every other card's, preopen_own_table). ``since``: the version its
@@ -1249,7 +1274,8 @@ def preopen_own_control_keys(stem: str, name: str, since: str = "1.154.75") -> t
              f"改小不撤已挂的单（已挂的按原来签的时间到期，新挂的才按新值）；改大会把{name}已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
             (f"PREOPEN_{stem}_ENTRY_SECONDS", f"{name}：距开场不足几秒不再新挂", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600；"
              f"最晚在签名到期前 125 秒新挂（Predict 不收不足 2 分钟的单），填得更近也按这个算（1.155.13）"),
-            (f"PREOPEN_{stem}_AHEAD_MINUTES", f"{name}：只挂几分钟内开始的场次", f"{only}；0 = 跟上面所有卡的一样。3～1440；1440 = 挂满：Predict 发布的场次全部挂上"))
+            (f"PREOPEN_{stem}_AHEAD_MINUTES", f"{name}：只挂几分钟内开始的场次", f"{only}；0 = 跟上面所有卡的一样。3～1440；1440 = 挂满：Predict 发布的场次全部挂上"),
+            preopen_own_loss_key(stem, name))  # 1.155.24
 
 
 def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
@@ -1263,7 +1289,13 @@ def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
             f"PREOPEN_{stem}_EXPIRY_SECONDS": {"kind": "number", "group": group, "presets": ["0", "1", "2", "5", "10", "15", "30"], "unit": "秒", "zero": same},
             f"PREOPEN_{stem}_ENTRY_SECONDS": {"kind": "number", "group": group, "presets": ["0", "180", "240", "300"], "unit": "秒", "zero": same},
             f"PREOPEN_{stem}_AHEAD_MINUTES": {"kind": "number", "group": group, "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": same,
-                                              "captions": {"1440": "挂满"}}}
+                                              "captions": {"1440": "挂满"}},
+            f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": preopen_own_loss_form(group)}  # 1.155.24
+
+
+def preopen_own_loss_form(group: str) -> dict:
+    """...and a card's own daily loss line (1.155.24), entered as every card's is: 0 = every card's."""
+    return {"kind": "number", "group": group, "presets": ["0", "20", "50", "100", "200", "300"], "unit": "$", "zero": "跟所有卡一样"}
 
 
 def preopen_own_values(settings: "PreopenSettings", plain: Callable[[float], str]) -> dict[str, str]:
@@ -1308,6 +1340,15 @@ def preopen_own_in_force(settings: "PreopenSettings", plain: Callable[[float], s
         if o.deep is None:
             out[f"PREOPEN_{stem}_DEEP_LEVELS"] = {"value": ",".join(f"{float(p) * 100:g}x{float(n):g}" for p, n in levels[1:]) or "none", "of": of}
     return out
+
+
+def preopen_own_loss_in_force(config: "Config", plain: Callable[[float], str]) -> dict[str, dict]:
+    """1.155.24: ...and for a card with no daily loss line of its own (left at 0; a card not picked has none — its settings are
+    not on the page: control_payload), the line that holds for it — every card's (PREOPEN_CARD_MAX_DAILY_LOSS_USD), 不设 where
+    that is 0 too: {setting: {"value", "of"}}, as preopen_own_in_force's."""
+    mine, general = dict(config.preopen_card_loss_lines), float(config.preopen_card_max_daily_loss_usd)
+    return {f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": {"value": plain(general), "of": PREOPEN_AS_ALL + ("" if general else "：不设")}
+            for key, stem, _, _ in preopen_own_table() if key not in mine}
 
 
 CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
@@ -1464,6 +1505,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_BTC5_AHEAD_MINUTES", "BTC 5 分钟：只挂几分钟内开始的场次", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。1440 = 挂满：Predict 发布的场次全部挂上，"
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
+    preopen_own_loss_key("BTC5", "BTC 5 分钟"),  # 1.155.24
     *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
     *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),
     *preopen_own_control_keys("BNB15", "BNB 15 分钟", "1.155.5"),
@@ -1496,6 +1538,13 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "原策略和规则吃单照常。停了以后，后面的场次结算赚回来也不会自己恢复。想当天恢复：把这条线改大（要比原来的线大，也要比今天预挂已亏的数大）或改成 0，"
      "保存后马上恢复；不改的话北京时间 0 点自动恢复。点“恢复”或 /live resume 不解除它。风控里的“当日已结算亏损停机线”照旧把预挂算进三部分的合计，"
      "两条线哪条先到就按哪条停（1.155.12）"),
+    ("PREOPEN_CARD_MAX_DAILY_LOSS_USD", "每张卡的当日止损线（$）", "0 = 不设（默认）。每张卡各算各的：哪张卡北京时间当天预挂已结算亏到这条线，就只停这张卡——"
+     "它今天开场的挂单撤掉、今天不再挂，别的卡照常；它明天（北京时间 0 点以后）开场的场次留着不撤，排队位置还在。"
+     "防的是某个市场被人盯着吃：一张卡一天最多亏到这条线附近。按已结算的盈亏算——亏到线时已经成交、还没出结果的场次照常结算，所以实际亏的会比这条线多，一般多出一两场的量。"
+     "日卡一天只有一场，这条线基本停不到它；跨北京时间 0 点的盘（美股夜里那段）0 点起重新算。"
+     "停了以后这张卡后面的结算赚回来也不会自己恢复。想当天恢复：把线改大（要比原来的线大，也要比这张卡今天已亏的数大）或改成 0，保存后马上恢复；"
+     "不改的话北京时间 0 点自动恢复。某张卡要用不一样的线：先在“单独设置哪几张卡”里点亮它，再到它的标签页里填“当日止损线”。"
+     "上面的“预挂当日止损线”管的是所有卡合计，和这条各算各的，哪条先到按哪条（1.155.24）"),
     # 1.153.0: 规则吃单 (rules.py) — the gold / oil windows the backtest found mispriced (README「规则吃单」)
     ("RULE_TAKER", "规则吃单", "黄金、原油 15 分钟的几个固定时段，开场前吃：Predict 撮合开启后到开场前 15 秒（最后 130 秒的单见下面“开场前最后 2 分钟也吃”；关掉它就到开场前 130 秒为止），盘口一出现规则价以内的指定方向就立即买"
      "（盘口变化由推送送来，不等下一次读）；黄金休市 4 档、开盘第一档另设了盘中价格时，开场后规则方向领先也接着吃（1.154.14）。off 关；paper 只记录不下单：按当时盘口记下会买到多少、按 Predict 的结果结算，先看几天再开；"
@@ -1757,6 +1806,12 @@ class Config:
     preopen_max_daily_loss_usd: float = 0.0  # PREOPEN_MAX_DAILY_LOSS_USD (1.155.12): the pre-open mode's own realised loss per Beijing day that stops
     #                                    that mode alone (preopen.Controller.loss_stop); 0 = none. A top-level setting, read at use: saving it
     #                                    restarts no controller (a PREOPEN_* setting of PreopenSettings would: LiveBot.preopen_apply)
+    # 1.155.24 (the owner: "加个各个市场的止损，防止被操控"): each card's own daily loss line — a card's settled pre-open P&L of the Beijing
+    # day at or under −line stops that card alone (preopen.Controller.check_card_stops), the other cards quoted on. Every card's
+    # (PREOPEN_CARD_MAX_DAILY_LOSS_USD; 0 = none), and (card key, line) for the cards picked to have settings of their own that set
+    # one (PREOPEN_<stem>_MAX_DAILY_LOSS_USD; 0 = every card's: not in it). Top-level and read at use, as the mode's own line is
+    preopen_card_max_daily_loss_usd: float = 0.0
+    preopen_card_loss_lines: tuple = ()
     live_auto_redeem: bool = True      # LIVE_AUTO_REDEEM: redeem resolved positions for USDT on-chain
     live_redeem_min_usd: float = 0.0   # LIVE_REDEEM_MIN_USD: a resolved winner worth less than this is left unredeemed (its gas saved),
     #                                    unmarked — redeemed once the setting is lowered or cleared; 0 = every winner (1.150.0)
@@ -1996,6 +2051,8 @@ class Config:
             live_max_open_usd=parse_bounded(e, "LIVE_MAX_OPEN_USD", "500", 1, 100_000_000),
             live_max_daily_loss_usd=parse_bounded(e, "LIVE_MAX_DAILY_LOSS_USD", "200", 0, 100_000_000),
             preopen_max_daily_loss_usd=parse_bounded(e, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
+            preopen_card_max_daily_loss_usd=parse_bounded(e, "PREOPEN_CARD_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
+            preopen_card_loss_lines=preopen_card_lines(e, preopen.own_picked),
             live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")),
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
@@ -11720,7 +11777,8 @@ def preopen_own_pick(e: Mapping) -> frozenset:
     return picked
 
 
-PREOPEN_OWN_PARTS = ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")
+PREOPEN_OWN_PARTS = ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES",
+                     "MAX_DAILY_LOSS_USD")  # (1.155.24: the card's own daily loss line — Config.preopen_card_loss_lines, not PreopenSettings)
 
 
 def preopen_own_setting_cards() -> dict[str, str]:
@@ -15269,6 +15327,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_BTC5_ENTRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "150", "180", "240", "300"], "unit": "秒", "zero": "跟所有卡一样"},
     "PREOPEN_BTC5_AHEAD_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": "跟所有卡一样",
                                    "captions": {"1440": "挂满：一发布就挂"}},  # 1.152.2: every listed window, each placed the moment it is listed
+    "PREOPEN_BTC5_MAX_DAILY_LOSS_USD": preopen_own_loss_form("预挂5"),  # 1.155.24
     **preopen_own_forms("ETH5", "预挂E5"), **preopen_own_forms("ETH15", "预挂E15"),  # 1.154.75: ETH 5- and 15-minute's own, each a group
     **preopen_own_forms("BTC15", "预挂15"), **preopen_own_forms("BNB5", "预挂B5"), **preopen_own_forms("BNB15", "预挂B15"),  # 1.155.5: BTC 15-minute's, BNB 5- and 15-minute's
     "PREOPEN_BTC5_LEVELS": {"kind": "text", "group": "高级", "presets": ["", "47x10", "47x10,43x40", "47x20,43x80,40x80", "47x30,43x160,40x160,37x160"], "unit": "",
@@ -15278,6 +15337,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_RATE_PER_MIN": {"kind": "number", "group": "预挂", "presets": ["0", "220", "240", "260", "280", "300"], "unit": "次/分钟", "zero": "跟所有 Key 一样"},  # 1.154.57
     "PREOPEN_MAX_OPEN_USD": {"kind": "number", "group": "预挂", "presets": ["0", "1000", "5000", "7000", "20000"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "预挂", "presets": ["0", "50", "100", "200", "300", "500"], "unit": "$", "zero": "不设"},  # 1.155.12
+    "PREOPEN_CARD_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "预挂", "presets": ["0", "20", "50", "100", "200", "300"], "unit": "$", "zero": "不设"},  # 1.155.24
     "RULE_TAKER": {"kind": "choice", "group": "规则", "options": [["off", "off 关"], ["paper", "paper 只记录不下单"], ["on", "on 真实吃单（需要 LIVE=on）"]]},
     "RULE_GOLD_SHUT_CENTS": {"kind": "number", "group": "规则", "presets": ["0", "55", "58", "60", "65"], "unit": "¢", "zero": "不做"},
     "RULE_GOLD_SHUT_LIVE_CENTS": {"kind": "number", "group": "规则", "presets": ["0", "60", "70", "80", "90"], "unit": "¢", "zero": "盘中不做"},
@@ -21437,8 +21497,11 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
   const day=dayParts(L);
   // 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) after the day's stop of all three, and whether it holds the mode now
   const pline=Number((data.settings.find(x=>x.key==="PREOPEN_MAX_DAILY_LOSS_USD")||{}).value)||0,pstop=(pre&&pre.loss_stop)||"";
+  // 1.155.24: each card's own loss line (PREOPEN_CARD_MAX_DAILY_LOSS_USD; a card's own in its tab) and the cards it holds today
+  const cline=Number((data.settings.find(x=>x.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD")||{}).value)||0,cstop=(pre&&pre.card_stops)||[];
   box.append(...kvRow("今日","已结算盈亏 "+money(day.total)+(day.parts.length?"（"+day.parts.map(([k,v])=>k+" "+money(v)).join(" + ")+"）":"")+(L.caps.daily_loss?"，亏损上限 "+cap(L.caps.daily_loss)+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限")
-    +(pre&&(pline||pstop)?"；预挂当日止损线 "+(pline?cap(pline):"不设")+(pstop?"（已触发，预挂今天不再挂：改大这条线或改成 0 就恢复）":""):""),tonePnl(day.total)));
+    +(pre&&(pline||pstop)?"；预挂当日止损线 "+(pline?cap(pline):"不设")+(pstop?"（已触发，预挂今天不再挂：改大这条线或改成 0 就恢复）":""):"")
+    +(pre&&(cline||cstop.length)?"；每张卡各自的当日止损线 "+(cline?cap(cline):"没设共用的")+(cstop.length?"（今天已停 "+cstop.join("、")+"：只停这几张，改大它的线就恢复）":""):""),tonePnl(day.total)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   if(L.synced_at)box.append(...kvRow("订单同步",L.synced_at,toneSync(L.sync_age_s)));
   // C06: the unrecorded orders this bot withdrew in the last day (/live says so too; never shown here). The ones still open are
@@ -21531,12 +21594,15 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
   if(L.preopen_paused)lines.push("· 开盘前预挂的手动暂停（撤单、紧急停止或 /preopen pause 时暂停的）：预挂会重新挂单");
   if(!lines.length)return "";
   const pstop=data.preopen&&data.preopen.loss_stop;  // 1.155.12: not lifted by this — said before the owner presses it
+  const cstop=(data.preopen&&data.preopen.card_stops)||[];  // 1.155.24: nor the cards their own loss line holds today
   return "点“恢复”会同时解除：\n"+lines.join("\n")+"\n\n之后满足条件的建议会重新在 Predict 真实下单"+(L.mode==="on"?"":"（现在是 LIVE="+L.mode+"，不开新仓）")+"。"
     +(pstop?"\n\n开盘前预挂不会因此恢复——"+pstop+"。":"")
+    +(cstop.length?"\n\n开盘前预挂的 "+cstop.join("、")+" 也不会因此恢复——各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
     +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
-  const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":""),true);return}$("toast").hidden=true;
+  const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":"")
+    +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
   if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
 // the page is scrolled (the bar's own figures are renderBar's; this button is put after them)
@@ -32881,6 +32947,9 @@ class Bot:
                   **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
                   "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),
+                  # 1.155.24: every card's daily loss line, and each card's own (0 = every card's; a card not picked: nothing of its own)
+                  "PREOPEN_CARD_MAX_DAILY_LOSS_USD": plain(c.preopen_card_max_daily_loss_usd),
+                  **{f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": plain(dict(c.preopen_card_loss_lines).get(key, 0.0)) for key, stem, _, _ in preopen_own_table()},
                   "PREOPEN_APP_TRADING_PER_MIN": str(c.preopen.app_trading), "PREOPEN_APP_GENERAL_PER_MIN": str(c.preopen.app_general),
                   "PREOPEN_EXCLUSIVE": flag(c.preopen.exclusive), "PREOPEN_APP_AUTO": flag(c.preopen.app_auto), "PREDICT_RATE_AUTO": flag(c.predict_rate_auto),
                   "RULE_TAKER": c.rules.mode, "RULE_MAX_DAY_USD": plain(c.rules.max_day_usd), **{name: str(c.rules.price(key)) for key, name in RULE_SETTING_KEYS.items()},
@@ -32937,6 +33006,7 @@ class Bot:
         saved = self.store.get("control:env") or {}
         totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
         in_force = preopen_own_in_force(self.config.preopen, lambda value: f"{value:.10g}")  # 1.155.6: a card's own left at 0 / empty — what holds for it
+        in_force.update(preopen_own_loss_in_force(self.config, lambda value: f"{value:.10g}"))  # 1.155.24: ...its daily loss line too
         # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards picked to have settings of their own (PREOPEN_OWN_MARKETS) — theirs
         # are shown, each card's in a group of its own (own_groups: [group, title, tab], in the table's order); a card not picked, none
         picked = self.config.preopen.own_picked
@@ -33130,7 +33200,13 @@ class Bot:
         if not mine:
             return {}
         rest = {k: v for k, v in saved.items() if k not in mine}
-        check = lambda extra: PreopenSettings.from_env({**env, **rest, **extra}, force=True)
+
+        def check(extra: Mapping[str, str]) -> None:
+            e = {**env, **rest, **extra}
+            # (1.155.24: ...and the card's own daily loss line, read once it is picked — Config.preopen_card_loss_lines; a value saved
+            # for it while it was not, by a request made by hand, was never read)
+            preopen_card_lines(e, PreopenSettings.from_env(e, force=True).own_picked)
+
         try:
             check({key: saved[key] for key in mine})
             return {}  # (all of them still fit — as a rule: nothing dropped, and no passes one at a time)

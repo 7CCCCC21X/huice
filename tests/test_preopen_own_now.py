@@ -101,7 +101,9 @@ def the_pages_data() -> None:
     r = rows()
     json.dumps(bot.control_payload())  # (the page's data is sent as JSON)
     marked = {k for k, s in r.items() if "inforce" in s}
-    assert marked == {k for stem in STEMS for k in keys(stem)} - MINE, sorted(marked ^ ({k for stem in STEMS for k in keys(stem)} - MINE))
+    # (1.155.24: ...and each card's own daily loss line, none set: what every card has — Bot.control_payload, preopen_own_loss_in_force)
+    seven = {k for stem in STEMS for k in keys(stem)} - MINE
+    assert marked == seven | {f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD" for stem in STEMS}, sorted(marked ^ seven)
     assert all(r[k]["inforce"] == v for k, v in m.preopen_own_in_force(bot.config.preopen, plain).items())
     # the setting's own value as it was: 0 / empty — the button 0（跟所有卡一样）is the one marked, a save of 0 changes nothing
     assert all(r[k]["value"] == ("" if k.endswith("_DEEP_LEVELS") else "0") for k in marked), {k: r[k]["value"] for k in marked if r[k]["value"] not in ("", "0")}
@@ -266,14 +268,16 @@ async def browser_check() -> None:
         assert all(v["wide"][0] <= v["wide"][1] for v in g.values()), (name, {t: v["wide"] for t, v in g.items()})  # no group wider than the page — the general one's 869px on a phone
         # BTC 15-minute's, as the owner's photograph had them (0¢, 0 份, nothing, 0 秒): each says what holds
         # (1.155.10, B P2-14: a value in force says its preset's name as a value of its own does — 1440 分钟（挂满）; none its words)
-        assert g["预挂15"]["now"] == ["当前 49¢" + a, "当前 5 份" + env(5), f"当前 {LONG}" + a, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满）" + a], (name, g["预挂15"]["now"])
-        assert g["预挂15"]["bold"] == ["49¢", "5 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, g["预挂15"]["bold"])
-        assert g["预挂E15"]["bold"] == g["预挂B5"]["bold"] == ["49¢", "320 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, g["预挂E15"]["bold"])
+        # (1.155.24: ...and the card's own daily loss line, the eighth: none set for every card — "$0（跟所有卡一样：不设）")
+        loss = "当前 $0（跟所有卡一样：不设） 默认值"
+        assert g["预挂15"]["now"] == ["当前 49¢" + a, "当前 5 份" + env(5), f"当前 {LONG}" + a, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满）" + a, loss], (name, g["预挂15"]["now"])
+        assert g["预挂15"]["bold"] == ["49¢", "5 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], (name, g["预挂15"]["bold"])
+        assert g["预挂E15"]["bold"] == g["预挂B5"]["bold"] == ["49¢", "320 份", LONG, "25 秒", "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], (name, g["预挂E15"]["bold"])
         assert g["预挂E5"]["now"][3] == "当前 60 秒" + env(60) and g["预挂E5"]["bold"][:3] == ["49¢", "320 份", LONG], (name, g["预挂E5"]["now"])
         assert g["预挂B15"]["now"][:3] == ["当前 49¢" + a, "当前 320 份" + a, "当前 只挂第一档" + env("none")], (name, g["预挂B15"]["now"])
         # BTC 5-minute's with its whole ladder of 1.154.37 still set: the first level's price and the deeper ones are that ladder's
         w = "（按“整串价格档位”） 默认值"
-        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满：一发布就挂）" + a], (name, g["预挂5"]["now"])
+        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满：一发布就挂）" + a, loss], (name, g["预挂5"]["now"])
         # the general group's own cards: themselves, as ever — and nothing on the page reads 当前 0 of these any more
         assert not any("跟所有卡一样" in line or "整串价格档位" in line for line in g["预挂"]["now"]) and f"当前 {LONG}" + env(LONG) in g["预挂"]["now"], (name, g["预挂"]["now"])
         # (全部: the forty-two less the four with a value of their own — thirty-six every card's, two the whole ladder's)

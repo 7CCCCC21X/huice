@@ -8214,6 +8214,10 @@ class LiveBot(core.Bot):
                 # 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) — not lifted by this command either; said, with
                 # how it is lifted (the page's 恢复 is this command: the owner pressing it would else read nothing of the mode staying off)
                 lifted = f"；开盘前预挂模式仍不挂单：{why}"
+            if (names := list(getattr(getattr(self, "preopen", None), "cards_stopped", lambda: [])() or [])) and self.preopen_active():
+                # 1.155.24: nor the cards their own loss line holds today (PREOPEN_CARD_MAX_DAILY_LOSS_USD, a card's own) — said, as the mode's
+                # (the cards first, as the mode's line above: preopen_active reads the configuration, and is asked only with a card stopped)
+                lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍不挂（各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复）"
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
             return await self.live_cancel_command(words, now_ms)
@@ -8356,6 +8360,8 @@ class LiveBot(core.Bot):
             block = {"status": self.preopen.status(), "reserved_usd": self.preopen.risk()}
             if why := str(getattr(self.preopen, "loss_stop", lambda: "")() or ""):
                 block["loss_stop"] = why  # 1.155.12: why its own loss line holds it (left out while it does not)
+            if names := list(getattr(self.preopen, "cards_stopped", lambda: [])() or []):
+                block["card_stops"] = names  # 1.155.24: the cards their own loss line holds today (left out with none)
             held = self.__dict__["preopen_page_held"] = (self.preopen, now, block)
         return dict(held[2])
 

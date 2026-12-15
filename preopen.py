@@ -183,6 +183,7 @@ BULK_REFUSED_MAX = 2     # a pair whose batch withdrawal stopped on a refusal of
 FINALS_WAIT_MS = 30 * 60_000  # winding down: once nothing can rest, the withdrawn orders' final fills are read this long at most (the rest at the next start)
 MAY_REST = {"open", "placing", "unknown", "prepared"}  # order states that may be on the book: sent, or being sent, for all we know
 LOSS_STOP_KEY = "loss_stop"  # 1.155.12: the ledger's settings row holding the day this mode's own loss line tripped (Controller.keep_loss)
+CARD_STOP_KEY = "card_stops"  # 1.155.24: ...and the one holding the cards whose own loss line tripped today (Controller.keep_card_stops)
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
 FULL_SCAN_MS = 60_000  # a full scan (up to MISS_STOP unlisted per card) this often; between them each card's first unlisted window alone is asked every poll
@@ -562,6 +563,28 @@ class Ledger:
         if late:
             total += sum(x for _, p in sorted(late.items(), key=order) for d, x in late_entries(p) if d == day)
         return total
+
+    def day_pnl_by_card(self, day: str) -> dict[str, float]:
+        """1.155.24: day_pnl apart by card (a record's ``key``: "BTC-5M") — the same records and the same terms, each card's summed in
+        the order day_pnl sums them; a card with nothing accounted that day is not in it. Each card's own loss line is judged by it
+        (Controller.check_card_stops)."""
+        if not self.in_step():
+            self.reindex()
+        held, late = self.scored.get(day), self.late.get(day)
+        out: dict[str, float] = {}
+        if not held and not late:
+            return out
+        order = lambda kv: self.seq[kv[0]]
+        for _, p in sorted((held or {}).items(), key=order):
+            if p.get("accounted_day") == day:
+                key = str(p.get("key") or "")
+                out[key] = out.get(key, 0.0) + (float(p.get("pnl") or 0) - sum(x for _, x in late_entries(p)))
+        for _, p in sorted((late or {}).items(), key=order):
+            key = str(p.get("key") or "")
+            for d, x in late_entries(p):
+                if d == day:
+                    out[key] = out.get(key, 0.0) + x
+        return out
 
     def day_rebate(self, day: str) -> float:
         """1.155.20: the maker rebate (pair_rebate) on the fills of the records day_pnl sums — those accounted on a Beijing day."""
@@ -1303,6 +1326,20 @@ def usd_short(x: float) -> str:
     """An amount as a loss line is typed (1.155.12): $105, $105.37, $1,000 — no ".00"."""
     text = f"{x:,.2f}"
     return "$" + (text[:-3] if text.endswith(".00") else text)
+
+
+def day_end_ms(day: str) -> int:
+    """1.155.24: the end of a Beijing day ("2026-12-15") in ms — the next day's 00:00 there; 0 for what is no date."""
+    try:
+        date = dt.date.fromisoformat(day)
+    except ValueError:
+        return 0
+    return int(dt.datetime.combine(date + dt.timedelta(days=1), dt.time(), core.BEIJING).timestamp() * 1000)
+
+
+def card_name(key: str) -> str:
+    """1.155.24: a card as the control page names it (core.preopen_own_table: BTC-5M is "BTC 5 分钟"); its key for one not there."""
+    return next((name for k, _, name, _ in core.preopen_own_table() if k == key), key)
 
 
 def when(ms: int, now_ms: int) -> str:
@@ -4106,6 +4143,10 @@ class Controller:
         self.manual_pause = self.ledger.pause()
         kept_loss = self.ledger.kept(LOSS_STOP_KEY)  # 1.155.12: this mode's own loss line tripped today and not lifted (loss_today): a restart keeps it
         self.loss_rec: dict = dict(kept_loss) if isinstance(kept_loss, dict) else {}
+        kept_cards = self.ledger.kept(CARD_STOP_KEY)  # 1.155.24: the cards their own loss line stopped today (check_card_stops): a restart keeps them
+        self.card_stops: dict[str, dict] = {str(k): dict(v) for k, v in kept_cards.items() if isinstance(v, dict)} if isinstance(kept_cards, dict) else {}
+        self.card_stop_until: dict[str, int] = {}  # card key -> the end (ms) of the Beijing day its line tripped on: its windows starting before it are stopped (card_stopped)
+        self.mark_card_stops()
         self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
         self.archive(self.now())
         self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
@@ -4779,8 +4820,8 @@ class Controller:
 
     def check(self) -> str:
         """/preopen check: what is wrong now, in one message — the cooldown and the 429s, the account snapshot, why nothing
-        new is placed, the stock cards held, the candidates waiting, the pairs not cleared long after their cancel time, the
-        orders in doubt, the last problems."""
+        new is placed, the stock cards held, the cards their own loss line stopped today (1.155.24), the candidates waiting, the
+        pairs not cleared long after their cancel time, the orders in doubt, the last problems."""
         now = self.now()
         hms = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S")
         hold = (self.hold() or self.budget_problem()) if self.alive else ""
@@ -4789,7 +4830,8 @@ class Controller:
         stuck = self.stuck_pairs(now)
         unknown = [(p, s) for p in self.ledger.rows.values() if not p.get("accounted") for s, o in p["orders"].items() if o["state"] == "unknown"]
         recent = [(t, e) for t, e in self.errors if now - t <= 600_000]
-        problems = bool(cooldown or hold or self.card_holds or stuck or unknown or recent or not self.alive)
+        card_line = self.card_loss_text().strip()  # 1.155.24: the cards' own loss lines — a card stopped today is a thing to see here
+        problems = bool(cooldown or hold or self.card_holds or self.cards_stopped() or stuck or unknown or recent or not self.alive)
         lines = [f"开盘前预挂体检 {hms(now)}：{'有问题' if problems else '正常'}" + ("" if self.alive else f"；本模式已停止：{self.error}")]
         lines.append(f"限流：{cooldown or '没有冷却'}；24 小时内触发 {len(limited)} 次" + (f"，最近 {hms(limited[-1])}" if limited else ""))
         lines.append(f"账户快照：{'还没读到' if not self.account_at else str((now - self.account_at) // 1000) + ' 秒前'}；余额 {self.balance:.2f}U，"
@@ -4800,6 +4842,8 @@ class Controller:
                      + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
+        if card_line:
+            lines.append(card_line)
         lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{len(stuck)} 场"
                      + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in stuck[:5]) if stuck else ""))
         waiting = self.settle_waiting(now)
@@ -4931,6 +4975,108 @@ class Controller:
         rebate = self.ledger.day_rebate(day)  # 1.155.20: beside the P&L, not in it — the stop is the trades' own loss
         return (f"\n止损：预挂今日已结算 {live.money(pnl)}" + (f"（另有挂单返佣预估 +${rebate:,.2f}）" if rebate >= 0.005 else "") + f"；{own}；"
                 + (f"总停机线 {usd_short(cap)}（风控里的“当日已结算亏损停机线”，原策略＋预挂＋规则吃单合计）" if cap else "总停机线不设"))
+
+    # --- 1.155.24: each card's own loss line (the owner: "这些没单独设置的市场 加个各个市场的止损，防止被操控") ---------------------
+    def card_lines(self) -> tuple[float, dict[str, float]]:
+        """(PREOPEN_CARD_MAX_DAILY_LOSS_USD: the line each card has, 0 = none; the cards with a line of their own:
+        PREOPEN_<card>_MAX_DAILY_LOSS_USD of a card picked for settings of its own — Config.preopen_card_loss_lines). Top-level
+        settings read at use, as loss_line: saving one restarts no controller and counts from the cancellation loop's next pass."""
+        c = self.owner.config
+        return float(getattr(c, "preopen_card_max_daily_loss_usd", 0) or 0), dict(getattr(c, "preopen_card_loss_lines", ()) or ())
+
+    def mark_card_stops(self) -> None:
+        """card_stop_until anew from the kept trips: for each stopped card, the end of the Beijing day its line tripped on."""
+        self.card_stop_until = {key: day_end_ms(str(rec.get("day") or "")) for key, rec in self.card_stops.items()}
+
+    def card_stopped(self, key: str, start_ms: int) -> bool:
+        """Whether a window is not quoted for its card's own loss line: the card tripped it (check_card_stops) and the window starts
+        before the end of that Beijing day. A window of the next day is quoted, and one resting stays: that day's P&L starts again
+        at nothing, and a day's quotes with their places in the queue are not thrown away for today's stop."""
+        return start_ms < self.card_stop_until.get(key, 0)
+
+    def card_stop_text(self, key: str) -> str:
+        """Why a window of a stopped card is not sent (before_send)."""
+        line = float((self.card_stops.get(key) or {}).get("line") or 0)
+        return f"{card_name(key)}今天亏到了这张卡的当日止损线 {usd_short(line)}，今天不再挂这张卡"
+
+    def check_card_stops(self, now: int) -> None:
+        """Each card's own loss line, judged as check_loss_stop judges the mode's — from the cancellation loop, twice a second, and
+        at a loss booked (loss_booked). A card whose settled P&L of today (Beijing; Ledger.day_pnl_by_card: the mode's day figure,
+        by card) is at or under −line is stopped for the rest of the day: the trip kept with the line, the figure and the time
+        (keep_card_stops: a restart finds it) and told once; its windows that start before the day's end are withdrawn (due: a free
+        withdrawal) and not quoted (card_stopped), every other card goes on. A later win of that card, a lowered line and a restart
+        do not lift it; the card's line set to 0, or raised past the one it tripped at with the card's day above the new one, does,
+        and an earlier day's trip is dropped (no word: the day began again)."""
+        general, own = self.card_lines()
+        stops = self.card_stops
+        if not general and not own and not stops:
+            return
+        day, before = self.beijing_day(), dict(stops)
+        for key in [k for k, rec in stops.items() if rec.get("day") != day]:
+            del stops[key]
+        by_card = self.ledger.day_pnl_by_card(day)
+        import live
+        for key in sorted({*by_card, *stops} - {""}):
+            line, pnl, rec = float(own.get(key) or general), by_card.get(key, 0.0), stops.get(key)
+            name, mine = card_name(key), key in own
+            if rec is not None and (not line or (line > float(rec.get("line") or 0) and pnl > -line)):
+                del stops[key]
+                rec = None
+                self.notify(f"▶️ 开盘前预挂：{name}的止损已解除——这张卡的当日止损线现在是 {usd_short(line) if line else '0（不设）'}，"
+                            f"它今天预挂已结算 {live.money(pnl)}；恢复挂这张卡，撤掉的场次还没到“距开场不足几秒不再新挂”的会重新挂"
+                            + (f"。这张卡今天再亏到 {live.money(-line)} 会再停" if line else ""), key=f"preopen:card:lift:{key}:{now}")
+            if line and pnl <= -line and (rec is None or line > float(rec.get("line") or 0)):
+                stops[key] = {"day": day, "line": line, "pnl": round(pnl, 6), "at": now}
+                # (how it is lifted today, by where its line is: its own tab's; every card's — or, for this card alone, a line of its
+                # own past the loss, on its tab: there already for a card picked to have settings of its own, else once it is picked)
+                picked = key in (getattr(self.settings, "own_picked", None) or ())
+                how = (f"把它标签页里的“当日止损线”改到大于 {usd_short(-pnl)}（这张卡今天已亏的数）" if mine else
+                       f"把控制台“每张卡的当日止损线”改到大于 {usd_short(-pnl)}（这张卡今天已亏的数）或改成 0——这条线管所有卡；只想放开这一张，"
+                       + ("" if picked else "先在“单独设置哪几张卡”里点亮它，再") + f"到它的标签页把“当日止损线”填成大于 {usd_short(-pnl)} 的数")
+                self.notify(f"🛑 开盘前预挂：{name}今天预挂已结算 {live.money(pnl)}，到了这张卡的当日止损线 {usd_short(line)}——只停这张卡："
+                            "它今天开场的挂单撤掉、今天不再挂（撤单以 Predict 的确认为准；已成交的等结果照常结算），"
+                            "明天（北京时间 0 点以后）开场的场次留着不动；别的卡照常。"
+                            f"想今天恢复这张卡：{how}，保存后马上恢复；不改的话北京时间 0 点自动恢复。", key=f"preopen:card:stop:{key}:{now}")
+        if stops != before:
+            self.keep_card_stops()
+
+    def cards_stopped(self) -> list[str]:
+        """The cards their own loss line holds today, by name ("BTC 5 分钟") and in the order of their keys: the control page's row
+        and the resume's reply (LiveBot.preopen_page, live_command)."""
+        day = self.beijing_day()
+        return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day]
+
+    def keep_card_stops(self) -> None:
+        """The cards' trips as they now stand: the ends of their days anew (mark_card_stops), and written to the ledger's settings
+        (Ledger.kept) for a restart to find. A write that fails (a full disk) is said; this run holds the stops by the copy in
+        memory all the same, as keep_loss the mode's."""
+        self.mark_card_stops()
+        try:
+            self.ledger.kept(CARD_STOP_KEY, self.card_stops)
+        except Exception as error:
+            self.error = f"单张卡止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}"
+
+    def card_loss_text(self) -> str:
+        """/preopen's line of the cards' own loss lines, "" with none set and no card stopped: the line each card has, the cards
+        with one of their own, the cards stopped today, and the cards nearest their line (their settled P&L today)."""
+        general, own = self.card_lines()
+        day = self.beijing_day()
+        stops = {key: rec for key, rec in self.card_stops.items() if rec.get("day") == day}
+        if not general and not own and not stops:
+            return ""
+        import live
+        by_card = self.ledger.day_pnl_by_card(day)
+        hm = lambda ms: dt.datetime.fromtimestamp(int(ms or 0) / 1000, core.BEIJING).strftime("%H:%M")
+        # (a stopped card's figure now, where a settlement since moved it: what its line has to pass to lift the stop)
+        since = lambda k, r: (f"，现在 {live.money(by_card.get(k, 0.0))}" if abs(by_card.get(k, 0.0) - float(r.get("pnl") or 0)) >= 0.005 else "")
+        near = sorted(((pnl + float(own.get(key) or general), key, pnl) for key, pnl in by_card.items()
+                       if key and key not in stops and pnl < 0 and float(own.get(key) or general)))[:3]
+        return ("\n单张卡止损：" + (f"每张卡当日止损线 {usd_short(general)}" if general else "没设所有卡共用的线")
+                + (f"（{'、'.join(f'{card_name(k)} {usd_short(v)}' for k, v in own.items())} 用自己的）" if own else "")
+                + ("；今天已停（只停它自己，北京时间 0 点恢复，或改大它的线）：" + "、".join(
+                    f"{card_name(k)}（{hm(r.get('at'))} 亏到 {live.money(float(r.get('pnl') or 0))}，线 {usd_short(float(r.get('line') or 0))}{since(k, r)}）"
+                    for k, r in sorted(stops.items())) if stops else "；今天没有卡停")
+                + ("；离线最近的：" + "、".join(f"{card_name(k)} 今天 {live.money(pnl)}（再亏 ${left:,.2f} 就停它）" for left, k, pnl in near) if near else ""))
 
     def hold(self) -> str:
         """Why no new pair goes out right now, for the status line: the pause (blocked), the account snapshot not read yet
@@ -5445,6 +5591,8 @@ class Controller:
             return "已过新挂的截止时间（等授权、登录或排队时过了），不再发送"
         if (why := self.card_holds.get(str(pair.get("key") or ""))) and pair["start_ms"] - self.now() <= CARD_HOLD_NEAR_MS:
             return why
+        if self.card_stopped(str(pair.get("key") or ""), int(pair["start_ms"])):
+            return self.card_stop_text(str(pair.get("key") or ""))  # 1.155.24: its card's own loss line tripped as the requests waited their turn
         if pair["expires"] * 1000 - self.now() < SEND_MIN_LEFT_MS:
             return "距订单签名到期不足 2 分钟（Predict 不收），不再发送"
         if self.now() - self.account_at > self.account_stale_ms():
@@ -6160,6 +6308,8 @@ class Controller:
         failures cap, not waiting on a withdrawal's reconciliation (counted as pending), the deeper ones only near the start.
         ``card``: the window's card, whose ladder it is (levels_for — BTC 5-minute's own, 1.154.37)."""
         wanted = []
+        if self.card_stopped(card, start):
+            return wanted  # 1.155.24: its card's own loss line tripped today (check_card_stops) — nothing of the day's windows is quoted until it lifts
         if self.frozen and self.frozen_window(slug):
             return wanted  # 1.155.4: a window holding pairs kept as placed under another ladder (PREOPEN_KEEP_PLACED) — as it is until they are gone
         holders = None  # (the window's records not to be quoted over: read once, when a level is about to be wanted)
@@ -6192,7 +6342,10 @@ class Controller:
         and for the end of the pass)."""
         per_card: dict[str, list[tuple[Any, int]]] = {}
         for rolling, start in window_starts(self.now(), self.owner.config, self.settings):
-            if start > known_before.get(rolling.key, 0) and not (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
+            # (1.155.24: nor a window of a card its own loss line stopped — card_stopped. Left in, wanted_levels passed it by unasked:
+            # as its group's sentinel the card was never seen listed, and the cards that follow it were read by the minute's full scan alone)
+            if (start > known_before.get(rolling.key, 0) and not (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS)
+                    and not self.card_stopped(rolling.key, start)):
                 per_card.setdefault(rolling.key, []).append((rolling, start))
         st["probed"] = len(per_card)
         for key in list(self.awaiting):
@@ -6456,6 +6609,8 @@ class Controller:
         import live
         if c["slug"] in self.ledger.rows:
             return ""
+        if self.card_stopped(str(c.get("key") or ""), int(c.get("start_ms") or 0)):
+            return ""  # 1.155.24: its card's own loss line tripped while it waited here — dropped unread (found again once the stop lifts: wanted_levels)
         if self.hold() or (self.card_holds.get(str(c.get("key") or "")) and int(c.get("start_ms") or 0) - self.now() <= CARD_HOLD_NEAR_MS):
             return "held"
         first = self.settings.levels_for(str(c.get("key") or ""))[0]  # (a candidate with no level's figures: its card's first level — 1.154.37)
@@ -6749,6 +6904,8 @@ class Controller:
         # the line first: crossed, never kept, the windows quoted on
         with contextlib.suppress(Exception):
             self.check_loss_stop(self.now())
+        with contextlib.suppress(Exception):
+            self.check_card_stops(self.now())  # 1.155.24: ...and its card's own line, for the same reason — that card's next win would take its day back over it
 
     def gave_up(self, pair: dict) -> bool:
         """Past the window's start by GIVE_UP_MS: an order Predict cannot show cannot fill any more (it expired before
@@ -7515,9 +7672,11 @@ class Controller:
 
     def due(self, now_ms: int) -> list[dict]:
         """The pairs the cancellation loop acts on now: active ones at their cancel time (or the mode blocked), and
-        closing or unverified ones whose next try has come (bookkeep: RETRY_MS doubling to RETRY_MAX_MS)."""
+        closing or unverified ones whose next try has come (bookkeep: RETRY_MS doubling to RETRY_MAX_MS). 1.155.24: and the
+        active ones of a card its own loss line stopped — the soonest card_stop_batch of them a pass."""
         blocked = bool(self.withdrawing())  # an operator's stop withdraws the active pairs; not the stop itself (on_stop decides), not an account not verified yet
-        out = []
+        stops = self.card_stop_until  # 1.155.24: a card its own loss line stopped — its windows that start before the day's end (card_stopped), the others left resting
+        out, stopped = [], []
         for p in self.ledger.pending():  # (1.154.20: the records not accounted — this runs twice a second)
             if p.get("accounted"):
                 continue
@@ -7527,11 +7686,27 @@ class Controller:
                 # answered yet by its hash, found nothing and waited its retry: the side answered open a moment later stood on the
                 # book till then; or it was removed and the answer wrote it back open; or the pair, deleted for a 429 on both, saved again
                 continue
-            if p["phase"] == "active" and (now_ms >= p["cancel_ms"] or blocked):
+            if p["phase"] != "active":
+                if now_ms >= int(p.get("retry_ms") or 0):
+                    out.append(p)
+            elif now_ms >= p["cancel_ms"] or blocked:
                 out.append(p)
-            elif p["phase"] != "active" and now_ms >= int(p.get("retry_ms") or 0):
-                out.append(p)
+            elif stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0):
+                stopped.append(p)
+        if stopped:
+            # 1.155.24: one round of the batch withdrawal's requests a pass, the soonest window first; the rest at the next
+            # passes, half a second apart. A card's whole day taken in one pass (BTC 5-minute stopped at ten in the morning: some
+            # 2,000 pairs — 44 requests of 99 ids, four at a time) held this loop for its eleven rounds: seconds in which no other
+            # card's window reaching its cancel time was looked at, its orders left to their signed expiry. (The stock cards'
+            # hold withdraws the next hour's alone: check_cards.) A far window off the book a few seconds later loses nothing
+            stopped.sort(key=lambda p: p["cancel_ms"])
+            out += stopped[:self.card_stop_batch()]
         return sorted(out, key=lambda p: p["cancel_ms"])
+
+    def card_stop_batch(self) -> int:
+        """How many of a stopped card's pairs the cancellation loop withdraws in one pass (due; 1.155.24): one round of the batch
+        withdrawal's requests — BULK_WORKERS of them, each of Predict's measured size (remove_limit), two orders a pair."""
+        return BULK_WORKERS * self.remove_limit().size() // 2
 
     async def details_read(self, home: Any, market_id: str) -> dict:
         """A market's details read for a pair about to be placed, and kept (keep_details) — one read for every level of the window
@@ -8402,6 +8577,7 @@ class Controller:
                 self.stuck_checked_ms = now
                 self.check_stuck(now)
             self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
+            self.check_card_stops(now)  # 1.155.24: ...and each card's own (card_stopped: due withdraws that card's windows of the day below)
             due = self.due(now)
             if card_left:  # (1.155.18, P2-05: a halt's withdrawal a rate limit left in part — taken on below, as this turn's own)
                 due += [p for p in card_pairs if p not in due and p["phase"] != "active" and p["slug"] not in self.cancelling]
@@ -8643,6 +8819,8 @@ class Controller:
         for rolling, start in window_starts(now, self.owner.config, self.settings):
             if start > self.listed_by_card.get(rolling.key, 0):
                 continue
+            if self.card_stopped(rolling.key, start):
+                continue  # 1.155.24: its card's own loss line stopped it for the day — not waiting to be placed (card_loss_text says the stop)
             slug = window_slug(rolling, start)
             if self.frozen and self.frozen_window(slug):
                 continue  # 1.155.4: kept as placed under another ladder (PREOPEN_KEEP_PLACED) — nothing more is to be placed in it
@@ -8741,6 +8919,7 @@ class Controller:
                 + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
+                + self.card_loss_text()
                 + self.recon.line(self.reconciling())
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
                 + self.room_line()

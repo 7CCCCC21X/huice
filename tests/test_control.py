@@ -187,8 +187,8 @@ async def run():
             m.Config.from_env({**withkey, key: value})  # raises when a preset is out of range
         if form["kind"] == "multi":
             m.Config.from_env({**withkey, key: ",".join(o[0] for o in form["options"])})
-    # (1.155.17: every setting but the own ones of the cards not picked — the six by default: 23 cards × 7)
-    assert data["scope"] == ["只吃单", "指数/个股日涨跌"] and data["sim"]["trades"] == 0 and len(data["settings"]) == len(m.CONTROL_KEYS) - 23 * 7
+    # (1.155.17: every setting but the own ones of the cards not picked — the six by default: 23 cards × 8; 1.155.24: each card's own daily loss line the eighth)
+    assert data["scope"] == ["只吃单", "指数/个股日涨跌"] and data["sim"]["trades"] == 0 and len(data["settings"]) == len(m.CONTROL_KEYS) - 23 * 8
     # the token still gates everything; other POSTs stay refused; the key is required and compared, the body must be JSON
     st, _, _ = await request(port, f"GET /p/{'u' * 20}/control.json HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 404
     st, _, _ = await request(port, f"POST /p/{TOKEN}/journal HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405

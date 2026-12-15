@@ -74,7 +74,7 @@ def the_table() -> None:
     stems = [stem for _, stem, *_ in table]
     assert len(set(stems)) == len(stems) == len({g for *_, g in table}), "a stem and a group each"
     own = {f"PREOPEN_{s}_{p}" for s in stems for p in PARTS}
-    assert len(own) == 29 * 7 and own <= m.CONTROL_KEY_SET and set(m.preopen_own_setting_cards()) == own | {"PREOPEN_BTC5_LEVELS"}
+    assert len(own) == 29 * 8 and own <= m.CONTROL_KEY_SET and set(m.preopen_own_setting_cards()) == own | {"PREOPEN_BTC5_LEVELS"}
     assert not own & {"PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS",
                       "PREOPEN_ENTRY_SECONDS", "PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_MARKETS"}
     # each card's seven on the control page: ETH 15-minute's label, hint and form, the card's name and the version in them
@@ -85,7 +85,9 @@ def the_table() -> None:
         assert keys == [f"PREOPEN_{stem}_{p}" for p in PARTS], (group, keys)
         for mine, theirs in zip(keys, eth):
             assert said[mine][0] == said[theirs][0].replace("ETH 15 分钟", name) and said[mine][0].startswith(name + "："), said[mine][0]
-            assert said[mine][1] == said[theirs][1].replace("ETH 15 分钟", name).replace("（1.154.75）", "（1.155.17）"), (mine, said[mine][1])
+            # (1.155.24: the card's own daily loss line says one thing more on a daily card — a window a day: nothing left to stop)
+            more = "。日卡一天只有一场：这条线基本停不到它" if mine.endswith("_MAX_DAILY_LOSS_USD") and stem.endswith("1D") else ""
+            assert said[mine][1] == said[theirs][1].replace("ETH 15 分钟", name).replace("（1.154.75）", "（1.155.17）") + more, (mine, said[mine][1])
             assert m.CONTROL_FORMS[mine] == {**m.CONTROL_FORMS[theirs], "group": group}, mine
         assert f"PREOPEN_{stem}_DEEP_LEVELS" in m.CONTROL_CLEARABLE, "its 跟所有卡一样 saved as itself"
     assert said["PREOPEN_XAU15_SHARES"][1].startswith("只管 黄金 15 分钟卡（1.155.17）；0 = 跟所有卡一样"), said["PREOPEN_XAU15_SHARES"][1]
@@ -150,7 +152,7 @@ def the_page_data() -> None:
     assert [title for _, title, _ in own] == [f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）" for _, _, name, _ in m.PREOPEN_OWN]
     keys = [s["key"] for s in data["settings"]]
     assert {"PREOPEN_OWN_MARKETS", "PREOPEN_ETH5_SHARES", "PREOPEN_BTC5_LEVELS"} <= set(keys) and not any(k.startswith("PREOPEN_XAU15_") for k in keys)
-    assert len(keys) == len(m.CONTROL_KEYS) - 23 * 7, "every setting but the own ones of the 23 cards not picked"
+    assert len(keys) == len(m.CONTROL_KEYS) - 23 * 8, "every setting but the own ones of the 23 cards not picked (1.155.24: eight each — its daily loss line too)"
     picker = next(s for s in data["settings"] if s["key"] == "PREOPEN_OWN_MARKETS")
     assert (picker["value"], picker["kind"], picker["saved"]) == (DEFAULT, "multi", ""), picker
     # picked on the page: its tab after BNB 15分, its seven with what holds for it (every card's), the answer naming the tab
@@ -162,7 +164,8 @@ def the_page_data() -> None:
     assert [s["key"] for s in gold] == [f"PREOPEN_XAU15_{p}" for p in PARTS]
     assert [(s["value"], s["inforce"]["value"], s["inforce"]["of"]) for s in gold] == [
         ("0", "49", "跟所有卡一样"), ("0", "10", "跟所有卡一样"), ("", "none", "跟所有卡一样"), ("0", "20", "跟所有卡一样"), ("0", "10", "跟所有卡一样"),
-        ("0", "180", "跟所有卡一样"), ("0", "1440", "跟所有卡一样")], [(s["value"], s.get("inforce")) for s in gold]
+        ("0", "180", "跟所有卡一样"), ("0", "1440", "跟所有卡一样"),
+        ("0", "0", "跟所有卡一样：不设")], [(s["value"], s.get("inforce")) for s in gold]  # (1.155.24: its own daily loss line, none set for every card either)
     assert bot.control_set({"PREOPEN_XAU15_PRICE_CENTS": "47", "PREOPEN_XAU15_ENTRY_SECONDS": "240"})["ok"]
     assert bot.config.preopen.levels_for("XAU-15M")[0] == (D("0.47"), D("10")) and bot.config.preopen.timing("XAU-15M").entry_seconds == 240
     # not picked: the tab goes, gold is every card's again, what was saved for it stays — unread
@@ -337,8 +340,8 @@ async def browser_check() -> None:
         # (what holds for gold: every card's — 1.155.6's 当前; the desk's pass comes after the phone's save of gold's cancel time: 60 s
         # again, gold picked once more brings it back)
         cancel = "20 秒" if name == "phone" else "60 秒"
-        assert r["gold"]["now"] == ["49¢", "10 份", "只挂第一档", cancel, "10 秒", "180 秒", "1440 分钟（挂满）"], (name, r["gold"]["now"])
-        assert dict(r["after"])["预挂·XAU15"] == ("黄金 15分7" if name == "phone" else "黄金 15分7改 1"), (name, r["after"])
+        assert r["gold"]["now"] == ["49¢", "10 份", "只挂第一档", cancel, "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], (name, r["gold"]["now"])  # (1.155.24: the eighth, its daily loss line)
+        assert dict(r["after"])["预挂·XAU15"] == ("黄金 15分8" if name == "phone" else "黄金 15分8改 1"), (name, r["after"])
     phone = result["phone"]
     assert phone["saved"][0] == "60 秒" and "改 1" in phone["saved"][1], phone["saved"]
     assert [t for t, _ in phone["gone"]] == [t for t, _ in phone["before"]] and "收起：黄金 15分" in phone["goneToast"], (phone["gone"], phone["goneToast"])

@@ -67,7 +67,8 @@ def the_table_and_the_page() -> None:
     eth_keys = [f"PREOPEN_ETH15_{part}" for part in PARTS]
     for key, stem, name, group in NEW:
         keys = [k for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS.get(k, {}).get("group") == group]
-        assert keys == [f"PREOPEN_{stem}_{part}" for part in PARTS] and set(keys) <= m.CONTROL_KEY_SET, (group, keys)
+        # (1.155.24: ...and the card's own daily loss line, last in its group — tests/test_preopen_card_stop.py)
+        assert keys == [*(f"PREOPEN_{stem}_{part}" for part in PARTS), f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD"] and set(keys) <= m.CONTROL_KEY_SET, (group, keys)
         for mine, eth in zip(keys, eth_keys):  # 跟ETH一样: ETH 15-minute's label, hint and form, the card's name (and the version) in them
             assert said[mine][0] == said[eth][0].replace("ETH 15 分钟", name) and said[mine][0].startswith(name + "："), said[mine][0]
             assert said[mine][1] == said[eth][1].replace("ETH 15 分钟", name).replace("（1.154.75）", "（1.155.5）"), (mine, said[mine][1])
@@ -321,19 +322,20 @@ async def browser_check() -> None:
         tabs = [t for t, _ in r["tabs"]]
         assert tabs[2:9] == ["预挂", "预挂5", "预挂15", "预挂E5", "预挂E15", "预挂B5", "预挂B15"], (name, tabs)
         text = dict(r["tabs"])
-        assert text["预挂15"].startswith("BTC 15分7") and text["预挂B5"].startswith("BNB 5分7") and text["预挂B15"].startswith("BNB 15分7"), text
+        assert text["预挂15"].startswith("BTC 15分8") and text["预挂B5"].startswith("BNB 5分8") and text["预挂B15"].startswith("BNB 15分8"), text  # (1.155.24: eight — its daily loss line)
         for (_, stem, card, group) in NEW:
             g = r["groups"][group]
             assert g["title"] == [f"开盘前预挂 · {card}单独设置（留 0 / 留空 = 跟上面所有卡一样）"] and g["wide"], (name, group, g["title"], g["wide"])
-            assert g["labels"] == [said[f"PREOPEN_{stem}_{part}"] for part in PARTS], (name, group, g["labels"])
+            assert g["labels"] == [*(said[f"PREOPEN_{stem}_{part}"] for part in PARTS), f"{card}：当日止损线（$）"], (name, group, g["labels"])  # (1.155.24: the eighth)
         # (what is in force, as the page writes it: BTC 15-minute's 5 shares, BNB 15-minute's first level alone, nothing of BNB 5-minute's own —
         # 1.155.6: where a card has none of its own, what holds for it, every card's: 49¢ × 10, no deeper level, 20 / 10 / 180 s, a day;
         # these read 0¢, 0 份, nothing, 0 秒, 0 分钟 — tests/test_preopen_own_now.py; 1.155.10: one wording for a card's own value and an
         # inherited one — the preset's name on a day (1440 分钟（挂满）), the form's words for none (只挂第一档: it read "none"))
-        assert r["groups"]["预挂15"]["now"] == ["49¢", "5 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], r["groups"]["预挂15"]["now"]
-        assert r["groups"]["预挂B15"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], r["groups"]["预挂B15"]["now"]
+        # (1.155.24: ...and each card's own daily loss line, last: none set for every card — $0)
+        assert r["groups"]["预挂15"]["now"] == ["49¢", "5 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], r["groups"]["预挂15"]["now"]
+        assert r["groups"]["预挂B15"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒", "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], r["groups"]["预挂B15"]["now"]
         # (the phone's pass saves BNB 5-minute's cancel time below; the desk's, after it, reads that)
-        assert r["groups"]["预挂B5"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒" if name == "phone" else "60 秒", "10 秒", "180 秒", "1440 分钟（挂满）"], (name, r["groups"]["预挂B5"]["now"])
+        assert r["groups"]["预挂B5"]["now"] == ["49¢", "10 份", "只挂第一档", "20 秒" if name == "phone" else "60 秒", "10 秒", "180 秒", "1440 分钟（挂满）", "$0"], (name, r["groups"]["预挂B5"]["now"])
     assert result["phone"]["saved"][0] == "60 秒" and "改 1" in result["phone"]["saved"][1] and saved == 60, (result["phone"]["saved"], saved)
     print("browser ok")
 
