@@ -2172,8 +2172,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # the control page: a group of BTC 5-minute's own, the first level at its head; what is in force goes back to it as typed
         keys = [k for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS.get(k, {}).get("group") == "预挂5"]
         self.assertEqual(keys, ["PREOPEN_BTC5_PRICE_CENTS", "PREOPEN_BTC5_SHARES", "PREOPEN_BTC5_DEEP_LEVELS", "PREOPEN_BTC5_CANCEL_SECONDS",
-                                "PREOPEN_BTC5_EXPIRY_SECONDS", "PREOPEN_BTC5_ENTRY_SECONDS", "PREOPEN_BTC5_AHEAD_MINUTES",
-                                "PREOPEN_BTC5_MAX_DAILY_LOSS_USD"])  # (1.155.24: the card's own daily loss line, the eighth)
+                                "PREOPEN_BTC5_EXPIRY_SECONDS", "PREOPEN_BTC5_ENTRY_SECONDS", "PREOPEN_BTC5_AHEAD_MINUTES"])
+        # (1.155.24 put the card's own daily loss line here, the eighth; 1.155.25: a row of the table under every card's line — tests/test_card_lines.py)
         # (1.154.75: ETH's after it; 1.155.5: BTC 15-minute's, BNB's two; 1.155.17: each picked card's group comes with the page's
         # data, own_groups, and goes in after the pre-open one — tests/test_preopen_own_pick.py has the page show them)
         self.assertIn('["预挂","开盘前预挂（15 分钟市场）"],["规则",', m.CONTROL_PAGE)
@@ -2278,7 +2278,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         for stem, group in (("ETH5", "预挂E5"), ("ETH15", "预挂E15")):
             keys = [k for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS.get(k, {}).get("group") == group]
             self.assertEqual(keys, [f"PREOPEN_{stem}_{part}" for part in ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS",
-                                                                           "ENTRY_SECONDS", "AHEAD_MINUTES", "MAX_DAILY_LOSS_USD")])  # (1.155.24: the eighth)
+                                                                           "ENTRY_SECONDS", "AHEAD_MINUTES")])  # (1.155.24's eighth, the daily loss line: 1.155.25, in the table)
             self.assertTrue(set(keys) <= m.CONTROL_KEY_SET)
         bot = m.Bot(m.Config.from_env({**base, **env}), m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: NOW, config=None), None)
         self.assertEqual([bot.control_value(k) for k in ("PREOPEN_ETH5_CANCEL_SECONDS", "PREOPEN_ETH5_DEEP_LEVELS", "PREOPEN_ETH15_SHARES", "PREOPEN_ETH15_DEEP_LEVELS",

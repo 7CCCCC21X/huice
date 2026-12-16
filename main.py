@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.24"
+VERSION = "1.155.25"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -265,16 +265,27 @@ def parse_bounded(env: dict[str, str], key: str, default: str, low: float, high:
     return value
 
 
-def preopen_card_lines(env: Mapping, picked: frozenset) -> tuple[tuple[str, float], ...]:
-    """1.155.24: the daily loss lines the cards picked to have settings of their own set for themselves — (card key, line), a card
-    whose own is 0 or empty (every card's line holds for it) left out. PREOPEN_<stem>_MAX_DAILY_LOSS_USD, 0～100000000; a card not
-    picked (PREOPEN_OWN_MARKETS) has nothing of its own in force: what is saved or set for it stays as it is, unread."""
+PREOPEN_CARD_OFF = ("off", "none")  # 1.155.25: a card's own daily loss line set to none — this card stopped by no line, every card's included
+
+
+def preopen_card_lines(env: Mapping) -> tuple[tuple[str, float], ...]:
+    """1.155.24: the daily loss lines the cards set for themselves — (card key, line), a card whose own is 0 or empty (every card's
+    line holds for it) left out. PREOPEN_<stem>_MAX_DAILY_LOSS_USD, 0～100000000. 1.155.25 (the owner: "每张卡的当日止损线（$）要每个
+    市场都显示，然后可以选择的 自定义输入"): every card's is read — they are set in one table on the control page, under every card's
+    line, a row a card — whether or not the card is picked to have its other settings of its own (PREOPEN_OWN_MARKETS: until now a
+    card had to be picked, and the line was on its tab); and off (or none) is one of its own too: (card key, 0.0), that card stopped
+    by no line, every card's included (until now a very large number said so)."""
     out = []
-    for key, stem, _, _ in preopen_own_table():
-        if key not in picked:
-            continue
+    for key, stem, card, _ in preopen_own_table():
         name = f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD"
-        line = parse_bounded({name: str(env.get(name, "") or "").strip() or "0"}, name, "0", 0, 100_000_000)
+        raw = str(env.get(name, "") or "").strip()
+        if raw.lower() in PREOPEN_CARD_OFF:
+            out.append((key, 0.0))
+            continue
+        try:
+            line = parse_bounded({name: raw or "0"}, name, "0", 0, 100_000_000)
+        except ValueError:
+            raise ValueError(f"{name}（{card}自己的当日止损线）只能是 0 或留空（跟所有卡一样）、off（这张卡不停）或 1～100000000（$）") from None
         if line:
             out.append((key, line))
     return tuple(out)
@@ -1248,12 +1259,13 @@ class RuleSettings:
 
 
 def preopen_own_loss_key(stem: str, name: str) -> tuple[str, str, str]:
-    """1.155.24 (the owner: "加个各个市场的止损，防止被操控"): a card's own daily loss line on the control page, the eighth of its own
-    settings (PREOPEN_<stem>_MAX_DAILY_LOSS_USD) — 0 = every card's (PREOPEN_CARD_MAX_DAILY_LOSS_USD)."""
+    """1.155.24 (the owner: "加个各个市场的止损，防止被操控"): a card's own daily loss line (PREOPEN_<stem>_MAX_DAILY_LOSS_USD) — 0 = every
+    card's (PREOPEN_CARD_MAX_DAILY_LOSS_USD). 1.155.25: not on the card's tab any more — a row of the table under every card's line
+    (the page's cardLines; its form's kind "cardline"), any card's, picked or not; off = that card stopped by no line."""
     return (f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD", f"{name}：当日止损线（$）",
-            f"只管 {name}卡（1.155.24）；0 = 跟所有卡一样（“预挂”一组里的“每张卡的当日止损线”）。这张卡北京时间当天预挂已结算亏到这个数，就只停它："
-            f"今天开场的挂单撤掉、今天不再挂，别的卡照常，明天开场的场次留着。想当天恢复：把它改大（比原来的线和这张卡今天已亏的数都大），保存后马上恢复；"
-            f"不改的话北京时间 0 点自动恢复。想让这张卡不受“每张卡的当日止损线”管，填一个很大的数（比如 1000000）"
+            f"只管 {name}卡（1.155.24）：在“预挂”一组“每张卡的当日止损线”下面的表里，{name}那一行（1.155.25）。0 = 跟所有卡一样；off = 这张卡不停"
+            f"（共用的线也不管它）；1～100000000 = 这张卡自己的线：北京时间当天预挂已结算亏到这个数，就只停它——今天开场的挂单撤掉、今天不再挂，"
+            f"别的卡照常，明天开场的场次留着。想当天恢复：改大（比原来的线和这张卡今天已亏的数都大）或选“不停”，保存后马上恢复；不改的话北京时间 0 点自动恢复"
             + ("。日卡一天只有一场：这条线基本停不到它" if stem.endswith("1D") else ""))
 
 
@@ -1294,8 +1306,11 @@ def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
 
 
 def preopen_own_loss_form(group: str) -> dict:
-    """...and a card's own daily loss line (1.155.24), entered as every card's is: 0 = every card's."""
-    return {"kind": "number", "group": group, "presets": ["0", "20", "50", "100", "200", "300"], "unit": "$", "zero": "跟所有卡一样"}
+    """...and a card's own daily loss line (1.155.24): 1.155.25, a row of the table under every card's line in the pre-open group
+    (kind cardline: never a card of its own — whatever ``group`` it is listed with), its list's choices these — 0 = every card's,
+    off = no line for it, a sum — and 自定义… for any other."""
+    return {"kind": "cardline", "group": "预挂", "presets": ["0", "off", "50", "100", "200", "300", "500", "1000"], "unit": "$",
+            "zero": "跟所有卡一样", "captions": {"off": "不停这张卡"}}
 
 
 def preopen_own_values(settings: "PreopenSettings", plain: Callable[[float], str]) -> dict[str, str]:
@@ -1349,6 +1364,25 @@ def preopen_own_loss_in_force(config: "Config", plain: Callable[[float], str]) -
     mine, general = dict(config.preopen_card_loss_lines), float(config.preopen_card_max_daily_loss_usd)
     return {f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": {"value": plain(general), "of": PREOPEN_AS_ALL + ("" if general else "：不设")}
             for key, stem, _, _ in preopen_own_table() if key not in mine}
+
+
+def preopen_card_line_rows(config: "Config") -> list[dict]:
+    """1.155.25 (the owner: "每张卡的当日止损线（$）要每个市场都显示，然后可以选择的 自定义输入 然后优化下排版 优化下UI"): every card
+    the pre-open mode can quote, a row each of the control page's table under every card's daily loss line (cardLines) — ``key``,
+    the setting of its own line (PREOPEN_<stem>_MAX_DAILY_LOSS_USD: in the page's settings, value and all); ``card``; ``name``
+    (preopen_own_name: BTC 5 分钟, 黄金 15 分钟 — as /preopen names them); ``group``, the page's quick picks: crypto (the round-the-clock
+    coins), us (the US stock cards), other; ``on``, whether the mode quotes it now (PREOPEN_MARKETS) — in the order of the page's chips."""
+    from preopen import crypto_card, round_clock_coins
+    coins = round_clock_coins()
+    order = {short: i for i, (short, _) in enumerate(CONTROL_FORMS["PREOPEN_MARKETS"]["options"])}
+    quoted = config.preopen.markets
+    rows = []
+    for card in sorted(preopen_cards(), key=lambda c: order.get(c.short, len(order))):
+        name = preopen_own_name(card)
+        group = "us" if getattr(card, "hours", "") == "us" else "crypto" if crypto_card(name, coins) else "other"
+        rows.append({"key": f"PREOPEN_{preopen_own_stem(card.key)}_MAX_DAILY_LOSS_USD", "card": card.key, "name": name, "group": group,
+                     "on": card.key in quoted})
+    return rows
 
 
 CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
@@ -1543,7 +1577,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "防的是某个市场被人盯着吃：一张卡一天最多亏到这条线附近。按已结算的盈亏算——亏到线时已经成交、还没出结果的场次照常结算，所以实际亏的会比这条线多，一般多出一两场的量。"
      "日卡一天只有一场，这条线基本停不到它；跨北京时间 0 点的盘（美股夜里那段）0 点起重新算。"
      "停了以后这张卡后面的结算赚回来也不会自己恢复。想当天恢复：把线改大（要比原来的线大，也要比这张卡今天已亏的数大）或改成 0，保存后马上恢复；"
-     "不改的话北京时间 0 点自动恢复。某张卡要用不一样的线：先在“单独设置哪几张卡”里点亮它，再到它的标签页里填“当日止损线”。"
+     "不改的话北京时间 0 点自动恢复。某张卡要用不一样的线、或不受这条线管：在下面“按市场设置”的表里给它单独选（不停 / 一个金额）或自定义（1.155.25）。"
      "上面的“预挂当日止损线”管的是所有卡合计，和这条各算各的，哪条先到按哪条（1.155.24）"),
     # 1.153.0: 规则吃单 (rules.py) — the gold / oil windows the backtest found mispriced (README「规则吃单」)
     ("RULE_TAKER", "规则吃单", "黄金、原油 15 分钟的几个固定时段，开场前吃：Predict 撮合开启后到开场前 15 秒（最后 130 秒的单见下面“开场前最后 2 分钟也吃”；关掉它就到开场前 130 秒为止），盘口一出现规则价以内的指定方向就立即买"
@@ -1808,8 +1842,8 @@ class Config:
     #                                    restarts no controller (a PREOPEN_* setting of PreopenSettings would: LiveBot.preopen_apply)
     # 1.155.24 (the owner: "加个各个市场的止损，防止被操控"): each card's own daily loss line — a card's settled pre-open P&L of the Beijing
     # day at or under −line stops that card alone (preopen.Controller.check_card_stops), the other cards quoted on. Every card's
-    # (PREOPEN_CARD_MAX_DAILY_LOSS_USD; 0 = none), and (card key, line) for the cards picked to have settings of their own that set
-    # one (PREOPEN_<stem>_MAX_DAILY_LOSS_USD; 0 = every card's: not in it). Top-level and read at use, as the mode's own line is
+    # (PREOPEN_CARD_MAX_DAILY_LOSS_USD; 0 = none), and (card key, line) for the cards that set one of their own (PREOPEN_<stem>_MAX_DAILY_LOSS_USD;
+    # 0 = every card's: not in it; 1.155.25: any card, picked or not, and off = 0.0, that card stopped by no line). Top-level and read at use, as the mode's own line is
     preopen_card_max_daily_loss_usd: float = 0.0
     preopen_card_loss_lines: tuple = ()
     live_auto_redeem: bool = True      # LIVE_AUTO_REDEEM: redeem resolved positions for USDT on-chain
@@ -2052,7 +2086,7 @@ class Config:
             live_max_daily_loss_usd=parse_bounded(e, "LIVE_MAX_DAILY_LOSS_USD", "200", 0, 100_000_000),
             preopen_max_daily_loss_usd=parse_bounded(e, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             preopen_card_max_daily_loss_usd=parse_bounded(e, "PREOPEN_CARD_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
-            preopen_card_loss_lines=preopen_card_lines(e, preopen.own_picked),
+            preopen_card_loss_lines=preopen_card_lines(e),
             live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")),
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
@@ -7388,10 +7422,11 @@ class GcWatch:
             if (generation >= 2 or ms >= self.NOTE_MS) and not self.settling:
                 self.runs.append((time.monotonic(), generation, ms))
 
-    def hold(self) -> None:
-        """No automatic collection from now (until every holder has released)."""
+    def hold(self, counted: bool = True) -> None:
+        """No automatic collection from now (until every holder has released). ``counted``: one of the rule taker's stretches
+        (/diag says how many there were); a stepped build of the review's data holds it too and is not one (1.155.25)."""
         self.holders += 1
-        self.held += 1
+        self.held += 1 if counted else 0
         if self.holders == 1:
             gc.disable()
 
@@ -11777,8 +11812,9 @@ def preopen_own_pick(e: Mapping) -> frozenset:
     return picked
 
 
-PREOPEN_OWN_PARTS = ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES",
-                     "MAX_DAILY_LOSS_USD")  # (1.155.24: the card's own daily loss line — Config.preopen_card_loss_lines, not PreopenSettings)
+PREOPEN_OWN_PARTS = ("PRICE_CENTS", "SHARES", "DEEP_LEVELS", "CANCEL_SECONDS", "EXPIRY_SECONDS", "ENTRY_SECONDS", "AHEAD_MINUTES")
+# (1.155.24 put the card's own daily loss line here, the eighth: on its tab, read while it was picked. 1.155.25: every card's is read,
+# picked or not, and set in the table under every card's line — PREOPEN_<stem>_MAX_DAILY_LOSS_USD is in none of a card's own any more)
 
 
 def preopen_own_setting_cards() -> dict[str, str]:
@@ -16766,6 +16802,140 @@ def sim_positions(trades: list[dict]) -> list[dict]:
     return [t for t in trades if t.get("status") in {"filled", "resting"} and float(t.get("shares") or 0) > 0]
 
 
+# --- 1.155.25: the review's figures a slice at a time (the owner, 12-16: "要手动刷新网页，数据才会变动") ---------------------------
+# A build of the review page's data walked every record on the bot's one event loop — 3.3 s at 65,000 pre-open records where
+# measured, nothing placed or withdrawn meanwhile — so it was rationed: a body kept a hundred times what it cost (five to ten
+# minutes), none built near the rule taker's hours or a pre-open cancel. The page showed minutes-old figures until somebody
+# reloaded it at the right moment. The figures themselves are not wrong, only made in one piece. Steps makes them in slices: the
+# loop has its turn every few milliseconds, and the body can be made again every minute or so.
+PAUSE: Any = None  # the hook a stepped run sets while its worker has the turn (Steps.step); None: pause() does nothing
+
+
+def pause() -> None:
+    """A point where the review's figures may stand still for the bot's loop (Steps): between two records of a walk, two sums of a
+    line — never inside an iteration over anything the loop changes (the walks are over lists made for them). Nothing at all
+    outside a stepped run: every other caller runs in one piece, as it always did."""
+    hook = PAUSE
+    if hook is not None:
+        hook()
+
+
+PACE = 512  # a walk's pause points: every so many of its items (paced)
+
+
+class Paced:
+    """A list of the caller's own, walked with a pause point every PACE items — as often as it is walked (paced)."""
+    __slots__ = ("items",)
+
+    def __init__(self, items: Any) -> None:
+        self.items = items
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, at: Any) -> Any:
+        return self.items[at]
+
+    def __iter__(self) -> Any:
+        n = 0
+        for item in self.items:
+            yield item
+            n += 1
+            if not n % PACE:
+                pause()
+
+
+def paced(items: Any) -> Any:
+    """``items`` to be walked — in a stepped run (Steps) with pause points along the way; else ``items`` themselves, nothing added.
+    Only for what is the caller's own (a list made for the walk): the loop must not change what stands still half walked."""
+    return items if PAUSE is None or isinstance(items, Paced) else Paced(items)
+
+
+class StepsDropped(BaseException):
+    """Raised at a pause point of a run that was closed before its end (Steps.close): it unwinds, whatever it was in."""
+
+
+class Steps:
+    """``make()`` run a slice at a time (1.155.25): step(seconds) lets it go on for about that long — to its next pause point
+    (pause) past it — and says whether it has ended; result() is then what it returned (or raises what it raised).
+
+    A coroutine in a thread's clothes. ``make`` runs on a thread of its own, but never beside its caller: step() stands still
+    until the slice is over, and between two slices the worker stands at its pause point — one of the two runs at any moment,
+    and they change over at pause points alone. So nothing is shared at the same time, no figure is read half written, and
+    the functions it runs need no rewriting into generators: a pause point is a plain call, at any depth. What a thread of
+    its own does change: a thing that asks which thread it is on. The ledger's file (sqlite3: its own thread's alone) and the
+    event loop's own calls must not be reached from ``make`` — the callers hand it records and counts already read
+    (LiveBot.review_warm). Here, not in the pre-open module where the heaviest figures are: the model trader's own tables are
+    stepped the same way (Bot.journal_model)."""
+
+    def __init__(self, make: Any, name: str = "review-steps") -> None:
+        self.make, self.name = make, name
+        self.mine = threading.Semaphore(0)   # the worker's turn...
+        self.yours = threading.Semaphore(0)  # ...and the caller's
+        self.until = 0.0
+        self.done = self.dropped = False
+        self.value: Any = None
+        self.error: BaseException | None = None
+        self.thread: threading.Thread | None = None
+        self.slices, self.spent, self.longest = 0, 0.0, 0.0  # what it took of the caller's thread: the slices, their seconds, the longest
+        self.context = contextvars.copy_context()
+
+    def run(self) -> None:
+        self.mine.acquire()
+        try:
+            if not self.dropped:
+                self.value = self.context.run(self.make)
+        except StepsDropped:
+            pass
+        except BaseException as error:  # (handed to result(): the caller's to raise)
+            self.error = error
+        finally:
+            self.done = True
+            self.yours.release()
+
+    def rest(self) -> None:
+        """The pause hook, on the worker's thread: past the slice's end the caller goes on, and this stands until its next step."""
+        if time.perf_counter() < self.until:
+            return
+        self.yours.release()
+        self.mine.acquire()
+        if self.dropped:
+            raise StepsDropped()
+
+    def step(self, seconds: float) -> bool:
+        """One slice, on the caller's time: True once ``make`` has ended."""
+        global PAUSE
+        if self.done:
+            return True
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, name=self.name, daemon=True)
+            self.thread.start()
+        began = time.perf_counter()
+        self.until = began + seconds
+        outer, PAUSE = PAUSE, self.rest
+        try:
+            self.mine.release()
+            self.yours.acquire()  # (stands still while the worker has its slice)
+        finally:
+            PAUSE = outer
+        took = time.perf_counter() - began
+        self.slices, self.spent, self.longest = self.slices + 1, self.spent + took, max(self.longest, took)
+        return self.done
+
+    def result(self) -> Any:
+        if not self.done:
+            raise RuntimeError("the stepped run has not ended")
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+    def close(self) -> None:
+        """Ends a run left before its end: its worker unwinds from its pause point (StepsDropped) and the thread is gone."""
+        self.dropped = True
+        while self.thread is not None and not self.done:
+            self.step(0.0)
+
+
 def sim_groups(trades: list[dict]) -> list[dict]:
     """Open positions by driver, the most dangerous first: how many, what they cost, the worst single move and what it
     would lose, the share of all open money that one event holds, and the resting orders waiting to join."""
@@ -16811,8 +16981,9 @@ def summary_of(rows: list[dict], marks: Mapping | None = None) -> dict:
     (with their result split and P&L), the positions still open and what they cost — and, given ``marks`` ((market,
     side) -> the book's middle for that side, Bot.sim_marks), how many of the open positions have a mark and their
     unrealized P&L at it."""
-    done = [t for t in rows if t.get("status") == "settled"]
-    filled = [t for t in rows if float(t.get("shares") or 0) > 0]
+    rows = paced(rows)  # (1.155.25: every walk below with its pause points in a stepped build — the same figures)
+    done = paced([t for t in rows if t.get("status") == "settled"])
+    filled = paced([t for t in rows if float(t.get("shares") or 0) > 0])
     held = [t for t in filled if t.get("status") in {"filled", "resting"}]
     marked = [(t, mark) for t in held for mark in [(marks or {}).get((str(t.get("market") or ""), str(t.get("side") or "")))] if mark is not None]
     return {"records": len(rows), "markets": len({str(t.get("market") or "") for t in rows}),
@@ -16832,6 +17003,7 @@ def sim_summary(trades: list[dict], days: int = 14, marks: Mapping | None = None
         return dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date()
 
     def parts(rows: list[dict]) -> list[dict]:
+        rows = paced(rows)
         out = [{"name": name, **summary_of([t for t in rows if t.get("kind") == kind], marks)}
                for kind, name in SIM_KINDS.items() if any(t.get("kind") == kind for t in rows)]
         out += [{"name": name, **summary_of([t for t in rows if bool(t.get("maker")) == maker], marks)}
@@ -16839,7 +17011,7 @@ def sim_summary(trades: list[dict], days: int = 14, marks: Mapping | None = None
         return out
 
     by_day: dict[dt.date, list[dict]] = {}
-    for t in trades:
+    for t in paced(trades):
         by_day.setdefault(day_of(t), []).append(t)
     out = [{"day": day.isoformat(), "label": f"{day:%m-%d} {WEEKDAYS[day.weekday()]}", **summary_of(rows, marks), "parts": parts(rows)}
            for day, rows in sorted(by_day.items(), reverse=True)[:days]]
@@ -16900,7 +17072,7 @@ def settled_extras(rows: list[dict]) -> dict:
     """Over the settled records of ``rows``: what the model expected of them at the order (net edge × shares), their
     mean fair price at the order and the share of them that paid (a tie counts half) — the two to compare: a group
     whose hit rate falls short of its mean fair price was priced too keenly."""
-    done = [t for t in rows if t.get("status") == "settled"]
+    done = paced([t for t in paced(rows) if t.get("status") == "settled"])
     return {"expected": sum(float(t.get("edge") or 0) * float(t.get("shares") or 0) for t in done),
             "avg_fair": sum(float(t.get("fair") or 0) for t in done) / len(done) if done else None,
             "hit": sum(float(t.get("payout") or 0) for t in done) / len(done) if done else None}
@@ -16933,7 +17105,7 @@ def sim_by_card(trades: list[dict], marks: Mapping | None = None) -> list[dict]:
     (analysis.cards_today) — a market's P&L for the day, the 15-minute cards' windows together; 1.151.0: and over any days
     (Bot.journal_cards), each card with its settled P&L against the model's expectation in σ (luck_of)."""
     by: dict[str, list[dict]] = {}
-    for t in trades:
+    for t in paced(trades):
         by.setdefault(card_of(t), []).append(t)
     out = [{"name": name, **summary_of(rows, marks), **settled_extras(rows), "luck": luck_of(sim_ev_bets(rows))} for name, rows in by.items()]
     return sorted(out, key=lambda r: (-r["records"], -r["volume"], r["name"]))
@@ -17065,7 +17237,7 @@ def sim_ev_bets(trades: list[dict]) -> list[dict]:
     left $4.98, the slippage booked as the model's error (z down, the hourly notice). The same figure for a record whose price
     stayed (every paper one, a maker): its edge is that difference. A record without its fair price keeps the edge."""
     out = []
-    for t in trades:
+    for t in paced(trades):
         shares = float(t.get("shares") or 0)
         if t.get("status") != "settled" or shares <= 0 or t.get("payout") is None:
             continue
@@ -17125,7 +17297,7 @@ def ev_group(name: str, bets: list[dict]) -> dict:
     """One group's figures: the bets, their EV and P&L summed, σ = the root of the summed variance, z = (P&L − EV) / σ, and
     the verdict — 样本不足 under EV_MIN_BETS bets; beyond EV_FLAG_Z σ 激进 (the model claimed more than the market paid) or
     保守 (less); else 相符. ``flag``: 激进 on enough bets — the model is overclaiming, which is what the hourly check announces."""
-    spread = EvSpread()
+    spread, bets = EvSpread(), paced(bets)
     for b in bets:
         spread.add(b)
     ev, pnl, var = sum(b["ev"] for b in bets), sum(b["pnl"] for b in bets), spread.var
@@ -17148,7 +17320,7 @@ def ev_points(bets: list[dict], limit: int = EV_POINTS_MAX) -> list[dict]:
     sorted by their moment. Before, the page drew a point a day: a day's windows (today's, the owner's question) were one dot."""
     out: list[dict] = []
     alone, events, total, cum_ev, cum_pnl, n = 0.0, {}, 0.0, 0.0, 0.0, 0
-    for at, group in itertools.groupby(bets, key=lambda b: int(b["at"])):
+    for at, group in itertools.groupby(paced(bets), key=lambda b: int(b["at"])):
         for b in group:
             cum_ev, cum_pnl, n = cum_ev + b["ev"], cum_pnl + b["pnl"], n + 1
             key = b.get("event")
@@ -17192,9 +17364,10 @@ def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: s
         first, last = (today - dt.timedelta(days=days - 1)).isoformat(), today.isoformat()
     else:
         days = (dt.date.fromisoformat(last) - dt.date.fromisoformat(first)).days + 1
-    kept = sorted([b for b in bets if first <= b["day"] <= last and int(b["at"]) >= since_ms], key=lambda b: b["at"])
+    kept = sorted([b for b in paced(bets) if first <= b["day"] <= last and int(b["at"]) >= since_ms], key=lambda b: b["at"])
+    walk = paced(kept)  # (1.155.25: the walks of every bet below with their pause points in a stepped build)
     by_day: dict[str, list[dict]] = {}
-    for b in kept:
+    for b in walk:
         by_day.setdefault(b["day"], []).append(b)
     rows, cum_ev, cum_pnl, running = [], 0.0, 0.0, EvSpread()
     for day in sorted(by_day):
@@ -17208,11 +17381,11 @@ def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: s
         rows.append({"day": day, "label": f"{d:%m-%d} {WEEKDAYS[d.weekday()]}", "bets": g["bets"], "events": g["events"], "ev": g["ev"], "pnl": g["pnl"],
                      "cum_ev": cum_ev, "cum_pnl": cum_pnl, "sigma": sigma, "z": (cum_pnl - cum_ev) / sigma if sigma > 0 else 0.0})
     since = (dt.date.fromisoformat(last) - dt.timedelta(days=EV_WINDOW_DAYS - 1)).isoformat()
-    names = lambda key, order: [n for n in order if n in {b[key] for b in kept}] + sorted({b[key] for b in kept} - set(order))
-    groups = lambda key, order=(): [ev_group(name, [b for b in kept if b[key] == name]) for name in names(key, order)]
+    names = lambda key, order: [n for n in order if n in {b[key] for b in walk}] + sorted({b[key] for b in walk} - set(order))
+    groups = lambda key, order=(): [ev_group(name, [b for b in walk if b[key] == name]) for name in names(key, order)]
     # 1.155.0: the windows / records of the span with a fill the result has not priced yet — not in the figures, said beside them
     waiting = {str(p.get("event") or p.get("at")) for p in pending or () if first <= p["day"] <= last and int(p["at"]) >= since_ms}
-    return {"days": rows, "total": ev_group("全部", kept), "recent": ev_group(f"近 {EV_WINDOW_DAYS} 天", [b for b in kept if b["day"] >= since]),
+    return {"days": rows, "total": ev_group("全部", kept), "recent": ev_group(f"近 {EV_WINDOW_DAYS} 天", [b for b in walk if b["day"] >= since]),
             "strategies": groups("strategy", EV_STRATEGIES), "cards": sorted(groups("card"), key=lambda g: (-g["bets"], g["name"])),
             "days_span": days, "window_days": EV_WINDOW_DAYS, "min_bets": EV_MIN_BETS, "flag_z": EV_FLAG_Z, "label": label,
             "points": ev_points(kept), "points_max": EV_POINTS_MAX, "pending": len(waiting), "first": first, "last": last}
@@ -17371,23 +17544,30 @@ class SummaryColumns:
         n = len(rows)
         self.market = [str(t.get("market") or "") for t in rows]
         self.shares = shares = [float(t.get("shares") or 0) for t in rows]
+        pause()  # (1.155.25: between the columns — each a walk of every record — a stepped build may stand still)
         self.filled = [x > 0 for x in shares]
         status = [t.get("status") for t in rows]
         self.done = done = [x == "settled" for x in status]
         self.resting = [x == "resting" for x in status]
+        pause()
         self.held = [self.filled[i] and status[i] in {"filled", "resting"} for i in range(n)]
         self.volume = [float(rows[i]["price"]) * float(rows[i]["shares"]) if self.filled[i] else 0.0 for i in range(n)]
+        pause()
         self.win = [done[i] and rows[i]["payout"] == 1 for i in range(n)]
         self.loss = [done[i] and rows[i]["payout"] == 0 for i in range(n)]
         self.tie = [done[i] and 0 < rows[i]["payout"] < 1 for i in range(n)]
+        pause()
         self.pnl = [(float(rows[i]["payout"]) - float(rows[i]["price"])) * float(rows[i]["shares"]) if done[i] else 0.0 for i in range(n)]
         self.mark = [marks.get((self.market[i], str(rows[i].get("side") or ""))) if self.held[i] else None for i in range(n)]
+        pause()
         self.unrealized = [(float(self.mark[i]) - float(rows[i]["price"])) * float(rows[i]["shares"]) if self.mark[i] is not None else 0.0 for i in range(n)]
         self.expected = [float(rows[i].get("edge") or 0) * float(rows[i].get("shares") or 0) if done[i] else 0.0 for i in range(n)]
+        pause()
         self.fair = [float(rows[i].get("fair") or 0) if done[i] else 0.0 for i in range(n)]
         self.payout = [float(rows[i].get("payout") or 0) if done[i] else 0.0 for i in range(n)]
 
     def of(self, idx: list[int]) -> dict:
+        pause()
         done = [i for i in idx if self.done[i]]
         filled = [i for i in idx if self.filled[i]]
         held = [i for i in filled if self.held[i]]
@@ -17414,12 +17594,12 @@ def sim_by_version(trades: list[dict], marks: Mapping | None = None) -> list[dic
     1.154.26: each record's fields are read once for all the tables (SummaryColumns), its version's fingerprint kept
     (version_print), and two rows over the very same records (settings changed together) are summed once."""
     opened = lambda t: int(t.get("opened") or 0)
-    ordered = sorted((t for t in trades if isinstance(t.get("version"), dict)), key=opened)
+    ordered = sorted((t for t in paced(trades) if isinstance(t.get("version"), dict)), key=opened)
     VERSION_MOST[0] = max(VERSION_MOST[0], len(ordered))
-    prints = [version_print(t["version"]) for t in ordered]  # a handful of distinct versions: each read once
-    at = [opened(t) for t in ordered]
+    prints = [version_print(t["version"]) for t in paced(ordered)]  # a handful of distinct versions: each read once
+    at = [opened(t) for t in paced(ordered)]
     sample: dict[str, dict] = {}
-    for t, fp in zip(ordered, prints):
+    for t, fp in zip(paced(ordered), prints):
         sample.setdefault(fp, t["version"])
     columns: SummaryColumns | None = None
     summed: dict[tuple, dict] = {}  # the records of a row (their places among ``ordered``) -> their figures
@@ -17434,7 +17614,7 @@ def sim_by_version(trades: list[dict], marks: Mapping | None = None) -> list[dic
         runs: dict[Any, int] = {}
         switches: list[int] = []
         previous: Any = VERSION_UNRECORDED
-        for i, fp in enumerate(prints):
+        for i, fp in enumerate(paced(prints)):
             ok, value = value_of[fp]
             if not ok:
                 continue
@@ -17468,7 +17648,7 @@ def sim_by_window(trades: list[dict], marks: Mapping | None = None) -> dict:
     there are two — the hour after an open moves unlike the afternoon), and by the minutes left to the window's end when
     the order was made (WINDOW_LEFT_BUCKETS) — each row summary_of, settled_extras and the markouts (1 and 5 minutes are
     the ones that fall within a quarter hour)."""
-    wins = [t for t in trades if isinstance(t.get("settle"), dict) and t["settle"].get("window") and t["settle"].get("end")]
+    wins = paced([t for t in paced(trades) if isinstance(t.get("settle"), dict) and t["settle"].get("window") and t["settle"].get("end")])
     cards = {card_of(t) for t in wins}
     hours: dict[tuple[str, int], list[dict]] = {}
     left: dict[str, list[dict]] = {}
@@ -17696,7 +17876,7 @@ def sim_by_item(trades: list[dict], marks: Mapping | None = None) -> list[dict]:
     """summary_of per underlying (sim_item_name), the most traded first, each with what the model expected of its
     settled records and their hit rate (settled_extras)."""
     by: dict[str, list[dict]] = {}
-    for t in trades:
+    for t in paced(trades):
         by.setdefault(sim_item_name(t), []).append(t)
     out = [{"name": name, **summary_of(rows, marks), **settled_extras(rows)} for name, rows in by.items()]
     return sorted(out, key=lambda r: (-r["records"], -r["volume"], r["name"]))
@@ -17708,7 +17888,7 @@ def sim_by_bucket(trades: list[dict], value_of: Any, buckets: tuple, marks: Mapp
     was real (the settled P&L against the expectation, the hit rate against the mean fair price) and in which it was
     not. A record without the value is left out."""
     by: dict[str, list[dict]] = {}
-    for t in trades:
+    for t in paced(trades):
         value = value_of(t)
         if value is not None:
             by.setdefault(bucket_of(float(value), buckets), []).append(t)
@@ -17736,7 +17916,7 @@ def sim_by_session(trades: list[dict], exchange_of: Any, holidays_of: Any, marks
     with settled_extras and its markouts (markout_stats): which hours' edges were real, and in which the fills were
     someone else's exit."""
     by: dict[str, list[dict]] = {}
-    for t in trades:
+    for t in paced(trades):
         exchange = exchange_of(t)
         by.setdefault(sim_session_bucket(t, exchange, holidays_of(exchange)), []).append(t)
     return [{"name": name, **summary_of(by[name], marks), **settled_extras(by[name]), "markout": markout_stats(by[name])}
@@ -17807,9 +17987,9 @@ def sim_maker_efficiency(trades: list[dict], pruned: Iterable[Mapping] | None = 
     the figures were survivors': every fill is kept for ever and only the newest SIM_ATTEMPTS_KEEP empty attempts per
     slot, so a slot quoted 100 times with 5 fills read 5 / 25 = 20% filled, not 5% — the more often a slot was re-quoted,
     the better it looked. They count as placed, ended and unfilled, with their shares, rests and reasons."""
-    makers = [t for t in trades if bool(t.get("maker"))]
+    makers = paced([t for t in paced(trades) if bool(t.get("maker"))])  # (1.155.25: the walks with their pause points in a stepped build)
     resting = [t for t in makers if t.get("status") == "resting"]
-    ended = [t for t in makers if t.get("status") != "resting"]
+    ended = paced([t for t in makers if t.get("status") != "resting"])
     shares_of = lambda t: float(t.get("shares") or 0)
     order_of = lambda t: float(t.get("order") or t.get("shares") or 0)
     whole = [t for t in ended if shares_of(t) > 0 and shares_of(t) >= order_of(t) - 1e-9]
@@ -17882,6 +18062,7 @@ def markout_stats(trades: list[dict]) -> dict[str, dict]:
     price (per share), and the mean move of the model's own fair price. A fill the market then moves away from was
     filled by someone who knew more; the points earned meanwhile have to cover that."""
     out = {}
+    trades = paced(trades)
     for _, label in MARKOUT_HORIZONS:
         marks = [t["markout"][label] for t in trades if isinstance(t.get("markout"), dict) and isinstance(t["markout"].get(label), dict)
                  and t["markout"][label].get("mid") is not None]
@@ -19518,7 +19699,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 @media (pointer:coarse){input,select,textarea{font-size:16px!important}}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1 id="title">交易复盘</h1><div class="meta" id="meta">加载中…</div></div><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button></header>
-<div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV<small id="csvwhat">全部记录，一笔一行</small></a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV<small id="scsvwhat">每日汇总，全部记录</small></a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV<small>模型定价的样本，和筛选无关</small></a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON<small>全部记录的完整内容，不按筛选</small></a><p class="mnote" id="exnote">搜索框、状态筛选（持仓、挂单中、已结算…）都不影响导出</p></div></details><button type="button" class="btn" id="findbtn" title="跳到交易列表的搜索框">🔍 查交易</button><button type="button" class="btn" id="scref" title="立即重读整页（列表、按市场、模型 EV、每日汇总、复盘分析一起）；页面每 5 分钟也会自动刷新，切回这个页面时离上次读取超过 1 分钟也会重读">刷新</button><span class="small mut bat" id="scat"></span></div>
+<div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV<small id="csvwhat">全部记录，一笔一行</small></a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV<small id="scsvwhat">每日汇总，全部记录</small></a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV<small>模型定价的样本，和筛选无关</small></a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON<small>全部记录的完整内容，不按筛选</small></a><p class="mnote" id="exnote">搜索框、状态筛选（持仓、挂单中、已结算…）都不影响导出</p></div></details><button type="button" class="btn" id="findbtn" title="跳到交易列表的搜索框">🔍 查交易</button><button type="button" class="btn" id="scref" title="立即重读整页（列表、按市场、模型 EV、每日汇总、复盘分析一起）；页面也会自己刷新：服务器有新数据时就读，切回这个页面时马上读；没人操作 15 分钟后放慢到每 5 分钟">刷新</button><span class="small mut bat" id="scat"></span></div>
 <div class="tiles" id="tiles"></div>
 <div class="rangebar" id="rangebar"><div class="tbar" id="cbar"><span class="rlab">日期</span><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><p class="small mut rnote">下面的按市场、模型 EV 对实际盈亏、预挂按价格档位 / 开始小时都按这里选的日子（北京时间）</p></div>
 <section class="box" id="mktbox"><div class="hd" id="mkthd"><h2>按市场</h2><span class="sum" id="scrng">今天</span><button type="button" class="lnk" id="foldmkt">收起</button></div>
@@ -20521,27 +20702,60 @@ function keyBtn(){const b=$("button","lnk","输入口令");b.type="button";b.id=
   b.addEventListener("click",async()=>{if(await askKey("需要控制口令"))load()});return b}
 function colorStyle(s){const us=s==="us",r=document.documentElement;  // 1.154.89 (D02): COLOR_STYLE as the odds page has it — us: green up, red down
   if(us)r.dataset.color="us";else delete r.dataset.color;try{localStorage.setItem("jrncolor",us?"us":"cn")}catch(e){}}
+// 1.155.25 (the owner, 12-16: "现在打开复盘切换过来网页，要手动刷新网页，数据才会变动"): when the list is read next. It was every five minutes
+// whatever the server had, at once for a tab looked at again only when the last good read was over a minute old, and a read that
+// failed was never tried again — a phone back on the tab reads over a connection still waking up, and the page stood on 读取失败 until
+// it was reloaded. Now the answer says how long its body stays kept (X-Kept-Seconds: WebServer.cached) and the next read is when a
+// newer one can be had: by a timer (plan), and at once when the tab is shown again, the window focused, the device back online or
+// the page restored from the browser's history (back — the listeners at the end of the script). A failed read is tried again
+// (RETRY; ten seconds after the server's "busy"; a lock for wrong keys: when it ends). A hidden tab reads nothing; one nobody has
+// touched for a quarter of an hour reads every five minutes as before (each new body is seconds of the bot's work, in slices now);
+// the same body again while nothing is rebuilt (the rule taker's stretch) doubles the wait up to that.
+const RETRY=[1500,5000,15000,30000,60000,120000],FLOOR_MS=15000,SLOW_MS=300000,IDLE_MS=900000,OLD_MS=180000;
+let freshAt=0,nextT=0,fails=0,same=0,lastMs=0,seenAt=Date.now(),hidAt=0;
+function plan(ms,fresh){clearTimeout(nextT);freshAt=Date.now()+(fresh==null?ms:fresh);  // freshAt: from when a read can bring something new
+  nextT=setTimeout(()=>{nextT=0;if(document.visibilityState!=="hidden")load()},ms)}
+function back(now){if(dead||load.keyBad||document.visibilityState==="hidden")return;
+  if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew
+    if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}
+  if(now||fails||Date.now()>=freshAt)load()}
 async function load(){  // the list: light rows, the open trades and the last few hundred finished ones (all of them once asked for)
   if(dead||load.busy||load.keyBad)return;load.busy=true;let again=false;
-  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),20000);
-  const wantAll=allLoaded||!!load.more;
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(wantAll?"?all=1":""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
-    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
-      if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;throw new Error(j.message||("HTTP "+r.status))}
-    if(!r.ok)throw await oops(r);const j=await r.json();  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),20000);load.ctl=ctl;load.began=Date.now();
+  // (1.155.25: 更新中… by the line once a read has waited a moment — the server is making new figures; a kept body comes at once)
+  const slow=setTimeout(()=>{const m=document.getElementById("meta");if(okAt&&m&&m.append&&!document.getElementById("metabusy")){const s=$("span","mut","更新中…");s.id="metabusy";m.append(s)}},600);
+  // (...and soft=1 while nothing is shown yet: what the server has kept comes at once, the new figures made behind it — X-Warming)
+  const wantAll=allLoaded||!!load.more,ask=[wantAll?"all=1":"",okAt?"":"soft=1"].filter(Boolean).join("&");
+  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(ask?"?"+ask:""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
+    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}load.ctl=null;  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
+      if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;
+      // (1.155.25: locked for wrong keys — read again when the lock ends, as the answer says; not hammered meanwhile)
+      const e=new Error(j.message||("HTTP "+r.status));if(r.status===429){const m=/(\d+) 秒后再试/.exec(e.message);e.wait=m?(Number(m[1])+2)*1000:SLOW_MS}throw e}
+    if(!r.ok)throw await oops(r);const j=await r.json();load.ctl=null;  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
+    const head=n=>{try{return r.headers.get(n)}catch(e){return null}},hk=head("X-Kept-Seconds"),kept=hk===null||hk===""?NaN:Number(hk),warming=head("X-Warming")==="1";
     // 1.154.89 (J11): the page shown as read whatever a link asks for — the link's trade looked for after (seekPlan, seekOlder)
-    if(load.more){allLoaded=true;load.more=false}data=j;okAt=Date.now();prepSearch(data.trades);colorStyle(data.color_style);if(filterKey())loadAna();  // the filter's tables refreshed with the list
-    document.getElementById("meta").replaceChildren($("span","","数据 "+data.generated_at+(Date.now()-(data.server_ms||Date.now())>120000?"（"+Math.round((Date.now()-data.server_ms)/60000)+" 分钟前算的：重算一次要占住机器人几秒，所以隔几分钟才重算，规则吃单的优先时段里不重算）":"")),$("span","","v"+data.version),$("span","",data.trades.length+" 笔"+(data.more>0?"（更早的 "+data.more+" 笔可载入）":"")));
-    if(Date.now()-(data.server_ms||Date.now())>120000)showForce();  // 1.155.3: offered when what is shown is minutes old (the line says so), or a read failed — the one 刷新 otherwise
+    if(load.more){allLoaded=true;load.more=false}data=j;okAt=Date.now();fails=0;prepSearch(data.trades);colorStyle(data.color_style);if(filterKey())loadAna();  // the filter's tables refreshed with the list
+    // (1.155.25: minutes old — why: kept 0 is the server's "nothing rebuilt now, this is the last one"; else its body's own keep)
+    const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;
+    document.getElementById("meta").replaceChildren($("span","","数据 "+data.generated_at+(old?"（"+Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算")+"）":"")),$("span","","v"+data.version),$("span","",data.trades.length+" 笔"+(data.more>0?"（更早的 "+data.more+" 笔可载入）":"")));
+    if(warming){const s=$("span","mut","更新中…");s.id="metabusy";document.getElementById("meta").append(s)}
+    if(old)showForce();  // 1.155.3: offered when what is shown is minutes old (the line says so), or a read failed — the one 刷新 otherwise
+    // (1.155.25: the next read — at once while the new figures are made; else when this body's time is up, see plan above)
+    same=data.server_ms&&data.server_ms===lastMs?same+1:0;lastMs=data.server_ms||0;
+    if(warming)plan(300,0);
+    else{const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));
+      plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}
     const seek=seekPlan();
     render();if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek)}
-  catch(e){const hms=okAt?clock(okAt):"";
+  catch(e){if(!ctl.gone){const hms=okAt?clock(okAt):"";  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
+    // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
+    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.busy?10000:RETRY[Math.min(fails,RETRY.length)-1]}plan(wait)}
     document.getElementById("meta").replaceChildren($("span","bad","⚠️ 读取失败："+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+
-      (okAt?"；下面显示的是 "+hms+" 的旧数据":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}
-  finally{clearTimeout(timer);load.busy=false}
+      (okAt?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
+  finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
@@ -20830,10 +21044,16 @@ function exportFit(guess){const d=document.getElementById("exports"),m=d.querySe
 document.querySelector("#exports>summary").addEventListener("click",()=>{if(!document.getElementById("exports").open)exportFit(true)});  // (placed before it shows)
 document.getElementById("exports").addEventListener("toggle",()=>{if(document.getElementById("exports").open){exportNotes();exportFit()}});
 window.addEventListener("resize",()=>exportFit());
-// 1.154.26: a build of this page's data is seconds of the bot's event loop (its orders wait behind it) — every 5 minutes, not
-// every one; never for a tab that is not looked at (it loads as it is looked at again, when what it shows is over a minute old)
-load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});
+// 1.154.26: a build of this page's data is seconds of the bot's event loop (its orders wait behind it) — never for a tab that is
+// not looked at. 1.155.25: read as the page is looked at (plan / back, by load) — the first read now, then by its own timer when a
+// newer body can be had; and at once, when one can, as the tab is shown again, the window focused, the device back online or the
+// page restored from the browser's history (always then: what it shows is as old as the visit it comes back from)
+load();
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});
+addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});
+addEventListener("focus",()=>{seenAt=Date.now();back()});
+addEventListener("online",()=>back());
+["pointerdown","pointermove","keydown","scroll","touchstart"].forEach(t=>addEventListener(t,()=>{const idle=Date.now()-seenAt>IDLE_MS;seenAt=Date.now();if(idle)back()},{passive:true,capture:true}));
 // 1.155.16: back to the top
 {const up=document.getElementById("totop");addEventListener("scroll",()=>up.classList.toggle("show",scrollY>600),{passive:true});
   up.addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}))}
@@ -21009,6 +21229,34 @@ a{color:var(--best)}.bar,.kv,table,.poslist,#simline{font-variant-numeric:tabula
 button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent);font-weight:600;box-shadow:0 1px 3px rgba(221,58,64,.35),inset 0 1px 0 rgba(255,255,255,.18)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 .dbox button:focus-visible,.dbox input:focus-visible{outline:2px solid var(--best);outline-offset:2px}
+/* 1.155.25 (the owner: "每张卡的当日止损线（$）要每个市场都显示，然后可以选择的 自定义输入 然后优化下排版 优化下UI"): every card's own daily loss
+   line, a row a card under every card's line — four columns where the box is wide (the card, today, its line, its own choice), two
+   lines a card where it is not (a phone; a desk's two columns of cards); the row of a card stopped today red */
+.cl{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);container-type:inline-size}
+.cl-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}.cl-head b{font-weight:600;font-size:14px}.cl-head .mut{font-size:12px}
+.cl-note{color:var(--muted);font-size:12px;margin:2px 0 8px}
+.cl-bulk{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.cl-apply{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.cl-n{font-size:13px;color:var(--muted)}
+.cl select{font:inherit;font-size:14px;padding:5px 8px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);max-width:100%;min-width:0}
+.cl select:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring);outline:2px solid transparent}.cl select:disabled{opacity:.6}
+.cl input[type=text]{width:96px;padding:5px 9px;font-size:14px}
+.cl-list{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+.cl-row{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.85fr) minmax(0,1.45fr) auto;gap:4px 12px;align-items:center;padding:7px 12px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.cl-row:first-child{border-top:0}.cl-row.stop{background:var(--up-bg)}.cl-row.own .cl-name span{font-weight:600}
+.cl-name{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;overflow-wrap:anywhere;cursor:pointer}.cl-name input{width:17px;height:17px;margin:0;flex:none;accent-color:var(--best)}
+.cl-day{font-size:13px;white-space:nowrap}.cl-day .k{color:var(--muted);font-size:12px}
+.cl-day.pos{color:color-mix(in srgb,var(--down) 70%,var(--text))}.cl-day.neg{color:color-mix(in srgb,var(--up) 70%,var(--text))}
+.cl-now,.cl-line{display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;font-size:13px;min-width:0}.cl-now b{font-weight:600}
+.cl-set{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;min-width:0}.cl-set .inl{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge.bad{background:var(--up-bg);color:color-mix(in srgb,var(--up) 70%,var(--text));font-weight:600}.cl-row.stop .badge.bad{background:var(--card)}
+.cl-empty{padding:10px 12px}
+.cl-more{margin-top:8px}.cl-more summary{cursor:pointer;font-size:13px;color:var(--muted);padding:6px 2px}.cl-more .cl-list{margin-top:4px}
+/* (narrow: the card and its list on the first line, today and its line on a second one as wide as the row — a grid squeezed the names
+   to "BNB 15 分 / 钟" beside a list 150px wide; the browsers without container queries take the phone's width for it) */
+@container (max-width:600px){.cl-row{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:8px 10px}.cl-row::after{content:"";flex-basis:100%;order:2}.cl-name{order:1;flex:1 1 0}.cl-set{order:2;flex:none;max-width:62%}.cl-day{order:3}.cl-now{order:3;flex:1 1 auto}.cl-row.tick .cl-day{margin-left:25px}.cl-row.typing .cl-set{order:4;flex:1 1 100%;max-width:none;justify-content:flex-start}.cl-bulk{justify-content:flex-start}.cl-now .cl-line{display:none}}
+@media(max-width:720px){.cl-row{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:8px 10px}.cl-row::after{content:"";flex-basis:100%;order:2}.cl-name{order:1;flex:1 1 0}.cl-set{order:2;flex:none;max-width:62%}.cl-day{order:3}.cl-now{order:3;flex:1 1 auto}.cl-row.tick .cl-day{margin-left:25px}.cl-row.typing .cl-set{order:4;flex:1 1 100%;max-width:none;justify-content:flex-start}.cl-bulk{justify-content:flex-start}.cl-now .cl-line{display:none}}
+@media(pointer:coarse){.cl select{font-size:16px;min-height:38px}.cl input[type=text]{font-size:16px}.cl-name input{width:22px;height:22px}.cl-more summary{padding:10px 2px}
+  .cl-row.tick .cl-day{margin-left:30px}}
 </style></head>
 <body><div class="wrap">
 <header><div><h1>交易控制台</h1><div class="meta" id="meta">加载中…</div></div>
@@ -21318,14 +21566,15 @@ function pick(s,v){
   if(s.kind==="multi"){const sel=selected(s);if(sel.has(v)){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
     const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none}})}
   if(v!==s.value)act({action:"set",values:{[s.key]:v}})}
+function setChanged(s){return !!(s.saved||s.overridden)||s.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD"&&clOwnSet()}  // (1.155.25: a card's own line saved, in cardLines)
 function shortHint(t){if(t.length<=60)return t;const i=t.slice(0,60).search(/[。；]/);return (i>=12?t.slice(0,i+1):t.slice(0,56))+"…"}
 function hintEl(s){const h=el("div","hint"),t=s.hint||"",sh=shortHint(t);  // 1.154.88: the first sentence; 展开说明 the rest
   if(sh===t||hintsAll){h.textContent=t;return h}
   const open=openHints.has(s.key);h.append(open?t:sh," ");
   const b=el("button","more",open?"收起":"展开说明");b.addEventListener("click",()=>{if(open)openHints.delete(s.key);else openHints.add(s.key);renderSettings()});h.append(b);return h}
 function card(s){
-  if(s.kind==="detail")return null;  // drawn inside another card as its market chips (DETAIL)
-  const c=el("div","set"+(s.saved||s.overridden?" changed":""));c.dataset.key=s.key;
+  if(s.kind==="detail"||s.kind==="cardline")return null;  // drawn inside another card: its market chips (DETAIL), a row of cardLines (1.155.25)
+  const c=el("div","set"+(setChanged(s)?" changed":""));c.dataset.key=s.key;
   const t=el("div","ttl");t.append(el("b","",s.label));
   // 1.155.6 (the owner: "当前的值 也要显示出来"): a card's own pre-open setting left at 0 / empty (s.inforce) — 当前 says what that
   // card is quoted and timed by instead, and whose it is: 当前 49¢（跟所有卡一样）, not 当前 0¢ (the button below still says 0 = 跟所有卡一样)
@@ -21391,24 +21640,119 @@ function card(s){
     inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}});inl.append(inp,go,mark);o.append(inl)}  // (1.154.88: beside the presets)
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
+  if(s.key===CL_KEY){const t=cardLines(s);if(t)c.append(t)}  // 1.155.25: every card's own line, a row a card (cardLines)
   return c}
+// 1.155.25 (the owner: "每张卡的当日止损线（$）要每个市场都显示，然后可以选择的 自定义输入 然后优化下排版 优化下UI"): under every card's line
+// a row a card (data.card_lines: every card the mode can quote — the ones it quotes now listed, the rest folded below): its settled P&L
+// today (data.preopen.card_day), the line it is held to and whose, today's stop or how far it is from one, and its own line chosen from
+// a list (跟所有卡一样 / 不停这张卡 / a sum) or typed (自定义…), saved at once; cards ticked — or a group at a tap — set together
+let clPick=new Set(),clCustom=new Set(),clMore=false,clBulk={v:"0",t:""};try{clMore=localStorage.getItem("ctlclmore")==="1"}catch(e){}
+const CL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],CL_KEY="PREOPEN_CARD_MAX_DAILY_LOSS_USD";
+function bjHM(ms){const d=new Date(Number(ms)+288e5);return String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0")}
+function clSum(t){const v=String(t||"").trim().replace(/^\$/,"").replace(/,/g,"");return /^\d+(\.\d+)?$/.test(v)&&Number(v)>0?v:""}
+function clFocus(q){const x=document.querySelector(q);if(x)x.focus({preventScroll:true})}
+function clOwnSet(){return ((data&&data.settings)||[]).some(x=>x.kind==="cardline"&&(x.saved||x.overridden))}  // (a card's own saved here: the card above counts as changed)
+function cardLines(s){
+  const rows=(data&&data.card_lines)||[];if(!rows.length)return null;
+  const S={};data.settings.forEach(x=>{S[x.key]=x});
+  const gen=Number(s.value)||0,day=(data.preopen&&data.preopen.card_day)||null,pnl=(day&&day.pnl)||{},stops=(day&&day.stops)||{};
+  const own=r=>{const v=String((S[r.key]||{}).value||"0").trim();return v===""?"0":v.toLowerCase()==="off"?"off":v};
+  const mineOf=v=>v!=="off"&&Number(v)>0,lineOf=r=>{const v=own(r);return v==="off"?0:mineOf(v)?Number(v):gen};
+  const on=rows.filter(r=>r.on),rest=rows.filter(r=>!r.on);
+  const box=el("div","cl");box.id="cardlines";
+  const head=el("div","cl-head");head.append(el("b","","按市场设置"));
+  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]).length;
+  head.append(el("span","mut",[on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":""].filter(Boolean).join(" · ")));
+  box.append(head);
+  box.append(el("div","cl-note","没单独设的卡用上面这条共用的线（"+(gen?cap(gen):"现在不设")+"）。"+(data.enabled?"每张卡可以选：跟所有卡、不停这张卡、一个金额，或“自定义…”自己填——选了马上生效；勾几张卡可以一起设。"
+    :"输入控制口令后才能改。")));
+  const presets=((S[rows[0].key]||{}).presets)||["0","off","50","100","200","300","500","1000"];
+  const optText=k=>k==="0"?(gen?"跟所有卡 "+cap(gen):"跟所有卡（不设）"):k==="off"?"不停这张卡":k==="custom"?"自定义…":cap(k);
+  const fill=(sel,cur,extra)=>{const ks=[...presets];if(extra&&!ks.includes(extra))ks.push(extra);ks.push("custom");
+    ks.forEach(k=>{const o=el("option","",optText(k));o.value=k;if(k===cur)o.selected=true;sel.append(o)})};
+  if(data.enabled){
+    const bk=el("div","cl-bulk"),g=el("div","opts cl-picks");
+    [["on","在挂的全部"],...CL_GROUPS].forEach(([id,t])=>{const ks=on.filter(r=>id==="on"||r.group===id).map(r=>r.key);if(!ks.length)return;
+      const all=ks.every(k=>clPick.has(k)),b=el("button","opt"+(all?" sel":""),t);b.type="button";b.dataset.part="grp";b.dataset.g=id;b.setAttribute("aria-pressed",all?"true":"false");
+      b.addEventListener("click",()=>{ks.forEach(k=>{if(all)clPick.delete(k);else clPick.add(k)});renderSettings();clFocus('#cardlines button[data-g="'+id+'"]')});g.append(b)});
+    const none=el("button","lnk","清空");none.type="button";none.dataset.part="none";none.disabled=!clPick.size;
+    none.addEventListener("click",()=>{clPick.clear();renderSettings()});g.append(none);bk.append(g);
+    const ap=el("div","cl-apply"),n=[...clPick].filter(k=>S[k]).length;
+    ap.append(el("span","cl-n",n?"已勾 "+n+" 张，都设成":"勾选的卡一起设成"));
+    const bs=el("select");bs.dataset.part="bsel";bs.setAttribute("aria-label","给勾选的卡设的当日止损线");fill(bs,clBulk.v);
+    const bi=el("input");bi.type="text";bi.inputMode="decimal";bi.placeholder="金额 $";bi.autocomplete="off";bi.dataset.part="bin";bi.value=clBulk.t;bi.hidden=clBulk.v!=="custom";
+    bi.setAttribute("aria-label","给勾选的卡设的当日止损线（自定义，$）");
+    bs.addEventListener("change",()=>{clBulk.v=bs.value;bi.hidden=bs.value!=="custom";if(!bi.hidden)bi.focus()});
+    bi.addEventListener("input",()=>{clBulk.t=bi.value});
+    const go=el("button","pri","设给勾选的卡");go.type="button";go.dataset.part="bgo";go.disabled=!n;
+    go.addEventListener("click",()=>{const ks=[...clPick].filter(k=>S[k]);if(!ks.length){toast("先勾选要设的卡（或点“在挂的全部 / 加密 / 美股 / 其他”）",false);return}
+      let v=clBulk.v;if(v==="custom"){v=clSum(clBulk.t);if(!v){toast("填一个大于 0 的金额（$）",false);bi.focus();return}}
+      const values={};ks.forEach(k=>{values[k]=v});
+      act({action:"set",values},false,{label:"给 "+ks.length+" 张卡设当日止损线",onOk:()=>{clPick.clear();clBulk.t=""}})});
+    bi.addEventListener("keydown",e=>{if(e.key==="Enter")go.click()});
+    ap.append(bs,bi,go);bk.append(ap);box.append(bk)}
+  const list=el("div","cl-list");on.forEach(r=>list.append(row(r)));
+  if(!on.length)list.append(el("div","cl-empty mut","预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
+  box.append(list);
+  if(rest.length){const d=el("details","cl-more");d.open=clMore;
+    d.addEventListener("toggle",()=>{clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}});
+    d.append(el("summary","","没在挂的卡（"+rest.length+" 张）：点亮之后才挂，这里设的线到时候生效"));
+    const l2=el("div","cl-list");rest.forEach(r=>l2.append(row(r)));d.append(l2);box.append(d)}
+  return box;
+  function row(r){
+    const v=own(r),line=lineOf(r),p=pnl[r.card],st=stops[r.card],mine=mineOf(v),typing=clCustom.has(r.key);
+    const it=el("div","cl-row"+(st?" stop":"")+(mine||v==="off"?" own":"")+(typing?" typing":"")+(data.enabled?" tick":""));it.dataset.key=r.key;
+    const nm=el("label","cl-name");
+    if(data.enabled){const cb=el("input");cb.type="checkbox";cb.dataset.part="pick";cb.checked=clPick.has(r.key);cb.setAttribute("aria-label","勾选 "+r.name);
+      cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);renderSettings();clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
+    nm.append(el("span","",r.name));it.append(nm);
+    const d=el("span","cl-day"+(p>0?" pos":p<0?" neg":""));d.title="这张卡北京时间今天预挂已结算的盈亏";d.append(el("span","k","今天 "),p==null?"—":money(p));it.append(d);
+    // (the line in force and whose — on a narrow row hidden: its list says the same; the stop, or how far off it is, always)
+    const nw=el("span","cl-now"),ln=el("span","cl-line");
+    if(line)ln.append("线 ",el("b","",cap(line)),el("span","badge"+(mine?" saved":""),mine?"自己的":"跟所有卡"));
+    else ln.append(el("b","","不停"),el("span","badge"+(v==="off"?" saved":""),v==="off"?"这张卡不设线":"没设共用的线"));
+    nw.append(ln);
+    if(st)nw.append(el("span","badge bad","已停 "+bjHM(st.at)));
+    else if(line&&p<0){const left=Math.round((line+p)*100)/100;
+      nw.append(el("span","badge"+(left<=line*0.3?" warn":""),left>0?"再亏 "+(left<10?usd(left):cap(Math.round(left)))+" 停":"到线了，马上停"))}
+    it.append(nw);
+    const set=el("span","cl-set"),sel=el("select");sel.dataset.part="sel";sel.disabled=!data.enabled;sel.setAttribute("aria-label",r.name+" 的当日止损线");
+    fill(sel,typing?"custom":v,mine&&!presets.includes(v)?v:"");
+    sel.addEventListener("change",()=>{const k=sel.value;sel.blur();
+      if(k==="custom"){clCustom.add(r.key);renderSettings();clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="in"]');return}
+      clCustom.delete(r.key);delete drafts[r.key];
+      if(k===v||!canAct("改"+r.name+"的当日止损线")){renderSettings();return}
+      act({action:"set",values:{[r.key]:k}},false,{label:"改"+r.name+"的当日止损线"})});
+    set.append(sel);
+    if(typing){const inl=el("span","inl"),inp=el("input");inp.type="text";inp.inputMode="decimal";inp.placeholder="金额 $";inp.autocomplete="off";inp.dataset.part="in";inp.disabled=!data.enabled;
+      inp.setAttribute("aria-label",r.name+" 的当日止损线（自定义，$）");inp.value=(drafts[r.key]||{}).v||(mine?v:"");
+      inp.addEventListener("input",()=>{if(inp.value.trim())drafts[r.key]={v:inp.value,n:++draftSeq};else delete drafts[r.key]});
+      const go=el("button","opt","保存");go.type="button";go.dataset.part="go";go.disabled=!data.enabled;go.setAttribute("aria-label","保存 "+r.name+" 的当日止损线");
+      go.addEventListener("click",()=>{const t=clSum(inp.value);if(!t){toast("填一个大于 0 的金额（$）；要跟所有卡、或不停这张卡，在列表里选",false);inp.focus();return}
+        const n=(drafts[r.key]||{}).n;act({action:"set",values:{[r.key]:t}},false,{label:"改"+r.name+"的当日止损线",onOk:()=>{const dd=drafts[r.key];if(!dd||dd.n===n){delete drafts[r.key];clCustom.delete(r.key)}}})});
+      inp.addEventListener("keydown",e=>{if(e.key==="Enter"){go.click();inp.blur()}else if(e.key==="Escape"){clCustom.delete(r.key);delete drafts[r.key];inp.blur();renderSettings()}});
+      const x=el("button","lnk","取消");x.type="button";x.dataset.part="cancel";x.addEventListener("click",()=>{clCustom.delete(r.key);delete drafts[r.key];renderSettings()});
+      inl.append(inp,go,x);set.append(inl)}
+    it.append(set);return it}}
 const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","规则":"规则","高级":"高级"};  // (1.155.17: a card's own group, its name from own_groups — tabName)
 function renderSettings(){if(!data)return;
   const box=$("cards"),a=document.activeElement;
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
   $("adv").textContent=hintsAll?"收起全部说明":"展开全部说明";
   // 1.154.88: a tab a group (its cards, how many changed here), 已改 (every card changed here), 全部; a search over every card
-  const shown=data.settings.filter(s=>s.kind!=="detail"),changed=s=>!!(s.saved||s.overridden),groups=groupsNow();
+  const shown=data.settings.filter(s=>s.kind!=="detail"&&s.kind!=="cardline"),changed=setChanged,groups=groupsNow();
   if(!groups.some(([g])=>g===setTab)&&setTab!=="已改"&&setTab!=="全部")setTab=(data.settings.find(x=>x.key==="PREOPEN_15M")||{}).value==="on"?"预挂":"策略";  // (a first visit: the pre-open group while the mode is on)
   const tabs=$("gtabs");tabs.replaceChildren();
   const tab=(id,name,n,c)=>{const b=el("button","gtab"+(setTab===id&&!setQ?" sel":""));b.dataset.tab=id;b.append(name,el("span","n",String(n)));if(c)b.append(el("span","chg","改 "+c));
     b.setAttribute("aria-pressed",setTab===id&&!setQ?"true":"false");tabs.append(b)};  // (1.154.89, A04: the group shown, pressed)
   groups.forEach(([g])=>{const items=shown.filter(s=>s.group===g);if(items.length)tab(g,tabName(g),items.length,items.filter(changed).length)});
   tab("已改","已改",shown.filter(changed).length,0);tab("全部","全部",shown.length,0);
-  if(a&&a.tagName==="INPUT"&&box.contains(a))return;  // someone is typing a value: leave the cards as they are
+  // someone is typing a value or has a list open (1.155.25: cardLines' choices): leave the cards as they are — a box ticked is no reason
+  if(a&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="SELECT")&&box.contains(a))return;
   box.replaceChildren();
   const q=setQ.toLowerCase(),many=!!q||setTab==="已改"||setTab==="全部";
-  const want=s=>q?(s.label+" "+s.hint+" "+s.key).toLowerCase().includes(q):setTab==="全部"||(setTab==="已改"?changed(s):s.group===setTab);
+  const want=s=>q?(s.label+" "+s.hint+" "+s.key).toLowerCase().includes(q)||s.key===CL_KEY&&(data.card_lines||[]).some(r=>r.name.toLowerCase().includes(q))  // (1.155.25: a card's name finds its row)
+    :setTab==="全部"||(setTab==="已改"?changed(s):s.group===setTab);
   let n=0;
   groups.forEach(([g,title])=>{const items=shown.filter(s=>s.group===g&&want(s));if(!items.length)return;
     if(many||title!==tabName(g))box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k){box.append(k);n++}})});
@@ -21708,6 +22052,12 @@ class WebBusy(Exception):
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
 # 1.155.18 (the sixth outside audit, P2-15): the trust mark the request's answer carries (WebServer.control_key_ok: a right key), "" for none
 CONTROL_TRUST_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_trust_give", default="")
+# 1.155.25, a request's own as WEB_FORCE is — WEB_KEPT: the seconds its review body stays kept (WebServer.cached: asking again before
+# then brings the same one; the answer's X-Kept-Seconds, by which the page times its next read), -1.0 for an answer that is none;
+# WEB_KEPT_FIRST: the body's name when what is kept of it is to be served as it is, the new one being made behind it (warm_for:
+# soft=1, the page's first read — it shows at once, and reads again: X-Warming)
+WEB_KEPT: contextvars.ContextVar[float] = contextvars.ContextVar("web_kept", default=-1.0)
+WEB_KEPT_FIRST: contextvars.ContextVar[str] = contextvars.ContextVar("web_kept_first", default="")
 
 FILE_LIMIT_WANTED = 65536  # the open files asked for when the system sets no ceiling (raise_file_limit)
 
@@ -21775,6 +22125,8 @@ class WebServer:
     CONTROL_TRIES = 5          # wrong keys within CONTROL_LOCK_SECONDS that lock the control route for as long
     CONTROL_GLOBAL_TRIES = 50  # wrong keys from every address together that lock the route for everyone (addresses can be forged)
     CONTROL_LOCK_SECONDS = 600
+    KEY_ALERT_SECONDS = 600.0      # 1.155.25: a wrong control key told to the owner at most this often (key_alert) — the first at once...
+    KEY_LOCK_ALERT_SECONDS = 60.0  # ...and an address locked at most this often (a scanner's many addresses lock one after another); the lock for all at once
     # 1.154.85 (an outside audit, 11-28): ...for everyone but an address that gave the right key within this long (its own lock still
     # holds): fifty wrong keys from anyone with the page link shut the owner out of the control page, its emergency stop included,
     # for ten minutes, and again — the guesses' count for all is unchanged, an address the key was never given from is refused
@@ -21809,6 +22161,11 @@ class WebServer:
         self.control_global_fails: list[float] = []         # every wrong key, whatever the address: CONTROL_GLOBAL_TRIES lock the route for all
         self.control_global_lock_until = 0.0
         self.control_known: dict[str, float] = {}           # client -> when (monotonic) it last gave the right key: the lock for all lets it by (1.154.85)
+        # 1.155.25: the wrong keys of the last CONTROL_LOCK_SECONDS — (monotonic, client) — when the owner was last told of one and of a
+        # lock (key_alert), and the counts since the start for /diag (key_line)
+        self.key_seen: list[tuple[float, str]] = []
+        self.key_told = [-math.inf, -math.inf]
+        self.key_stats = {"wrong": 0, "locks": 0, "everyone": 0, "last_ms": 0}
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
         self.gzipped: dict[bytes, bytes] = {body: gzip.compress(body, compresslevel=9) for body in self.pages.values()}
@@ -21818,6 +22175,126 @@ class WebServer:
         # compressed afresh on the event loop at nearly every request
         self.zips: dict[str, tuple[bytes, Any]] = {}
         self.live_sig: tuple[bytes, bytes] = (b"", b"")  # (live.json's body, the same without its clock: what the streams compare, UI-P0-08)
+        # 1.155.25: a heavy body made with its figures a slice at a time (warm_for) — name -> the warm-up under way (a second
+        # request for the same body waits for the same one)
+        self.warming: dict[str, Any] = {}
+        self.warms = [0, 0, 0.0, 0.0]  # (bodies made so, warm-ups given up, the longest slice of any (s), the last one's slices' seconds in all)
+
+    # 1.155.25 (the owner, 12-16: "打开复盘切换过来网页，要手动刷新网页，数据才会变动"). A build of the review's data held the event loop
+    # for seconds (3.3 s at 65,000 pre-open records where measured), so a body was kept a hundred times what it cost — five to
+    # ten minutes — and the page read the same figures until then. The heavy part (the pre-open mode's tables) is now made ahead
+    # of the build in slices of WARM_STEP_S, the loop's turn between any two (LiveBot.review_warm, preopen.Steps); the build
+    # itself finds them made and holds the loop for a tenth of a second. A body made so is kept WARM_KEEP_FACTOR times the
+    # seconds its slices took in all — about a minute where measured — over HEAVY_KEEP_FACTOR times the build's own.
+    WARM_STEP_S = 0.004      # a slice: to the worker's next pause point past this
+    WARM_WAIT_S = 20.0       # the longest a warm-up waits for the rule taker's stretch or a pre-open cancel to pass; then it is given up
+    WARM_POLL_S = 0.1        # ...looking again this often (a request waiting for one: whether it is to go on waiting)
+    WARM_KEEP_FACTOR = 20.0
+    BUSY_SEEN_S = 0.25       # what busy() said stands this long for a warm-up between its slices (busy_seen)
+    SOFT_MAX_S = 600.0       # a body built no longer ago than this is what a page's first read (soft=1) is shown while the new one is made
+
+    @classmethod
+    def soft_asked(cls, query: str) -> bool:
+        """The request takes what is kept while the new one is made (soft=1: the review page's first read, 1.155.25)."""
+        return (urllib.parse.parse_qs(query).get("soft") or [""])[0].strip().lower() in cls.FORCE_VALUES
+
+    def due(self, name: str) -> bool:
+        """Whether cached() would build ``name`` now: nothing kept, what is kept past its time, or forced and not built a moment ago."""
+        entry = self.cache.get(name)
+        now = time.monotonic()
+        forced = name.partition("?")[0] in self.HEAVY and WEB_FORCE.get() and now - self.built.get(name, -math.inf) >= self.FORCE_FRESH_S
+        return entry is None or now >= entry[0] or forced
+
+    async def warm_for(self, path: str, query: str) -> None:
+        """Before a request's route (handle): when its answer is a body of the review's data that is due and has heavy figures
+        (journal_json's plan), it is made now, a slice at a time (warm) — one warm-up a body, whoever asks meanwhile waiting
+        for the same one; the route then finds it kept. Not in the rule taker's stretch nor by a pre-open cancel (busy): the
+        request goes on at once (cached: what is kept, or the busy answer) while the warm-up waits those out behind it.
+        Never raises: with no warm-up the build is the route's, in one piece, as it always was."""
+        try:
+            if not self.is_control(path, "journal.json"):
+                return
+            plan: dict = {}
+            self.journal_json(query, plan)
+            name, parts = plan.get("name"), plan.get("parts")
+            if not name or not parts or not self.due(name) or self.busy():
+                return
+            task = self.warming.get(name)
+            if task is None:
+                task = self.warming[name] = asyncio.ensure_future(self.warm(name, parts, plan["build"]))
+                task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+                # (its first step: whether there is anything to make ahead at all — a bot without the pre-open mode, or with no
+                # records, has none and the task is over: the build is the route's, at once, in one piece)
+                await asyncio.sleep(0)
+            if (not task.done() and self.soft_asked(query) and not WEB_FORCE.get() and name in self.cache
+                    and time.monotonic() - self.built.get(name, -math.inf) <= self.SOFT_MAX_S):
+                # the page's first read (soft=1): what is kept — not long out of date — at once, the new one made behind it, a
+                # slice at a time; the page shows that and reads again (cached: WEB_KEPT_FIRST; the answer's X-Warming)
+                WEB_KEPT_FIRST.set(name)
+                return
+            while not task.done() and not self.busy_seen():
+                await asyncio.wait({task}, timeout=self.WARM_POLL_S)
+        except Exception as error:
+            self.bot.log_limited("web-warm", f"复盘分段预算没做成（这次照旧一次算完）：{clean_error(error) or type(error).__name__}")
+
+    async def warm(self, name: str, parts: list[tuple], build: Any) -> None:
+        """The body ``name`` made with its heavy figures in slices (Bot.review_warm), the event loop's turn between any two,
+        and kept (cached). The rule taker's stretch and a pre-open cancel go first — the slices, and the build after them,
+        wait (WARM_WAIT_S in all, then the warm-up is given up). A second go when something moved under the first (the
+        archive's pass, midnight: ReviewWarm.fits). Nothing to make ahead — no pre-open mode, no records — and nothing is
+        done: the build is the route's."""
+        try:
+            make, waited = getattr(self.bot, "review_warm", None), 0.0
+            for _ in range(2):
+                job = make(parts) if callable(make) else None
+                if job is None:
+                    return
+                try:
+                    done = False
+                    while True:
+                        while self.busy_seen():
+                            if waited >= self.WARM_WAIT_S:
+                                self.warms[1] += 1
+                                return
+                            await asyncio.sleep(self.WARM_POLL_S)
+                            waited += self.WARM_POLL_S
+                        if done:
+                            break
+                        done = job.step(self.WARM_STEP_S)
+                        if not done:
+                            await asyncio.sleep(0)  # (the loop's turn: whatever is ready runs before the next slice)
+                    self.warms[2] = max(self.warms[2], job.longest)
+                    if job.fits():
+                        if self.due(name):  # (not built meanwhile by another road)
+                            self.cached(name, build, job)
+                            self.warms[0], self.warms[3] = self.warms[0] + 1, job.spent
+                        return
+                finally:
+                    try:  # (what it made let go a lot at a time, the loop's turn between two: 65,000 records' figures freed at once were 46 ms)
+                        while job.drop(some=True):
+                            await asyncio.sleep(0)
+                    finally:
+                        job.close()
+            self.warms[1] += 1
+        except WebBusy:
+            self.warms[1] += 1
+        except Exception as error:  # (the route builds it in one piece then, and says what is wrong with it)
+            self.warms[1] += 1
+            self.bot.log_limited("web-warm", f"复盘分段预算没做成（这次照旧一次算完）：{clean_error(error) or type(error).__name__}")
+
+    def warm_line(self) -> str:
+        """/diag's 复盘数据 line (1.155.25): the bodies made a slice at a time since the start and the warm-ups given up, the
+        longest any slice held the event loop, what the last one's slices took in all — and the figures a warmed build still
+        had to make itself (LiveBot.review_part: each one held the loop after all). "" before the first."""
+        made, gone, longest, spent = self.__dict__.get("warms") or [0, 0, 0.0, 0.0]
+        if not made and not gone:
+            return ""
+        misses = int(getattr(self.bot, "review_misses", 0) or 0)
+        return (f"本次启动分段预算 {made} 次"
+                + (f"、放弃 {gone} 次（规则吃单的优先时段没等到，或数据中途变了；那次用旧数据或照旧一次算完）" if gone else "")
+                + f"；单段最长占主循环 {longest * 1000:.0f} ms" + (f"，上一次各段合计 {spent:.1f} 秒" if made else "")
+                + (f"；⚠️ 有 {misses} 块统计没提前算好、在主循环里现算了" if misses else "")
+                + "（复盘页的数据分成小段算，段与段之间盘口和下单照常；页面开着时一两分钟重算一次）")
 
     def busy(self) -> bool:
         """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first, or will within HEAVY_CLEAR_S (priority) —
@@ -21826,6 +22303,17 @@ class WebServer:
         if WEB_FORCE.get():
             return self.force_wait() > 0 or self.preopen_soon()
         return self.priority() or self.preopen_soon()
+
+    def busy_seen(self) -> bool:
+        """busy(), asked at most every BUSY_SEEN_S — for a warm-up, which asks between every two of its slices: the answer walks
+        the pre-open mode's pending quotes (Controller.cancel_soon: 3 ms at 17,000 where measured), and asked at each slice it
+        took as long again as the slices themselves. The build at the end asks busy() itself (cached)."""
+        said = self.__dict__.setdefault("busy_said", {})
+        forced, now = bool(WEB_FORCE.get()), time.monotonic()
+        seen = said.get(forced)
+        if seen is None or not 0 <= now - seen[0] < self.BUSY_SEEN_S:
+            seen = said[forced] = (now, self.busy())
+        return seen[1]
 
     def preopen_soon(self) -> bool:
         """Whether the pre-open mode has a cancel due within PREOPEN_CLEAR_MS (1.155.18: busy) — False without that mode."""
@@ -21866,16 +22354,24 @@ class WebServer:
         if WEB_FORCE.get() and self.priority():
             LOG.info("强制刷新：规则吃单的优先时段里重算了 %s，占了 %.1f 秒", name, time.perf_counter() - began)
 
-    def cached(self, name: str, build: Any) -> bytes:
+    def cached(self, name: str, build: Any, ready: Any = None) -> bytes:
         entry = self.cache.get(name)
         now = time.monotonic()
         heavy = name.partition("?")[0] in self.HEAVY
+        review = name.partition("?")[0] == "journal.json"
         # (1.154.78: forced — the owner's 强制刷新 — a heavy body is built again unless it was a moment ago, whatever its interval)
-        forced = heavy and WEB_FORCE.get() and now - self.built.get(name, -math.inf) >= self.FORCE_FRESH_S
-        if entry is None or now >= entry[0] or forced:
-            if heavy and self.busy():
+        if self.due(name):
+            if entry is not None and WEB_KEPT_FIRST.get() == name:  # (1.155.25: the kept one first, the new one on its way — warm_for)
+                WEB_KEPT.set(0.0)
+                return entry[1]
+            # (1.155.25: ...or its warm-up is under way and waiting such a stretch out — warm_for let this request go on; were
+            # the stretch over this very moment, the build here, in one piece, would be the seconds the slices are there to spare)
+            warming = ready is None and (task := (self.__dict__.get("warming") or {}).get(name)) is not None and not task.done()
+            if heavy and (warming or self.busy()):
                 if entry is None or WEB_FORCE.get():  # (forced, and the taker's own seconds: said, not the old one served unasked)
                     raise WebBusy(self.busy_text())
+                if review:
+                    WEB_KEPT.set(0.0)
                 return entry[1]  # (the last one built: it carries its own time)
             if len(self.cache) >= 64:  # the filtered analyses are cached by their filter (1.107.0): the expired ones go
                 # (...but for the review page's own list: what is served while the rule taker goes first)
@@ -21886,16 +22382,21 @@ class WebServer:
                 if len(self.built) > len(self.cache) + 16:  # (when each body was built: the ones no longer kept go with them)
                     self.built = {k: v for k, v in self.built.items() if k in self.cache}
             began = time.perf_counter()
-            with self.bot.review_scope():  # (a build in one piece: what it works out of each record, once — LiveBot)
+            # (a build in one piece: what it works out of each record, once — LiveBot; ``ready``, 1.155.25: its heavy figures made
+            # ahead, a slice at a time — it goes on with those, warm)
+            with (self.bot.review_scope(ready) if ready is not None else self.bot.review_scope()):
                 body = build()
             keep = self.CACHE_SECONDS.get(name.partition("?")[0], 0.0)
-            if keep > 0 and heavy:  # (by what it cost: HEAVY_KEEP_FACTOR; a body that is not kept at all stays so)
-                keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * (time.perf_counter() - began)))
+            if keep > 0 and heavy:  # (by what it cost: HEAVY_KEEP_FACTOR — and WARM_KEEP_FACTOR its slices; a body that is not kept at all stays so)
+                keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * (time.perf_counter() - began)
+                                     + self.WARM_KEEP_FACTOR * (ready.spent if ready is not None else 0.0)))
             if heavy:
                 self.forced_note(name, began)
             self.built[name] = time.monotonic()
             entry = self.cache[name] = (time.monotonic() + keep, body)
             self.zips_prune()  # (the body replaced, or trimmed away above: its gzip goes with it)
+        if review:
+            WEB_KEPT.set(max(0.0, entry[0] - time.monotonic()))
         return entry[1]
 
     def json_body(self, payload: Any) -> bytes:
@@ -22067,7 +22568,15 @@ class WebServer:
         names = getattr(self.bot, "journal_card_names", None)
         return journal_filter_of(params, names if callable(names) else None)
 
-    def journal_json(self, query: str) -> tuple[int, str, bytes]:
+    def planned(self, plan: dict | None, name: str, parts: list[tuple], build: Any) -> bytes:
+        """cached(name, build) — or, asked for the plan alone (journal_json's ``plan``), nothing built: the body's name and the
+        heavy parts of it a stepped build makes ahead (Bot.review_warm) written into it."""
+        if plan is not None:
+            plan.update(name=name, parts=parts, build=build)
+            return b""
+        return self.cached(name, build)
+
+    def journal_json(self, query: str, plan: dict | None = None) -> tuple[int, str, bytes]:
         """journal.json: the review page's list (light rows: the open trades and the last JOURNAL_HISTORY finished
         ones); ?all=1 every trade; ?full=1 every trade's whole record (the JSON export); ?id=<trade> one whole record;
         ?rows=1&day=today&card=… the records of a card (the filter) opened on a day (journal_rows, 1.114.0; &lean=1 lists
@@ -22077,6 +22586,10 @@ class WebServer:
         flag = lambda key: (params.get(key) or [""])[0].strip().lower() not in {"", "0", "false", "off", "no"}
         ctype = "application/json; charset=utf-8"
         tid = (params.get("id") or [""])[0]
+        # (1.155.25: ``plan`` — nothing is built: the body's name in the cache and its heavy parts, for warm_for; the answers
+        # that have none — one record, 市场涨跌统计, a filter's analysis, a line's records — leave it empty)
+        if plan is not None and (tid or (params.get("tally") or [""])[0].strip() or flag("analysis") or flag("rows")):
+            return 200, ctype, b""
         if tid:
             row = self.bot.journal_trade(tid)
             if row is None:
@@ -22114,23 +22627,28 @@ class WebServer:
             span = arg("span") if arg("span") in WEEKEND_SPANS else "" if (arg("from") or since) else "4w"
             first, last, since_ms, label = weekend_span(span, arg("from"), arg("to"), since, self.bot.market.now_ms())
             name = f"journal.json?weekend&span={span}&from={first}&to={last}&since={since_ms}&label={label}&scope={scope}"
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope)))
+            return 200, ctype, self.planned(plan, name, [("weekend", first.isoformat(), last.isoformat(), since_ms, scope)],
+                                            lambda: self.json_body(self.bot.journal_weekend(span, arg("from"), arg("to"), since, scope)))
         if flag("levels"):  # 1.155.19: 预挂按价格档位 over 按市场's span, the cards picked alone (level_pick) — kept as 按市场's bodies are
             pick = level_pick((params.get("cards") or [""])[0])
             first, last, since_ms, label = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS)
             rng = arg("range") if not since_ms and (arg("range") in JOURNAL_RANGES or arg("range") == "all") else ""
             name = f"journal.json?levels&range={rng}&from={first}&to={last}&since={since_ms}&label={label}&week={week}&cards={','.join(pick)}"
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_levels(arg("from"), arg("to"), arg("range"), since, week, pick)))
+            return 200, ctype, self.planned(plan, name, [("levels", first.isoformat(), last.isoformat(), since_ms, week, tuple(pick))],
+                                            lambda: self.json_body(self.bot.journal_levels(arg("from"), arg("to"), arg("range"), since, week, pick)))
         if flag("cards") or flag("ev"):  # 按市场 over a range of days (1.151.0): today, yesterday, 7d, 30d, all, or from..to — or since a version (1.154.70)
             flt, what = self.filter_of(params), "cards" if flag("cards") else "ev"
             first, last, since_ms, label = journal_span(arg("from"), arg("to"), arg("range"), since, self.bot.market.now_ms(), CARDS_MAX_DAYS)
             rng = arg("range") if not since_ms and (arg("range") in JOURNAL_RANGES or arg("range") == "all") else ""
             name = (f"journal.json?{what}&range={rng}&from={first}&to={last}&since={since_ms}&label={label}&week={week}"
                     + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            if what == "cards":
-                return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week)))
+            span = (first.isoformat(), last.isoformat(), since_ms, week)
+            if what == "cards":  # (the pre-open mode's tables stand beside the model trader's unfiltered alone: journal_cards)
+                return 200, ctype, self.planned(plan, name, [] if flt else [("cards", *span), ("levels", *span, ()), ("hours", *span)],
+                                                lambda: self.json_body(self.bot.journal_cards(flt, arg("from"), arg("to"), arg("range"), since, week)))
             # 模型 EV 对实际盈亏 over a span (1.154.70): the same presets, days, or since a version
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week)))
+            return 200, ctype, self.planned(plan, name, [] if flt else [("ev",)],
+                                            lambda: self.json_body(self.bot.journal_ev(flt, arg("from"), arg("to"), arg("range"), since, week)))
         if flag("rows"):  # the records of a card (the filter) opened on a day, as list rows: under a line of 今日按市场 (1.114.0); or over a range (1.151.0)
             flt, day, lean = self.filter_of(params), journal_day(arg("day"), self.bot.market.now_ms()), flag("lean")  # (one key a day: 1.155.14)
             # 1.154.82 (an outside audit, 11-28): ...or since a version, as 按市场's line above it (journal_span) — the page sends
@@ -22144,7 +22662,7 @@ class WebServer:
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
-        return 200, ctype, self.cached(name, lambda: self.json_body(
+        return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",)], lambda: self.json_body(
             self.bot.journal_payload(full=full, history=0 if full or everything else None)))
 
     def is_control(self, path: str, name: str = "control") -> bool:
@@ -22230,19 +22748,39 @@ class WebServer:
         self.control_key_ok(client, now)
         return None
 
-    def journal_keyed(self, path: str, query: str, head: str, client: str) -> tuple[int, str, bytes]:
+    def journal_refused(self, head: str, client: str) -> tuple[int, str, bytes] | None:
+        """The refusal of a keyed read whose key does not check (key_check: counted there), or None."""
         failed = self.key_check(head, client)
-        if failed:
-            # 1.150.0: "nokey" marks the refusal of a real account's data with no WEB_CONTROL_KEY configured (key_check's
-            # uncounted 403): the odds page's 为什么挂 / 不挂单 row and the review page then show the message once instead of
-            # prompting for a key that cannot exist, re-prompting after every value typed. The 403 itself is unchanged.
-            nokey = not self.bot.config.web_control_key
-            return failed[0], "application/json; charset=utf-8", self.json_body(
-                {"ok": False, "locked": True, "nokey": nokey, "message": failed[1]})
+        if not failed:
+            return None
+        # 1.150.0: "nokey" marks the refusal of a real account's data with no WEB_CONTROL_KEY configured (key_check's
+        # uncounted 403): the odds page's 为什么挂 / 不挂单 row and the review page then show the message once instead of
+        # prompting for a key that cannot exist, re-prompting after every value typed. The 403 itself is unchanged.
+        nokey = not self.bot.config.web_control_key
+        return failed[0], "application/json; charset=utf-8", self.json_body(
+            {"ok": False, "locked": True, "nokey": nokey, "message": failed[1]})
+
+    def journal_keyed(self, path: str, query: str, head: str, client: str) -> tuple[int, str, bytes]:
+        refused = self.journal_refused(head, client)
+        if refused:
+            return refused
         # 1.154.78: the review page's 强制刷新 (force=1) — the key checked above: the owner's own request, built now in the rule taker's
         # priority too (busy: all but that taker's own seconds); the page sends it for a minute after the button, nothing else does
         token = WEB_FORCE.set(self.force_asked(query))
         try:
+            return self.route("GET", path, query)
+        finally:
+            WEB_FORCE.reset(token)
+
+    async def journal_keyed_warm(self, path: str, query: str, head: str, client: str) -> tuple[int, str, bytes]:
+        """journal_keyed as a request takes it (handle, 1.155.25): the body's heavy figures made ahead of the build, a slice at a
+        time (warm_for) — the key checked first: nobody without it sets the bot counting."""
+        refused = self.journal_refused(head, client)
+        if refused:
+            return refused
+        token = WEB_FORCE.set(self.force_asked(query))
+        try:
+            await self.warm_for(path, query)
             return self.route("GET", path, query)
         finally:
             WEB_FORCE.reset(token)
@@ -22299,16 +22837,63 @@ class WebServer:
 
     def control_key_failed(self, client: str, now: float) -> None:
         fails = [t for t in self.control_failures.get(client, []) if now - t < self.CONTROL_LOCK_SECONDS] + [now]
-        if len(fails) >= self.CONTROL_TRIES:
+        locked = len(fails) >= self.CONTROL_TRIES
+        if locked:
             self.control_lock_until[client], fails = now + self.CONTROL_LOCK_SECONDS, []
         self.control_failures[client] = fails
         self.control_global_fails = [t for t in self.control_global_fails if now - t < self.CONTROL_LOCK_SECONDS] + [now]
-        if len(self.control_global_fails) >= self.CONTROL_GLOBAL_TRIES:  # whatever the addresses claim: the route as a whole locks
+        everyone = len(self.control_global_fails) >= self.CONTROL_GLOBAL_TRIES
+        if everyone:  # whatever the addresses claim: the route as a whole locks
             self.control_global_lock_until, self.control_global_fails = now + self.CONTROL_LOCK_SECONDS, []
         if len(self.control_failures) > 500:  # a scanner with many addresses: forget the oldest
             for old in list(self.control_failures)[:-500]:
                 self.control_failures.pop(old, None)
         self.control_lock_until = {k: v for k, v in self.control_lock_until.items() if v > now}
+        self.key_alert(client, now, locked, everyone)
+
+    def key_alert(self, client: str, now: float, locked: bool, everyone: bool) -> None:
+        """1.155.25 (the owner, 12-16: "别人打开控制台 输入错密码，会不会有提示"): a wrong control key told to the owner. The one typing
+        it is answered 口令错误 and sees nothing of the account; five from an address lock it for CONTROL_LOCK_SECONDS, fifty from every
+        address the route for every browser that never gave the right key — and the owner heard of none of it. Now: the first wrong
+        key at once, then at most every KEY_ALERT_SECONDS; an address locked at once (KEY_LOCK_ALERT_SECONDS apart at the most), the
+        lock for all at once — how many in the last ten minutes, from how many addresses, the last one, and what to change if it was
+        not the owner (Bot.key_notice: the private chat). Never raises: a key's answer never waits on it."""
+        try:
+            seen = self.__dict__.setdefault("key_seen", [])
+            told = self.__dict__.setdefault("key_told", [-math.inf, -math.inf])
+            stats = self.__dict__.setdefault("key_stats", {"wrong": 0, "locks": 0, "everyone": 0, "last_ms": 0})
+            wall = int(time.time() * 1000)
+            seen[:] = [(t, c) for t, c in seen[-999:] if now - t < self.CONTROL_LOCK_SECONDS] + [(now, client)]
+            stats.update(wrong=stats["wrong"] + 1, locks=stats["locks"] + bool(locked), everyone=stats["everyone"] + bool(everyone), last_ms=wall)
+            if everyone or (locked and now - told[1] >= self.KEY_LOCK_ALERT_SECONDS):
+                told[0] = told[1] = now  # (a lock's notice says the count as well)
+            elif now - told[0] >= self.KEY_ALERT_SECONDS:
+                told[0] = now
+            else:
+                return
+            at = dt.datetime.fromtimestamp(wall / 1000, BEIJING).strftime("%H:%M:%S")
+            left = self.CONTROL_TRIES - len(self.control_failures.get(client, []))
+            head = (f"🔒 控制台：10 分钟内各地址一共输错控制口令 {self.CONTROL_GLOBAL_TRIES} 次，已对所有没输对过口令的浏览器锁 10 分钟"
+                    "（你自己的浏览器之前输对过口令的不受影响）。" if everyone else
+                    f"🔒 控制台：地址 {client} 10 分钟内输错控制口令 {self.CONTROL_TRIES} 次，已锁这个地址 10 分钟。" if locked else
+                    f"⚠️ 控制台：有人输错了控制口令（这个地址再错 {left} 次就锁 10 分钟）。")
+            self.bot.key_notice(
+                head + f"最近 10 分钟输错 {len(seen)} 次，来自 {len({c for _, c in seen})} 个地址，最近一次 {client}（北京时间 {at}）。"
+                "输错的人只看到“口令错误”，看不到账户、订单和设置。不是你自己输错的话，说明有人拿到了网页链接："
+                "在 Railway 把 WEB_TOKEN（网页链接里那一段，16～64 位）和 WEB_CONTROL_KEY（控制口令）都换成新的，重新部署后旧链接和旧口令就都没用了。")
+        except Exception as error:
+            self.bot.log_limited("web-key-alert", f"控制口令输错的提醒没发出：{clean_error(error) or type(error).__name__}")
+
+    def key_line(self) -> str:
+        """/diag's 控制口令 line (1.155.25): the wrong control keys since the start, the last one's time, the locks — "" with none (the
+        addresses stay out of it: /diag may be read where the private notice is not)."""
+        stats = self.__dict__.get("key_stats") or {}
+        if not stats.get("wrong"):
+            return ""
+        at = dt.datetime.fromtimestamp(stats["last_ms"] / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
+        return (f"本次启动有人输错 {stats['wrong']} 次（最近一次北京时间 {at}）"
+                + (f"；锁过地址 {stats['locks']} 次" if stats.get("locks") else "") + (f"；全站锁过 {stats['everyone']} 次" if stats.get("everyone") else "")
+                + "（每次都发过 Telegram 提醒，10 分钟内只提醒一次；锁定当场提醒）")
 
     def control_json(self, head: str, client: str) -> tuple[int, str, bytes]:
         """GET /p/<token>/control.json: the control page's data (account, orders, positions, settings, the order check).
@@ -22378,6 +22963,8 @@ class WebServer:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
+        WEB_KEPT.set(-1.0)          # (...and these two, 1.155.25: its review body's — cached, warm_for)
+        WEB_KEPT_FIRST.set("")
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > self.MAX_HEADER_BYTES:
@@ -22396,7 +22983,7 @@ class WebServer:
                 status, ctype, body = self.control_json(rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.journal_locked() and (self.is_control(path, "journal.json") or self.is_control(path, "journal.csv")
                                                                                  or self.is_control(path, "summary.csv") or self.is_control(path, "why.json")):
-                status, ctype, body = self.journal_keyed(path, query, rest, self.client_of(rest, writer))
+                status, ctype, body = await self.journal_keyed_warm(path, query, rest, self.client_of(rest, writer))
             else:
                 # 1.154.78: force=1 on a heavy body this route keys nothing for (samples.csv; a paper bot's review data) — for the owner
                 # alone (force_allowed)
@@ -22404,6 +22991,8 @@ class WebServer:
                           and self.force_allowed(rest, self.client_of(rest, writer)))
                 token = WEB_FORCE.set(forced)
                 try:
+                    if method.upper() in {"GET", "HEAD"}:
+                        await self.warm_for(path, query)  # (1.155.25: a review body's heavy figures, a slice at a time)
                     status, ctype, body = self.route(method.upper(), path, query)
                 finally:
                     WEB_FORCE.reset(token)
@@ -22421,8 +23010,13 @@ class WebServer:
         reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
         trust = CONTROL_TRUST_GIVE.get()
+        # 1.155.25: a review body's answer says how long it stays kept (the page reads again when a newer one can be had, not
+        # before), and — the kept one served first, the new one being made — that it is to read again at once
+        kept = WEB_KEPT.get() if status == 200 else -1.0
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
-                   + (f"X-Control-Trust: {trust}\r\n" if trust else "") +
+                   + (f"X-Control-Trust: {trust}\r\n" if trust else "")
+                   + (f"X-Kept-Seconds: {math.ceil(kept)}\r\n" if kept >= 0 else "")
+                   + ("X-Warming: 1\r\n" if kept >= 0 and WEB_KEPT_FIRST.get() else "") +
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                    "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
@@ -30934,16 +31528,8 @@ class Bot:
         1.154.82 (an outside audit, 11-28): with real orders among the records, ``real`` and ``paper`` — the tiles' figures over
         each alone (journal_part): in the live mode the page's four tiles are the real orders', the paper records' 模拟另计
         beside them. They summed both: a real loss of $47 and a paper win of $53 read +$6 (+6.4%)."""
-        now_ms = self.market.now_ms()
-        trades = sorted(self.sim_trades().items(), key=lambda kv: kv[1].get("opened", 0), reverse=True)
-        values = [t for _, t in trades]
+        now_ms, trades, values, markets, marks = self.journal_inputs()
         real = [t for t in values if isinstance(t.get("live"), dict)]
-        markets: dict[str, SimMarket] = {}
-        if any(t["status"] in {"resting", "filled"} for t in values):
-            try:
-                markets = {mk.market: mk for mk in self.sim_markets(now_ms)}
-            except Exception as error:  # the journal is still served; open trades just cannot say where the book stands
-                LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
         limit = self.JOURNAL_HISTORY if history is None else int(history)
         # 1.154.89 (an outside audit, 11-29: J03): the trades listed are picked first — every open one and the latest ``limit``
         # finished ones, newest first as before — and only they are made into rows (journal_row: the sellers against a resting
@@ -30961,12 +31547,11 @@ class Bot:
                     finished += 1
                     picked.append((tid, t))
         shown = [self.journal_row(tid, t, markets.get(t["market"]), now_ms, full) for tid, t in picked]
-        marks = self.sim_marks(markets, now_ms)
-        totals = summary_of(values, marks)
+        totals = self.journal_totals(values, marks)
         # (1.154.89, J03: each record's terms of sim_stats worked out once, in this order — sim_stat_row — and added up for the
         # total, each kind, each way and the real orders apart (sim_stats_of: the same figures to the last digit, the same sums
         # over the same terms in the same order); it was five walks of every record, each working out every term again)
-        figs = [sim_stat_row(t) for t in values]
+        figs = self.journal_figs(values)
         real_figs = [c for c, t in zip(figs, values) if isinstance(t.get("live"), dict)] if real else []
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
                 "enabled": self.config.sim and self.config.predict, "mode": "paper",
@@ -30991,6 +31576,50 @@ class Bot:
                 "real_more": self.real_more(now_ms),  # 1.155.2: the tiles' real money beside the model trader's (预挂, 规则吃单's real windows)
                 "group_cap": self.config.sim_group_usd, "history": limit, "more": len(trades) - len(shown), "trades": shown}
 
+    def review_part(self, key: tuple, make: Any, of: tuple = (), stepped: bool = False) -> Any:
+        """One figure of a build of the review's data (1.155.25) — made as asked here. The live bot keeps it for the build under
+        way, where a stepped build's slices make it ahead (LiveBot.review_part): while ``of`` — what it was made of — are the
+        very objects asked with again; ``stepped``: kept in a stepped build alone."""
+        return make()
+
+    def journal_inputs(self) -> tuple[int, list, list[dict], dict, dict]:
+        """journal_payload's records at one moment: (now_ms, the (id, record) pairs newest first, the records, the markets — read
+        when a record is open —, the open positions' marks). A stepped build (1.155.25) reads them once, at its start: its slices
+        and the build after them are over the same records at the same marks."""
+        def make() -> tuple:
+            now_ms = self.market.now_ms()
+            trades = sorted(self.sim_trades().items(), key=lambda kv: kv[1].get("opened", 0), reverse=True)
+            values = [t for _, t in trades]
+            markets: dict[str, SimMarket] = {}
+            if any(t["status"] in {"resting", "filled"} for t in values):
+                try:
+                    markets = {mk.market: mk for mk in self.sim_markets(now_ms)}
+                except Exception as error:  # the journal is still served; open trades just cannot say where the book stands
+                    LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
+            return now_ms, trades, values, markets, self.sim_marks(markets, now_ms)
+        return self.review_part(("inputs",), make, stepped=True)
+
+    def journal_totals(self, values: list[dict], marks: Mapping) -> dict:
+        """summary_of every record (journal_payload's open positions at the books' middles) — once a build (review_part)."""
+        return self.review_part(("model-totals",), lambda: summary_of(values, marks), (values, marks))
+
+    def journal_figs(self, values: list[dict]) -> list[tuple]:
+        """Each record's sim_stat_row, in the records' order (journal_payload's totals) — once a build (review_part)."""
+        return self.review_part(("model-figs",), lambda: [sim_stat_row(t) for t in paced(values)], (values,))
+
+    def summary_base(self, values: list[dict], marks: Mapping) -> list[dict]:
+        """sim_summary over every record — once a build (review_part); summary_rows counts the pre-open mode's days into a copy."""
+        return self.review_part(("model-summary",), lambda: sim_summary(values, marks=marks), (values, marks))
+
+    def journal_model(self, values: list[dict], marks: Mapping) -> None:
+        """The model trader's own figures of a build of the review's list, asked as journal_payload asks them: what a stepped
+        build's worker runs ahead of it (LiveBot.review_thunk, 1.155.25). Nothing here reads the store's file or another mode's
+        review — a worker's thread may not (sim_tables: the pruned attempts' totals are read for it beforehand)."""
+        self.journal_totals(values, marks)
+        self.journal_figs(values)
+        self.summary_base(values, marks)
+        self.sim_tables(values, marks)
+
     @staticmethod
     def sim_marks(markets: Mapping, now_ms: int) -> dict:
         """(market, side) -> the book's middle for that side (book_mark), over the markets whose book is fresh: the marks
@@ -31014,27 +31643,49 @@ class Bot:
         if flt:
             traded = {str(t.get("market") or "") for t in trades}
             blocks = [b for b in blocks if block_matches(b, flt, traded)]
-        exchange_of = lambda t: (self.sim_exchange(str(t.get("key") or ""), str((t.get("settle") or {}).get("key") or ""))
-                                 if t.get("kind") == "close" else "")
-        holidays_of = lambda market: self.config.holidays.get(market, frozenset()) if market else frozenset()
-        today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, BEIJING).date()
-        opened_today = [t for t in trades if dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() == today]
-        return {"items": sim_by_item(trades, marks),
-                "cards_today": sim_by_card(opened_today, marks),  # 1.105.1: today's records per card — a market's P&L for the day
-                "edges": sim_by_bucket(trades, lambda t: t.get("edge"), EDGE_BUCKETS, marks),
-                "fairs": sim_by_bucket(trades, lambda t: t.get("fair"), FAIR_BUCKETS, marks),
-                "sessions": sim_by_session(trades, exchange_of, holidays_of, marks),
-                "makers": sim_maker_efficiency(trades, self.sim_pruned(flt)),  # 1.150.0: the attempts sim_prune removed counted in
+        own = self.sim_tables(trades, marks, flt)  # (1.155.25: the records' own tables — made ahead of a stepped build)
+        tables = own["tables"]
+        return {"items": tables["items"],
+                "cards_today": tables["cards_today"],  # 1.105.1: today's records per card — a market's P&L for the day
+                "edges": tables["edges"],
+                "fairs": tables["fairs"],
+                "sessions": tables["sessions"],
+                "makers": own["makers"],  # 1.150.0: the attempts sim_prune removed counted in
                 "blocked": sim_blocked_outcomes(blocks, trades, self.config.sim_shares),
-                "versions": sim_by_version(trades, marks),  # 1.107.0: a setting changed, its values side by side
-                "windows": sim_by_window(trades, marks),    # 1.107.0: the 15-minute windows by start hour and by minutes left
+                "versions": tables["versions"],  # 1.107.0: a setting changed, its values side by side
+                "windows": tables["windows"],    # 1.107.0: the 15-minute windows by start hour and by minutes left
                 "preopen": self.preopen_review(),           # 1.128.0: the pre-open mode's own quotes (LiveBot; None without it)
                 "rules": self.rules_review(),               # 1.153.0: 规则吃单's records (LiveBot; None without it)
-                "ev": self.sim_ev(trades, preopen=not flt),  # 1.140.0: the model's EV against the settled P&L, day by day (the pre-open fills counted in when unfiltered)
+                "ev": own["ev"],  # 1.140.0: the model's EV against the settled P&L, day by day (the pre-open fills counted in when unfiltered)
                 # 1.155.10 (outside audits, 12-04: B P2-14): and today's, journal_ev's range=today to the figure — the review page opens on 今天
                 # and read it apart (journal.json?ev=1) every time it was opened
-                "ev_today": {"label": journal_days_label(today, today, today),
-                             "ev": self.sim_ev(trades, preopen=not flt, first=today.isoformat(), last=today.isoformat(), label=journal_days_label(today, today, today))}}
+                "ev_today": own["ev_today"]}
+
+    def sim_tables(self, trades: list[dict], marks: Mapping, flt: Mapping | None = None) -> dict:
+        """sim_analysis's figures that are the records' own — no other mode's review among them, and of the store's file only
+        the pruned attempts' totals: ``tables`` (per underlying, today's per card, per edge and fair bucket, per session part, per
+        setting, the 15-minute windows'), ``makers``, ``ev`` and ``ev_today``. Without a filter each is made once a build
+        (review_part) — in a stepped build ahead of it, by a worker that asks this very method (journal_model, 1.155.25)."""
+        part = (lambda key, make: make()) if flt else (lambda key, make: self.review_part(key, make, (trades, marks)))
+        today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, BEIJING).date()
+        day, label = today.isoformat(), journal_days_label(today, today, today)
+
+        def tables() -> dict:
+            exchange_of = lambda t: (self.sim_exchange(str(t.get("key") or ""), str((t.get("settle") or {}).get("key") or ""))
+                                     if t.get("kind") == "close" else "")
+            holidays_of = lambda market: self.config.holidays.get(market, frozenset()) if market else frozenset()
+            opened_today = [t for t in paced(trades) if dt.datetime.fromtimestamp(int(t.get("opened") or 0) / 1000, BEIJING).date() == today]
+            return {"items": sim_by_item(trades, marks), "cards_today": sim_by_card(opened_today, marks),
+                    "edges": sim_by_bucket(trades, lambda t: t.get("edge"), EDGE_BUCKETS, marks),
+                    "fairs": sim_by_bucket(trades, lambda t: t.get("fair"), FAIR_BUCKETS, marks),
+                    "sessions": sim_by_session(trades, exchange_of, holidays_of, marks),
+                    "versions": sim_by_version(trades, marks), "windows": sim_by_window(trades, marks)}
+        pruned = part(("model-pruned",), lambda: self.sim_pruned(flt))  # (the store's: a stepped build reads it before its worker starts)
+        return {"tables": part(("model-tables", day), tables),
+                "makers": part(("model-makers",), lambda: sim_maker_efficiency(trades, pruned)),
+                "ev": part(("model-ev", day), lambda: self.sim_ev(trades, preopen=not flt)),
+                "ev_today": {"label": label, "ev": part(("model-ev-today", day), lambda: self.sim_ev(
+                    trades, preopen=not flt, first=day, last=day, label=label))}}
 
     def preopen_review(self) -> dict | None:
         """The review page's 开盘前预挂 section: the pre-open mode's ledger (preopen.review); None here, where there is no mode."""
@@ -31210,10 +31861,10 @@ class Bot:
                               for t in ts if float(t.get("shares") or 0) > 0 and t.get("status") != "settled" and t.get("payout") is None
                               and (at := int(t.get("opened") or 0)) > 0]
         bets, pending = sim_ev_bets(real), waiting(real)
-        if preopen and (rows := self.preopen_rows()):
-            from preopen import ev_bets, ev_pending
-            bets += ev_bets(rows)
-            pending += ev_pending(rows)
+        if preopen:
+            more, waits = self.preopen_ev()  # (1.155.25: LiveBot's, made once a build of the review's data)
+            bets += more
+            pending += waits
         basis = "real" if real or bets or pending else "paper"
         apart = sim_ev_bets(paper) if basis == "real" else []
         if basis == "paper":
@@ -31276,6 +31927,14 @@ class Bot:
                 # (1.154.77, P2-8: the verdict counts independent events since 1.154.73 — the note says that count, not the fills')
                 + ("" if int(r.get("events", r["bets"])) >= EV_MIN_BETS else f"（独立场次 {int(r.get('events', r['bets']))} 场，不足 {EV_MIN_BETS} 场）")
                 + apart)
+
+    def key_notice(self, text: str) -> None:
+        """1.155.25: a word to the owner about the control page's key (WebServer.key_alert) — the administrator's private chat alone (the
+        address it names is no group's business); nothing without Telegram or an administrator. LiveBot's goes as its must-notices go."""
+        if self.telegram is None or not self.config.admin_id:
+            return
+        self.sim_seq += 1
+        self.deliver(f"key:{self.sim_seq}", functools.partial(self.tell, self.config.admin_id, 0, text))
 
     def sim_notify(self, text: str) -> None:
         """A line to every active subscription (the administrator's chats), in the background (deliver): the model trader's
@@ -31432,7 +32091,10 @@ class Bot:
     def summary_rows(self, values: list[dict], marks: Mapping, flt: Mapping | None = None) -> list[dict]:
         """The daily summary (sim_summary) with the pre-open mode's quotes counted in (merge_preopen_summary) when the page
         has no filter: by the window's day, into the day's line and as a part under it, and into 累计 (1.128.4)."""
-        rows = sim_summary(values, marks=marks)
+        # (1.155.25: unfiltered, sim_summary once a build — summary_base — and the pre-open mode's days counted into a copy of its
+        # lines: merge_preopen_summary adds to the lines it is given)
+        rows = sim_summary(values, marks=marks) if flt else [{**r, "parts": [dict(p) for p in r.get("parts") or []]}
+                                                             for r in self.summary_base(values, marks)]
         extra = (self.preopen_review() or {}).get("daily") if not flt else None
         return merge_preopen_summary(rows, extra) if extra else rows
 
@@ -32947,9 +33609,10 @@ class Bot:
                   **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
                   "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),
-                  # 1.155.24: every card's daily loss line, and each card's own (0 = every card's; a card not picked: nothing of its own)
+                  # 1.155.24: every card's daily loss line, and each card's own (0 = every card's; 1.155.25: any card's, off = no line for it)
                   "PREOPEN_CARD_MAX_DAILY_LOSS_USD": plain(c.preopen_card_max_daily_loss_usd),
-                  **{f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": plain(dict(c.preopen_card_loss_lines).get(key, 0.0)) for key, stem, _, _ in preopen_own_table()},
+                  **{f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": ("off" if key in (own := dict(c.preopen_card_loss_lines)) and not own[key] else plain(own.get(key, 0.0)))
+                     for key, stem, _, _ in preopen_own_table()},
                   "PREOPEN_APP_TRADING_PER_MIN": str(c.preopen.app_trading), "PREOPEN_APP_GENERAL_PER_MIN": str(c.preopen.app_general),
                   "PREOPEN_EXCLUSIVE": flag(c.preopen.exclusive), "PREOPEN_APP_AUTO": flag(c.preopen.app_auto), "PREDICT_RATE_AUTO": flag(c.predict_rate_auto),
                   "RULE_TAKER": c.rules.mode, "RULE_MAX_DAY_USD": plain(c.rules.max_day_usd), **{name: str(c.rules.price(key)) for key, name in RULE_SETTING_KEYS.items()},
@@ -33023,6 +33686,7 @@ class Bot:
                               **({"inforce": in_force[key]} if key in in_force else {})}
                              for key, label, hint in CONTROL_KEYS if key not in hidden],
                 "own_groups": own_groups,
+                "card_lines": preopen_card_line_rows(self.config),  # 1.155.25: every card's own daily loss line, a row each (cardLines)
                 "scope": sim_scope(self.config), "checks": self.sim_checks(now_ms), "catalog": self.sim_catalog(now_ms),
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
                 "presets": [{"name": n, "label": l, "hint": h, "values": dict(v)} for n, l, h, v in CONTROL_PRESETS],
@@ -33203,9 +33867,8 @@ class Bot:
 
         def check(extra: Mapping[str, str]) -> None:
             e = {**env, **rest, **extra}
-            # (1.155.24: ...and the card's own daily loss line, read once it is picked — Config.preopen_card_loss_lines; a value saved
-            # for it while it was not, by a request made by hand, was never read)
-            preopen_card_lines(e, PreopenSettings.from_env(e, force=True).own_picked)
+            # (1.155.25: a card's own daily loss line is no part of this — read for every card, picked or not: Config.preopen_card_loss_lines)
+            PreopenSettings.from_env(e, force=True)
 
         try:
             check({key: saved[key] for key in mine})
@@ -33909,6 +34572,10 @@ class Bot:
             lines.append(f"⏱️ 主循环：{watch.line()}")
         if GC_WATCH.watching:
             lines.append(f"🧹 垃圾回收：{GC_WATCH.line()}")
+        if (web := getattr(self, "web", None)) is not None and (warmed := web.warm_line()):  # 1.155.25
+            lines.append(f"📑 复盘数据：{warmed}")
+        if web is not None and (keyed := web.key_line()):  # 1.155.25: wrong control keys
+            lines.append(f"🔐 控制口令：{keyed}")
         if self.reference_state:
             lines.append("🔄 后台刷新")
             for name, _ in self.reference_jobs():
@@ -34537,10 +35204,24 @@ class Bot:
         course). Never, for a bot without one."""
         return False
 
-    def review_scope(self) -> Any:
+    def review_scope(self, warm: Any = None) -> Any:
         """A context for one build of the review page's data (WebServer.cached): nothing here; LiveBot keeps each pre-open
-        record's figures for the length of it (preopen.quotes_kept)."""
+        record's figures for the length of it (preopen.quotes_kept) — and goes on with a stepped build's (``warm``, 1.155.25)."""
         return contextlib.nullcontext()
+
+    def review_warm(self, parts: list[tuple]) -> Any:
+        """A build of the review's data whose heavy figures are made ahead of it, a slice at a time (LiveBot.review_warm,
+        1.155.25); None here: nothing of this bot's builds is heavy enough to cut up."""
+        return None
+
+    def preopen_ev(self) -> tuple[list[dict], list[dict]]:
+        """(the pre-open mode's settled fills as bets, its windows with a fill the result has not priced yet) for sim_ev —
+        preopen.ev_bets and ev_pending over preopen_rows; ([], []) without a record. LiveBot makes them once a build."""
+        rows = self.preopen_rows()
+        if not rows:
+            return [], []
+        from preopen import ev_bets, ev_pending
+        return ev_bets(rows), ev_pending(rows)
 
     def review_held(self) -> dict | None:
         """What is kept of the review's data where this is asked: the build under way's (review_scope: review_kept), else —

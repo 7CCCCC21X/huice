@@ -1896,7 +1896,7 @@ def levels_between(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
                if in_span(q["start_ms"], q["date"], first, last, week) and keep(q["card"])]
     qs = [q for q in spanned if level_card(q) in picked] if picked else spanned
     levels: dict[tuple[float, float], list[dict]] = {}
-    for q in qs:
+    for q in paced(qs):
         levels.setdefault((q["price"], q["shares"]), []).append(q)
     after = since_day(since_ms)
     counts = old is not None and scope != "crypto"
@@ -1960,7 +1960,7 @@ def level_cards(qs: list[dict], old: ArchiveShare | None = None, first: str = ""
             c = seen[key] = {"key": key, "label": labels.get(code) or card, "group": group, "records": 0, "settled": 0,
                              "_at": order.index(code) if code in order else len(order)}
         return c
-    for q in qs:
+    for q in paced(qs):
         c = entry(level_card(q), q["card"])
         c["records"] += 1
         c["settled"] += 1 if q["settled"] else 0
@@ -2024,8 +2024,9 @@ def card_diag(qs: list[dict], luck: dict | None = None) -> dict:
       lead — by how long before the start the first fill was seen (fill_ms, 1.151.0 on; older fills say nothing);
       sides, levels — by side (each order its own bet) and by price;
       notes — what the figures say, in words (only what DIAG_MIN windows or more bear out)."""
+    pause()
     windows: dict[str, dict] = {}
-    for q in qs:
+    for q in paced(qs):
         if q["filled"] <= 0:
             continue
         w = windows.setdefault(q["window"], {"hour": q["hour"], "up": 0.0, "down": 0.0, "cost_up": 0.0, "cost_down": 0.0, "pnl": 0.0, "settled": 0, "records": 0,
@@ -2072,7 +2073,7 @@ def card_diag(qs: list[dict], luck: dict | None = None) -> dict:
     if unknown and leads:
         leads.append(line("没记录（1.151.0 之前的成交）", unknown))
     levels: dict[float, list[dict]] = {}
-    for q in qs:
+    for q in paced(qs):
         levels.setdefault(q["price"], []).append(q)
     level_lines = [{**review_summary(f"{price * 100:g}¢", levels[price]), "price": price, **ev_line(levels[price])} for price in sorted(levels, reverse=True)]  # (ev_line: 1.154.34)
     notes = diag_notes(ws, one, hours, leads, luck)
@@ -2100,7 +2101,8 @@ def cancel_study(qs: list[dict]) -> dict:
     a cut's P&L without those shares at all, is what cancel_study_text compares the cuts on."""
     def weighable(q: dict) -> bool:
         return all(q["side_pnl"][side] is not None for side in ("up", "down") if q[f"filled_{side}"] > 0)
-    rows = [q for q in qs if q["settled"] and q.get("fill_lead_min") is not None and weighable(q)]
+    pause()
+    rows = [q for q in paced(qs) if q["settled"] and q.get("fill_lead_min") is not None and weighable(q)]
     total = sum(q["pnl"] for q in rows)
     one = lambda q: (q["filled_up"] > 0) != (q["filled_down"] > 0)
     buckets = []
@@ -2136,13 +2138,14 @@ def cancel_study(qs: list[dict]) -> dict:
         return out[0], out[1], out[2], out[3], out[4], out[5]
     cuts = []
     for cut in CANCEL_CUTS_S:
-        weighed = [weigh(q, cut) for q in rows]
+        pause()
+        weighed = [weigh(q, cut) for q in paced(rows)]
         kept = sum(w[1] for w in weighed)
         cuts.append({"s": cut, "label": f"开场前 {cut} 秒" if cut < 120 else f"开场前 {cut // 60} 分钟", "n": sum(1 for w in weighed if w[0] > SHARE_EPS),
                      "pnl": round(kept, 4), "avoided": round(sum(w[2] for w in weighed), 4),
                      "late_n": sum(1 for w in weighed if w[3] > SHARE_EPS), "late_pnl": round(sum(w[4] for w in weighed), 4),
                      "known": round(kept - sum(w[5] for w in weighed), 4)})
-    late = [weigh(q, math.inf) for q in rows]  # (every share seen after its record's own cancel, whatever the cut)
+    late = [weigh(q, math.inf) for q in paced(rows)]  # (every share seen after its record's own cancel, whatever the cut)
     return {"n": len(rows), "pnl": round(total, 4), "unknown": sum(1 for q in qs if q["settled"] and not (q.get("fill_lead_min") is not None and weighable(q))),
             "late_n": sum(1 for w in late if w[3] > SHARE_EPS), "late_pnl": round(sum(w[4] for w in late), 4), "buckets": buckets, "cuts": cuts}
 
@@ -2576,8 +2579,12 @@ def level_name(price: float, shares: float) -> str:
 QUOTES_KEPT: tuple[dict, dict] | None = None
 
 
+# --- 1.155.25: the review's figures a slice at a time — main's Steps, pause and paced (its own tables are stepped the same way)
+pause, paced, Paced, Steps, StepsDropped = core.pause, core.paced, core.Paced, core.Steps, core.StepsDropped
+
+
 @contextlib.contextmanager
-def quotes_kept(owned: dict | None = None) -> Any:
+def quotes_kept(owned: dict | None = None, held: tuple[dict, dict] | None = None) -> Any:
     """For the length of one build of the review page's data (1.154.26): each record's quote_of made once. A build asks for
     every record's four times — the review's tables, 按市场, the EV bets, the daily summary — and with 39,000 records that was
     a third of the seconds the build held the event loop. A build runs in one piece on that loop, so no record changes
@@ -2590,7 +2597,8 @@ def quotes_kept(owned: dict | None = None) -> Any:
     start's first build)."""
     global QUOTES_KEPT
     outer = QUOTES_KEPT
-    QUOTES_KEPT = outer if outer is not None else (owned if isinstance(owned, dict) else {}, {})
+    # (1.155.25: ``held`` — the quotes a stepped build made so far, gone on with at each of its slices and at the build itself)
+    QUOTES_KEPT = held if held is not None else outer if outer is not None else (owned if isinstance(owned, dict) else {}, {})
     try:
         yield
     finally:
@@ -2600,6 +2608,7 @@ def quotes_kept(owned: dict | None = None) -> Any:
 def quote_of(pair: dict) -> dict:
     """One record as the review counts it: a window, an attempt, two sides at one price; settled = accounted with a fill
     (the official result priced it), pending = a fill the result has not priced yet, withdrawn = accounted with none."""
+    pause()  # (1.155.25: every walk of the review's asks here once a record — where a stepped build lets the loop in)
     kept = QUOTES_KEPT
     if kept is None or kept[0].get(pair.get("slug")) is not pair:  # (no build under way, or not one of the ledger's own: quotes_kept)
         return quote_made(pair)
@@ -2704,7 +2713,9 @@ def review_summary(name: str, qs: list[dict]) -> dict:
     level of a window a record: the name is older than the levels); ``windows_filled`` (1.154.82) the windows with one — what
     a fill rate over ``windows`` wants: 周末数据's went past 100% (an outside audit, 11-28: three levels of one window filled,
     three)."""
-    settled = [q for q in qs if q["settled"]]
+    pause()
+    qs = paced(qs)  # (1.155.25: a long group's sums let the loop in, in a stepped build — the figures the very same)
+    settled = paced([q for q in qs if q["settled"]])
     return {"name": name, "records": len(qs), "windows": len({q["window"] for q in qs}), "resting": sum(1 for q in qs if q["active"]),
             "filled_windows": sum(1 for q in qs if q["filled"] > 0), "windows_filled": len({q["window"] for q in qs if q["filled"] > 0}),
             "filled": round(sum(q["filled"] for q in qs), 4),
@@ -2727,7 +2738,8 @@ def summary_shape(r: dict) -> dict:
 
 def review_side(name: str, side: str, qs: list[dict]) -> dict:
     """One side over the records: the orders sent, those that filled, and what the filled ones made once the result is known."""
-    sent = [q for q in qs if q["sent"][side]]
+    pause()
+    sent = paced([q for q in paced(qs) if q["sent"][side]])
     filled = [q for q in sent if q[f"filled_{side}"] > 0]
     pnls = [q["side_pnl"][side] for q in filled if q["side_pnl"][side] is not None]
     return {"name": name, "records": len(sent), "filled_windows": len(filled), "filled": round(sum(q[f"filled_{side}"] for q in sent), 4),
@@ -2749,8 +2761,9 @@ def ev_line(qs: list[dict]) -> dict:
     the direction (card_diag). 1.154.82 (an outside audit, 11-28): a window both sides of which filled unequally is split
     (window_split) — its pairs' P&L under ``both``, its larger side's excess a one-sided bet under ``one`` (won when that side
     won); ``both`` held the whole window's, the excess's loss shown as a hedge's."""
+    pause()
     windows: dict[str, dict] = {}
-    for q in qs:
+    for q in paced(qs):
         if not q["settled"]:
             continue
         w = windows.setdefault(q["window"], {"up": 0.0, "down": 0.0, "cost_up": 0.0, "cost_down": 0.0, "ev": 0.0, "pnl": 0.0, "result": ""})
@@ -2805,7 +2818,7 @@ def ev_bets(rows: list[dict]) -> list[dict]:
     they do not have (激进 sooner), same-side levels gain their true correlation and count once (激进 later) — both the true
     statistics under the model's own p = 0.5. The bet's price is the share-weighted average (display only)."""
     windows: dict[str, dict] = {}
-    for pair in rows:
+    for pair in paced(rows):
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
         if not pair.get("accounted") or not has_fill(pair):
@@ -2824,7 +2837,7 @@ def ev_bets(rows: list[dict]) -> list[dict]:
             w["pnl"] += x
             w["cost"] += q["price"] * f
     out = []
-    for w in windows.values():
+    for w in paced(windows.values()):
         filled = w["up"] + w["down"]
         # 1.154.73: the window's market its event (core.EvSpread: a model-trader record on the same market settles with it), the
         # side it leans to its direction
@@ -2839,7 +2852,7 @@ def ev_pending(rows: list[dict]) -> list[dict]:
     """The windows with a fill the official result has not priced yet (quote_of: pending), one entry a window — what the review
     page's 模型 EV 对实际盈亏 says it left out (1.155.0, after the owner's screenshot: "另有 1 场有成交还没结算，没算在内")."""
     out: dict[str, dict] = {}
-    for pair in rows:
+    for pair in paced(rows):
         if not any(o.get("state") not in NEVER_PLACED for o in (pair.get("orders") or {}).values()):
             continue
         if pair.get("accounted") or not has_fill(pair):
@@ -2866,9 +2879,9 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
     cards: dict[str, list[dict]] = {}
     levels: dict[tuple[float, float], list[dict]] = {}
     hours: dict[tuple[str, int], list[dict]] = {}
-    names = {q["card"] for q in qs} | set(old.lines["card"] if old is not None else ())
+    names = {q["card"] for q in paced(qs)} | set(old.lines["card"] if old is not None else ())
     many = len(names) > 1
-    for q in qs:
+    for q in paced(qs):
         days.setdefault(q["day"], []).append(q)
         dates.setdefault(q["date"], []).append(q)
         cards.setdefault(q["card"], []).append(q)
@@ -2891,14 +2904,14 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
         return old.sided(r, side) if old is not None else r
 
     def latest(day: str) -> int:  # the day's latest window (an archived one too)
-        starts = [q["start_ms"] for q in days[day]]
+        starts = [q["start_ms"] for q in paced(days[day])]
         if old is not None and day in old.lines["day"]:
             starts.append(old.lines["day"][day].latest)
         return max(starts)
 
     def size(card: str) -> int:  # the card's records (the archived ones too)
         return len(cards[card]) + (old.lines["card"][card].records if old is not None and card in old.lines["card"] else 0)
-    recent = sorted([q for q in qs if q["filled"] > 0], key=lambda q: q["start_ms"], reverse=True)[:60]
+    recent = sorted([q for q in paced(qs) if q["filled"] > 0], key=lambda q: q["start_ms"], reverse=True)[:60]
     shown = ("start_ms", "name", "key", "filled_up", "filled_down", "price", "volume", "result", "pnl", "status", "lead_min", "cancel_s", "attempt", "fill_lead_min")
     total = summary("全部", qs, "all", "")
     today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date().isoformat()  # the daily summary takes today's and earlier windows: tomorrow's resting pairs are no day yet
@@ -2908,16 +2921,16 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
     return {"total": total,
             "ev": ev_line(qs),  # 1.154.34: the whole mode's 预期对实际 (a window's levels one toss)
             "daily": {"days": {date: summary_shape(summary(date, dates[date], "date", date)) for date in dates if date <= today},
-                      "total": summary_shape(summary("全部", [q for q in qs if q["date"] <= today], "all", ""))},  # the daily summary's share (core.merge_preopen_summary)
-            "resting_usd": round(sum(q["price"] * q["shares"] * sum(q["sent"].values()) for q in qs if q["active"]), 4),
+                      "total": summary_shape(summary("全部", [q for q in paced(qs) if q["date"] <= today], "all", ""))},  # the daily summary's share (core.merge_preopen_summary)
+            "resting_usd": round(sum(q["price"] * q["shares"] * sum(q["sent"].values()) for q in paced(qs) if q["active"]), 4),
             "days": [summary(day, days[day], "day", day) for day in sorted(days, key=latest, reverse=True)],
             "cards": [summary(card, cards[card], "card", card) for card in sorted(cards, key=lambda c: (-size(c), c))],
             "levels": [level(k) for k in sorted(levels, reverse=True)],  # the highest bid first
             "hours": [summary(f"{card} {hour:02d} 时开始".strip(), hours[(card, hour)], "hour", (card if many else only, hour)) for card, hour in sorted(hours)],
             "sides": [side_line(name, side) for side, name in (("up", "涨"), ("down", "跌"))],
             # 1.139.2: the weekend's windows against the weekdays' — the weekend as PREOPEN_WEEKEND draws it (on_weekend)
-            "weekly": [summary(f"周末（周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00）", [q for q in qs if on_weekend(q["start_ms"])], "week", True),
-                       summary("工作日", [q for q in qs if not on_weekend(q["start_ms"])], "week", False)],
+            "weekly": [summary(f"周末（周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00）", [q for q in paced(qs) if on_weekend(q["start_ms"])], "week", True),
+                       summary("工作日", [q for q in paced(qs) if not on_weekend(q["start_ms"])], "week", False)],
             "recent": [{k: q[k] for k in shown} for q in recent]}
 
 
@@ -2987,8 +3000,8 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
             qs.append(q)
             if on_weekend(q["start_ms"]):
                 weekend_pairs.append(pair)
-    weekend = [q for q in qs if on_weekend(q["start_ms"])]
-    weekdays = [q for q in qs if not on_weekend(q["start_ms"])]
+    weekend = [q for q in paced(qs) if on_weekend(q["start_ms"])]
+    weekdays = [q for q in paced(qs) if not on_weekend(q["start_ms"])]
     after = since_day(since_ms)
     archived = (sorted((card, date) for card, date in old.lines["cdate"] if first <= date <= last and date > after and keep(card))
                 if old is not None else [])
@@ -2996,7 +3009,7 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
     def counted(line: dict, group: list[dict], dates: Any) -> dict:  # the archive's card-and-date lines of the dates a line takes
         for card, date in archived:
             if dates(date):
-                line = old.counted(line, "cdate", (card, date), [q for q in group if q["card"] == card and q["date"] == date])
+                line = old.counted(line, "cdate", (card, date), [q for q in paced(group) if q["card"] == card and q["date"] == date])
         return line
 
     def brief(name: str, group: list[dict]) -> dict:  # a weekend's card or stretch: what filled and what it made
@@ -3009,7 +3022,7 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
     compare = [counted(week_line(f"周末（周六 00:00 到周一 {WEEKEND_END_HOUR:02d}:00）", weekend), qs, on_date),
                counted(week_line("工作日", weekdays), qs, lambda date: not on_date(date))]
     by_weekend: dict[str, list[dict]] = {}
-    for q in weekend:
+    for q in paced(weekend):
         by_weekend.setdefault(weekend_of(q["start_ms"]), []).append(q)
     for _, date in archived:  # a weekend whose records were all archived: its counts alone
         if on_date(date):
@@ -3020,14 +3033,14 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
         group = by_weekend[sat]
         days = {sat, (dt.date.fromisoformat(sat) + dt.timedelta(days=1)).isoformat()}
         line = counted(week_line(weekend_label(sat), group), group, lambda date, days=days: date in days)
-        filled = [q for q in group if q["filled"] > 0]
+        filled = [q for q in paced(group) if q["filled"] > 0]
         line["sat"] = sat
-        line["cards"] = [brief(card, [q for q in group if q["card"] == card]) for card in sorted({q["card"] for q in filled})]
+        line["cards"] = [brief(card, [q for q in paced(group) if q["card"] == card]) for card in sorted({q["card"] for q in filled})]
         line["slots"] = [brief(label, part) for lo, hi, label, _ in WEEKEND_SLOTS
-                         if (part := [q for q in group if lo <= (weekend_hour(q["start_ms"]) or 0) < hi]) and any(q["filled"] > 0 for q in part)]
+                         if (part := [q for q in paced(group) if lo <= (weekend_hour(q["start_ms"]) or 0) < hi]) and any(q["filled"] > 0 for q in part)]
         weekends.append(line)
     hourly: dict[int, list[dict]] = {}
-    for q in weekend:
+    for q in paced(weekend):
         hourly.setdefault(weekend_hour(q["start_ms"]) or 0, []).append(q)
     day_names = ("周六", "周日", "周一")
     luck = core.luck_of(ev_bets(weekend_pairs))  # the weekend's settled P&L against a coin toss, in σ — and the notes say it in words
@@ -3037,7 +3050,7 @@ def weekend_review(rows: Iterable[dict], first: str, last: str, old: ArchiveShar
     return {"scope": scope, "first": first, "last": last, "since": since_ms, "compare": compare, "weekends": weekends,
             "levels": levels_between(rows, first, last, old, since_ms, "weekend", scope),
             "cards": cards_between(rows, first, last, old, since_ms, "weekend", scope),
-            "slots": [{**week_line(label, [q for q in weekend if lo <= (weekend_hour(q["start_ms"]) or 0) < hi]), "note": note}
+            "slots": [{**week_line(label, [q for q in paced(weekend) if lo <= (weekend_hour(q["start_ms"]) or 0) < hi]), "note": note}
                       for lo, hi, label, note in WEEKEND_SLOTS],
             "hours": [week_line(f"{day_names[h // 24]} {h % 24:02d} 时", hourly[h]) for h in sorted(hourly)],
             "lead": diag["lead"], "one": diag["one"], "both": diag["both"], "notes": diag["notes"], "luck": luck,
@@ -3409,7 +3422,7 @@ class ArchiveShare:
         if line is not None:
             r["records"] += line.records
             r["withdrawn"] += line.records
-            r["windows"] += line.windows - sum(1 for window in {q["window"] for q in qs} if line in self.known[window])
+            r["windows"] += line.windows - sum(1 for window in {q["window"] for q in paced(qs)} if line in self.known[window])
             r["filled"] += 0.0
             r["volume"] += 0.0
         return r
@@ -4979,8 +4992,9 @@ class Controller:
     # --- 1.155.24: each card's own loss line (the owner: "这些没单独设置的市场 加个各个市场的止损，防止被操控") ---------------------
     def card_lines(self) -> tuple[float, dict[str, float]]:
         """(PREOPEN_CARD_MAX_DAILY_LOSS_USD: the line each card has, 0 = none; the cards with a line of their own:
-        PREOPEN_<card>_MAX_DAILY_LOSS_USD of a card picked for settings of its own — Config.preopen_card_loss_lines). Top-level
-        settings read at use, as loss_line: saving one restarts no controller and counts from the cancellation loop's next pass."""
+        PREOPEN_<card>_MAX_DAILY_LOSS_USD — Config.preopen_card_loss_lines; 1.155.25: any card's, picked for settings of its own or
+        not, and 0.0 there = off, that card stopped by no line). Top-level settings read at use, as loss_line: saving one restarts no
+        controller and counts from the cancellation loop's next pass."""
         c = self.owner.config
         return float(getattr(c, "preopen_card_max_daily_loss_usd", 0) or 0), dict(getattr(c, "preopen_card_loss_lines", ()) or ())
 
@@ -5017,22 +5031,22 @@ class Controller:
         by_card = self.ledger.day_pnl_by_card(day)
         import live
         for key in sorted({*by_card, *stops} - {""}):
-            line, pnl, rec = float(own.get(key) or general), by_card.get(key, 0.0), stops.get(key)
-            name, mine = card_name(key), key in own
+            # (1.155.25: a card's own line stands over every card's — off, 0.0 in own, too: that card is stopped by no line)
+            line, pnl, rec = float(own[key]) if key in own else general, by_card.get(key, 0.0), stops.get(key)
+            name, mine = card_name(key), bool(own.get(key))
             if rec is not None and (not line or (line > float(rec.get("line") or 0) and pnl > -line)):
                 del stops[key]
                 rec = None
-                self.notify(f"▶️ 开盘前预挂：{name}的止损已解除——这张卡的当日止损线现在是 {usd_short(line) if line else '0（不设）'}，"
+                self.notify(f"▶️ 开盘前预挂：{name}的止损已解除——这张卡的当日止损线现在是 "
+                            f"{usd_short(line) if line else '不停（这张卡选了不设线）' if key in own else '0（不设）'}，"
                             f"它今天预挂已结算 {live.money(pnl)}；恢复挂这张卡，撤掉的场次还没到“距开场不足几秒不再新挂”的会重新挂"
                             + (f"。这张卡今天再亏到 {live.money(-line)} 会再停" if line else ""), key=f"preopen:card:lift:{key}:{now}")
             if line and pnl <= -line and (rec is None or line > float(rec.get("line") or 0)):
                 stops[key] = {"day": day, "line": line, "pnl": round(pnl, 6), "at": now}
-                # (how it is lifted today, by where its line is: its own tab's; every card's — or, for this card alone, a line of its
-                # own past the loss, on its tab: there already for a card picked to have settings of its own, else once it is picked)
-                picked = key in (getattr(self.settings, "own_picked", None) or ())
-                how = (f"把它标签页里的“当日止损线”改到大于 {usd_short(-pnl)}（这张卡今天已亏的数）" if mine else
-                       f"把控制台“每张卡的当日止损线”改到大于 {usd_short(-pnl)}（这张卡今天已亏的数）或改成 0——这条线管所有卡；只想放开这一张，"
-                       + ("" if picked else "先在“单独设置哪几张卡”里点亮它，再") + f"到它的标签页把“当日止损线”填成大于 {usd_short(-pnl)} 的数")
+                # (how it is lifted today — 1.155.25: every card's own line in the table under every card's line, picked or not; a card
+                # held by every card's line may also be let go by that line, which is every card's)
+                how = (f"在控制台“预挂”一组“每张卡的当日止损线”下面的表里，把{name}那一行改成大于 {usd_short(-pnl)}（这张卡今天已亏的数）的金额或“不停这张卡”"
+                       + ("" if mine else f"；也可以把共用的那条线改到大于 {usd_short(-pnl)} 或改成 0（那条线管所有卡）"))
                 self.notify(f"🛑 开盘前预挂：{name}今天预挂已结算 {live.money(pnl)}，到了这张卡的当日止损线 {usd_short(line)}——只停这张卡："
                             "它今天开场的挂单撤掉、今天不再挂（撤单以 Predict 的确认为准；已成交的等结果照常结算），"
                             "明天（北京时间 0 点以后）开场的场次留着不动；别的卡照常。"
@@ -5046,6 +5060,15 @@ class Controller:
         day = self.beijing_day()
         return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day]
 
+    def card_day(self) -> dict:
+        """1.155.25: the control page's table under every card's line (LiveBot.preopen_page) — each card's settled P&L of the Beijing
+        day (Ledger.day_pnl_by_card, to the cent; a card with nothing settled today is not in it) and the cards their own loss line
+        stopped today: {"pnl": {key: dollars}, "stops": {key: {"at", "pnl", "line"}}}."""
+        day = self.beijing_day()
+        return {"pnl": {key: round(pnl, 2) for key, pnl in self.ledger.day_pnl_by_card(day).items() if key},
+                "stops": {key: {"at": int(rec.get("at") or 0), "pnl": round(float(rec.get("pnl") or 0), 2), "line": float(rec.get("line") or 0)}
+                          for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day}}
+
     def keep_card_stops(self) -> None:
         """The cards' trips as they now stand: the ends of their days anew (mark_card_stops), and written to the ledger's settings
         (Ledger.kept) for a restart to find. A write that fails (a full disk) is said; this run holds the stops by the copy in
@@ -5058,21 +5081,25 @@ class Controller:
 
     def card_loss_text(self) -> str:
         """/preopen's line of the cards' own loss lines, "" with none set and no card stopped: the line each card has, the cards
-        with one of their own, the cards stopped today, and the cards nearest their line (their settled P&L today)."""
+        with one of their own (1.155.25: and, every card's line set, those set to none), the cards stopped today, and the cards
+        nearest their line (their settled P&L today)."""
         general, own = self.card_lines()
+        mine = {key: line for key, line in own.items() if line}
+        free = [key for key, line in own.items() if not line] if general else []  # (with no line for every card, "none" is what it had anyway)
+        line_of = lambda key: float(own[key]) if key in own else general
         day = self.beijing_day()
         stops = {key: rec for key, rec in self.card_stops.items() if rec.get("day") == day}
-        if not general and not own and not stops:
+        if not general and not mine and not stops:
             return ""
         import live
         by_card = self.ledger.day_pnl_by_card(day)
         hm = lambda ms: dt.datetime.fromtimestamp(int(ms or 0) / 1000, core.BEIJING).strftime("%H:%M")
         # (a stopped card's figure now, where a settlement since moved it: what its line has to pass to lift the stop)
         since = lambda k, r: (f"，现在 {live.money(by_card.get(k, 0.0))}" if abs(by_card.get(k, 0.0) - float(r.get("pnl") or 0)) >= 0.005 else "")
-        near = sorted(((pnl + float(own.get(key) or general), key, pnl) for key, pnl in by_card.items()
-                       if key and key not in stops and pnl < 0 and float(own.get(key) or general)))[:3]
+        near = sorted(((pnl + line_of(key), key, pnl) for key, pnl in by_card.items() if key and key not in stops and pnl < 0 and line_of(key)))[:3]
         return ("\n单张卡止损：" + (f"每张卡当日止损线 {usd_short(general)}" if general else "没设所有卡共用的线")
-                + (f"（{'、'.join(f'{card_name(k)} {usd_short(v)}' for k, v in own.items())} 用自己的）" if own else "")
+                + ("（" + "；".join(part for part in (f"{'、'.join(f'{card_name(k)} {usd_short(v)}' for k, v in mine.items())} 用自己的" if mine else "",
+                                                     f"{'、'.join(card_name(k) for k in free)} 不停" if free else "") if part) + "）" if mine or free else "")
                 + ("；今天已停（只停它自己，北京时间 0 点恢复，或改大它的线）：" + "、".join(
                     f"{card_name(k)}（{hm(r.get('at'))} 亏到 {live.money(float(r.get('pnl') or 0))}，线 {usd_short(float(r.get('line') or 0))}{since(k, r)}）"
                     for k, r in sorted(stops.items())) if stops else "；今天没有卡停")

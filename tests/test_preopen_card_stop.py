@@ -7,7 +7,8 @@ group, the cards with settings of their own and the whole list of cards marked: 
   windows that start before the day's end are withdrawn by the cancellation loop (a free withdrawal) and not quoted; every other
   card goes on, and so do that card's windows of the next day (the resting ones stay, new listings are placed).
 - A card picked to have settings of its own (PREOPEN_OWN_MARKETS) may set its own line on its tab
-  (PREOPEN_<card>_MAX_DAILY_LOSS_USD; 0 = every card's). A card not picked has none of its own in force.
+  (PREOPEN_<card>_MAX_DAILY_LOSS_USD; 0 = every card's). A card not picked has none of its own in force. 1.155.25: any card's own
+  line is read, picked or not, set in a table under every card's line (off: none for that card) — tests/test_card_lines.py.
 - As the mode's own line (1.155.12): held for the rest of the day — a later win of that card, a lowered line, a restart, the page's
   恢复 do not lift it; the card's line set to 0, or raised past both the line it tripped at and the card's loss, does, at once and
   said; raised but not past the loss, it stays stopped at the new line. The next Beijing day starts afresh, without a word.
@@ -171,11 +172,15 @@ def stop_note(name: str, pnl: str, line: str, how: str) -> str:
             f"想今天恢复这张卡：{how}，保存后马上恢复；不改的话北京时间 0 点自动恢复。")
 
 
-def how_all(loss: str, picked: bool) -> str:
-    """How a card stopped by every card's line is let go today: that line, or — for it alone — a line of its own on its tab (a card
-    not picked to have settings of its own is picked first)."""
-    return (f"把控制台“每张卡的当日止损线”改到大于 {loss}（这张卡今天已亏的数）或改成 0——这条线管所有卡；只想放开这一张，"
-            + ("" if picked else "先在“单独设置哪几张卡”里点亮它，再") + f"到它的标签页把“当日止损线”填成大于 {loss} 的数")
+def how_own(name: str, loss: str) -> str:
+    """How a card stopped by a line of its own is let go today (1.155.25: its row of the table under every card's line)."""
+    return f"在控制台“预挂”一组“每张卡的当日止损线”下面的表里，把{name}那一行改成大于 {loss}（这张卡今天已亏的数）的金额或“不停这张卡”"
+
+
+def how_all(name: str, loss: str) -> str:
+    """...and one stopped by every card's line: its row, or that line, which is every card's (1.155.25: a card's own line is any
+    card's, picked or not — no card is picked first)."""
+    return how_own(name, loss) + f"；也可以把共用的那条线改到大于 {loss} 或改成 0（那条线管所有卡）"
 
 
 def lift_note(name: str, line: str, pnl: str, again: str = "") -> str:
@@ -190,14 +195,14 @@ def the_settings() -> None:
     assert fields["preopen_card_max_daily_loss_usd"].default == 0.0 and fields["preopen_card_loss_lines"].default == ()
     c = m.Config.from_env(base)
     assert c.preopen_card_max_daily_loss_usd == 0.0 and c.preopen_card_loss_lines == ()
-    # every card's; a picked card's own (the six picked unless told: BTC, ETH and BNB 5- and 15-minute) — 0 and empty are none of its
-    # own; a card not picked has nothing of its own in force: what is set for it is not read (ETH hourly's 70, gold's "abc")
+    # every card's; a card's own — 0 and empty are none of its own; 1.155.25: any card's, picked or not (ETH hourly's 70 read, as BTC
+    # 15-minute's; until then a card had to be picked — the six unless told — and what was set for another was not read)
     c = m.Config.from_env({**base, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "50.5", "PREOPEN_BTC15_MAX_DAILY_LOSS_USD": "30", "PREOPEN_ETH5_MAX_DAILY_LOSS_USD": "0",
-                           "PREOPEN_BNB5_MAX_DAILY_LOSS_USD": " ", "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD": "70", "PREOPEN_XAU15_MAX_DAILY_LOSS_USD": "abc"})
-    assert c.preopen_card_max_daily_loss_usd == 50.5 and c.preopen_card_loss_lines == (("BTC-15M", 30.0),), c.preopen_card_loss_lines
+                           "PREOPEN_BNB5_MAX_DAILY_LOSS_USD": " ", "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD": "70"})
+    assert c.preopen_card_max_daily_loss_usd == 50.5 and c.preopen_card_loss_lines == (("BTC-15M", 30.0), ("ETH-1H", 70.0)), c.preopen_card_loss_lines
     c = m.Config.from_env({**base, "PREOPEN_OWN_MARKETS": "eth1h,btc5", "PREOPEN_BTC15_MAX_DAILY_LOSS_USD": "30", "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD": "70",
                            "PREOPEN_BTC5_MAX_DAILY_LOSS_USD": "12.5"})
-    assert c.preopen_card_loss_lines == (("BTC-5M", 12.5), ("ETH-1H", 70.0)), c.preopen_card_loss_lines  # (the table's order; BTC 15-minute not picked now)
+    assert c.preopen_card_loss_lines == (("BTC-5M", 12.5), ("BTC-15M", 30.0), ("ETH-1H", 70.0)), c.preopen_card_loss_lines  # (the table's order; BTC 15-minute's read, not picked or not)
     for name, bad in [("PREOPEN_CARD_MAX_DAILY_LOSS_USD", x) for x in ("-1", "abc", "1e12")] + [("PREOPEN_BTC15_MAX_DAILY_LOSS_USD", x) for x in ("-1", "abc", "1e12")]:
         try:
             m.Config.from_env({**base, name: bad})
@@ -213,23 +218,24 @@ def the_settings() -> None:
     assert label == "每张卡的当日止损线（$）" and hint.startswith("0 = 不设（默认）。每张卡各算各的：") and hint.endswith("哪条先到按哪条（1.155.24）"), hint
     for part in ("就只停这张卡——它今天开场的挂单撤掉、今天不再挂，别的卡照常", "它明天（北京时间 0 点以后）开场的场次留着不撤", "所以实际亏的会比这条线多，一般多出一两场的量。"
                  "日卡一天只有一场，这条线基本停不到它；跨北京时间 0 点的盘（美股夜里那段）0 点起重新算。",
-                 "先在“单独设置哪几张卡”里点亮它，再到它的标签页里填“当日止损线”"):
+                 "在下面“按市场设置”的表里给它单独选（不停 / 一个金额）或自定义（1.155.25）"):
         assert part in hint, part
     assert m.CONTROL_FORMS["PREOPEN_CARD_MAX_DAILY_LOSS_USD"] == {"kind": "number", "group": "预挂", "presets": ["0", "20", "50", "100", "200", "300"],
                                                                  "unit": "$", "zero": "不设"}
     table, cards = m.preopen_own_table(), m.preopen_own_setting_cards()
-    assert len(table) == 29 and m.PREOPEN_OWN_PARTS[-1] == "MAX_DAILY_LOSS_USD" and len(m.PREOPEN_OWN_PARTS) == 8
+    assert len(table) == 29 and "MAX_DAILY_LOSS_USD" not in m.PREOPEN_OWN_PARTS and len(m.PREOPEN_OWN_PARTS) == 7  # (1.155.25: none of a card's own)
     for card, stem, name, group in table:
         key = f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD"
         label, hint = words[key]
-        assert label == f"{name}：当日止损线（$）" and hint.startswith(f"只管 {name}卡（1.155.24）；0 = 跟所有卡一样"), (key, label, hint)
-        assert "。这张卡北京时间当天预挂已结算亏到这个数，就只停它：今天开场的挂单撤掉、今天不再挂，别的卡照常，明天开场的场次留着。" in hint, hint
+        assert label == f"{name}：当日止损线（$）" and hint.startswith(f"只管 {name}卡（1.155.24）：在“预挂”一组“每张卡的当日止损线”下面的表里，{name}那一行（1.155.25）。"), (key, label, hint)
+        assert "1～100000000 = 这张卡自己的线：北京时间当天预挂已结算亏到这个数，就只停它——今天开场的挂单撤掉、今天不再挂，别的卡照常，明天开场的场次留着。" in hint, hint
         # (a daily card has one window a day: nothing of the day is left to stop — said on its card)
         assert hint.endswith("。日卡一天只有一场：这条线基本停不到它") == (card in ("BTC-1D", "ETH-1D", "BNB-1D")), (key, hint)
         assert keys.index(key) == keys.index(f"PREOPEN_{stem}_AHEAD_MINUTES") + 1, key
-        assert m.CONTROL_FORMS[key] == {"kind": "number", "group": group, "presets": ["0", "20", "50", "100", "200", "300"], "unit": "$",
-                                        "zero": "跟所有卡一样"}, (key, m.CONTROL_FORMS[key])
-        assert cards[key] == card, (key, cards.get(key))
+        # (1.155.25: a row of the table under every card's line — whatever group it was listed with; a card's own no more: no pick wakes it)
+        assert m.CONTROL_FORMS[key] == {"kind": "cardline", "group": "预挂", "presets": ["0", "off", "50", "100", "200", "300", "500", "1000"], "unit": "$",
+                                        "zero": "跟所有卡一样", "captions": {"off": "不停这张卡"}}, (key, m.CONTROL_FORMS[key])
+        assert key not in cards, key
     page = m.CONTROL_PAGE
     for part in ('"PREOPEN_CARD_MAX_DAILY_LOSS_USD"', "；每张卡各自的当日止损线 ", "也不会因此恢复——各自亏到了这张卡的当日止损线", "今天各自亏到了这张卡的当日止损线"):
         assert part in page, part
@@ -313,7 +319,7 @@ async def one_card_stops_alone() -> None:
     trip = {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T}}
     assert ctl.card_stops == trip and ctl.ledger.kept(P.CARD_STOP_KEY) == trip and ctl.card_stop_until == {"BTC-15M": MIDNIGHT}, ctl.card_stops
     assert ctl.cards_stopped() == ["BTC 15 分钟"]
-    assert notes == [stop_note("BTC 15 分钟", "−$55.00", "$50", how_all("$55", picked=True))], notes
+    assert notes == [stop_note("BTC 15 分钟", "−$55.00", "$50", how_all("BTC 15 分钟", "$55"))], notes
     assert ctl.owner.note_keys == [f"preopen:card:stop:BTC-15M:{T}"], ctl.owner.note_keys
     writes: list[str] = []
     kept = ctl.ledger.kept
@@ -340,7 +346,7 @@ async def one_card_stops_alone() -> None:
     set_lines(ctl, 52)
     ctl.check_card_stops(clock.ms)
     assert ctl.card_stops["BTC-15M"] == {"day": TODAY, "line": 52.0, "pnl": -55.0, "at": clock.ms} and len(notes) == 2, ctl.card_stops
-    assert notes[-1] == stop_note("BTC 15 分钟", "−$55.00", "$52", how_all("$55", picked=True)), notes[-1]
+    assert notes[-1] == stop_note("BTC 15 分钟", "−$55.00", "$52", how_all("BTC 15 分钟", "$55")), notes[-1]
     # a win of the card settled since (a fill of before the stop): −$35, over the line again — held all the same
     ctl.ledger.save(settled("s4", "BTC-15M", clock.ms, 20.0))
     ctl.check_card_stops(clock.ms)
@@ -366,7 +372,7 @@ async def one_card_stops_alone() -> None:
     # a further loss: −$53, at the new line — stopped again, told again, the two pairs due again
     ctl.ledger.save(settled("s5", "BTC-15M", clock.ms, -18.0))
     ctl.check_card_stops(clock.ms)
-    assert ctl.card_stops["BTC-15M"]["line"] == 53.0 and len(notes) == 4 and notes[-1] == stop_note("BTC 15 分钟", "−$53.00", "$53", how_all("$53", picked=True))
+    assert ctl.card_stops["BTC-15M"]["line"] == 53.0 and len(notes) == 4 and notes[-1] == stop_note("BTC 15 分钟", "−$53.00", "$53", how_all("BTC 15 分钟", "$53"))
     assert sorted(p["slug"] for p in ctl.due(clock.ms)) == btc_today
     # every card's line set to 0 (none): lifted at once
     set_lines(ctl, 0)
@@ -481,25 +487,26 @@ async def a_day_in_rounds() -> None:
 
 # --- a card's own line (a card picked to have settings of its own) -------------------------------------------------------------------
 async def a_line_of_its_own() -> None:
-    # every card's $50; BTC 15-minute's own $100 (picked by default); ETH hourly's own $10 is not read (not picked)
-    ctl, api, clock, notes = controller(PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_BTC15_MAX_DAILY_LOSS_USD="100", PREOPEN_ETH1H_MAX_DAILY_LOSS_USD="10")
+    # every card's $50; BTC 15-minute's own $100 (ETH hourly has none of its own here: 1.155.25 reads it, picked or not —
+    # tests/test_card_lines.py — where 1.155.24 left it unread while the card was not picked)
+    ctl, api, clock, notes = controller(PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_BTC15_MAX_DAILY_LOSS_USD="100")
     assert ctl.card_lines() == (50.0, {"BTC-15M": 100.0})
     for name, card in (("a", "BTC-15M"), ("b", "ETH-15M"), ("c", "ETH-1H")):
         ctl.ledger.save(settled(name, card, clock.ms, -60.0 if card != "ETH-1H" else -20.0))
     ctl.check_card_stops(clock.ms)
-    # BTC 15-minute −$60 goes on (its own $100); ETH 15-minute −$60 stops (every card's $50); ETH hourly −$20 goes on (not its $10)
-    assert list(ctl.card_stops) == ["ETH-15M"] and notes == [stop_note("ETH 15 分钟", "−$60.00", "$50", how_all("$60", picked=True))], notes
+    # BTC 15-minute −$60 goes on (its own $100); ETH 15-minute −$60 stops (every card's $50); ETH hourly −$20 goes on
+    assert list(ctl.card_stops) == ["ETH-15M"] and notes == [stop_note("ETH 15 分钟", "−$60.00", "$50", how_all("ETH 15 分钟", "$60"))], notes
     assert ("\n单张卡止损：每张卡当日止损线 $50（BTC 15 分钟 $100 用自己的）；今天已停（只停它自己，北京时间 0 点恢复，或改大它的线）："
             "ETH 15 分钟（23:20 亏到 −$60.00，线 $50）；离线最近的：ETH 小时 今天 −$20.00（再亏 $30.00 就停它）、BTC 15 分钟 今天 −$60.00（再亏 $40.00 就停它）\n") \
         in ctl.status() + "\n", ctl.card_loss_text()
-    # a card not picked at every card's line: to let it alone go on today, it is picked first
+    # a card not picked at every card's line: let alone go on today by its row in the table (1.155.25: no pick first)
     ctl.ledger.save(settled("d", "ETH-1H", clock.ms, -35.0))
     ctl.check_card_stops(clock.ms)
-    assert notes[1:] == [stop_note("ETH 小时", "−$55.00", "$50", how_all("$55", picked=False))], notes[1:]
+    assert notes[1:] == [stop_note("ETH 小时", "−$55.00", "$50", how_all("ETH 小时", "$55"))], notes[1:]
     # BTC 15-minute at its own line: said with its own way out
     ctl.ledger.save(settled("e", "BTC-15M", clock.ms, -40.0))
     ctl.check_card_stops(clock.ms)
-    assert notes[2:] == [stop_note("BTC 15 分钟", "−$100.00", "$100", "把它标签页里的“当日止损线”改到大于 $100（这张卡今天已亏的数）")], notes[2:]
+    assert notes[2:] == [stop_note("BTC 15 分钟", "−$100.00", "$100", how_own("BTC 15 分钟", "$100"))], notes[2:]
     assert ctl.cards_stopped() == ["BTC 15 分钟", "ETH 15 分钟", "ETH 小时"]  # (in the order of their keys)
     # its own line raised past its loss: BTC 15-minute alone is let go — the other two stand at every card's
     set_lines(ctl, own={"BTC-15M": 150})
@@ -647,20 +654,22 @@ async def the_bot() -> None:
     assert "card_stops" not in r.preopen_page()
     got = r.control_set({"PREOPEN_ETH5_MAX_DAILY_LOSS_USD": "-5"})
     assert not got["ok"] and "PREOPEN_ETH5_MAX_DAILY_LOSS_USD" in got["message"], got
-    # the page's cards: a picked card's own left at 0 says what holds for it; one with its own says its own; a card not picked has none
+    # the page's rows: a card's own left at 0 says what holds for it; one with its own says its own; 1.155.25: a card not picked as well
     shown = {x["key"]: x for x in r.control_payload()["settings"]}
     assert shown["PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]["inforce"] == {"value": "60", "of": "跟所有卡一样"}, shown["PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]
     assert "inforce" not in shown["PREOPEN_ETH5_MAX_DAILY_LOSS_USD"] and shown["PREOPEN_ETH5_MAX_DAILY_LOSS_USD"]["value"] == "80"
-    assert "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD" not in shown or "inforce" not in shown["PREOPEN_ETH1H_MAX_DAILY_LOSS_USD"]
+    assert shown["PREOPEN_ETH1H_MAX_DAILY_LOSS_USD"]["inforce"] == {"value": "60", "of": "跟所有卡一样"}, shown["PREOPEN_ETH1H_MAX_DAILY_LOSS_USD"]
     got = r.control_set({"PREOPEN_CARD_MAX_DAILY_LOSS_USD": "0"})
     assert got["ok"] and {x["key"]: x for x in r.control_payload()["settings"]}["PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]["inforce"] == {"value": "0", "of": "跟所有卡一样：不设"}
-    # a value saved for a card while it was not picked (a request made by hand: the page shows no such card) was never read; the
-    # card picked, what does not read is dropped and named — the pick itself is saved
+    # 1.155.25: a card not picked has its own line read as any card's — one that does not read is refused at once (until then it was
+    # saved unread, and dropped once the card was picked); one that reads holds now, and a pick neither wakes nor drops it
     got = r.control_set({"PREOPEN_ETH1H_MAX_DAILY_LOSS_USD": "-5"})
-    assert got["ok"] and r.config.preopen_card_loss_lines == (("ETH-5M", 80.0),), got
+    assert not got["ok"] and "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD（ETH 小时自己的当日止损线）只能是 0 或留空" in got["message"], got
+    got = r.control_set({"PREOPEN_ETH1H_MAX_DAILY_LOSS_USD": "70"})
+    assert got["ok"] and r.config.preopen_card_loss_lines == (("ETH-5M", 80.0), ("ETH-1H", 70.0)), got
     got = r.control_set({"PREOPEN_OWN_MARKETS": "btc5,btc,eth5,eth,bnb5,bnb,eth1h"})
-    assert got["ok"] and "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD 保存的值已失效、已删除，现在 0（" in got["message"] and "多出标签页：" in got["message"], got
-    assert "ETH-1H" in r.config.preopen.own_picked and "PREOPEN_ETH1H_MAX_DAILY_LOSS_USD" not in (r.store.get("control:env") or {})
+    assert got["ok"] and "MAX_DAILY_LOSS_USD" not in got["message"] and "多出标签页：" in got["message"], got
+    assert "ETH-1H" in r.config.preopen.own_picked and r.config.preopen_card_loss_lines == (("ETH-5M", 80.0), ("ETH-1H", 70.0))
     ctl.ledger.close()
 
 
@@ -685,10 +694,12 @@ const { chromium } = require('playwright');
     r.ask = await page.$eval('#dlgtext', e => e.textContent);
     await page.click('.dbtns button:has-text("取消")');
     await page.click('#gtabs .gtab[data-tab="预挂"]');
-    r.card = await page.$eval('#cards .set[data-key="PREOPEN_CARD_MAX_DAILY_LOSS_USD"]', e => [e.querySelector('.ttl').textContent, [...e.querySelectorAll('.opts button.opt')].map(b => b.textContent)]);
+    r.card = await page.$eval('#cards .set[data-key="PREOPEN_CARD_MAX_DAILY_LOSS_USD"]', e => [e.querySelector('.ttl').textContent, [...e.querySelectorAll(':scope > .opts button.opt')].map(b => b.textContent)]);
+    // (1.155.25: a card's own line a row of the table under every card's — its list says what holds; its tab has the line no more)
+    r.own = await page.$eval('#cardlines .cl-row[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]', e => [e.querySelector('.cl-name').textContent, e.querySelector('.cl-now').textContent]);
+    r.sel = await page.$eval('#cardlines .cl-row[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"] select', s => [s.value, s.options[s.selectedIndex].text]);
     await page.click('#gtabs .gtab[data-tab="预挂15"]');
-    r.own = await page.$eval('#cards .set[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]', e => [e.querySelector('.ttl').textContent, [...e.querySelectorAll('.opts button.opt')].map(b => b.textContent)]);
-    r.sel = await page.$$eval('#cards .set[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"] .opts button.opt.sel', els => els.map(e => e.textContent));
+    r.tab = await page.$$eval('#cards .set[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"]', els => els.length);
   } else {
     // nothing to resume: the button is off by now. Its handler is reached all the same where the pause was lifted elsewhere
     // (Telegram, another tab) since the page last drew — it reads the state anew and says so: called as the press calls it
@@ -762,9 +773,9 @@ async def browser_check() -> None:
             in result["ask"]), result["ask"]
     title, opts = result["card"]
     assert title == "每张卡的当日止损线（$）当前 $50 环境变量 50" and opts == ["$0（不设）", "$20", "$50", "$100", "$200", "$300", "保存"], result["card"]
-    title, opts = result["own"]  # (a picked card's own left at 0: what holds for it — every card's $50 — and its 0 is the button marked)
-    assert title == "BTC 15 分钟：当日止损线（$）当前 $50（跟所有卡一样） 默认值" and opts == ["$0（跟所有卡一样）", "$20", "$50", "$100", "$200", "$300", "保存"], result["own"]
-    assert result["sel"] == ["$0（跟所有卡一样）"], result["sel"]
+    name, now = result["own"]  # (a card's own left at 0: what holds for it — every card's $50 — and its 0 the choice its list shows)
+    assert name == "BTC 15 分钟" and now.startswith("线 $50跟所有卡"), result["own"]
+    assert result["sel"] == ["0", "跟所有卡 $50"] and result["tab"] == 0, (result["sel"], result["tab"])
     # nothing to resume: the page says so, and names the cards their own line holds — pressing 恢复 does not bring them back
     today = dict(own_only["rows"])["今日"]
     assert today.endswith("；每张卡各自的当日止损线 没设共用的（今天已停 ETH 5 分钟：只停这几张，改大它的线就恢复）"), today

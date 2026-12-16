@@ -123,11 +123,12 @@ async def browser_check() -> None:
         bot.store.close()
     result = json.loads(out.decode().strip().splitlines()[-1])
     assert "failed" not in result, result
-    group = [label for k, label, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]["group"] == "预挂" and m.CONTROL_FORMS[k]["kind"] != "detail"]
+    # (1.155.25: a card's own daily loss line, kind cardline, a row of the table under every card's — no card of its own)
+    group = [label for k, label, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]["group"] == "预挂" and m.CONTROL_FORMS[k]["kind"] not in ("detail", "cardline")]
     for name, r in result.items():
         assert not r["errors"], (name, r["errors"])
         assert r["first"] == "预挂" and r["preopen"] == group, (name, r["first"], r["preopen"][:3])  # the mode on: its group first
-        assert any(t.startswith("预挂" + str(len(group)) + "改 2") for t in r["tabs"]) and r["tabs"][-2:] == ["已改2", f"全部{sum(1 for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]['kind'] != 'detail' and not m.CONTROL_FORMS[k]['group'].startswith('预挂·'))}"], r["tabs"]  # (1.155.17: a card not picked, none of its own)
+        assert any(t.startswith("预挂" + str(len(group)) + "改 2") for t in r["tabs"]) and r["tabs"][-2:] == ["已改2", f"全部{sum(1 for k, _, _ in m.CONTROL_KEYS if m.CONTROL_FORMS[k]['kind'] not in ('detail', 'cardline') and not m.CONTROL_FORMS[k]['group'].startswith('预挂·'))}"], r["tabs"]  # (1.155.17: a card not picked, none of its own)
         assert r["keyok"] and r["rb"] == 3 and sorted(r["changedMarks"]) == ["PREOPEN_SHARES", "PREOPEN_WEEKEND_MARKETS"] and r["inline"] == 1, r
         assert r["strategy"] == ["真实交易模式", "触发买入的净优势（¢/份）"], r["strategy"]
         assert r["found"].startswith("找到 ") and {"周末也挂", "周末挂哪几张卡"} <= set(r["search"]) and r["searchSel"] == 0, (r["found"], r["search"])

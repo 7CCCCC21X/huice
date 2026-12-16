@@ -341,9 +341,13 @@ async def run():
     assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE
     # (1.155.19: 预挂按价格档位's picked cards' read the ninth — tests/test_level_pick.py)
     assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 9 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
-    assert '(Date.now()-(data.server_ms||Date.now())>120000?"（"+Math.round((Date.now()-data.server_ms)/60000)+" 分钟前算的：' in m.JOURNAL_PAGE
-    assert 'load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);' in m.JOURNAL_PAGE and "setInterval(load,60000)" not in m.JOURNAL_PAGE
-    assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});' in m.JOURNAL_PAGE
+    # (1.155.25: minutes old — said with the reason the server gave: nothing rebuilt now (kept 0), or the body's own keep)
+    assert 'const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;' in m.JOURNAL_PAGE and "OLD_MS=180000" in m.JOURNAL_PAGE
+    assert '(old?"（"+Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算")+"）":"")' in m.JOURNAL_PAGE
+    # (1.155.25: no fixed interval — the next read by the answer's X-Kept-Seconds, and at once as the page is looked at again:
+    # tests/test_review_refresh.py)
+    assert "setInterval(" not in m.JOURNAL_PAGE[m.JOURNAL_PAGE.index("async function load(){"):] and "setInterval(load,60000)" not in m.JOURNAL_PAGE
+    assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});' in m.JOURNAL_PAGE
     # --- 1.107.0: 按设置版本 — a table per setting that changed, a row per value with the stretch it ran ---------------------------
     v0 = dict(bot.sim_version())
     assert "sim_maker_follow_settle" in v0 and "sigma_calib" in v0 and "sim_maker_min_bid" not in v0  # (the fixture: SIM_MAKER_MIN_BID=0)

@@ -431,12 +431,12 @@ async def browser_check() -> None:
     state["clear"] = False
     port = await web.start()
     asked: list[str] = []
-    plain_keyed = web.journal_keyed
+    plain_keyed = web.journal_keyed_warm  # (1.155.25: what handle calls — the heavy figures made ahead, a slice at a time)
 
-    def keyed(path, query, head, client):
+    async def keyed(path, query, head, client):
         asked.append(path.rsplit("/", 1)[-1] + ("?" + query if query else ""))
-        return plain_keyed(path, query, head, client)
-    web.journal_keyed = keyed
+        return await plain_keyed(path, query, head, client)
+    web.journal_keyed_warm = keyed
 
     async def control(reader, writer):  # the test's own lever: the taker's seconds begin
         await reader.readuntil(b"\r\n\r\n")
@@ -465,7 +465,9 @@ async def browser_check() -> None:
     assert result["after"].startswith("数据 ") and "强制刷新" not in result["after"], result  # 1.155.3: fresh, so not offered
     assert result["saved"] == "交易日记.csv" and "csv" in built, (result, built)
     assert "还剩约 9 秒" in result["quiet"] and "强制刷新" in result["quiet"], result
-    assert "journal.json" in asked and "journal.json?force=1" in asked and "journal.csv" in asked and "journal.csv?force=1" in asked, asked
+    # (1.155.25: the page's first read is soft=1 — what is kept at once, were there any; tried again by itself after the busy answer)
+    assert asked[0] == "journal.json?soft=1" and "journal.json?force=1" in asked and "journal.csv" in asked and "journal.csv?force=1" in asked, asked
+    assert "秒后自动重试" in result["busy"], result
     print("browser ok")
 
 

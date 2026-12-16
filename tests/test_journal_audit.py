@@ -116,11 +116,12 @@ TALLY = {"version": m.VERSION, "key": "BTC-5M", "name": "BTC 5分", "from": "202
          "tie": 0.0001, "source": "币安现货 1 分钟 K 线", "follow": m.tally_follow(ROWS), "fills": m.tally_fills(ROWS, []), "streak_fills": m.tally_streaks(ROWS, [], 0)}
 
 # --- the page's source ---------------------------------------------------------------------------------------------------------------------
-assert PAGE.count('addEventListener("visibilitychange"') == 1, "UI-P0-09: one visibilitychange, the one that waits a minute"
-assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&Date.now()-okAt>60000)load()});' in PAGE
-assert 'load();setInterval(()=>{if(document.visibilityState!=="hidden")load()},300000);' in PAGE
+# (1.155.25: it reads when a newer body can be had — back; tests/test_review_refresh.py)
+assert PAGE.count('addEventListener("visibilitychange"') == 1, "UI-P0-09: one visibilitychange — the tab read once on coming back"
+assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});' in PAGE
+assert "function back(now){if(dead||load.keyBad||document.visibilityState===\"hidden\")return;" in PAGE and "if(now||fails||Date.now()>=freshAt)load()}" in PAGE
 assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){input,select,textarea{font-size:16px!important}}" in PAGE
-assert "每 60 秒" not in PAGE and PAGE.count("页面每 5 分钟也会自动刷新") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top)"
+assert "每 60 秒" not in PAGE and "页面每 5 分钟也会自动刷新" not in PAGE and PAGE.count("页面也会自己刷新：服务器有新数据时就读") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top; 1.155.25: as it reads now)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
 assert "innerHTML" not in PAGE and "(function(){" not in PAGE.split("<script>", 2)[2][:200]
 assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count(",readJ)") == 9, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's; 1.155.19: the picked cards' table, the ninth)"
@@ -227,14 +228,17 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await page.click('#exports summary'); await sleep(150);
   out.menuChip = await page.evaluate(() => ({ note: document.getElementById('exnote').textContent, csv: document.getElementById('csvwhat').textContent, href: document.getElementById('csv').getAttribute('href') }));
   await page.click('#title'); await page.click('#fclear');
-  // UI-P0-09: back to the tab within the minute — no read (the second listener read at once); after it, one
+  // UI-P0-09: back to the tab before a newer body can be had — no read (the second listener read at once); after it, one
+  // (1.155.25: by freshAt, the time the server's answer gave — it was a minute after the last read; the page's own timer held still)
   const loads = () => asked.filter(q => q === '' || q === '?all=1').length;
   const n0 = loads();
-  await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true }); document.dispatchEvent(new Event('visibilitychange')) });
+  await page.evaluate(() => { clearTimeout(nextT); freshAt = Date.now() + 60000;
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true }); document.dispatchEvent(new Event('visibilitychange')) });
   await sleep(600);
   const n1 = loads();
-  await page.evaluate(() => { okAt = Date.now() - 120000; document.dispatchEvent(new Event('visibilitychange')) });
+  await page.evaluate(() => { freshAt = Date.now() - 1; document.dispatchEvent(new Event('visibilitychange')) });
   await ready(page); await sleep(600);
+  await page.evaluate(() => { clearTimeout(nextT); freshAt = Date.now() + 600000 });  // (...and held still for the rest of this check)
   out.visible = { soon: n1 - n0, later: loads() - n1 };
   // J04 / J06 / UI-P0-07: the EV chart on a phone (1.155.3: 模型 EV a section of its own, on the one date bar's days — 今天 at first;
   // the 30 days these figures are of picked there)

@@ -39,6 +39,7 @@ import contextvars
 import dataclasses
 import datetime as dt
 import decimal
+import itertools
 import json
 import math
 import os
@@ -2337,6 +2338,99 @@ def sim_status(trade: dict) -> str:
 core.sim_status = sim_status  # the base class looks the function up by name at call time
 
 
+class ReviewWarm:
+    """The heavy pre-open figures of one build of the review page's data, made ahead of it a slice at a time (1.155.25,
+    preopen.Steps): the build itself then finds them made (LiveBot.review_scope(warm): its ``kept``, its ``quotes``) and holds
+    the event loop only for what is left — the model trader's own rows and the JSON.
+
+    Made on the event loop's thread: what asks which thread it is on is read here — the records and the archive's share
+    (LiveBot.preopen_range: the ledger's file) — and the worker is handed them; it only counts. The collector's automatic
+    runs wait meanwhile (GcWatch.hold): the quotes are tens of thousands of objects that live for these seconds and are
+    then let go by their counts — a collection that walked them midway stopped everything for 70–150 ms where measured.
+
+    fits() — after the last slice: the worker ended well, and neither the mode, its archive nor the day changed under the
+    slices (records moved to the archive midway would be counted twice: as the working records they were, and in the share)."""
+
+    def __init__(self, bot: Any, parts: list[tuple]) -> None:
+        import preopen
+        self.bot = bot
+        self.kept: dict = {"stepped": True}
+        self.quotes: tuple[dict, dict] = (bot.preopen.ledger.rows, {})
+        self.steps: Any = None
+        self.closed = False
+        core.GC_WATCH.hold(counted=False)
+        try:
+            with bot.review_scope(self):  # (what the thunks' making reads is kept for the build: the records, the marks)
+                rows, share = bot.preopen_range("复盘")
+                self.stamp = bot.review_stamp()
+                thunks = [t for part in parts if (t := bot.review_thunk(part, self.kept, rows, share)) is not None] if rows else []
+
+            def make() -> None:
+                for thunk in thunks:
+                    thunk()
+                    preopen.pause()
+            if thunks:
+                self.steps = preopen.Steps(make)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def spent(self) -> float:
+        """The seconds its slices took of the event loop so far."""
+        return self.steps.spent if self.steps is not None else 0.0
+
+    @property
+    def longest(self) -> float:
+        """Its longest slice so far, in seconds: what any one of them made the event loop wait."""
+        return self.steps.longest if self.steps is not None else 0.0
+
+    def step(self, seconds: float) -> bool:
+        """One slice (preopen.Steps.step) with the build's own kept figures in place for it: True once the worker has ended."""
+        with self.bot.review_scope(self):
+            return self.steps.step(seconds)
+
+    def fits(self) -> bool:
+        """Whether what the slices made can stand for the build: every one ended, none raised, nothing moved under them — the
+        build is then told it was warmed (``warmed``: what it still has to make itself is a miss, LiveBot.preopen_part)."""
+        if self.closed or self.steps is None or not self.steps.done or self.steps.error is not None:
+            return False
+        if self.bot.review_stamp() != self.stamp:
+            return False
+        self.kept["warmed"] = True
+        return True
+
+    def close(self) -> None:
+        """The worker ended wherever it stands, what it made let go, the collector switched on again — once, however often it
+        is asked. In that order: with the collector off for these seconds everything made in them is in its youngest generation,
+        and its first collection after walks all of that still alive — 287 ms where measured, the event loop held, when the
+        quotes were let go only after it. Let go first (their counts free them), it finds next to nothing."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self.steps is not None:
+                self.steps.close()
+        finally:
+            self.drop()
+            core.GC_WATCH.release()
+
+    DROP = 2000  # the figures let go this many at a time (drop: a pause point between two lots, for whoever lets them go in slices)
+
+    def drop(self, some: bool = False) -> bool:
+        """What the slices made is let go: every record's figures (``quotes``) and the build's kept tables. ``some``: DROP of the
+        records' figures alone — True while more are left (WebServer.warm lets them go between the loop's turns, so their
+        freeing is no stretch of its own either)."""
+        held = self.quotes[1]
+        if some:
+            for key in list(itertools.islice(held, self.DROP)):
+                del held[key]
+            return bool(held)
+        held.clear()
+        self.kept.clear()
+        return False
+
+
 class LiveBot(core.Bot):
     """The paper trader, with every decision sent to Predict for real (see the module docstring)."""
     # open live orders are read back from Predict on every paper step (SIM_SECONDS)
@@ -3330,13 +3424,22 @@ class LiveBot(core.Bot):
             return False
 
     @contextlib.contextmanager
-    def review_scope(self) -> Any:
+    def review_scope(self, warm: Any = None) -> Any:
         """One build of the review page's data (core.Bot.review_scope, 1.154.26): each pre-open record's figures made once for
         all its tables (preopen.quotes_kept), and the pre-open review itself once (preopen_review: the daily summary and the
         analysis both ask). A build runs in one piece on the event loop — nothing changes under it — and nothing is kept
-        beyond it."""
+        beyond it. 1.155.25: ``warm`` — a build whose heavy figures were made ahead of it, a slice at a time (ReviewWarm): its
+        slices and the build itself go on with what it keeps."""
         import preopen
         outer = getattr(self, "review_kept", None)
+        if warm is not None:
+            self.review_kept = warm.kept
+            try:
+                with preopen.quotes_kept(held=warm.quotes):
+                    yield
+            finally:
+                self.review_kept = outer
+            return
         self.review_kept = held if (held := self.review_held()) is not None else {}  # (an outer build's, or what /export 全部 shares among its files)
         # (the running controller's own records alone: what a build reads off a file — the archive, the working file while the
         # mode is off — is never kept, preopen.quotes_kept)
@@ -8033,11 +8136,16 @@ class LiveBot(core.Bot):
     # are said whatever LIVE_NOTIFY says (it silences the orders' and fills' notices), and to the administrator's private chat
     # when no chat is subscribed (never /subscribe'd, /pause'd, suspended); each sendMessage tried up to LIVE_NOTE_TRIES times
     LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
-                                "preopen:reconcile"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
+                                "preopen:reconcile", "web:key"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
-                       "redeem:out": 6 * 3600, "preopen:reconcile": 60}  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
+                       "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0}  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
     LIVE_NOTE_TRIES = 3
+
+    def key_notice(self, text: str) -> None:
+        """1.155.25: a wrong control key (WebServer.key_alert) told as a must-notice — LIVE_NOTIFY=off does not silence it, the private
+        chats only; its pace is the web server's (LIVE_NOTE_EVERY: none of its own)."""
+        self.live_notify(text, key="web:key")
 
     def live_notify(self, text: str, key: str = "") -> bool:
         """A line to every active subscription (the administrator's chats); a keyed notice repeats at most every
@@ -8362,6 +8470,8 @@ class LiveBot(core.Bot):
                 block["loss_stop"] = why  # 1.155.12: why its own loss line holds it (left out while it does not)
             if names := list(getattr(self.preopen, "cards_stopped", lambda: [])() or []):
                 block["card_stops"] = names  # 1.155.24: the cards their own loss line holds today (left out with none)
+            if callable(day := getattr(self.preopen, "card_day", None)):
+                block["card_day"] = day()  # 1.155.25: each card's settled P&L today and its stop, for the table under every card's line
             held = self.__dict__["preopen_page_held"] = (self.preopen, now, block)
         return dict(held[2])
 
@@ -10031,36 +10141,148 @@ class LiveBot(core.Bot):
         else only the records and windows of the older days come out short, never a fill or a P&L. 1.154.80: ``week`` — the
         weekend's windows alone, or the weekdays' (preopen.week_keep)."""
         from preopen import cards_between
-        rows, share = self.preopen_range("按市场")
-        return cards_between(rows, first, last, share, since_ms, week) if rows is not None else []
+
+        def make() -> list[dict]:
+            rows, share = self.preopen_range("按市场")
+            return cards_between(rows, first, last, share, since_ms, week) if rows is not None else []
+        return self.preopen_part(("cards", first, last, since_ms, week), make)
 
     def preopen_levels(self, first: str, last: str, since_ms: int = 0, week: str = "", pick: tuple = ()) -> dict | None:
         """The review page's 预挂按价格档位 over the Beijing dates ``first``..``last`` (preopen.levels_between, 1.154.35) — under
         按市场, on its days: as preopen_cards reads them; 1.155.19: the cards ``pick`` names alone (its market picker), every card
         when empty. None when the mode has no record at all (the block is not shown)."""
         from preopen import levels_between
-        rows, share = self.preopen_range("按价格档位")
-        return levels_between(rows, first, last, share, since_ms, week, pick=pick) if rows else None
+
+        def make() -> dict | None:
+            rows, share = self.preopen_range("按价格档位")
+            return levels_between(rows, first, last, share, since_ms, week, pick=pick) if rows else None
+        return self.preopen_part(("levels", first, last, since_ms, week, tuple(pick or ())), make)
 
     def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
         """The review page's 预挂按开始小时 over the Beijing dates ``first``..``last`` (preopen.hours_between, 1.154.86) — under 按市场,
         on its days, as preopen_levels. None when the mode has no record at all (the block is not shown)."""
         from preopen import hours_between
-        rows, _ = self.preopen_range("按开始小时")
-        return hours_between(rows, first, last, since_ms, week) if rows else None
+
+        def make() -> list[dict] | None:
+            rows, _ = self.preopen_range("按开始小时")
+            return hours_between(rows, first, last, since_ms, week) if rows else None
+        return self.preopen_part(("hours", first, last, since_ms, week), make)
 
     def preopen_weekend(self, first: str, last: str, since_ms: int = 0, scope: str = "crypto") -> dict | None:
         """The review page's 周末数据 of the pre-open mode (preopen.weekend_review, 1.154.80) over the Beijing dates ``first``..``last``,
         as preopen_cards reads the records; ``archive_note`` when the archive's counts could not stand for its records (the
         windows quoted of older days come out short, never a fill or a P&L). None when the mode has no record at all."""
         from preopen import weekend_review
-        rows, share = self.preopen_range("周末数据")
-        if not rows:
+
+        def make() -> dict | None:
+            rows, share = self.preopen_range("周末数据")
+            if not rows:
+                return None
+            out = weekend_review(rows, first, last, share, since_ms, scope)
+            if share is None:
+                out["archive_note"] = "归档的旧记录（两天前没成交就撤掉的）这次没算进挂出场次，较早日子的场次数偏少；成交、盈亏不受影响"
+            return out
+        return self.preopen_part(("weekend", first, last, since_ms, scope), make)
+
+    def review_part(self, key: tuple, make: Any, of: tuple = (), stepped: bool = False) -> Any:
+        """core.Bot.review_part: one figure of a build of the review's data, made once a build (review_held: the build under
+        way's) — every time where none is, or, ``stepped``, in any build but a stepped one. What a stepped build's slices make
+        ahead (ReviewWarm) is found here by the build itself: the same call with the same arguments, so the two cannot fall
+        apart — and, ``of`` given, only over the very objects it was made of (the records' list, the marks). A build that was
+        warmed and still has to make one (``review_misses``) is said in the log: it held the event loop for that figure after all."""
+        kept = self.review_held()
+        if kept is None or (stepped and not kept.get("stepped")):
+            return make()
+        parts = kept.setdefault("parts", {})
+        had = parts.get(key)
+        if had is None or len(had[0]) != len(of) or any(a is not b for a, b in zip(had[0], of)):
+            if kept.get("warmed"):  # (the slices are over: this is the build itself, making what they did not)
+                self.review_misses = getattr(self, "review_misses", 0) + 1
+                self.log_limited("review-miss", f"复盘：有一块统计没提前分段算好，这次在主循环里现算（{key[0]}）", every=600)
+            had = parts[key] = (of, make())
+        return had[1]
+
+    def preopen_part(self, key: tuple, make: Any) -> Any:
+        """One of the pre-open mode's tables a build of the review's data reads (1.155.25): review_part — once a build, ahead
+        of it in a stepped one."""
+        return self.review_part(key, make)
+
+    def preopen_today(self) -> tuple[list[dict] | None, dict | None, list[dict] | None]:
+        """(今日按市场's pre-open rows, 预挂按价格档位 and 预挂按开始小时 of today) for the analysis (sim_analysis) — (None, None, None)
+        without a record. Made once a build (preopen_part)."""
+        from preopen import cards_today, hours_between, levels_between
+
+        def make() -> tuple:
+            rows = self.preopen_rows_held()
+            if not rows:
+                return None, None, None
+            now_ms = self.market.now_ms()
+            # 1.154.35: 预挂按价格档位 under 按市场, today's (none of today's windows is archived yet: no share needed)
+            today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date().isoformat()
+            return cards_today(rows, now_ms), levels_between(rows, today, today), hours_between(rows, today, today)
+        return self.preopen_part(("today",), make)
+
+    def preopen_ev(self) -> tuple[list[dict], list[dict]]:
+        """core.Bot.preopen_ev, made once a build (preopen_part: sim_ev is asked more than once in one) — each caller its own
+        copies of the bets, as when each made its own."""
+        from preopen import ev_bets, ev_pending
+
+        def make() -> tuple[list[dict], list[dict]]:
+            rows = self.preopen_rows_held()
+            return (ev_bets(rows), ev_pending(rows)) if rows else ([], [])
+        bets, pending = self.preopen_part(("ev",), make)
+        return [dict(b) for b in bets], [dict(p) for p in pending]
+
+    def preopen_rows_held(self) -> list[dict]:
+        """preopen_rows — within a build that already read them (preopen_range), those: one list for all its tables."""
+        kept = self.review_held()
+        if kept is not None and "range" in kept:
+            return kept["range"][0] or []
+        return self.preopen_rows()
+
+    def review_stamp(self) -> tuple:
+        """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode, its archive's count, the archive's
+        share as it was counted, the Beijing day."""
+        ledger = getattr(self.preopen, "ledger", None)
+        share = getattr(self, "preopen_share", None)
+        today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
+        return (id(self.preopen), int(getattr(ledger, "archived_count", 0) or 0), getattr(share, "count", None), getattr(share, "top", None),
+                getattr(share, "plain", None), today)
+
+    def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
+        """What a stepped build's worker runs for one ``part`` of its plan (WebServer.journal_json): the accessor the build
+        itself will ask, with the same arguments — or None for one it leaves to the build. The review itself only by the
+        archive's counts (``share``: ready and fit); what it does without them reads the ledger's file, the build's own to do."""
+        kind, args = part[0], tuple(part[1:])
+        if kind == "model":
+            # the model trader's own figures (core.Bot.journal_model). Read here, on the loop's thread: the records and the
+            # marks (journal_inputs: kept for the build) and what is the store's file's — the pruned attempts' totals
+            _, _, values, _, marks = self.journal_inputs()
+            self.review_part(("model-pruned",), lambda: self.sim_pruned(None), (values, marks))
+            return lambda: self.journal_model(values, marks)
+        if kind == "review":
+            if share is None:
+                return None
+            from preopen import review
+            now_ms = self.market.now_ms()
+
+            def make() -> None:
+                kept["preopen"] = review(rows, now_ms, share) if rows or share.count else None
+            return make
+        call = {"today": self.preopen_today, "ev": self.preopen_ev, "cards": self.preopen_cards, "levels": self.preopen_levels,
+                "hours": self.preopen_hours, "weekend": self.preopen_weekend}.get(kind)
+        return (lambda: call(*args)) if call is not None else None
+
+    def review_warm(self, parts: list[tuple]) -> Any:
+        """A stepped build of the review's data for ``parts`` (ReviewWarm), or None where there is nothing to make ahead: no
+        running pre-open mode, no record of it, no part of its."""
+        if self.preopen is None or not parts or not getattr(getattr(self.preopen, "ledger", None), "rows", None):
             return None
-        out = weekend_review(rows, first, last, share, since_ms, scope)
-        if share is None:
-            out["archive_note"] = "归档的旧记录（两天前没成交就撤掉的）这次没算进挂出场次，较早日子的场次数偏少；成交、盈亏不受影响"
-        return out
+        warm = ReviewWarm(self, parts)
+        if warm.steps is None:
+            warm.close()
+            return None
+        return warm
 
     def preopen_range(self, what: str) -> tuple[list[dict] | None, Any]:
         """(the pre-open mode's records, the archive's share standing for its archived ones) for a table over a range of days
@@ -10068,6 +10290,12 @@ class LiveBot(core.Bot):
         preopen_review's ArchiveShare brought up to date, None when it cannot stand for the archive (then only the records
         and windows of the older days come out short, never a fill or a P&L). (None, None) when the records cannot be read."""
         from preopen import archive_share, read_rows
+        # 1.155.25: once a build — its tables all read the same records and the same share (a build in one piece always did:
+        # nothing changed under it; a stepped one must be told). The running controller's alone: what is read off a file for
+        # one table is let go with it, as it was
+        kept = self.review_held() if self.preopen is not None else None
+        if kept is not None and "range" in kept:
+            return kept["range"]
         try:
             rows = list(self.preopen.ledger.rows.values()) if self.preopen is not None else read_rows(self.config.preopen.db)
         except Exception as error:
@@ -10081,6 +10309,8 @@ class LiveBot(core.Bot):
         except Exception as error:
             self.preopen_share = share = None
             LOG.warning("预挂%s的归档统计没用上（较早日子的记录数会少算）：%s", what, core.clean_error(error) or type(error).__name__)
+        if kept is not None:
+            kept["range"] = (rows, share)
         return rows, share
 
     def window_use(self, key: str, busy: set | None = None) -> str:
@@ -10108,14 +10338,11 @@ class LiveBot(core.Bot):
     def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None) -> dict:
         out = super().sim_analysis(trades, marks, flt)
         if not flt:  # the filter bar picks the model trader's records; the pre-open mode's rows stand beside them unfiltered
-            from preopen import cards_today, hours_between, levels_between
-            rows = self.preopen_rows()
-            if rows:
-                out["cards_today"] = [*out.get("cards_today", []), *cards_today(rows, self.market.now_ms())]  # 1.131.5: the 49¢ pairs in 今日按市场
-                # 1.154.35: 预挂按价格档位 under 按市场, today's (none of today's windows is archived yet: no share needed)
-                today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
-                out["preopen_levels_today"] = levels_between(rows, today, today)
-                out["preopen_hours_today"] = hours_between(rows, today, today)  # 1.154.86: 预挂按开始小时, today's
+            cards, levels, hours = self.preopen_today()  # (1.155.25: made once a build, ahead of it in a stepped one)
+            if cards is not None:
+                out["cards_today"] = [*out.get("cards_today", []), *cards]  # 1.131.5: the 49¢ pairs in 今日按市场
+                out["preopen_levels_today"] = levels  # 1.154.35: 预挂按价格档位 under 按市场, today's
+                out["preopen_hours_today"] = hours  # 1.154.86: 预挂按开始小时, today's
         return out
 
     def preopen_filled(self, days: int = 30) -> dict[tuple[str, int], float]:
