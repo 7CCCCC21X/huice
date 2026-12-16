@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.25"
+VERSION = "1.155.26"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1394,14 +1394,16 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("SIM_TAKER_MAX_SHARES", "每个市场每边吃单总份数上限", "0～10000000：同一市场同一方向优势够就继续吃，直到这一边吃单累计成交到这个数（最后一笔只吃剩下的份数）；一次只发一张吃单；0 = 每边只吃一次"),
     ("SIM_AFTER_HOURS_MAX_SHARES", "盘后每个市场每边最多持有多少份", "0～10000000：标的没开盘时（概率来自代理），同一市场同一方向的持仓加挂单合计不超过这个数，超出的部分不买、只买剩下的额度；低价挂单不受限、也不占额度；0 = 不限"),
     ("SIGMA_CALIB", "σ 自动校准", "开 = 卡片的 σ 乘以按实际结果算出的系数（15 分钟和加密日涨跌限 0.5～2.0、和 10 个“刚好是 1”的先验一起平均；指数日涨跌限 0.6～2.0、和 5 日先验一起平均）：15 分钟涨跌按每张卡的定时样本，加密日涨跌三张卡合并按定时样本，指数日涨跌按 /calib 的快照残差、盘中和盘后各算；"
-     "个股日涨跌（1.154.69）也按快照残差算，但每张卡、盘中 / 盘后分开，只在 /calib 的逐日向前检验显示校准后更准时才用；关 = 只用估计值"),
+     "个股日涨跌（1.154.69）也按快照残差算，但每张卡、盘中 / 盘后分开，只在 /calib 的逐日向前检验显示校准后更准时才用；指数日涨跌 1.155.26 起也一样，检验没说更准就不乘。"
+     "个股卡盘中的剩余波动 1.155.26 起按“开盘波动大”算（剩余时间的 γ 次方，γ 1～2 按每张卡自己的样本拟合），也是逐日检验更准才用；关 = 只用估计值、按时间均匀算"),
     ("SSE_SIGMA_EXTRA", "上证盘中 σ 额外放大（倍）", "1～3，默认 1 = 不放大（1.154.79 撤掉了 1.154.69 的 1.5 倍）：上证指数盘中的 σ 在自动校准之上再乘这个数。"
      "1.5 倍那次只按真实成交回测——只看得出会少买哪些，看不出会多买冷门那边：11-27 上证涨了 1.9% 时模型还说跌有 11%，1¢ 的托底单 8 分钟成交 24 次，"
      "没有这 1.5 倍那天的托底单一笔都不会挂、21 笔吃单少 16 笔。上证改用下面的“估值往市场价靠”"),
     ("SIM_MARKET_BLEND", "估值往市场价靠（按市场）", "写成 SSE:0.5（多张卡用逗号分开）：交易判断用的公平价 = 模型价 + 比例 ×（市场价 − 模型价）——0 = 只看模型，0.5 = 模型和市场各一半，"
      "1 = 完全按市场（没有优势，不会下单）。市场价 = Predict 盘口买一和卖一的中间价；只有一边有报价时用这一边自己的买价，这一边没人买就算 0（宁可少买）。"
-     "只影响下单、挂单、撤单的判断，卡片上的概率仍是模型的。默认 SSE:0.5（1.154.79：上证 33 个交易日里市场比模型准，模型一直偏空，32 天在买跌，净亏 $491；"
-     "各取一半回头看这 33 天，275 笔里留下 65 笔、由亏变赚）；none = 哪张卡都不靠"),
+     "只影响下单、挂单、撤单的判断，卡片上的概率仍是模型的。默认 SSE:0.8（1.155.26：12-15 的快照回测里，上证盘中 Predict 盘口和改进后的模型差不多准、都比现行模型准；"
+     "1.154.79 起是 0.5——上证 33 个交易日里市场比模型准，模型一直偏空，32 天在买跌，净亏 $491，各取一半回头看这 33 天，275 笔里留下 65 笔、由亏变赚）；"
+     "none = 哪张卡都不靠。在这里存过值的，存的值照旧，不跟着默认变"),
     ("LEAD_QUOTE", "交易所现价先行（15 分钟涨跌）", "on = 卡片的现价按标的交易所的实时成交价相对窗口起点的涨跌折算（币安指数比交易所慢几秒到一分钟：卖涨给你的人先看到了下跌），和指数差超过 1% 或行情 15 秒没读到时退回指数，起点、终点仍按币安指数结算；shadow = 两种定价都记进模型样本、按指数交易，/calib 比较谁更准；off = 只用币安指数"),
     ("SIM_SHARES_NET", "份数上限按净头寸计", "开 = 每边吃单份数上限、盘后每边持仓上限、加密日涨跌和 15 分钟涨跌的每边上限都按净头寸算：这一边的持仓（盘后连同挂着的单）减去另一边已成交的持仓，两边各 400 份时净头寸 0、上限 500 还能再买 500；关 = 每边单独计"),
     ("SIM_OPEN_QUIET_MINUTES", "开盘后多少分钟不开新单", "0～60：指数 / 个股日涨跌市场在标的开盘后这么多分钟内不吃也不挂（集合竞价刚结束、行情源最容易滞后的几分钟，优势多半是假的）；0 = 不限"),
@@ -6517,6 +6519,8 @@ class CloseOdds:
     #                        (1% and over; from KOSPI_PROXIES_HOLD on it is a warn and a stale instead: Bot.kospi_odds)
     parts: tuple[tuple[str, float], ...] = ()  # 1.155.8: the proxies the move is the median of — (contract, its log move since its own
     #                        anchor, in the first one's size), KOSPI after hours: KR200, EWY, SKHX; () = one proxy, or none
+    clock: float = 1.0     # 1.155.26: a stock card in session priced on an open-heavy clock: remaining = time_share ** clock (clock_walk)
+    time_share: float = 0.0  # ...and the share of the session's minutes ahead it came of; 0 with no clock (remaining is that share)
 
     @property
     def direct(self) -> bool:
@@ -6753,21 +6757,26 @@ def calibration_report(preds: list[dict], outcomes: dict[str, float]) -> list[st
         lines.extend(trend_lines(done))
         factor, factor_days = residual_factor(done)
         lines.append(f"  σ 校准系数：×{factor:.2f}（按 {factor_days} 日残差，先验 {RESIDUAL_PRIOR_DAYS} 日按 1 计，限 {RESIDUAL_RANGE[0]:g}～{RESIDUAL_RANGE[1]:g}；"
-                     + ("SIGMA_CALIB 开着时卡片按它定价）" if key in PREDICT_KEYS.values()
-                        else "个股卡：下面的逐日向前检验说校准更准时，SIGMA_CALIB 开着就按它定价，否则只评估——1.154.69）"))
+                     + "下面的逐日向前检验说校准更准时，SIGMA_CALIB 开着就按它定价，否则只评估——个股卡 1.154.69、指数卡 1.155.26 起）")
         if mode == "盘中":  # 1.117.0: the σ the card priced with (the opening gap taken out, before any factor) against what the residuals ask for
             raw_rows = [r for r in done if float(r.get("sigma_raw") or r.get("sigma") or 0) > 0 and r.get("R") and float(r["R"]) > 0]
             rms, _ = residual_rms(done)
             if raw_rows and rms > 0:
                 sigma_in = sum(float(r.get("sigma_raw") or r["sigma"]) for r in raw_rows) / len(raw_rows)
                 lines.append(f"  现用盘中 σ 均值 {sigma_in * 100:.2f}%/日（已扣开盘跳空，校准前），按残差均方根应为 {sigma_in * rms * 100:.2f}%")
-        walk = calib_walk_scores(done)  # the factor walked forward by target day (1.154.69: also what a stock card's factor waits on)
+        walk = calib_walk_scores(done)  # the factor walked forward by target day (1.154.69: also what a stock card's factor waits on; 1.155.26: an index's too)
         if walk:
             b0, b1, scored = walk
             lines.append(f"  逐日向前检验（σ 校准，{scored} 条，同一公式）：不校准 Brier {b0[0]:.3f} / 对数损失 {b0[1]:.3f}，"
                          f"σ×校准 {b1[0]:.3f} / {b1[1]:.3f}" + ("（校准更准）" if calib_walk_passes(walk)
                                                                   else f"（校准只好一点，没到 {CALIB_WALK_MARGIN:.0%} 的门槛）" if b1[0] < b0[0] - 1e-9
                                                                   else "（校准没有更准）" if b1[0] > b0[0] + 1e-9 else ""))
+        if mode == "盘中" and key not in PREDICT_KEYS.values() and (clock := clock_walk(done)):  # 1.155.26: a stock card's open-heavy clock
+            c0, c1, scored, gamma = clock
+            lines.append(f"  盘中剩余波动按开盘波动大算（逐日向前检验，{scored} 条，每天的 γ 只用之前的日子拟合）：按时间均匀 Brier {c0[0]:.3f} / "
+                         f"对数损失 {c0[1]:.3f}，按开盘波动大 {c1[0]:.3f} / {c1[1]:.3f}"
+                         + (f"（更准：SIGMA_CALIB 开着时卡片按 γ {gamma:.1f} 定价——1.155.26）" if clock_passes(clock)
+                            else "（没有更准：卡片照旧按时间均匀算）"))
         if mode != "盘后" or len(days) < 3:
             continue
         fit = fit_proxy(done)
@@ -6813,35 +6822,58 @@ RESIDUAL_PRIOR_DAYS = 5        # residual_factor: days' worth of "σ is right" t
 RESIDUAL_RANGE = (0.6, 2.0)    # ...and the factor's bounds (0.7–1.4 before 1.117.0: the SSE intraday residuals' 1.59 sat on the cap)
 
 
+def residual_days(done: list[dict]) -> dict[str, float]:
+    """Each target day's part of residual_rms: Σ z² / n over its n scored snapshots (a y, an R above 0 and a raw σ above 0).
+    1.155.26: measured once — calib_walk_scores sums the days before each test day instead of scoring every one of them again
+    for each (on a year of snapshots that took about a second per card and mode, on the event loop at each close)."""
+    per_day: dict[str, list[float]] = {}
+    for r in done:
+        if r.get("y") is None or not r.get("R") or float(r["R"]) <= 0:
+            continue
+        sigma = float(r.get("sigma_raw") or r.get("sigma") or 0)
+        if sigma <= 0:
+            continue
+        z = (float(r["y"]) - float(r.get("beta") or 1.0) * float(r.get("move") or 0.0)) / (sigma * math.sqrt(float(r["R"])))
+        per_day.setdefault(r["target"], []).append(z * z)
+    out: dict[str, float] = {}
+    for day, squares in per_day.items():
+        part = 0.0
+        for z2 in squares:
+            part += z2 / len(squares)
+        out[day] = part
+    return out
+
+
+def residual_total(parts: dict[str, float]) -> tuple[float, int]:
+    """residual_rms from residual_days' parts: the days added in date order (as calib_walk_scores adds them)."""
+    if not parts:
+        return 0.0, 0
+    total = 0.0
+    for day in sorted(parts):
+        total += parts[day]
+    return math.sqrt(total / len(parts)), len(parts)
+
+
 def residual_rms(done: list[dict]) -> tuple[float, int]:
     """The day-weighted root mean square of the standardised residuals z = (y − β·move) / (raw σ·√R) of scored snapshots
     — the raw σ, before any factor the snapshot's σ already carried; each target day one unit of weight — and the days
     behind it. (0, 0) without a scored snapshot."""
-    rows = [r for r in done if r.get("y") is not None and r.get("R") and float(r["R"]) > 0
-            and float(r.get("sigma_raw") or r.get("sigma") or 0) > 0]
-    if not rows:
-        return 0.0, 0
-    per_day: dict[str, int] = {}
-    for r in rows:
-        per_day[r["target"]] = per_day.get(r["target"], 0) + 1
-    total = 0.0
-    for r in rows:
-        sigma = float(r.get("sigma_raw") or r["sigma"])
-        z = (float(r["y"]) - float(r.get("beta") or 1.0) * float(r.get("move") or 0.0)) / (sigma * math.sqrt(float(r["R"])))
-        total += z * z / per_day[r["target"]]
-    days = len(per_day)
-    return math.sqrt(total / days), days
+    return residual_total(residual_days(done))
+
+
+def residual_scale(rms: float, days: int, prior_days: int = RESIDUAL_PRIOR_DAYS) -> tuple[float, int]:
+    """residual_factor from a residual_rms over ``days`` days."""
+    if not days:
+        return 1.0, 0
+    factor = math.sqrt((rms * rms * days + prior_days) / (days + prior_days))
+    return min(max(factor, RESIDUAL_RANGE[0]), RESIDUAL_RANGE[1]), days
 
 
 def residual_factor(done: list[dict], prior_days: int = RESIDUAL_PRIOR_DAYS) -> tuple[float, int]:
     """The factor an index card's σ should be scaled by on its scored snapshots (SIGMA_CALIB, 1.106.1), and the days it
     rests on: residual_rms pooled with ``prior_days`` days at 1, kept within RESIDUAL_RANGE. (1, 0) without a scored
     snapshot."""
-    rms, days = residual_rms(done)
-    if not days:
-        return 1.0, 0
-    factor = math.sqrt((rms * rms * days + prior_days) / (days + prior_days))
-    return min(max(factor, RESIDUAL_RANGE[0]), RESIDUAL_RANGE[1]), days
+    return residual_scale(*residual_rms(done), prior_days)
 
 
 def calib_walk_scores(done: list[dict]) -> tuple[tuple[float, float], tuple[float, float], int] | None:
@@ -6850,14 +6882,26 @@ def calib_walk_scores(done: list[dict]) -> tuple[tuple[float, float], tuple[floa
     ((Brier, log loss) unscaled, (Brier, log loss) scaled, the snapshots scored); None under CALIB_MIN_DAYS + 5 days or with
     none scored. ``done``: scored snapshots carrying ``hit`` (the close against the reference shown) and ``y`` (its log
     against the raw reference). 1.154.69: a function, the report's and what a stock card's factor is applied on
-    (Bot.stock_sigma_calibs) — the same check in both."""
+    (Bot.stock_sigma_calibs) — the same check in both; 1.155.26: an index card's too (Bot.index_sigma_calibs). In one pass
+    (1.155.26): each day's residuals measured once and the days before each test day summed as it goes — the factor
+    residual_factor of those days gives, to the bit; it re-scored every earlier day for each test day before, which on a year of
+    snapshots took about a second per card and mode, at each close, on the event loop."""
     days = sorted({r["target"] for r in done})
     if len(days) < CALIB_MIN_DAYS + 5:
         return None
+    by_day: dict[str, list[dict]] = {}
+    for r in done:
+        by_day.setdefault(r["target"], []).append(r)
+    parts = residual_days(done)
     base, scaled, hits, of_day = [], [], [], []
-    for day in days[CALIB_MIN_DAYS:]:
-        f_day, _ = residual_factor([r for r in done if r["target"] < day])
-        for r in (r for r in done if r["target"] == day and r.get("R") and float(r["R"]) > 0):
+    total, counted = 0.0, 0  # the days before, added in date order (as residual_total adds them)
+    for i, day in enumerate(days):
+        f_day, _ = residual_scale(math.sqrt(total / counted) if counted else 0.0, counted)  # residual_factor of the days before
+        if day in parts:
+            total, counted = total + parts[day], counted + 1
+        if i < CALIB_MIN_DAYS:
+            continue
+        for r in (r for r in by_day[day] if r.get("R") and float(r["R"]) > 0):
             sigma = float(r.get("sigma_raw") or r["sigma"]) * math.sqrt(float(r["R"]))
             if sigma <= 0:
                 continue
@@ -6883,6 +6927,105 @@ def calib_walk_scores(done: list[dict]) -> tuple[tuple[float, float], tuple[floa
 def calib_walk_passes(walk: tuple | None) -> bool:
     """Whether calib_walk_scores' result says the factor helps: the scaled σ's Brier under the plain one's by CALIB_WALK_MARGIN of it."""
     return bool(walk) and walk[1][0] < walk[0][0] * (1 - CALIB_WALK_MARGIN)
+
+
+# 1.155.26 (the owner's choice, 12-16, on the back-test of 12-15's /calib snapshots: "个股卡按开盘波动大来算"): in session a stock card
+# priced the variance still ahead as its share of the session's minutes (session_remaining). The moves come early: what the stocks
+# moved after the first part of the day was 0.5–0.9 of what that share allows (/calib 12-15, by part of the session). The share
+# ahead R is priced as R^γ — γ of CLOCK_GAMMAS, fitted on the card's own scored intraday snapshots — where a walk-forward check over
+# its days says it prices better (clock_walk), as a stock card's σ factor is applied (calib_walk_scores). The rule as here, on that
+# file (each day's γ and check from the days before it alone): 长鑫 Brier −0.011, 宇树 −0.0045, 海力士 −0.0023, 希音 −0.0019 over 18
+# test days. Not the index cards: on them the fitted clock did no better (上证, KOSPI worse, 恒生 the same)
+CLOCK_GAMMAS = tuple(round(1.0 + 0.1 * i, 1) for i in range(11))  # 1.0 … 2.0: toward the open only, and not past twice the curve
+
+
+def clock_rows(done: list[dict]) -> list[tuple[str, float, float, float, float]]:
+    """The scored intraday snapshots of ``done`` a clock can be fitted on — (target day, the gap to the reference shown, the σ priced
+    with, the share of the session's minutes ahead: R_time where the snapshot was priced on a clock, else R, the hit) — a share
+    within (0, 1], a σ above 0."""
+    out = []
+    for r in done:
+        try:
+            share, sigma = float(r.get("R_time") or r.get("R") or 0), float(r.get("sigma") or 0)
+            if not 0 < share <= 1 or sigma <= 0:
+                continue
+            gap = (math.log(float(r["eff"]) / float(r["ref"])) if float(r.get("eff") or 0) > 0 and float(r.get("ref") or 0) > 0
+                   else float(r.get("beta") or 1.0) * float(r.get("move") or 0.0))
+            out.append((str(r["target"]), gap, sigma, share, float(r["hit"])))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+    return out
+
+
+def clock_price(gap: float, sigma: float, share: float, gamma: float) -> float:
+    """P(close above the reference) with the variance ahead σ²·share^γ."""
+    return norm_cdf(gap / max(sigma * math.sqrt(share ** gamma), 1e-12))
+
+
+def clock_losses(rows: list[tuple]) -> dict[str, list[float]]:
+    """Each target day's log loss at every γ of CLOCK_GAMMAS on ``rows`` (clock_rows), its snapshots one unit of weight in all —
+    measured once: clock_fit adds them up over the days it fits on, clock_walk over the days before each test day as it goes."""
+    per = collections.Counter(day for day, *_ in rows)
+    out: dict[str, list[float]] = {}
+    for day, gap, sigma, share, hit in rows:
+        acc = out.setdefault(day, [0.0] * len(CLOCK_GAMMAS))
+        for i, gamma in enumerate(CLOCK_GAMMAS):
+            q = min(max(clock_price(gap, sigma, share, gamma), 1e-6), 1 - 1e-6)
+            acc[i] -= (hit * math.log(q) + (1 - hit) * math.log(1 - q)) / per[day]
+    return out
+
+
+def clock_best(totals: list[float]) -> float:
+    """The γ of CLOCK_GAMMAS with the least of ``totals`` (a loss for each), the lowest such γ on a tie."""
+    return CLOCK_GAMMAS[min(range(len(CLOCK_GAMMAS)), key=totals.__getitem__)]
+
+
+def clock_fit(rows: list[tuple]) -> float:
+    """The γ of CLOCK_GAMMAS with the least log loss on ``rows`` (clock_rows), each target day one unit of weight; 1.0 with none."""
+    losses = clock_losses(rows)
+    totals = [0.0] * len(CLOCK_GAMMAS)
+    for day in sorted(losses):  # (in date order, as clock_walk adds them)
+        totals = [t + x for t, x in zip(totals, losses[day])]
+    return clock_best(totals)
+
+
+def clock_walk(done: list[dict]) -> tuple[tuple[float, float], tuple[float, float], int, float] | None:
+    """The clock's walk-forward check (/calib; Bot.stock_clocks): each target day from the (CALIB_MIN_DAYS + 1)-th on priced with the γ
+    fitted on the days before it, against the plain share of the minutes — ((Brier, log loss) plain, (Brier, log loss) on the clock,
+    the snapshots scored, the γ fitted on every day); None under CALIB_MIN_DAYS + 5 days. Each target day one unit of weight. In one
+    pass: each day's loss at every γ measured once (clock_losses) and added up as it goes — each day's γ is clock_fit of the days
+    before it, to the bit (fitting them all again for each day took 2.5 seconds on a year of snapshots)."""
+    rows = clock_rows(done)
+    days = sorted({r[0] for r in rows})
+    if len(days) < CALIB_MIN_DAYS + 5:
+        return None
+    losses = clock_losses(rows)
+    by_day: dict[str, list[tuple]] = {}
+    for r in rows:
+        by_day.setdefault(r[0], []).append(r)
+    plain, clocked, hits, of_day = [], [], [], []
+    totals = [0.0] * len(CLOCK_GAMMAS)  # the days before, added in date order (as clock_fit adds them)
+    for i, day in enumerate(days):
+        if i >= CALIB_MIN_DAYS:
+            gamma = clock_best(totals)
+            for _, gap, sigma, share, hit in by_day[day]:
+                plain.append(clock_price(gap, sigma, share, 1.0))
+                clocked.append(clock_price(gap, sigma, share, gamma))
+                hits.append(hit)
+                of_day.append(day)
+        totals = [t + x for t, x in zip(totals, losses[day])]
+    if not hits:
+        return None
+    count = collections.Counter(of_day)
+    weights = [1.0 / count[day] for day in of_day]
+    return brier_scores(plain, hits, weights), brier_scores(clocked, hits, weights), len(hits), clock_best(totals)
+
+
+def clock_passes(walk: tuple | None) -> bool:
+    """Whether clock_walk says the clock prices better: its Brier under the plain one's by CALIB_WALK_MARGIN of it (as a σ factor's),
+    its log loss no worse — a clock fitted to its cap can be sure where it should not (希音 on 12-15's file: Brier a little better,
+    log loss worse) — and a γ above 1 to price with."""
+    return bool(walk) and walk[3] > 1.0 and walk[1][0] < walk[0][0] * (1 - CALIB_WALK_MARGIN) and walk[1][1] <= walk[0][1]
 
 
 def residual_lines(done: list[dict]) -> list[str]:
@@ -15450,8 +15593,8 @@ CONTROL_FORMS: dict[str, dict] = {
     "SIM_SHARES_NET": {"kind": "choice", "group": "策略", "options": [["on", "按净头寸"], ["off", "每边单独"]]},
     "SIGMA_CALIB": {"kind": "choice", "group": "策略", "options": [["on", "按样本校准"], ["off", "只用估计值"]]},
     "SSE_SIGMA_EXTRA": {"kind": "number", "group": "策略", "presets": ["1", "1.25", "1.5", "2"], "unit": "倍"},  # 1.154.69
-    "SIM_MARKET_BLEND": {"kind": "text", "group": "策略", "presets": ["", "none", "SSE:0.5", "SSE:0.3", "SSE:0.7", "SSE:0.5,HK0625USDT:0.5"], "unit": "",
-                         "empty": "默认（上证 0.5）"},  # 1.154.79
+    "SIM_MARKET_BLEND": {"kind": "text", "group": "策略", "presets": ["", "none", "SSE:0.8", "SSE:0.5", "SSE:0.3", "SSE:0.8,HK0625USDT:0.5"], "unit": "",
+                         "empty": "默认（上证 0.8）"},  # 1.154.79; 1.155.26: 0.8
     "LEAD_QUOTE": {"kind": "choice", "group": "策略", "options": [["on", "按交易所现价"], ["shadow", "只记录"], ["off", "只用指数"]]},
     "SIM_GROUP_USD": {"kind": "number", "group": "策略", "presets": ["0", "100", "300", "500", "1000"], "unit": "$", "zero": "不限"},
     "LIVE_MAX_ORDER_USD": {"kind": "number", "group": "风控", "presets": ["20", "50", "100", "200", "500"], "unit": "$"},
@@ -17144,7 +17287,7 @@ def ev_bet(at: int, strategy: str, card: str, price: float, shares: float, fair:
             "fair": p, "ev": float(ev), "pnl": float(pnl), "var": float(shares) ** 2 * p * (1 - p), "event": event, "dir": -1 if direction < 0 else 1}
 
 
-DEFAULT_SIM_MARKET_BLEND = (("SSE", 0.5),)  # SIM_MARKET_BLEND unset (1.154.79: the owner's choice for 上证)
+DEFAULT_SIM_MARKET_BLEND = (("SSE", 0.8),)  # SIM_MARKET_BLEND unset (1.154.79: the owner's choice for 上证, 0.5; 1.155.26: 0.8, the owner's choice again)
 
 
 def parse_market_blend(text: str) -> tuple:
@@ -23829,9 +23972,11 @@ class Bot:
             self.store.put("web_token", config.web_token)
         self.web: WebServer | None = None
         self.vols = VolBook(config.prob_vol, self.store)
+        self.clocks: dict[str, tuple[float, int]] = {}  # 1.155.26: the stock cards' open-heavy clocks that passed their check (stock_clocks)
         if config.sigma_calib:
             with contextlib.suppress(Exception):
-                self.vols.calib = self.sigma_calibs()  # the cards' σ factors from the snapshots on disk (1.154.69: the stock cards' too)
+                stocks, self.clocks = self.stock_measures()  # (1.155.26: each stock card's snapshots read once, for its factors and its clock)
+                self.vols.calib = self.sigma_calibs(stocks=stocks)  # the cards' σ factors from the snapshots on disk (1.154.69: the stock cards' too)
         if restored := self.vols.load():
             LOG.info("波动率历史已从数据库恢复：%d 个标的", restored)
         self.predict = PredictFeed(config)
@@ -26371,6 +26516,8 @@ class Bot:
                 "mkt": self.predict_mid(key, slug, now_ms),  # the market's own 涨 price then: /calib scores both
                 "ref_raw": float(raw.ref), "up_raw": raw.fair_up, "strike": float(shown.ref) if shown.ref != raw.ref else None,
                 "move": raw.move, "beta": raw.beta, "sigma": raw.sigma_daily * raw.widen, "widen": raw.widen, "R": raw.remaining, "proxy": raw.proxy_note,
+                # 1.155.26: priced on a clock — the share of the minutes it came of (the clock is fitted on that, never on R) and γ
+                **({"R_time": raw.time_share, "clock": raw.clock} if raw.clock != 1.0 else {}),
                 "trend": trend,  # ln(effective / the snapshot before's), about half an hour: the direction the price had been going (1.120.2)
                 # the factor in that σ — the one VolBook.get applied (1.150.0: not a stored one within 0.005 of 1 it skipped) — and
                 # the σ without it: the residuals are taken on the raw one. Raw now also on a big-move day: the widen is measured
@@ -26473,34 +26620,68 @@ class Bot:
                 continue  # 1.155.10 (outside audits, 12-04: B P2-09): what the card itself held back on (an anchor it did not trust), as proxy_beta
             close = outcomes.get(f"{p['key']}:{p['target']}")
             if close is not None and p.get("ref_raw", p.get("ref")):
-                groups.setdefault((p["key"], str(p.get("mode") or "")), []).append(dict(p, y=math.log(close / float(p.get("ref_raw", p["ref"])))))
-        return {key: residual_factor(rows) for key, rows in groups.items()}
+                with contextlib.suppress(TypeError, ValueError):
+                    ref = float(p["ref"])
+                    groups.setdefault((p["key"], str(p.get("mode") or "")), []).append(
+                        dict(p, y=math.log(close / float(p.get("ref_raw", p["ref"]))), hit=1.0 if close > ref else 0.5 if close == ref else 0.0))
+        # 1.155.26 (the owner's choice, 12-16): an index card's factor as a stock card's (1.154.69) — kept only where the walk-forward
+        # check of that card and mode says the scaled σ prices better (calib_walk_scores). On 12-15's file 上证 盘中's ×1.31 priced
+        # worse than none over 19 test days (Brier 0.1384 against 0.1324, the gap's 95% interval clear of 0); 恒生 and KOSPI 盘中, a
+        # little either way. Until then every index's factor was applied whatever the check said (/calib: 校准没有更准)
+        out: dict[tuple[str, str], tuple[float, int]] = {}
+        for key, rows in groups.items():
+            if calib_walk_passes(calib_walk_scores(rows)):
+                factor, days = residual_factor(rows)
+                if days:
+                    out[key] = (factor, days)
+        return out
 
-    def stock_sigma_calibs(self, symbols: Iterable[str] | None = None) -> dict[tuple[str, str], tuple[float, int]]:
+    def stock_scored(self, symbol: str) -> dict[str, list[dict]]:
+        """A stock card's scored snapshots by mode (盘中 / 盘后): each with its close, ``y`` (its log against the raw reference) and
+        ``hit`` (against the reference shown) — what stock_sigma_calibs and stock_clocks measure (1.155.26: read here for both)."""
+        outcomes: dict[str, float] = {}
+        for k, v in self.store.items(f"outcome:{symbol}:"):
+            with contextlib.suppress(TypeError, ValueError):
+                outcomes[k.removeprefix("outcome:")] = float(v)
+        groups: dict[str, list[dict]] = {}
+        for _, p in self.store.items(f"pred:{symbol}:"):
+            if not (isinstance(p, dict) and self.PRED_FIELDS <= p.keys() and p.get("key") == symbol) or p.get("warn"):
+                continue  # (1.155.10, B P2-09: a warn row too, as index_sigma_calibs and proxy_beta)
+            close = outcomes.get(f"{symbol}:{p['target']}")
+            with contextlib.suppress(TypeError, ValueError, ZeroDivisionError):
+                ref, raw = float(p["ref"]), float(p.get("ref_raw", p["ref"]))
+                if close is not None and close > 0 and ref > 0 and raw > 0:
+                    groups.setdefault(str(p.get("mode") or ""), []).append(
+                        dict(p, close=close, y=math.log(close / raw), hit=1.0 if close > ref else 0.5 if close == ref else 0.0))
+        return groups
+
+    def stock_clocks(self, symbols: Iterable[str] | None = None, scored: dict[str, dict[str, list[dict]]] | None = None) -> dict[str, tuple[float, int]]:
+        """1.155.26: each stock card's open-heavy clock — (γ, the target days it was fitted on) — where clock_walk over its scored intraday
+        snapshots says it prices better (clock_passes); a card it does not: none, the share of the session's minutes as before.
+        ``symbols``: these cards alone (a stock's close: note_outcome). Applied with SIGMA_CALIB on (contract_odds). ``scored``: cards'
+        stock_scored already read (stock_measures), by symbol."""
+        out: dict[str, tuple[float, int]] = {}
+        for symbol in (self.config.symbols if symbols is None else symbols):
+            groups = (scored or {}).get(symbol)
+            rows = (Bot.stock_scored(self, symbol) if groups is None else groups).get("盘中") or []
+            walk = clock_walk(rows)
+            if clock_passes(walk):
+                out[symbol] = (walk[3], len({r["target"] for r in rows}))
+        return out
+
+    def stock_sigma_calibs(self, symbols: Iterable[str] | None = None, scored: dict[str, dict[str, list[dict]]] | None = None) -> dict[tuple[str, str], tuple[float, int]]:
         """The σ factors of the stock cards (1.154.69), measured as an index card's are (residual_factor on each card's scored
         snapshots, 盘中 and 盘后 apart) — and kept only where /calib's walk-forward check of that card and mode scored the
         scaled σ better than the plain one (calib_walk_scores: a lower Brier). Before, a stock card's factor was "只评估、
         不套用": 11-26 SHEIN 盘中 ×0.79 (its σ 3.87%/day where the residuals ask 2.73%) — the card bought 跌 at 18–20¢ on a
         stock up 1%, saying 30% where the market said 19%, 26 times at a fair price under 30¢ without a win; the orders
         replayed with the factor: −$668 → −$297. That day's check said yes for SHEIN 盘中 and 盘后, 宇树 盘中, 海力士 盘中, and no
-        for 长鑫 (both) and 宇树 盘后. ``symbols``: these cards alone (a stock's close: Bot.note_outcome)."""
+        for 长鑫 (both) and 宇树 盘后. ``symbols``: these cards alone (a stock's close: Bot.note_outcome). ``scored``: cards' stock_scored
+        already read (stock_measures, 1.155.26), by symbol."""
         out: dict[tuple[str, str], tuple[float, int]] = {}
         for symbol in (self.config.symbols if symbols is None else symbols):
-            outcomes: dict[str, float] = {}
-            for k, v in self.store.items(f"outcome:{symbol}:"):
-                with contextlib.suppress(TypeError, ValueError):
-                    outcomes[k.removeprefix("outcome:")] = float(v)
-            groups: dict[str, list[dict]] = {}
-            for _, p in self.store.items(f"pred:{symbol}:"):
-                if not (isinstance(p, dict) and self.PRED_FIELDS <= p.keys() and p.get("key") == symbol) or p.get("warn"):
-                    continue  # (1.155.10, B P2-09: a warn row too, as index_sigma_calibs and proxy_beta)
-                close = outcomes.get(f"{symbol}:{p['target']}")
-                with contextlib.suppress(TypeError, ValueError, ZeroDivisionError):
-                    ref, raw = float(p["ref"]), float(p.get("ref_raw", p["ref"]))
-                    if close is not None and close > 0 and ref > 0 and raw > 0:
-                        groups.setdefault(str(p.get("mode") or ""), []).append(
-                            dict(p, close=close, y=math.log(close / raw), hit=1.0 if close > ref else 0.5 if close == ref else 0.0))
-            for mode, rows in groups.items():
+            groups = (scored or {}).get(symbol)
+            for mode, rows in (Bot.stock_scored(self, symbol) if groups is None else groups).items():  # (Bot's own: a stand-in measures too)
                 walk = calib_walk_scores(rows)
                 if calib_walk_passes(walk):  # (1.154.99: each target day one unit of weight, and by a margin: CALIB_WALK_MARGIN)
                     factor, days = residual_factor(rows)
@@ -26508,17 +26689,29 @@ class Bot:
                         out[(symbol, mode)] = (factor, days)
         return out
 
-    def sigma_calibs(self, symbol: str = "") -> dict[tuple[str, str], tuple[float, int]]:
+    def stock_measures(self, symbols: Iterable[str] | None = None) -> tuple[dict[tuple[str, str], tuple[float, int]], dict[str, tuple[float, int]]]:
+        """1.155.26: stock_sigma_calibs and stock_clocks of ``symbols`` (every stock card when None) — each card's snapshots read once
+        for both, and one card's at a time (a year of one card's snapshots held at once, not every card's)."""
+        calibs: dict[tuple[str, str], tuple[float, int]] = {}
+        clocks: dict[str, tuple[float, int]] = {}
+        for symbol in (self.config.symbols if symbols is None else symbols):
+            scored = {symbol: Bot.stock_scored(self, symbol)}
+            calibs.update(Bot.stock_sigma_calibs(self, [symbol], scored))
+            clocks.update(Bot.stock_clocks(self, [symbol], scored))
+        return calibs, clocks
+
+    def sigma_calibs(self, symbol: str = "", stocks: dict[tuple[str, str], tuple[float, int]] | None = None) -> dict[tuple[str, str], tuple[float, int]]:
         """VolBook.calib (SIGMA_CALIB) as it should stand: the index cards' factors (index_sigma_calibs) and the stock cards' the
         walk-forward check let through (stock_sigma_calibs, 1.154.69). ``symbol``: an outcome of that card just came in —
         its own factors measured again, every other kept as it stands (an index's close measures the indices', a stock's
-        its own: XR-STOCK-CLOSE-RECALC's point, one card's close no longer pays for every card's snapshots)."""
+        its own: XR-STOCK-CLOSE-RECALC's point, one card's close no longer pays for every card's snapshots). ``stocks``: the
+        stock cards' factors already measured (stock_measures, 1.155.26: with their clocks) — of every card, or of ``symbol``."""
         if not symbol:
-            return {**self.index_sigma_calibs(), **self.stock_sigma_calibs()}
+            return {**self.index_sigma_calibs(), **(self.stock_sigma_calibs() if stocks is None else stocks)}
         indices = set(PREDICT_KEYS.values())
         if symbol in indices:
             return {**{k: v for k, v in self.vols.calib.items() if k[0] not in indices}, **self.index_sigma_calibs()}
-        return {**{k: v for k, v in self.vols.calib.items() if k[0] != symbol}, **self.stock_sigma_calibs([symbol])}
+        return {**{k: v for k, v in self.vols.calib.items() if k[0] != symbol}, **(self.stock_sigma_calibs([symbol]) if stocks is None else stocks)}
 
     CALIB_ALL = frozenset({"all", "全部", "full"})
     CALIB_TEXT = frozenset({"text", "文字", "消息"})
@@ -26541,7 +26734,8 @@ class Bot:
 
     CALIB_COLUMNS = ("卡片", "代码", "快照时间", "目标日", "模式", "参考收盘", "原始参考", "目标价", "有效价", "模型涨", "原始模型涨", "盘口涨",
                      "代理涨跌（对数）", "β", "σ", "σ（未校准）", "校准系数", "放大", "剩余方差占比", "前半小时走向（对数）", "备选σ", "备选模型涨",
-                     "收盘", "结果", "收盘对原始参考（对数）", "代理", "提醒", "市场", "各合约涨跌（对数，已折算）")
+                     "收盘", "结果", "收盘对原始参考（对数）", "代理", "提醒", "市场", "各合约涨跌（对数，已折算）",
+                     "剩余时间占比（开盘波动大时）", "γ（开盘波动大）")  # (1.155.26: a stock card priced on its clock — R is then the share ** γ)
 
     def calib_csv(self) -> tuple[bytes, int, int]:
         """/calib's second file (1.154.68): every saved snapshot of the daily 涨跌 cards (pred:, kept PRED_KEEP_DAYS) a row, the
@@ -26588,7 +26782,8 @@ class Bot:
                          num(p.get("move")), num(p.get("beta"), 4), num(p.get("sigma")), num(p.get("sigma_raw")), num(p.get("calib"), 4),
                          num(p.get("widen"), 4), num(p.get("R"), 4), num(p.get("trend")), num(p.get("sigma_alt")), num(p.get("up_alt"), 4),
                          "" if close is None else close, result, moved, p.get("proxy", ""), p.get("warn", ""), p.get("slug", ""),
-                         "；".join(f"{name}={num(move)}" for name, move in p["parts"].items()) if isinstance(p.get("parts"), dict) else ""])
+                         "；".join(f"{name}={num(move)}" for name, move in p["parts"].items()) if isinstance(p.get("parts"), dict) else "",
+                         num(p.get("R_time"), 4), num(p.get("clock"), 2)])
         return cls.export_csv(cls.CALIB_COLUMNS, rows), len(rows), scored
 
     async def calib_files(self, full: bool = True) -> list:
@@ -27016,9 +27211,17 @@ class Bot:
                 return "缺少昨收"
             remaining, target = session_remaining(ticker.market, now_ms, None, holidays)
             sigma, sigma_note = self.stock_sigma(symbol, ticker.market, intraday=True)  # today's opening gap has happened
-            return close_odds(NAMES.get(symbol, symbol), base, live.last, sigma, remaining, target,
+            # 1.155.26: the variance ahead on the card's open-heavy clock where its walk-forward check passed (stock_clocks; SIGMA_CALIB)
+            clock = (getattr(self, "clocks", None) or {}).get(symbol) if self.config.sigma_calib else None
+            share = remaining
+            if clock and 0 < share < 1:
+                remaining = share ** clock[0]
+                sigma_note = ((f"{sigma_note}；" if sigma_note else "") + f"盘中剩余波动按开盘波动大算：还剩 {share:.0%} 的交易时间、"
+                              f"{remaining:.0%} 的波动（γ {clock[0]:.1f}，按 {clock[1]} 个交易日拟合，逐日检验更准才用）")
+            odds = close_odds(NAMES.get(symbol, symbol), base, live.last, sigma, remaining, target,
                               price_tick(ticker.market, base), base_note,
                               f"{info.name}现货 {fmt_price(live.last)}（{live.source}·盘中直接用现货）", sigma_note, unit, sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
+            return dataclasses.replace(odds, clock=clock[0], time_share=share) if remaining != share else odds
         expected = expected_close_date(ticker.market, now_ms, holidays)
         if close_date < expected:
             # a session has closed since the reference: the market now asks about the close after that one, which the bot
@@ -27405,7 +27608,7 @@ class Bot:
             close_odds(odds.name, strike, effective, odds.sigma_daily, odds.remaining, odds.target, tick,
                        f"Predict 目标价（本地参考 {fmt(odds.ref)}·{odds.ref_note}）", odds.proxy_note, odds.sigma_note,
                        odds.unit, odds.beta, odds.mode, sigma_day=odds.sigma_day, widen=odds.widen),
-            warn=odds.warn, stale=odds.stale, remark=odds.remark, parts=odds.parts)
+            warn=odds.warn, stale=odds.stale, remark=odds.remark, parts=odds.parts, clock=odds.clock, time_share=odds.time_share)  # (1.155.26)
 
     def odds_payload(self) -> dict:
         """JSON for the web page: one entry per item, numbers raw, text already plain."""
@@ -27953,8 +28156,14 @@ class Bot:
             # notes every second with SIM / PREDICT off too, paid a full measurement on the event loop (most of a second on a
             # full store, one per close: several back to back when a market's cards close together) for the same factors.
             # 1.154.69: a stock card's close too, now that its factor may be applied — its own factors alone (sigma_calibs)
-            if key in PREDICT_KEYS.values() or key in self.config.symbols:
-                self.vols.calib = self.sigma_calibs(key) if self.config.sigma_calib else {}  # a new outcome: the σ factors measured again
+            stock = key in self.config.symbols
+            if key in PREDICT_KEYS.values() or stock:
+                # a new outcome: the σ factors measured again — 1.155.26: and a stock card's clock, its snapshots read once for both
+                stocks, clocks = Bot.stock_measures(self, [key]) if stock and self.config.sigma_calib else (None, {})
+                self.vols.calib = self.sigma_calibs(key, stocks) if self.config.sigma_calib else {}
+                if stock:
+                    self.clocks = ({**{k: v for k, v in (getattr(self, "clocks", None) or {}).items() if k != key}, **clocks}
+                                   if self.config.sigma_calib else {})
         record = {"value": value, "source": source}
         if {k: v for k, v in (self.store.get(f"outsrc:{key}:{day}") or {}).items() if k != "at"} != record:
             self.store.put(f"outsrc:{key}:{day}", {**record, "at": self.market.now_ms()})
@@ -33538,10 +33747,11 @@ class Bot:
             for card in cards:
                 self.lead_route(card, config)
         if config.sigma_calib != before.sigma_calib:  # on a change of the switch alone: measuring reads every snapshot on disk
-            self.vols.calib = {}
+            self.vols.calib, self.clocks = {}, {}
             if config.sigma_calib:
                 with contextlib.suppress(Exception):  # as at the start: the estimates alone until the next outcome measures again
-                    self.vols.calib = self.sigma_calibs()
+                    stocks, self.clocks = self.stock_measures()  # (1.155.26: and the stock cards' clocks, each card read once for both)
+                    self.vols.calib = self.sigma_calibs(stocks=stocks)
 
     def control_value(self, key: str) -> str:
         """A control setting's value in force, as the variable would be written. (Read off the config alone, as it always was:

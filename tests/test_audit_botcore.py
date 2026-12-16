@@ -422,14 +422,17 @@ def index_calibs_reference():
     for p in saved:
         close = outcomes.get(f"{p['key']}:{p['target']}")
         if close is not None and p.get("ref_raw", p.get("ref")):
-            groups.setdefault((p["key"], str(p.get("mode") or "")), []).append(dict(p, y=math.log(close / float(p.get("ref_raw", p["ref"])))))
-    return {key: m.residual_factor(rows) for key, rows in groups.items()}
+            ref = float(p["ref"])
+            groups.setdefault((p["key"], str(p.get("mode") or "")), []).append(
+                dict(p, y=math.log(close / float(p.get("ref_raw", p["ref"]))), hit=1.0 if close > ref else 0.5 if close == ref else 0.0))
+    # (1.155.26: an index's factor only where its walk-forward check passes, as a stock card's)
+    return {key: m.residual_factor(rows) for key, rows in groups.items() if m.calib_walk_passes(m.calib_walk_scores(rows))}
 read: list[str] = []
 real_items = sstore.items
 sstore.items = lambda prefix: read.append(prefix) or real_items(prefix)
 got = sbot.index_sigma_calibs()
 sstore.items = real_items
-assert list(got.items()) == list(index_calibs_reference().items()) and len(got) == 6, got
+assert list(got.items()) == list(index_calibs_reference().items()) and len(got) == 1, got  # (1.155.26: of the six, the one its check lets through)
 assert sorted(read) == ["outcome:HSI:", "outcome:KOSPI:", "outcome:SSE:", "pred:HSI:", "pred:KOSPI:", "pred:SSE:"], read  # not "pred:" / "outcome:"
 
 print("AUDIT_BOTCORE_OK")

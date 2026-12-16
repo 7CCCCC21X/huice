@@ -3,7 +3,7 @@
 - SSE_SIGMA_EXTRA back to 1 (1.154.69's 1.5 withdrawn): replayed on the real fills it could only show what it would have stopped
   buying, never what it would buy instead — on 11-27 the index was up 1.9% and the model still gave 跌 11%: 1¢ floor orders
   filled 24 times in 8 minutes. A value saved on the control page while 1.5 was the default is dropped once at the start.
-- SIM_MARKET_BLEND (default SSE:0.5): the trader judges a card's sides by its fair price taken that far toward the market's own
+- SIM_MARKET_BLEND (default SSE:0.5; 1.155.26: SSE:0.8 — the checks below set 0.5 where they work its arithmetic): the trader judges a card's sides by its fair price taken that far toward the market's own
   (market_view: the book's middle; one-sided, that side's own bid, else 0 — never a reason to buy more). Over 33 days of 上证 the
   market had been the better judge (Brier 0.200 against the model's 0.215), the model bearish on 32 of them (−$491).
 
@@ -43,7 +43,7 @@ def sse(fair_up, bids, asks, at=NOW):
 
 def make(**env):
     cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MARKETS": "close",
-                             "SIM_EDGE_CENTS": "10", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_GROUP_USD": "0", **env})
+                             "SIM_EDGE_CENTS": "10", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_GROUP_USD": "0", "SIM_MARKET_BLEND": "SSE:0.5", **env})
     bot = m.Bot(cfg, m.Store(":memory:"), FM(NOW), None)
     world = {"markets": []}
     bot.sim_markets = lambda now: world["markets"]
@@ -62,7 +62,7 @@ def make(**env):
 
 # --- the setting --------------------------------------------------------------------------------------------------------------------
 cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"})
-assert cfg.sim_market_blend == (("SSE", 0.5),) and cfg.sse_sigma_extra == 1.0, "the owner's choice: 上证 halfway, no extra σ"
+assert cfg.sim_market_blend == (("SSE", 0.8),) and cfg.sse_sigma_extra == 1.0, "the owner's choice: 上证 0.8 of the way (1.155.26; halfway before), no extra σ"
 parse = m.parse_market_blend
 assert parse("SSE:0.5") == (("SSE", 0.5),) and parse(" sse：0.5 ，hk0625usdt:0.3 ") == (("HK0625USDT", 0.3), ("SSE", 0.5))
 assert parse("") == parse("none") == parse("OFF") == () and parse("SSE:0,HSI:1") == (("HSI", 1.0),), "a weight of 0 is no blend"
@@ -163,11 +163,12 @@ assert m.Bot.control_config(base, fresh) == (base, []) and fresh.get("mig:sse_si
 
 # --- the control page: saved, in force at once; a bad value refused ------------------------------------------------------------------
 cbot, _ = make()
-assert cbot.control_value("SIM_MARKET_BLEND") == "SSE:0.5" and cbot.control_value("SSE_SIGMA_EXTRA") == "1"
+cbot.config = m.Config.from_env({k: v for k, v in cbot.config.env.items() if k != "SIM_MARKET_BLEND"})  # (the default's bot: nothing set)
+assert cbot.control_value("SIM_MARKET_BLEND") == "SSE:0.8" and cbot.control_value("SSE_SIGMA_EXTRA") == "1"
 answer = cbot.control_set({"SIM_MARKET_BLEND": "SSE:0.7,HK0625USDT:0.4"})
 assert answer["ok"] and cbot.config.sim_market_blend == (("HK0625USDT", 0.4), ("SSE", 0.7)), answer
 assert cbot.control_value("SIM_MARKET_BLEND") == "HK0625USDT:0.4,SSE:0.7"
 assert not cbot.control_set({"SIM_MARKET_BLEND": "SSE:3"})["ok"] and cbot.config.sim_market_blend == (("HK0625USDT", 0.4), ("SSE", 0.7))
 assert cbot.control_set({"SIM_MARKET_BLEND": "none"})["ok"] and cbot.config.sim_market_blend == () and cbot.control_value("SIM_MARKET_BLEND") == "none"
-assert cbot.control_set({"SIM_MARKET_BLEND": ""})["ok"] and cbot.config.sim_market_blend == (("SSE", 0.5),), "cleared: the default again"
+assert cbot.control_set({"SIM_MARKET_BLEND": ""})["ok"] and cbot.config.sim_market_blend == (("SSE", 0.8),), "cleared: the default again"
 print("MARKET_BLEND_OK")

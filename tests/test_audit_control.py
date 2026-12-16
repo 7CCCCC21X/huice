@@ -847,6 +847,7 @@ async def ctrl_config_runtime():
                                                      "up": 0.5, "move": 0.0, "beta": 1.0, "sigma": 0.01, "R": 1.0})
         return rows
 
+    gate, m.calib_walk_passes = m.calib_walk_passes, lambda walk: True  # (1.155.26: an index's factor waits on its walk-forward check — tests/test_calib_gates.py; here the factor itself)
     kbot = m.Bot(m.Config.from_env(quiet), seeded(), FM(now), None)
     sigma = lambda: kbot.vols.get("KOSPI", "KOSPI", intraday=True)
     on = sigma()
@@ -870,6 +871,7 @@ async def ctrl_config_runtime():
     kbot.index_sigma_calibs = broken  # a measuring that fails never keeps a save from taking effect: the estimates alone, as at a start
     r = kbot.control_set({"SIGMA_CALIB": "on", "SIM_EDGE_CENTS": "12"})
     assert r["ok"] and kbot.config.sigma_calib and kbot.config.sim_edge == 0.12 and kbot.vols.calib == {}, r
+    m.calib_walk_passes = gate
 
 
 asyncio.run(ctrl_config_runtime())

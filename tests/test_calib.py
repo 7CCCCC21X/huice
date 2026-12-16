@@ -135,6 +135,7 @@ async def run():
         kbot.store.put(f"outcome:KOSPI:{day}", 3300.0 * math.exp(0.02 * (1 if i % 2 else -1)))
         kbot.store.put(f"pred:KOSPI:{9_000_000 + i}", {"key": "KOSPI", "t": 9_000_000 + i, "target": day, "mode": "盘中", "ref": 3300.0, "up": 0.5,
                                                        "move": 0.0, "beta": 1.0, "sigma": 0.01, "R": 1.0})
+    gate, m.calib_walk_passes = m.calib_walk_passes, lambda walk: True  # (1.155.26: an index's factor waits on its walk-forward check — tests/test_calib_gates.py; here the factor itself)
     calibs = kbot.index_sigma_calibs()
     assert 1.83 < calibs[("KOSPI", "盘中")][0] < 1.85 and calibs[("KOSPI", "盘中")][1] == 26, calibs  # (the fixture's own earlier snapshot is the 26th day; 1.121.0: the 5-day prior)
     kbot.vols.calib = calibs
@@ -145,6 +146,7 @@ async def run():
     kbot.config = m.dataclasses.replace(kbot.config, sigma_calib=True)
     kbot.note_outcome("KOSPI", "2026-07-27", 3300.0, "test")
     assert 1.8 < kbot.vols.calib[("KOSPI", "盘中")][0] < 1.9  # measured again on the outcome (1.117.0: no longer the 1.4 cap; 1.121.0: the 5-day prior)
+    m.calib_walk_passes = gate
     kbot.pred_last.clear(); kbot.record_predictions(t0 + 180_000)
     last = max((v for _, v in kbot.store.items("pred:KOSPI")), key=lambda v: v["t"])  # the one just recorded (the made-up rows sort after it)
     assert last["calib"] == kbot.vols.calib.get(("KOSPI", last["mode"]), (1.0, 0))[0] and abs(last["sigma_raw"] * last["calib"] - last["sigma"]) < 1e-12, last

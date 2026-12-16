@@ -884,7 +884,11 @@ def book_quality() -> None:
                                                                                "ref": 100.0 * math.exp(-z * 0.01 * 0.5 ** 0.5 + 0.01 * 0.5 ** 0.5),
                                                                                "ref_raw": 100.0 * math.exp(-z * 0.01 * 0.5 ** 0.5 + 0.01 * 0.5 ** 0.5)})
     calib = types.SimpleNamespace(store=store, PRED_FIELDS=m.Bot.PRED_FIELDS, config=types.SimpleNamespace(symbols=("UNITREEUSDT",)))
-    factor, days = m.Bot.index_sigma_calibs(calib)[("SSE", "盘后")]
+    gate, m.calib_walk_passes = m.calib_walk_passes, lambda walk: True  # (1.155.26: an index's factor waits on its walk-forward check — tests/test_calib_gates.py; here the factor itself)
+    try:
+        factor, days = m.Bot.index_sigma_calibs(calib)[("SSE", "盘后")]
+    finally:
+        m.calib_walk_passes = gate
     assert days == 19 and abs(factor - 1.0) < 0.02, (factor, days)  # the held-back day left out (with it: ×1.7 on a 5% wrong move)
     rows = []
     for _, p in store.items("pred:UNITREEUSDT:"):

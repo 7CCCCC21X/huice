@@ -144,6 +144,7 @@ _after_hours(bot, -0.03)
 bot.record_predictions(AH_NOW)  # notes the fixture's own 11-10 close out of the way (that measures the factors afresh: none)
 bot.vols.calib = {("KOSPI", "盘后"): (1.4, 20)}
 factors = []
+gate, m.calib_walk_passes = m.calib_walk_passes, lambda walk: True  # (1.155.26: an index's factor waits on its walk-forward check — tests/test_calib_gates.py; here the factor itself)
 for i in range(8):
     t = AH_NOW + 1000 * (i + 1)
     bot.pred_last.clear()
@@ -155,6 +156,7 @@ for i in range(8):
     close = snap["ref_raw"] * math.exp(snap["beta"] * snap["move"] + (1 if i % 2 else -1) * truth.sigma)
     bot.note_outcome("KOSPI", target, close, "test")
     factors.append(bot.vols.calib[("KOSPI", "盘后")][0])
+m.calib_walk_passes = gate
 assert all(abs(f - 1.0) < 1e-9 for f in factors), factors
 
 

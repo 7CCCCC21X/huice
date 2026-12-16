@@ -493,7 +493,7 @@ def kept() -> None:
     assert "三合约中间值" in snaps[0]["proxy"] and not snaps[0]["warn"]
     table = list(csv.reader(io.StringIO(bot.calib_csv()[0].decode("utf-8-sig"))))
     col = {name: i for i, name in enumerate(table[0])}
-    assert table[0][-1] == "各合约涨跌（对数，已折算）" and tuple(table[0]) == m.Bot.CALIB_COLUMNS
+    assert "各合约涨跌（对数，已折算）" in col and tuple(table[0]) == m.Bot.CALIB_COLUMNS  # (1.155.26: two columns after it)
     assert table[1][col["各合约涨跌（对数，已折算）"]] == f"KR200={round(math.log(0.9335), 6)}；EWY={round(0.96 * math.log(148.575 / 150), 6)}；SKHX={round(0.64 * math.log(0.9819), 6)}", table[1]
     assert float(table[1][col["代理涨跌（对数）"]]) == round(0.64 * math.log(0.9819), 6)
     # KR200 alone: no such record, an empty cell

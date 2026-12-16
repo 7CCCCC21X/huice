@@ -255,7 +255,7 @@ def empty_choices_hold() -> None:
     assert r["ok"] and {k: store.get("control:env")[k] for k in ("PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS")} == {"PREOPEN_LEVELS": "", "PREOPEN_BTC5_LEVELS": ""}, r
     assert len(bot.config.preopen.levels) == 1, "只挂第一档: the environment's deeper levels did not come back"
     r = bot.control_set({"SIM_MARKET_BLEND": ""})
-    assert r["ok"] and store.get("control:env")["SIM_MARKET_BLEND"] == "SSE:0.5" and bot.config.sim_market_blend == m.DEFAULT_SIM_MARKET_BLEND, r
+    assert r["ok"] and store.get("control:env")["SIM_MARKET_BLEND"] == "SSE:0.8" and bot.config.sim_market_blend == m.DEFAULT_SIM_MARKET_BLEND, r  # (1.155.26: 0.8)
     # the restore link (null) brings the environment's back
     assert bot.control_set({"PREOPEN_LEVELS": None, "SIM_MARKET_BLEND": None})["ok"]
     assert len(bot.config.preopen.levels) == 3 and bot.config.sim_market_blend == (("HK0625USDT", 0.5), ("SSE", 0.3))

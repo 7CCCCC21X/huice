@@ -141,6 +141,6 @@ assert bot.vols.calib == {}
 
 # --- /calib says it -------------------------------------------------------------------------------------------------------------
 text = bot.calibration_text(full=False)
-assert "个股卡：下面的逐日向前检验说校准更准时，SIGMA_CALIB 开着就按它定价，否则只评估——1.154.69）" in text, text
+assert "下面的逐日向前检验说校准更准时，SIGMA_CALIB 开着就按它定价，否则只评估——个股卡 1.154.69、指数卡 1.155.26 起）" in text, text
 assert "逐日向前检验（σ 校准" in text and "（校准更准）" in text and "（校准没有更准）" in text, text
 print("SIGMA_EXTRA_OK")
