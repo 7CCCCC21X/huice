@@ -378,10 +378,11 @@ async def the_page() -> None:
                 assert dict(bot.config.preopen_card_loss_lines)["BNB-15M"] == 300.0
                 # a card's own line saved here marks every card's card as changed (its tab's 改 count, 已改)
                 assert await page.eval_on_selector('#cards .set[data-key="PREOPEN_CARD_MAX_DAILY_LOSS_USD"]', "e => e.classList.contains('changed')")
-                # a list open is not drawn away under the hand by the page's five-second redraw (a box ticked is no reason to hold it)
-                held = await page.evaluate("""() => {const s=document.querySelector('#cardlines .cl-row select');s.focus();render();
+                # a list open is not drawn away under the hand by the page's five-second redraw (a box ticked is no reason to hold it) —
+                # a redraw that has something new to show (1.155.27: one with nothing new draws nothing: setSig)
+                held = await page.evaluate("""() => {const s=document.querySelector('#cardlines .cl-row select');s.focus();setSig="";render();
                   const kept=document.querySelector('#cardlines .cl-row select')===s;s.blur();
-                  const b=document.querySelector('#cardlines .cl-row input[data-part=pick]');b.focus();render();
+                  const b=document.querySelector('#cardlines .cl-row input[data-part=pick]');b.focus();setSig="";render();
                   return [kept, document.querySelector('#cardlines .cl-row input[data-part=pick]')!==b]}""")
                 assert held == [True, True], held
                 # 自定义…: a field, Enter saves; then the list shows the sum
@@ -449,8 +450,8 @@ async def the_page() -> None:
                 assert shape["select"] >= 38, shape  # (a thumb's: 38px and more on a touch screen)
                 assert not errors, errors
                 await ctx.close()
-                # --- a wide desk, the settings in one of two columns: the box narrow, the screen not — two lines a card all the same
-                # (the container's own rule: the phone's width rule is the fallback of a browser without container queries) ---------
+                # --- a wide desk: since 1.155.27 (the seventh outside audit, A2) the settings across the page — four columns, a card a
+                # line, as on a desk of 900 (they stood in one of two columns, a narrow box beside thousands of pixels of nothing) ------
                 desk = await browser.new_page(viewport={"width": 1280, "height": 900})
                 await desk.add_init_script(f"sessionStorage.setItem('ctlkey','{KEY}');localStorage.setItem('ctlsettab','预挂')")
                 await desk.goto(url)
@@ -458,7 +459,7 @@ async def the_page() -> None:
                 shape = await desk.evaluate("""() => {const r=document.querySelector('#cardlines .cl-row');const top=q=>Math.round(r.querySelector(q).getBoundingClientRect().top);
                   return {box: Math.round(document.getElementById('cardlines').getBoundingClientRect().width), name: top('.cl-name'), set: top('.cl-set'),
                           day: top('.cl-day'), line: getComputedStyle(r.querySelector('.cl-line')).display}}""")
-                assert shape["box"] < 600 and abs(shape["name"] - shape["set"]) <= 12 and shape["day"] > shape["name"] + 15 and shape["line"] == "none", shape
+                assert shape["box"] > 1100 and abs(shape["name"] - shape["set"]) <= 12 and abs(shape["day"] - shape["name"]) <= 12 and shape["line"] != "none", shape
                 await desk.close()
                 await browser.close()
         finally:

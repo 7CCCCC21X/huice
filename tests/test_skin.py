@@ -13,7 +13,8 @@
   against whatever scrolls under it), and no style sheet has a backdrop-filter.
 - Nothing the pages' content policy would block (img-src 'none': no url() in a style sheet); no :has() on the control page
   (UI-P1-12); the skin's tokens in the light theme and in both dark blocks of each page, the two dark blocks alike.
-- The title's mark on the control and review pages (22 px, drawn by gradients alone), the board's live dot as it was; the titles'
+- The title's mark on the control and review pages (22 px, drawn by gradients alone), the board's live dot as it was (since 1.155.27
+  its ring a layer of its own, grown and faded: no box-shadow animated, painted afresh each frame); the titles'
   words; no page wider than its window; the accent the links and buttons had; no line under the words of the board's link pills.
 - On the control page nothing's colour is eased in: a switch thrown shows its new colour at once (its checks read the colours the
   moment after a click, and so does its user); a transition there is of a shadow or of a press alone.
@@ -137,6 +138,7 @@ const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) +
       const bar = s => { const e = q(s); return e ? [cs(e).position, alpha(cs(e).backgroundColor), cs(e).backdropFilter || 'none', cs(e).webkitBackdropFilter || 'none'] : null };
       const tiles = [...document.querySelectorAll('#tiles .tile')].map(t => [t.querySelector(':scope>.v.ok') ? 'ok' : t.querySelector(':scope>.v.bad') ? 'bad' : '', cs(t).backgroundImage.includes('linear-gradient'), cs(t).backgroundColor]);
       return { over: document.documentElement.scrollWidth - innerWidth, title: h1.textContent, mark: [mark.width, mark.height, mark.backgroundImage.includes('linear-gradient'), mark.animationName, mark.borderRadius],
+        ring: (r => [r.content, r.animationName, r.position, r.willChange])(cs(h1, '::after')),
         body: [cs(document.body).backgroundColor, (cs(document.body).backgroundImage.match(/radial-gradient/g) || []).length], bg: cs(document.documentElement).getPropertyValue('--bg').trim(),
         card: cs(document.documentElement).getPropertyValue('--card').trim(), bar: bar('#bar'), fbar: bar('#fbar'), has: CSS.supports('selector(:has(a))'), tiles,
         plain: ['--bg', '--muted'].map(v => { const i = document.createElement('i'); i.style.color = 'var(' + v + ')'; document.body.append(i); const c = cs(i).color.match(/[\d.]+/g).slice(0, 3).map(Number); i.remove(); return c }),
@@ -230,7 +232,9 @@ async def browser_check() -> None:
         assert (info["bar"] is not None) == (page == "control") and (info["fbar"] is not None) == (page == "board"), (name, info["bar"], info["fbar"])
         # the title: its words, and its mark (the board's is its live dot)
         if page == "board":
-            assert info["title"] == "收盘涨跌概率" and info["mark"][:2] == ["9px", "9px"] and info["mark"][3] == "pulse", (name, info["title"], info["mark"])
+            assert info["title"] == "收盘涨跌概率" and info["mark"][:2] == ["9px", "9px"] and info["mark"][3] == "none", (name, info["title"], info["mark"])
+            # (1.155.27, the seventh outside audit: its ring a layer of its own, scaled and faded — no shadow painted afresh every frame)
+            assert info["ring"][1] == "ring" and info["ring"][2] == "absolute" and "transform" in info["ring"][3], (name, info["ring"])
         else:
             assert info["title"] == {"journal": "模拟交易复盘", "control": "交易控制台"}[page], (name, info["title"])
             assert info["mark"][:3] == ["22px", "22px", True] and info["mark"][3] == "none" and info["mark"][4] == "7px", (name, info["mark"])

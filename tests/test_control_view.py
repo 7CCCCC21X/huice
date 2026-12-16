@@ -97,6 +97,7 @@ assert "td:nth-child(5)" not in page and "#orders td.stc{" in page, "R03: the st
 assert re.search(r"(?<!\{)#checks table\{min-width:720px\}", page) is None and "@media(min-width:801px){#checks table{min-width:720px}}" in page
 assert "a{color:var(--best)}" in page and "font-variant-numeric:tabular-nums" in page
 assert "@media(max-height:480px){.bar,.setnav{position:static}}" in page and "@media(pointer:coarse){" in page
+assert page.index("@media(max-height:480px){#stale{position:static}}") > page.index("#stale{position:sticky;")  # (1.155.27: the stale line too — after its own rule)
 assert 'inp.setAttribute("aria-label",name)' in page and 'go.setAttribute("aria-label","保存 "+name)' in page
 assert 'b.setAttribute("aria-pressed",recTab===k?"true":"false")' in page
 assert ".opt.off{opacity" not in page and ".opt.sw.off{text-decoration:none" in page, "A05: no fade, no strike-through on a switch that is off"

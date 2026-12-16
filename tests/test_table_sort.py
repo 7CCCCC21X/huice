@@ -21,7 +21,7 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 
 page = m.JOURNAL_PAGE
-for want in ("function sortable(t,key)", "function cellKey(td)", 'localStorage.getItem("jsort")', "th.srt[data-sort=desc]::after", "queueMicrotask(apply)",
+for want in ("function sortable(t,key)", "function cellKey(td)", 'localStorage.getItem("jsort")', "th.srt[data-sort=desc]::after", "queueMicrotask(()=>{if(SORTS[id()])apply()})",
              '"成本"],rows.concat([g])', "{total:true}"):
     assert want in page, want
 

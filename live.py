@@ -8465,7 +8465,10 @@ class LiveBot(core.Bot):
         held = self.__dict__.get("preopen_page_held")
         now = time.monotonic()
         if held is None or held[0] is not self.preopen or now - held[1] >= self.PREOPEN_PAGE_SECONDS:
-            block = {"status": self.preopen.status(), "reserved_usd": self.preopen.risk()}
+            # 1.155.27 (the seventh outside audit, backend 2): the mode's state in a few cheap words (Controller.health), not status():
+            # the page never showed that text, and it read every record — 0.1 to 0.25 s on the event loop every 15 s at 65,000
+            health = getattr(self.preopen, "health", None)
+            block = {"health": health() if callable(health) else {}, "reserved_usd": self.preopen.risk()}
             if why := str(getattr(self.preopen, "loss_stop", lambda: "")() or ""):
                 block["loss_stop"] = why  # 1.155.12: why its own loss line holds it (left out while it does not)
             if names := list(getattr(self.preopen, "cards_stopped", lambda: [])() or []):

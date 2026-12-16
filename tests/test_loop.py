@@ -430,19 +430,22 @@ async def control_page():
     built = []
     stand_in = dict(risk=lambda: 12.5, alive=True, winding="", daily_pnl=lambda: 0.0, account_rows=None, account_at=0, limited_at=(), request_rate=lambda: None,
                     now=lambda: NOW, filled_by_outcome=lambda days=3: {}, manual_pause=False, error="")
-    bot.preopen = types.SimpleNamespace(status=lambda: (built.append(1), f"状态 {len(built)}")[1], **stand_in)
+    # (1.155.27, the seventh outside audit: the page holds the mode's few cheap words, health(), never status() — every record read)
+    statuses = []
+    bot.preopen = types.SimpleNamespace(status=lambda: statuses.append(1) or "状态", health=lambda: (built.append(1), {"hold": f"状态 {len(built)}"})[1],
+                                        **stand_in)
     first = bot.control_payload()["preopen"]
-    assert first == {"status": "状态 1", "reserved_usd": 12.5} and bot.control_payload()["preopen"] == first and built == [1]
-    first["status"] = "改了"  # (the page's copy is its own)
-    assert bot.control_payload()["preopen"]["status"] == "状态 1"
+    assert first == {"health": {"hold": "状态 1"}, "reserved_usd": 12.5} and bot.control_payload()["preopen"] == first and built == [1]
+    first["health"] = "改了"  # (the page's copy is its own)
+    assert bot.control_payload()["preopen"]["health"] == {"hold": "状态 1"}
     held = bot.preopen_page_held
     bot.__dict__["preopen_page_held"] = (held[0], held[1] - bot.PREOPEN_PAGE_SECONDS - 1, held[2])  # ...fifteen seconds on
-    assert bot.control_payload()["preopen"]["status"] == "状态 2" and len(built) == 2
+    assert bot.control_payload()["preopen"]["health"] == {"hold": "状态 2"} and len(built) == 2
     assert (await bot.control_action({"action": "没有这个动作"}))["ok"] is False  # whatever the page asked for, done or refused
-    assert "preopen_page_held" not in bot.__dict__ and bot.control_payload()["preopen"]["status"] == "状态 3"
-    other = types.SimpleNamespace(status=lambda: "另一个", **{**stand_in, "risk": lambda: 0.0})
+    assert "preopen_page_held" not in bot.__dict__ and bot.control_payload()["preopen"]["health"] == {"hold": "状态 3"}
+    other = types.SimpleNamespace(health=lambda: {"hold": "另一个"}, **{**stand_in, "risk": lambda: 0.0})
     bot.preopen = other  # the mode started again: never the copy of the controller before
-    assert bot.control_payload()["preopen"]["status"] == "另一个"
+    assert bot.control_payload()["preopen"]["health"] == {"hold": "另一个"} and not statuses
 
 
 async def the_rule_taker_first():

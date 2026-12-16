@@ -88,7 +88,7 @@ assert m.JOURNAL_PAGE.count('id="totop"') == m.CONTROL_PAGE.count('id="totop"') 
 # the control page: a phone's bar, the touch sizes, the way back up (a transition there is of a shadow or a press alone: test_skin)
 for rule in (".bar>.state,.bar>a.chip{order:-2}.bar>.chip[data-k=day]{order:-1}.bar .state .pre{display:none}", ".bar .fstop{min-height:32px}",
              ".jump a{padding:8px 0}", '.bar a.chip{padding:5px 10px;position:relative}.bar a.chip::after{content:"";position:absolute;inset:-4px 0}', ".tab,.gtab{min-height:36px}", ".opt{min-height:38px}", "button.lnk{min-height:34px}", ".set .hint .more{padding:8px 6px;margin:-8px -4px}",
-             "#orders td.mkt a{display:inline-block;padding:8px 0;margin:-8px 0}", "#orders td.act button{min-height:38px}",
+             "#orders td.mkt a,#checks a{display:inline-block;padding:8px 0;margin:-8px 0}", "#orders td.act button{min-height:38px}",  # (1.155.27: 挂单检查's links too)
              "#totop{position:fixed;", "transition:transform .2s}#totop.show{visibility:visible;transform:none}"):
     assert rule in control, rule
 assert 'dayChip.dataset.k="day"' in m.CONTROL_PAGE and 'el("span","pre",pre[0])' in m.CONTROL_PAGE

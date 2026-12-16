@@ -1,8 +1,29 @@
 # 测试与交付状态
 
-版本：1.155.26
+版本：1.155.27
 
 ## 已完成
+
+- 1.155.27（第七份外部审计，对 1.155.26：安全、性能、控制台 UI。用户把审计原文贴过来；按之前的做法，先四路并行核实，属实的改，补测试、逐处撤回核对、跑三套全量测试）。
+
+  **做法**
+  - 安全：`ACCOUNT_COMMANDS` 加 `/sim` `/markout` `/tally`（群里不回）；`sim_notify` 接了真实账户（`live_key` 或 `sim_has_real()`）时只发 chat > 0 的订阅，一个都没有就发 `admin_id`。`WebServer.stream` 多一个 `reader`：另起一个 `reader.read(1)` 等对方断开，主循环 `asyncio.wait({gone}, timeout=STREAM_SECONDS)`，读到 EOF 或出错就结束；读到字节就再起一个。`client_of`：内网、共享地址只有 `private_proxy()`（Railway 或 `WEB_TRUST_PROXY=on`）时才当代理。`key_alert` 的 `key_told` 三格（任何、锁地址、锁全站），锁全站有自己的 60 秒冷却。`preopen.Controller.place_pair`：`card_stop = self.card_stopped(key, start)` 进撤回条件，这一对标 `free=True`，原因写 `card_stop_text`。`plain_rpc_hosts` 列出 `http://` 且不是本机、内网、`localhost`、`*.railway.internal` 的主机名：启动 `LOG.warning`、`/diag` 一行。
+  - 复盘预算排队：`WebServer.warm_gate`（一把 `asyncio.Lock`，第一次用时建）包住 `warm_turn` 整个过程（建 job 到 `close`）；轮到时这份已不到期（`due`）就不算。
+  - 预挂状态：`Controller.health()` 返回 `alive`、`winding`、`hold`、`error`（截 300 字）、`reconcile`（`found` 条数和 `recon.line(...)`）；`LiveBot.preopen_page` 用它代替 `status()`。
+  - 实时推送：`WebServer.live_shown` 把 live.json 去掉时钟、每张卡的数按 `LIVE_SHOWN` 的位数取整（概率、公平价、σ 4 位，剩余时间、z 3 位，放宽倍数和涨跌幅 2 位），`live_body` 的比较串用它；推出去的仍是原样的整份。
+  - 概率页：`SHOWN` / `shown()` / `shownSig()`；`patchLive` 按显示位数比较，没变的不写进 `last`；`load()` 的 `sig` 用 `shownSig(d.items)`；`drawSections` 的栏目顺序不算 `g-flat`；小圆点 `h1:before` 不再动，`h1:after` 是圈（`transform` + `opacity` 的 `@keyframes ring`），减少动态时不显示；`@keyframes pulse` 删了。
+  - 复盘页：`load()` 用 `r.text()` 读，和上次画完整页的那份（`load.txt`）一字不差、不是点“刷新”（`reread` 设 `load.asked`）、不是载入更早的、没在找链接里的那笔时，`render(true)` 只画 `summary()` 和 `analysis()`；`loadAna()`、`loadDetail`、`wkView()` 照旧。状态筛选的按钮 `filters();renderList()`。`analysis()` 的表只在 `anaOpen` 时生成（`analysis.later`），标题和“开盘前预挂一节”的链接展开时补生成。`sortable` 只在有保存的排序时 `apply()`。`keepFold`（`FOLDS`，存 `localStorage` 的 `jfolds`，最多 60 个）给 `bigTable`、`hint`、EV 曲线的点。
+  - 控制台：`setSig` / `recSig`（设置、每张卡的线、今天的按卡盈亏 / 记录的 JSON），`render()` 只在变了时调 `renderSettings` / `renderRecords`，它们真画了才记下（下拉框按住时不算）。`livestate` 的受限文字和黄色；`act` 给按下的按钮 `doing` / `aria-busy` / `disabled`，`render` 保留；慢操作马上 `toast`；`redeem` 走 `askAct` 先问；`#stale` 矮窗口 `position:static`（放在它自己的规则后面）；`renderExceptions` / `renderLive` 读 `data.preopen.health`；空“保存”提示；`pick` 成功后清同一份草稿；订单号截短、状态去掉订单号；`#quick` 和 `#settings` 外面的 `.col` 加 `span`；`cardLines` 的搜索、折叠收起取消勾选、`cl-float`、`.nw`、停卡的文字和提示、`SEL_HOLD_MS` / `selAt`、批量下拉选完 `blur`、清空的自定义框也是草稿；颜色和点按区域的 CSS。
+
+  **测试**：`test_audit9_sec`（安全部分，上一个提交里）、`test_audit9_web`、`test_audit9_pages`（都是新的）
+  - `test_audit9_sec`：群里 `/sim` `/markout` `/tally` 不回、私聊回；接了真实账户 EV 提醒只发私聊、没有私聊发管理员；推送连接对方一断就结束、名额马上空出；不在 Railway 时内网地址不当代理、`WEB_TRUST_PROXY=on` 时当；锁全站的提醒 60 秒冷却、不影响另外两种；预挂发单途中触发单张卡止损时两张单都撤；`plain_rpc_hosts` 的各种地址。
+  - `test_audit9_web`：四份预算同时要时同一时间只有一份在算、每份的几段连在一起、四份都存下；轮到时已算好的不再算；推送比较串对显示不到的变化不变、对显示得到的（概率、z、剩余时间、公平价、涨跌幅、报价时间、价格文字）都变，推出去的是原样的；`health()` 的各项、错误截断、`preopen_page` 不调 `status()`。
+  - `test_audit9_pages`（浏览器）：概率页显示不到的漂移不重画、不写进数据，显示得到的重画一次；`shownSig` 的取整；整份数据漂移不重画、变化重画；重画不动栏目；小圆点、减少动态。复盘页同一份数据不重画列表和卡（总结和分析照画）、点“刷新”和新记录整页重画、状态筛选只画列表、分析折叠时不生成表、展开时生成、没排序的表不动、折叠状态保持到重开页面。控制台宽屏整行、刷新没变化不重画设置和记录、变了只画变的那块；受限的文字和颜色；领取先问、取消不发；按钮忙的样子和慢操作提示；预挂健康在待处理和状态行；订单号；空保存提示和预设清草稿；底部“已勾”条和去批量设；下拉框按住 15 秒后放开；批量下拉选完放开焦点；清空的自定义框；搜索卡名；折叠收起取消勾选；“15 分钟”不断行；停卡文字；矮窗口。
+  - 跟着改的旧测试：`test_card_lines`（重画要有新东西才发生；1280 宽时设置占满一行、一行一张卡）、`test_control_view`、`test_phone_ux`、`test_table_sort`（改了的 CSS 和代码文字）、`test_skin`（小圆点的圈）、`test_loop`（预挂块读 `health` 不读 `status`）、`test_audit5_main`（100.64 当代理要在 Railway 或 `WEB_TRUST_PROXY=on` 下）、`test_review_refresh`（页面时钟装在固定时间：真实日期已经走到测试数据的“现在”）。
+
+  **核实时没成立或没改的**：控制口令加有效期 / 吊销（价值低，还可能重新弄出把自己锁在外面的问题）；Dockerfile 非 root、固定镜像摘要；慢速连接（Railway 前面有代理）；概率页窄屏标签溢出（手机上没有）；复盘导出的 CSV 和带筛选的分析仍一次算完（只在点的时候算、留着用、避开规则吃单和预挂撤单的时段；放到线程里不行：SQLite 连接属于主循环的线程）；归档、`/calib` 读两遍、收盘计算、链上请求并发、几个内存里的表（实测毫秒级或只在长时间停机后一次）。审计说错的：`?full=1` 早已分段预算；`Controller.kept`、概率页的 seen / changedAt 有上限；iOS 那条说法不成立。
+
+  **结果**：三套全量测试都是 186/186（Python 3.13 且必须跑浏览器检查、Python 3.12、按镜像的文件布局）；63 处改动逐处撤回再跑测试，全部被抓到（第一次有一处没抓到：批量下拉框选完放开焦点——测试里程序选值时下拉框本来就没拿到焦点；测试改成先让它拿到焦点，再撤回就抓到了）。第一轮三套全量里 `test_control` 都没过：它在 Node 里用不带设置列表的假数据跑“待处理”，新加的预挂健康那一行直接读了设置列表——加了保护（没有设置列表时当没开），重跑三套。
 
 - 1.155.26（定价三处改动。用户 12-16 看了 12-15 快照文件的回测后选：“指数卡校准过检验才用”“个股卡按开盘波动大来算”“上证往市场价靠到 0.8”）。
 

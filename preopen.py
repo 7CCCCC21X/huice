@@ -5701,6 +5701,23 @@ class Controller:
         ids, hashes = self.ledger.known()
         return [r for r in rows if str(r.get("id")) not in ids and live.order_hash_of(r) not in hashes]
 
+    def health(self) -> dict:
+        """1.155.27 (the seventh outside audit: backend 2, control page B3): the mode's state for the control page, each part cheap —
+        whether it runs (alive; winding: why it winds down), what holds new pairs now (hold), the last placement error, and the
+        reconciliation's latest line with the windows that did not match. The page held status() before — every record read, 0.1 to
+        0.25 s on the event loop at 65,000 every 15 s — and never showed it; /preopen still answers with the whole of it."""
+        out: dict = {"alive": bool(self.alive)}
+        if self.winding:
+            out["winding"] = str(self.winding)
+        with contextlib.suppress(Exception):
+            if self.alive and (why := self.hold()):
+                out["hold"] = str(why)
+        if self.error:
+            out["error"] = str(self.error)[:300]
+        with contextlib.suppress(Exception):
+            out["reconcile"] = {"found": len(self.recon.found), "line": self.recon.line(self.reconciling()).strip()}
+        return out
+
     def risk(self) -> float:
         """The money this mode may have tied up: every order that may exist (sent, or sent for all we know) at its full
         size, until its pair is accounted — by the final reads after a cancel (nothing filled) or by the official
