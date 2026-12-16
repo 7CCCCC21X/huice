@@ -1725,7 +1725,7 @@ class Config:
     sse_sigma_extra: float = 1.0               # SSE_SIGMA_EXTRA (1.154.69; 1.154.79: 1, the 1.5 withdrawn): the SSE card's in-session σ times this on top of SIGMA_CALIB's factor (Bot.sse_odds)
     # SIM_MARKET_BLEND (1.154.79): (card key, weight) — the trader judges that card's sides by its fair price taken this far toward the
     # market's own (Bot.sim_fair: market_view); none listed = the model alone
-    sim_market_blend: tuple = (("SSE", 0.5),)
+    sim_market_blend: tuple = (("SSE", 0.8),)  # (DEFAULT_SIM_MARKET_BLEND: from_env sets it; 1.155.26: 0.8)
     big_move_sigmas: float = 1.5               # PROB_BIG_MOVE_SIGMAS: a daily card's σ ahead is widened once the day's move passes this many daily σ (big_move_widen); 0 = never
     sim_after_hours_max_shares: float = 300.0  # SIM_AFTER_HOURS_MAX_SHARES: after hours a market's side holds at most this many shares (positions and orders); 0 = no limit
     sigma_calib: bool = True      # SIGMA_CALIB: a 15-minute card's σ times the factor its windows' moves imply (Bot.sigma_calib)

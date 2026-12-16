@@ -136,8 +136,9 @@ def sse(fair_up, bids, asks, at, fetched=None):
 
 async def exit_line_stale_crossed() -> None:
     now = BJ(11, 27, 10, 40)
-    bot, step, _ = paper(now, SIM_WAYS="maker", SIM_MARKETS="close", SIM_MAKER_FLOOR_SHARES="0")
-    assert bot.sim_blend(sse(0.5, [], [], now)) == 0.5, "SIM_MARKET_BLEND unset: SSE halfway"
+    # (halfway set here: the figures below are worked on it — the default is 0.8 since 1.155.26, tests/test_calib_gates.py)
+    bot, step, _ = paper(now, SIM_WAYS="maker", SIM_MARKETS="close", SIM_MAKER_FLOOR_SHARES="0", SIM_MARKET_BLEND="SSE:0.5")
+    assert bot.sim_blend(sse(0.5, [], [], now)) == 0.5, "SIM_MARKET_BLEND SSE:0.5: SSE halfway"
     tid = f"{SSE_SLUG}|up|挂"
     await step(now, sse(0.80, [("0.55", "300")], [("0.58", "400")], now))  # judged at 68.25¢: a 55¢ bid worth 13.25¢
     t = bot.sim_trades()[tid]
@@ -194,7 +195,7 @@ def own_order(price, side="up", state="open", answered=None, **extra):
 
 def market_view_own_orders() -> None:
     now = BJ(11, 27, 10, 40)
-    bot = make_bot()  # LIVE=on: our orders are Predict's book's
+    bot = make_bot(SIM_MARKET_BLEND="SSE:0.5")  # LIVE=on: our orders are Predict's book's (halfway set: the figures below are on it)
     assert not bot.sim_paper() and bot.sim_blend(sse(0.6, [], [], now)) == 0.5
     tid = f"{SSE_SLUG}|up|挂"
     # nobody bids 涨 but our 1¢ floor order; asks at 22¢; the model says 60¢ — halfway to a market bidding nothing is 30¢
@@ -220,7 +221,7 @@ def market_view_own_orders() -> None:
     two = sse(0.62, [("0.40", "300")], [("0.45", "100"), ("0.50", "300")], now)
     assert bot.sim_own_book(two) == [("down", 0.55, 100.0)] and abs(bot.sim_market_view(two, "up") - 0.45) < 1e-12
     # paper: a paper order is on no book — the 1¢ bid the book shows is somebody's
-    pbot, _, _ = paper(now, SIM_WAYS="both", SIM_MARKETS="close")
+    pbot, _, _ = paper(now, SIM_WAYS="both", SIM_MARKETS="close", SIM_MARKET_BLEND="SSE:0.5")  # (halfway, as above)
     pbot.sim_save([(tid, {**own_order(0.01, floor=True), "live": None})])
     assert pbot.sim_own_book(mk) == [] and abs(pbot.sim_market_view(mk, "up") - 0.115) < 1e-12 and abs(pbot.sim_fair(mk, "up")[0] - 0.3575) < 1e-12
 
