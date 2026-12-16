@@ -795,7 +795,9 @@ async def the_page() -> None:
                     body = json.dumps(payload).encode()
                 await route.fulfill(status=200, headers={**heads, **plan["heads"]}, body=body)
             await page.route(lambda u: "/journal.json" in u and "cards=" not in u and "ev=" not in u and "levels=" not in u and "rows=" not in u, answer)
-            await page.clock.install()
+            # (the page's clock two hours before the bot's NOW, whatever the real date: a body's server_ms (NOW) never reads as minutes
+            # old where the check means a fresh one — on 12-16 after 10:02 the real clock made every body "137 分钟前算的")
+            await page.clock.install(time=(NOW - 2 * 3_600_000) / 1000)
             await page.goto(url)
             assert await wait_until(lambda: len(asked) >= 1)
             state = "({fresh:freshAt-Date.now(),fails,same,busy:!!load.busy,timer:!!nextT,meta:document.getElementById('meta').textContent,force:!!document.getElementById('forcebtn')})"

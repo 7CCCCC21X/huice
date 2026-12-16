@@ -211,25 +211,28 @@ class Peer:
 def who_asks() -> None:
     of = m.WebServer.client_of
     xff = lambda *values: "".join(f"X-Forwarded-For: {v}\r\n" for v in values)
-    # Railway's edge connects from the shared space (100.64.0.0/10): its X-Forwarded-For is the viewer (1.154.84: the edge's own address)
-    assert of("Host: x\r\n" + xff("203.0.113.9"), Peer("100.64.0.2")) == "203.0.113.9"
-    assert of(xff("203.0.113.9"), Peer("::ffff:100.64.0.7")) == "203.0.113.9"
-    assert of(xff("6.6.6.6, 203.0.113.9"), Peer("100.127.255.254")) == "203.0.113.9", "the entry the proxy appended"
-    # a line of the client's own ahead of the proxy's: every line in order, the last entry (1.154.84: the client's 6.6.6.6)
     import os
     kept = os.environ.get("WEB_TRUST_PROXY")
-    os.environ["WEB_TRUST_PROXY"] = "on"  # (1.155.18, P2-15: a private peer is the proxy only where one is known to be: here, said so)
+    # (1.155.18, P2-15: a private peer is the proxy only where one is known to be — on Railway or said so; 1.155.27, the seventh
+    # outside audit A3: a peer in the shared space too — tests/test_audit9_sec.py. Here, said so)
+    os.environ["WEB_TRUST_PROXY"] = "on"
     try:
+        # Railway's edge connects from the shared space (100.64.0.0/10): its X-Forwarded-For is the viewer (1.154.84: the edge's own address)
+        assert of("Host: x\r\n" + xff("203.0.113.9"), Peer("100.64.0.2")) == "203.0.113.9"
+        assert of(xff("203.0.113.9"), Peer("::ffff:100.64.0.7")) == "203.0.113.9"
+        assert of(xff("6.6.6.6, 203.0.113.9"), Peer("100.127.255.254")) == "203.0.113.9", "the entry the proxy appended"
+        # a line of the client's own ahead of the proxy's: every line in order, the last entry (1.154.84: the client's 6.6.6.6)
         assert of(xff("6.6.6.6", "203.0.113.9"), Peer("10.0.0.5")) == "203.0.113.9"
         assert of(xff(""), Peer("10.0.0.5")) == "10.0.0.5"
+        assert of(xff("6.6.6.6, 7.7.7.7", "203.0.113.9"), Peer("100.64.0.2")) == "203.0.113.9"
+        assert of("Host: x\r\n", Peer("100.64.0.2")) == "100.64.0.2"  # (no header: the peer)
     finally:
         if kept is None:
             os.environ.pop("WEB_TRUST_PROXY", None)
         else:
             os.environ["WEB_TRUST_PROXY"] = kept
-    assert of(xff("6.6.6.6, 7.7.7.7", "203.0.113.9"), Peer("100.64.0.2")) == "203.0.113.9"
-    # as before: a peer that is no proxy is itself, whatever the header says; no header — the peer
-    assert of(xff("6.6.6.6"), Peer("8.8.4.4")) == "8.8.4.4" and of("Host: x\r\n", Peer("100.64.0.2")) == "100.64.0.2"
+    # as before: a peer that is no proxy is itself, whatever the header says
+    assert of(xff("6.6.6.6"), Peer("8.8.4.4")) == "8.8.4.4"
     assert of(xff("203.0.113.9"), Peer("127.0.0.1")) == "203.0.113.9"
     # 1.155.18 (the sixth outside audit, P2-15): ...and a private peer, not on Railway nor told: itself — a viewer on the same LAN, whose
     # own X-Forwarded-For was taken (a new address at each guess, past the per-address lock)

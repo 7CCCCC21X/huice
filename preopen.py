@@ -6810,7 +6810,10 @@ class Controller:
             self.ledger.delete(pair["slug"])
             LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], self.error)
             return ""
-        if pair["phase"] != "active" or self.now() >= pair["cancel_ms"] or self.withdrawing():
+        # 1.155.27 (the seventh outside audit, A6): its card's own loss line tripped during the two POSTs (check_card_stops) — withdrawn
+        # here as an operator's stop is, free; it waited for the cancellation loop's next pass, behind a long withdrawal's batches
+        card_stop = self.card_stopped(str(pair.get("key") or ""), int(pair["start_ms"]))
+        if pair["phase"] != "active" or self.now() >= pair["cancel_ms"] or self.withdrawing() or card_stop:
             if pair["phase"] == "active":
                 # Audit PRE-PAUSE-STRIKES: still active = both sides confirmed (an unconfirmed side made it "closing" in send,
                 # and that still counts): withdrawn here only for its cancel time or an operator's stop that came during the
@@ -6818,7 +6821,8 @@ class Controller:
                 pair["free"] = True
             if pair["slug"] in self.cancelling:
                 pair["recancel"] = True  # 1.154.76 (P0-4): another pass is withdrawing it now — once more the moment it ends (cancel_pair)
-            await self.cancel_pair(pair, "单边未确认或已到撤单时间")
+            await self.cancel_pair(pair, self.card_stop_text(str(pair.get("key") or "")) if card_stop and pair["phase"] == "active"
+                                   else "单边未确认或已到撤单时间")
         LOG.info("开盘前预挂 %s：%s", pair["slug"], {s: o["state"] for s, o in pair["orders"].items()})
         return ""
 

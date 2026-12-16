@@ -334,6 +334,30 @@ def preopen_keys_of(env: Mapping) -> tuple[str, tuple[str, ...]]:
     return home, tuple(more)
 
 
+def plain_rpc_hosts(urls: str) -> list[str]:
+    """1.155.27 (the seventh outside audit, B): the hosts of BSC_RPC_URL's nodes reached over plain http:// that are not this machine,
+    a private network or Railway's own (``*.railway.internal``) — on the way to such a node anyone could falsify the balances,
+    allowances and receipts read, or hold a broadcast back (a signed transaction itself cannot be altered, nor the key read). Allowed
+    as before (refused, a running bot set that way would not start again); said at the start and in /diag. Hosts alone: a node's
+    address may carry its own API key."""
+    out: list[str] = []
+    for url in (u.strip() for u in (urls or "").split(",") if u.strip()):
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "http" or not host:
+            continue
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback or ip.is_private:
+                continue
+        except ValueError:
+            if host == "localhost" or host.endswith(".railway.internal"):
+                continue
+        if host not in out:
+            out.append(host)
+    return out
+
+
 def bounded_int(env: dict[str, str], key: str, default: int, low: int, high: int) -> int:
     try:
         value = int(env.get(key, str(default)))
@@ -22307,7 +22331,7 @@ class WebServer:
         # 1.155.25: the wrong keys of the last CONTROL_LOCK_SECONDS — (monotonic, client) — when the owner was last told of one and of a
         # lock (key_alert), and the counts since the start for /diag (key_line)
         self.key_seen: list[tuple[float, str]] = []
-        self.key_told = [-math.inf, -math.inf]
+        self.key_told = [-math.inf, -math.inf, -math.inf]  # (any, a lock, the lock for all: 1.155.27)
         self.key_stats = {"wrong": 0, "locks": 0, "everyone": 0, "last_ms": 0}
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
@@ -22838,7 +22862,9 @@ class WebServer:
             # 1.155.18 (the sixth outside audit, P2-15): a private peer is a proxy only where one is known to be in front — on Railway, or
             # WEB_TRUST_PROXY=on. Run elsewhere (a container on a LAN, reached directly), any viewer on that network is a private
             # address: its own X-Forwarded-For was taken — a new address at each guess, past the per-address lock and the streams' cap
-            proxied = ip is None or ip.is_loopback or ip in WebServer.PROXY_SHARED or (ip.is_private and WebServer.private_proxy())
+            # 1.155.27 (the seventh outside audit, A3): the shared space likewise — reached directly through Tailscale or a carrier's NAT
+            # (100.64.0.0/10), a peer's own header was taken: a new address at each guess, and any text in the key notice
+            proxied = ip is None or ip.is_loopback or ((ip.is_private or ip in WebServer.PROXY_SHARED) and WebServer.private_proxy())
         except ValueError:
             proxied = False
         lines = re.findall(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]*)", head)
@@ -23003,12 +23029,19 @@ class WebServer:
         not the owner (Bot.key_notice: the private chat). Never raises: a key's answer never waits on it."""
         try:
             seen = self.__dict__.setdefault("key_seen", [])
-            told = self.__dict__.setdefault("key_told", [-math.inf, -math.inf])
+            told = self.__dict__.setdefault("key_told", [-math.inf, -math.inf, -math.inf])  # (any, a lock, the lock for all)
+            told.extend([-math.inf] * (3 - len(told)))
             stats = self.__dict__.setdefault("key_stats", {"wrong": 0, "locks": 0, "everyone": 0, "last_ms": 0})
             wall = int(time.time() * 1000)
             seen[:] = [(t, c) for t, c in seen[-999:] if now - t < self.CONTROL_LOCK_SECONDS] + [(now, client)]
             stats.update(wrong=stats["wrong"] + 1, locks=stats["locks"] + bool(locked), everyone=stats["everyone"] + bool(everyone), last_ms=wall)
-            if everyone or (locked and now - told[1] >= self.KEY_LOCK_ALERT_SECONDS):
+            if everyone:
+                # 1.155.27 (the seventh outside audit, A5): the lock for all at most every KEY_LOCK_ALERT_SECONDS too, on its own clock —
+                # a browser holding the trust mark is past that lock, and its fifty wrong keys at a time each told it again at once
+                if now - told[2] < self.KEY_LOCK_ALERT_SECONDS:
+                    return
+                told[0] = told[1] = told[2] = now
+            elif locked and now - told[1] >= self.KEY_LOCK_ALERT_SECONDS:
                 told[0] = told[1] = now  # (a lock's notice says the count as well)
             elif now - told[0] >= self.KEY_ALERT_SECONDS:
                 told[0] = now
@@ -23118,7 +23151,7 @@ class WebServer:
             split = urllib.parse.urlsplit(target)
             path, query = split.path, split.query
             if method.upper() == "GET" and self.is_stream(path):
-                await self.stream(writer, self.client_of(rest, writer))
+                await self.stream(writer, self.client_of(rest, writer), reader)
                 return
             if method.upper() == "POST" and self.is_control(path):
                 status, ctype, body = await self.control(reader, rest, self.client_of(rest, writer))
@@ -23192,12 +23225,16 @@ class WebServer:
         body = self.cached("live.json", build)
         return body, self.live_sig[1] if self.live_sig[0] is body else body
 
-    async def stream(self, writer: asyncio.StreamWriter, client: str = "-") -> None:
+    async def stream(self, writer: asyncio.StreamWriter, client: str = "-", reader: asyncio.StreamReader | None = None) -> None:
         """Server-sent events: Bot.live_payload as an ``event: live`` whenever the cards' figures change (its clock aside:
         live_body), checked every second (one build per second shared by every open stream); otherwise an ``event: beat``
         every STREAM_PING_SECONDS — the page's sign that the stream still stands (1.154.89: it reconnects when none comes; a
         comment, as before, it could not see). Ends when the viewer leaves, the bot stops, or after STREAM_LIFE_SECONDS (the
-        browser reconnects). STREAM_MAX at once, STREAM_PER_CLIENT of them from one ``client`` (client_of, 1.155.10)."""
+        browser reconnects). STREAM_MAX at once, STREAM_PER_CLIENT of them from one ``client`` (client_of, 1.155.10).
+        1.155.27 (the seventh outside audit, A2): ``reader`` (the request's) is watched for the viewer's leaving — its end of the
+        connection closed, read as EOF — and the stream ends at once. It ended only at the second write after: on a quiet stream
+        (one beat every STREAM_PING_SECONDS) its place stayed taken 20 to 40 seconds, and a viewer reloading the page eight times in
+        that while found the ninth stream refused (STREAM_PER_CLIENT), the page falling back to polling."""
         if self.streams >= self.STREAM_MAX or self.stream_by.get(client, 0) >= self.STREAM_PER_CLIENT:
             with contextlib.suppress(Exception):
                 writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n"
@@ -23207,6 +23244,7 @@ class WebServer:
             return
         self.streams += 1
         self.stream_by[client] = self.stream_by.get(client, 0) + 1
+        gone: asyncio.Future | None = None  # (the read that ends when the viewer leaves)
         try:
             writer.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\n"
                           "X-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
@@ -23226,10 +23264,21 @@ class WebServer:
                     writer.write(b"event: beat\ndata: " + self.json_body({"server_ms": self.bot.market.now_ms()}) + b"\n\n")
                     wrote = time.monotonic()
                 await self.drain(writer)  # (bounded: a viewer that stopped reading ends its stream, 1.154.76)
-                await asyncio.sleep(self.STREAM_SECONDS)
+                if reader is None:
+                    await asyncio.sleep(self.STREAM_SECONDS)
+                    continue
+                if gone is None:
+                    gone = asyncio.ensure_future(reader.read(1))
+                await asyncio.wait({gone}, timeout=self.STREAM_SECONDS)
+                if gone.done():
+                    if gone.cancelled() or gone.exception() is not None or not gone.result():
+                        break  # the viewer left (EOF) or its side of the connection failed: the stream's place is free now
+                    gone = None  # (a byte from it — an event stream reads nothing: watched again)
         except Exception:  # the viewer left (reset / broken pipe): nothing to report
             pass
         finally:
+            if gone is not None and not gone.done():
+                gone.cancel()
             self.streams -= 1
             if self.stream_by.get(client, 0) <= 1:
                 self.stream_by.pop(client, None)
@@ -23972,6 +24021,8 @@ class Bot:
             self.store.put("web_token", config.web_token)
         self.web: WebServer | None = None
         self.vols = VolBook(config.prob_vol, self.store)
+        if plain := plain_rpc_hosts(config.live_rpc):  # 1.155.27 (the seventh outside audit, B)
+            LOG.warning("BSC_RPC_URL 的节点 %s 用的是 http://（明文）：建议改成 https://", "、".join(plain))
         self.clocks: dict[str, tuple[float, int]] = {}  # 1.155.26: the stock cards' open-heavy clocks that passed their check (stock_clocks)
         if config.sigma_calib:
             with contextlib.suppress(Exception):
@@ -32147,12 +32198,18 @@ class Bot:
 
     def sim_notify(self, text: str) -> None:
         """A line to every active subscription (the administrator's chats), in the background (deliver): the model trader's
-        own notices (the EV check); nothing without Telegram."""
+        own notices (the EV check); nothing without Telegram. 1.155.27 (the seventh outside audit, A1): with a real account behind
+        the records (a real-trading key, or real orders in them) the private chats alone, as live_notify's — the EV check names the
+        real orders' settled count, expected value and dollar P&L, and a group subscribed for the price alerts read it every hour;
+        no private chat subscribed: the administrator's."""
         if self.telegram is None:
             return
-        for sub_id, sub in self.subscriptions().items():
-            if not sub.get("active"):
-                continue
+        real = bool(getattr(self.config, "live_key", "")) or self.sim_has_real()
+        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items()
+                   if sub.get("active") and (not real or int(sub.get("chat") or 0) > 0)}
+        if real and not targets and self.config.admin_id:
+            targets = {subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
+        for sub_id, sub in targets.items():
             self.sim_seq += 1
 
             async def send(sub: dict = sub, text: str = text) -> None:
@@ -34109,7 +34166,10 @@ class Bot:
         return {"ok": False, "message": "真实交易模块未加载（LIVE=off，没有配置 PREDICT_PRIVATE_KEY）：这里只能改模拟交易的参数。"}
 
     PRIVATE_COMMANDS = frozenset({"/live", "/preopen", "/rules"})  # the real trading's own: its account, orders, keys' figures
-    ACCOUNT_COMMANDS = frozenset({"/journal", "/summary", "/export", "/diag"})  # ...and these, once a real account is behind the records
+    # ...and these, once a real account is behind the records. 1.155.27 (the seventh outside audit, A1): /sim (the real orders and
+    # fills, the open positions, the last ten records), /markout (their P&L after the fill) and /tally (the pre-open windows' cost and
+    # P&L, as text and a file) too — the administrator asking in a group had every member read them
+    ACCOUNT_COMMANDS = frozenset({"/journal", "/summary", "/export", "/diag", "/sim", "/markout", "/tally"})
 
     def group_refusal(self, req: Request) -> str:
         """Why a command is not answered in a group ("" when it is): 1.155.18 (the sixth outside audit, P2-14) — what it shows is the
@@ -34786,6 +34846,9 @@ class Bot:
             lines.append(f"📑 复盘数据：{warmed}")
         if web is not None and (keyed := web.key_line()):  # 1.155.25: wrong control keys
             lines.append(f"🔐 控制口令：{keyed}")
+        if plain := plain_rpc_hosts(getattr(self.config, "live_rpc", "")):  # 1.155.27 (the seventh outside audit, B)
+            lines.append(f"⚠️ 链上节点：{'、'.join(plain)} 用的是 http://（明文）——路上的人能改余额、授权额度和交易回执的读数、"
+                         "压下要广播的交易（改不了签好的交易，也拿不到私钥）。把 Railway 变量 BSC_RPC_URL 改成 https:// 的地址")
         if self.reference_state:
             lines.append("🔄 后台刷新")
             for name, _ in self.reference_jobs():
