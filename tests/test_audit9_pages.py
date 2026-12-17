@@ -245,11 +245,16 @@ async def control(browser, url: str, sent: list) -> None:
     await page.evaluate("setTab = '预挂'; renderSettings()")
     rows = await page.eval_on_selector_all("#cardlines .cl-row input[data-part=pick]", "els => els.length")
     await page.check(f"#cardlines .cl-list .cl-row:nth-child({min(rows, 6)}) input[data-part=pick]")
+    # (1.155.29: the note while the bar that sets them is off the screen — a phone's window, the bar scrolled away above the list)
+    await page.set_viewport_size({"width": 390, "height": 520})
+    await page.evaluate("(() => { const c = document.getElementById('cardlines'); scrollTo(0, scrollY + c.getBoundingClientRect().bottom - innerHeight + 10) })()")
+    await page.wait_for_function("!document.querySelector('#cardlines .cl-float').classList.contains('near')")
     note = await page.evaluate("(() => { const f = document.querySelector('#cardlines .cl-float'); return f && [f.textContent, getComputedStyle(f).position] })()")
     assert note and note[0].startswith("已勾 1 张") and note[1] == "sticky", note
     await page.click("#cardlines .cl-float button")
     assert await page.evaluate("document.activeElement && document.activeElement.dataset.part") == "bsel"
     assert await page.evaluate("document.querySelector('#cardlines .cl-bulk').classList.contains('has')")
+    await page.set_viewport_size({"width": 1280, "height": 1000})
     await page.evaluate("clPick.clear(); setTab = '预挂'; renderSettings()")
     # A1: a list in the cards is held under the hand for SEL_HOLD_MS after it was last touched — no longer (it froze every figure)
     r = await page.evaluate("""() => { const s = document.querySelector('#cardlines .cl-row select'); s.focus();
@@ -295,7 +300,7 @@ async def control(browser, url: str, sent: list) -> None:
     # a card stopped today: when, at which line, and how to resume it, on its row
     r = await page.evaluate("""() => { const row = data.card_lines.find(x => x.card === 'BTC-15M'); data.preopen = {...data.preopen, card_day: {pnl: {'BTC-15M': -300}, stops: {'BTC-15M': {at: Date.parse('2026-12-16T02:05:00Z'), pnl: -300, line: 250}}}};
         setSig = ''; render(); const b = document.querySelector('#cardlines .cl-row[data-key="' + row.key + '"] .cl-now .badge.bad'); return b && [b.textContent, b.title] }""")
-    assert r and r[0] == "已停 10:05（线 $250）" and "要今天恢复：把它的线调大（大过今天已亏的 −$300.00）" in r[1], r
+    assert r and r[0] == "已停 10:05（线 $250） ⓘ" and "要今天恢复：把它的线调大（大过今天已亏的 −$300.00）" in r[1], r  # (1.155.29: ⓘ — a tap says it)
     # A5: a short window — the stale line not stuck over the page either
     await page.set_viewport_size({"width": 900, "height": 420})
     assert await page.evaluate("getComputedStyle(document.getElementById('stale')).position") == "static"

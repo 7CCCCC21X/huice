@@ -492,6 +492,7 @@ async function keys(browser, out) {
   s.slowKey = key;
   await page.click('#reload');
   await sleep(300);
+  if (await page.isVisible('#keyedit')) await page.click('#keyedit');  // (1.155.29: the key taken, its field behind 更换口令)
   await page.fill('#key', 'another-wrong-key');
   await page.press('#key', 'Enter');
   await page.waitForFunction(() => keyBad === true, null, { timeout: 8000 });

@@ -188,7 +188,7 @@ const { chromium } = require('playwright');
       const onPend = y => { const h = document.elementFromPoint((pb.left + pb.right) / 2, y); return !!h && (h === pend || pend.contains(h)) };  // (a tap at the bar's top and bottom edge)
       return { coarse: matchMedia('(pointer:coarse)').matches, bar: r(bar), state: r(state), pend: pend ? r(pend) : null, pendTap: pend ? [onPend(bb.top + 1.5), onPend(bb.bottom - 2.5)] : null, day: r(day), stop: r(stop), vw: innerWidth,
         text: state.textContent, shown: state.innerText, pre: pre ? getComputedStyle(pre).display : null, dom: [...bar.children].map(e => e.textContent.trim()),
-        dayClass: day.className, dayText: day.textContent, wrap: getComputedStyle(bar).flexWrap, beside: [at(sr.left - 4), at(sr.right + 8)], masks: ['::before', '::after'].map(w => { const c = getComputedStyle(stop, w); return [c.width, c.pointerEvents, c.backgroundColor === getComputedStyle(document.body).backgroundColor] }), scroll: [bar.scrollWidth, bar.clientWidth], tall: [bar.scrollHeight, bar.clientHeight] };
+        dayClass: day.className, dayText: day.textContent, wrap: getComputedStyle(bar).flexWrap, beside: [at(sr.left - 4), at(sr.right + 8)], masks: ['::before', '::after'].map(w => { const c = getComputedStyle(stop, w); return [c.width, c.pointerEvents, c.backgroundColor === getComputedStyle(document.body).backgroundColor, c.backgroundImage.startsWith('linear-gradient')] }), scroll: [bar.scrollWidth, bar.clientWidth], tall: [bar.scrollHeight, bar.clientHeight] };
     });
     out.controlPhone = { errors, bar: await bar() };
     out.controlPhone.targets = await page.evaluate(() => { const h = s => [...document.querySelectorAll(s)].filter(e => e.offsetParent).map(e => Math.round(e.getBoundingClientRect().height * 10) / 10);
@@ -385,7 +385,7 @@ async def browser_check() -> None:
     assert dom[:3] == ["LIVE=on 运行中", "待处理 1", "真实"] and dom.index("今日 −$47.00") == 6 and dom[-1] == "⛔ 急停", dom
     assert b["text"] == "LIVE=on 运行中" and b["shown"] == "运行中" and b["pre"] == "none", (b["text"], b["shown"], b["pre"])
     assert b["dayClass"] == "chip bad" and b["dayText"] == "今日 −$47.00", (b["dayClass"], b["dayText"])  # (its class as the other checks read it)
-    assert b["stop"][2] >= 32 and b["stop"][1] <= b["vw"] and b["masks"] == [["7px", "none", True], ["17px", "none", True]], (b["stop"], b["masks"])  # nothing shows beside it...
+    assert b["stop"][2] >= 32 and b["stop"][1] <= b["vw"] and b["masks"] == [["28px", "none", False, True], ["17px", "none", True, False]], (b["stop"], b["masks"])  # nothing shows beside it (1.155.29: a fade before it)...
     assert "stop" not in b["beside"], b["beside"]  # ...and a tap there is no tap on 急停 (1.155.18, the sixth outside audit, P2-17: it was, either side)
     t = c["targets"]
     # (what they were: the jump links 23, 展开说明 17, the tabs 31, an option 31, 收起 27, a market's link 16, an order's button 31)

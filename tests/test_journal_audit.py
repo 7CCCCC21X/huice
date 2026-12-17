@@ -333,7 +333,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   // J13: a 77-digit order id
   out.oid = await page.evaluate(() => { const id = '1'.repeat(40) + '2'.repeat(37); data.trades[0].order_id = id; HAY.delete(data.trades[0]); renderList();
     const row = document.querySelector('#list .tr .t2'); const c = oidCell(id);
-    return { sw: document.documentElement.scrollWidth, vw: innerWidth, full: row.textContent.includes('#' + id), short: c.textContent, title: c.title } });
+    return { sw: document.documentElement.scrollWidth, vw: innerWidth, full: row.textContent.includes('#' + id.slice(0, 6) + '…' + id.slice(-6)) && !row.textContent.includes(id), short: c.textContent, title: c.title } });
   // P03: 120 records opened and closed — 20 whole ones kept, the open one among them
   out.p03 = await page.evaluate(async () => { for (const t of data.trades.slice(0, 120)) { openId = t.id; const p = loadDetail(t.id); openId = ''; await p }
     const n = details.size; const first = data.trades[0].id; openId = first; await loadDetail(first); for (const t of data.trades.slice(130, 160)) await loadDetail(t.id);

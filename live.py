@@ -10338,8 +10338,8 @@ class LiveBot(core.Bot):
             return own()  # 1.154.22: the controller's, from its ledger's index — not a walk of every record's orders, once a minute
         return unverified_outcomes(self.preopen_rows(), self.market.now_ms())
 
-    def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None) -> dict:
-        out = super().sim_analysis(trades, marks, flt)
+    def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None, lean: bool = False) -> dict:
+        out = super().sim_analysis(trades, marks, flt, lean=lean)  # (1.155.29: lean — summary.csv's; today's pre-open lines below it still writes)
         if not flt:  # the filter bar picks the model trader's records; the pre-open mode's rows stand beside them unfiltered
             cards, levels, hours = self.preopen_today()  # (1.155.25: made once a build, ahead of it in a stepped one)
             if cards is not None:

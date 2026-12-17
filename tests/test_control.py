@@ -480,7 +480,8 @@ async def run():
     plain = m.Bot(m.Config.from_env({**base, "WEB_CONTROL_KEY": KEY}), m.Store(":memory:"), FM(NOW), None)  # no environment list: nothing to stand over
     assert plain.control_set({"SIM_SKIP": "hsi"})["ok"] and plain.control_set({"SIM_SKIP": ""})["ok"]
     assert plain.store.get("control:env") == {"SIM_SKIP": ""} and plain.config.sim_skip == frozenset(), "1.135.0: the empty choice stands over SIM_SKIP's default (the US cards)"
-    assert "values:{[s.key]:null}" in m.CONTROL_PAGE and "ds.overridden&&ds.env" in m.CONTROL_PAGE and "s.saved||s.overridden" in m.CONTROL_PAGE
+    assert "values:{[key]:null}" in m.CONTROL_PAGE and "backAct(s.key)" in m.CONTROL_PAGE and "backAct(spec.key)" in m.CONTROL_PAGE  # (1.155.29: backAct)
+    assert "ds.overridden&&ds.env" in m.CONTROL_PAGE and "s.saved||s.overridden" in m.CONTROL_PAGE
     # 1.154.4: 待处理 warns of a cut order list only when no whole view of the account is young enough — each step reads this bot's
     # own pages on purpose (1.137.1) and the pre-open mode's snapshot shows the whole account (11-17: the warning stood all day,
     # "超过翻页上限", while the snapshot was minutes old). The page's own renderExceptions, run under Node on a stand-in DOM
