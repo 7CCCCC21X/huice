@@ -406,11 +406,15 @@ def plain_rpc_hosts(urls: str) -> list[str]:
 
 def stream_server_name(base: str) -> str:
     """/diag's name for a stream server (1.155.34, the ninth outside audit, S-07): Binance's own with its route (fstream.binance.com/market),
-    any other — a relay set in BINANCE_WS_URL — by its host alone: a relay's path can be its key."""
+    any other — a relay set in BINANCE_WS_URL — by its host and port alone: a relay's path can be its key."""
     parts = urllib.parse.urlsplit(base)
     host = (parts.hostname or "?").lower()
-    official = host.endswith((".binance.com", ".binance.vision")) or host in {"binance.com", "binance.vision"}
-    return host + (parts.path.rstrip("/") if official else "")
+    if host.endswith((".binance.com", ".binance.vision")) or host in {"binance.com", "binance.vision"}:
+        return host + parts.path.rstrip("/")
+    port = None
+    with contextlib.suppress(ValueError):
+        port = parts.port
+    return host + (f":{port}" if port else "")
 
 
 def plain_ws_hosts(urls: Any) -> list[str]:

@@ -331,7 +331,7 @@ async def run():
         assert str(error).endswith("无答复，0 秒内收到 0 帧、没有任何行情"), error
     probes = [p for p in bot.diag_probes(NOW) if p[0] == "币安推送"]
     assert [p[1] for p in probes] == ["合约 fstream.binance.com/market", "现货主站 stream.binance.com", "现货数据站 data-stream.binance.vision"] and all(p[3] is m.stream_probe_detail for p in probes)
-    assert [p[1] for p in rbot.diag_probes(NOW) if p[0] == "币安推送"][:3] == ["合约 relay.example", "合约 fstream.binance.com/market", "合约 10.0.0.5:8080/relay"]
+    assert [p[1] for p in rbot.diag_probes(NOW) if p[0] == "币安推送"][:3] == ["合约 relay.example", "合约 fstream.binance.com/market", "合约 10.0.0.5:8080"]  # (1.155.34, S-07: a relay's path, maybe its key, out of /diag)
     assert not [p for p in obot.diag_probes(NOW) if p[0] == "币安推送"], "BINANCE_WS=off: no stream probe"
     # a bot without the streams' attributes (the tests' stubs) still samples: prices() reads REST
     bare = FakeMarket(on)

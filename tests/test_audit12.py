@@ -415,7 +415,8 @@ def secrets_masked() -> None:
         out = m.redact_secrets(line)
         assert kept in out and not re.search(r"dXNlcjpw|abc123|zzz|Zm9vOmJhcg", out), (line, out)
     assert m.redact_secrets("a basic error") == "a basic error"
-    assert m.stream_server_name("wss://relay.example:9443/SECRETPATH/") == "relay.example"
+    assert m.stream_server_name("wss://relay.example:9443/SECRETPATH/") == "relay.example:9443"
+    assert m.stream_server_name("wss://Relay.Example/SECRETPATH") == "relay.example" and m.stream_server_name("ws://10.0.0.5:8080/x") == "10.0.0.5:8080"
     assert m.stream_server_name("wss://fstream.binance.com/market") == "fstream.binance.com/market"
     source = inspect.getsource(m.main)
     assert source.index("register_secrets(os.environ)") < source.index("config = Config.from_env()")
