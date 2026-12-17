@@ -1,8 +1,26 @@
 # 测试与交付状态
 
-版本：1.155.29
+版本：1.155.30
 
 ## 已完成
+
+- 1.155.30（第八份外部审计，对 1.155.29：“七大弊端”。用户贴来原文，说“看看哪些值得优化”；四路并行逐条核对代码——执行与订单、风控与预挂、模型与数据源、架构与安全——属实又值得改的改，补测试、逐处撤回核对、跑三套全量测试）
+
+  **核实**：大多数是有意的取舍或已有保护，代码注释和之前的记录里都写着：只买不卖、三套策略各算各的额度（Predict 不锁挂单的钱，成交时钱不够就作废）、止损只算已结算、重启不撤单（预挂签名在开场前到期，原策略的单在市场结束时到期）、规则吃单最后 2 分钟 125 秒有效期（用户 1.154.33 选的）、原策略挂单不加 post-only（TESTING.md 1.154.33 记着 Predict 对穿价的 post-only 是先给单号再作废，要先 /live test）、对账只提醒不改账（用户 12-10 选的）。不属实的：15 分钟场次不读官方起点价（`strike` 读 Predict 的 startPrice，偏差超过 0.1% 就暂停）、没有带外急停（Telegram 的 `/live pause`、`/live cancel all`、`/preopen pause`）、SQLite 没有等锁（Python 默认 5 秒）、持仓超过 1,000 行（持仓列表现在 1 页）、GC 220–724 ms 和 tally 1.6–4.4 s（之前的版本已修，数字是注释里的旧测量）、gold_0515 按伦敦定盘价（注释写着按纽约时间是数据选的，手写的美东夏令时和 tzdata 2025–2027 每 15 分钟比对零差异）。平局规则：我从账户成交里取了 Predict 每类市场的说明，5 分钟 / 15 分钟的 updown（加密、黄金、原油、股票）和日卡都是“相等时五五开”，只有加密 1 小时是“收盘不低于开盘为涨”——rules.py 那句“平收判涨”是回测的假设，记账一直按 Predict 的结果（`rules.settle`），main.py 的五五开是对的。审计建议的“没日期的昨收不许覆盖有日期的”没改：两个来源对不上时现在的做法是先不定价（卡片暗着，等下一次带日期的收盘），按建议改反而会在除权日用错收盘价定价；`test_refloop` 正是按这个设计写的。原策略撤单在主 Key 冷却时换 Key 撤（预挂和规则吃单都有）也没做：24 小时 0 次 429，而撤单路径要动。
+
+  **做法**
+  - `card_hold`：行情超过 1 分钟没取到时，交易时段里（`in_continuous_trading`）已有的暂停保留并加上 `STALE_HOLD`（只加一次）；交易时段外照旧解除；没暂停的卡照旧不判断。
+  - 日历：`a50_expiry` 跳过 `CALENDAR.sg_holidays`；`calendar_tables` 加 HK_HALF_DAYS、SG_HALF_DAYS；新的 `kr_late_warning`（9 月起本年没有日子就提醒，none 是有意的）进 `calendar_warning`；`SessionCalendar.configure` 收到 frozenset 原样保留（none 的 NoHolidays 不再被改成普通的空集合）。
+  - `register_secrets`（`main()` 读完环境后用 `os.environ` 调）：SECRET_SETTINGS 里每个值（逗号、分号、空白分开的逐个），不短于 12 个字符的，私钥带不带 0x 都算，编成一个忽略大小写的正则；`redact_secrets` 先替换成 `[SECRET]`。
+  - `WebServer.control_logged`：`control` 里 `control_action` 成功、动作在 CONTROL_LOGGED 里（不含 check / orders / positions 这些只读的）时记一条 `{at, client, action, message}` 到 store 的 `control:log`（最多 CONTROL_LOG_KEEP=500 条）、写一行日志；set / preset / reset 且不是“没有变化”时 `key_notice` 告诉管理员。
+  - `LoopWatch`：`spy` 线程看到一拍超过 `HANG_S`（180 秒）还没回来，`hung` 把主循环线程的栈直接写 stderr（不走 logging，免得卡在它的锁上）、在 `hang_file`（Bot：状态数据库旁边的 loop-hang.json）留一条、`exit(1)`（os._exit，测试换成自己的）；`Bot.run` 开头 `take_hang` 读到就在 Telegram 告诉管理员、删掉文件。
+  - `PREDICT_BUCKETS_SAID` 在主循环上的三处遍历先 `list(...)`。
+  - Dockerfile 测试阶段先检查 eth_keys 用的是 coincurve，不是就让构建失败（本机临时装了锁定版本的 coincurve 试过：`CoinCurveECCBackend`，检查通过；没装时是 `NativeECCBackend`，检查失败）。
+  - 规则吃单的说明（rules.py 开头、两条规则的控制台说明、README 两处）改成平局五五开。
+
+  **测试**：`test_audit11`（新）——股票卡暂停经过 `check_cards`：断了的行情在交易时段里保留暂停、说明只加一次、/preopen 能看到，新行情离开涨跌停就解除，收盘后断了也解除，没暂停的卡不因断了而暂停；A50 到期（2027-10-27 是、28 不是；没有新加坡假期的月份不变）、两张半日表进提醒、韩国高考 8 月底不提醒 9 月初提醒、填了日子或 none 不提醒；密钥：裸私钥、0X 开头的大写、0x 开头登记的裸写都被换掉，交易哈希和短值不动，`clean_error` 和日志格式化都换，`main()` 里登记；控制台：保存→记一条（地址、原值）并告诉管理员，没变化→记不告诉，被拒→都不，输错口令→不算一次操作，恢复环境变量→记并告诉，只留最后 N 条；主循环：晚 1 秒不退出，超过 HANG_S 写 stderr、留文件、退出 1，下次只告诉一次，机器人的文件放在数据库旁边（内存数据库没有），`run` 里读；限额统计的三处拷贝；Dockerfile 的检查在跑测试之前（镜像里没有 Dockerfile 和 README，这两项在镜像里跳过，和 `test_audit7_web` 一样）；三处文字。跟着改的旧测试：`test_preopen`（断了的行情下已有的暂停保留，清掉后才“不判断”）、`test_audit6_preopen`（停止取行情后两张卡的暂停都保留并写明）、`test_audit6_models`（提醒里多了韩国高考那一句）。
+
+  **结果**：30 处改动逐处撤回再测，全部被抓到——第一轮 29 处，README 那句是测试只查了别处也有的字，改成查那一整句后抓到。三套全量测试都是 189/189（Python 3.13 且必须跑浏览器检查、Python 3.12、按镜像的文件布局——镜像里没有 Dockerfile 和 README，新测试这两项在那里跳过）。
 
 - 1.155.29（两份对 1.155.27 的三页体验审计。用户把两份报告原文贴过来；按之前的做法逐条对代码、用 Chromium 实际复现，属实的修、值得做的建议做）
 

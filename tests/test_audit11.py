@@ -242,17 +242,19 @@ def the_rest() -> None:
     source = inspect.getsource(m)
     assert source.count("list((PREDICT_BUCKETS_SAID.get(key) or {})") == 3, "the loop-side walks over a copy"
     assert "for s in (PREDICT_BUCKETS_SAID" not in source and "for g, s in (PREDICT_BUCKETS_SAID" not in source
-    docker = (ROOT / "Dockerfile").read_text()
-    test_stage = docker[docker.index("FROM base AS test"):docker.index("\nFROM base\n")]
-    check = test_stage.index("coincurve missing: orders would be signed in pure Python")
-    assert check < test_stage.index("tests/run_all.py") and "startswith('coincurve')" in test_stage
+    if (ROOT / "Dockerfile").exists():  # (not in the image: the Dockerfile copies the code and the tests alone, and its build runs this)
+        docker = (ROOT / "Dockerfile").read_text()
+        test_stage = docker[docker.index("FROM base AS test"):docker.index("\nFROM base\n")]
+        check = test_stage.index("coincurve missing: orders would be signed in pure Python")
+        assert check < test_stage.index("tests/run_all.py") and "startswith('coincurve')" in test_stage
     rules = (ROOT / "rules.py").read_text().split('"""')[1]
     assert "an end equal to the start settles Up)" not in rules and "settle a tie 50-50" in rules, rules[:300]
     hints = dict((k, h) for k, _, h in m.CONTROL_KEYS)
     assert "Predict 的规则是平局五五开" in hints["RULE_GOLD_SHUT_CENTS"] and "按涨结算" not in hints["RULE_OIL_SHUT_CENTS"]
-    readme = (ROOT / "README.md").read_text()
-    assert "Predict 的规则是平局五五开" in readme and "只有加密的 1 小时市场是“收盘不低于开盘为涨”" in readme
-    assert "所以这里的平局按涨是回测的假设，不是 Predict 的规则。" in readme and "亏钱也说明平局按涨" not in readme
+    if (ROOT / "README.md").exists():  # (likewise)
+        readme = (ROOT / "README.md").read_text()
+        assert "Predict 的规则是平局五五开" in readme and "只有加密的 1 小时市场是“收盘不低于开盘为涨”" in readme
+        assert "所以这里的平局按涨是回测的假设，不是 Predict 的规则。" in readme and "亏钱也说明平局按涨" not in readme
     print("THE_REST_OK")
 
 
