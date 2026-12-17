@@ -58,7 +58,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.30"
+VERSION = "1.155.31"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -790,6 +790,41 @@ def parse_kospi_proxies(spec: str) -> dict[str, tuple[str, str, float]]:
     if len(out) != 2:
         raise wrong
     return out
+
+
+# 1.155.31 (the owner, 12-17, choosing from the eighth outside audit's points): the evening before Korea's year-end ex-dividend day
+# the KOSPI card holds — the index opens that day without the dividends of every company whose record date is the year's end (KRX's
+# own estimate was 1.58% in 2020; less since the 2023 reform moved many record dates to the spring, and KOSPI fell 0.73% on the
+# ex-day of 2025-02-27), while the after-hours proxies (HL's KR200, EWY, SK Hynix) carry no such drop: the card would price the
+# next close as if nothing were to come off it. "auto": the KRX trading day before the year's last (krx_year_end_exdiv — KRX's
+# notice for 2025: 12-29, the closing day 12-30); further days (a spring ex-day) may be listed beside it; none = never.
+DEFAULT_KOSPI_EXDIV_DAYS = "auto"
+
+
+def krx_year_end_exdiv(year: int, holidays: frozenset) -> dt.date:
+    """Korea's year-end ex-dividend day: the KRX trading day before the year's last one (12-31 always shut). Settlement is T+2:
+    to hold a share at a record date of the year's end it is bought two trading days before the last — the day after is ex."""
+    trading = lambda d: d.weekday() < 5 and d not in holidays and (d.month, d.day) != (12, 31)
+    last = dt.date(year, 12, 31)
+    while not trading(last):
+        last -= dt.timedelta(days=1)
+    ex = last - dt.timedelta(days=1)
+    while not trading(ex):
+        ex -= dt.timedelta(days=1)
+    return ex
+
+
+def parse_kospi_exdiv(value: str) -> tuple[bool, frozenset]:
+    """KOSPI_EXDIV_DAYS -> (whether the year-end day is worked out — "auto" —, the days listed): "auto", dates, or both
+    ("auto,2027-02-25"); none / off: neither. Left empty: the default."""
+    words = [w for w in re.split(r"[\s,;]+", value.strip().lower() or DEFAULT_KOSPI_EXDIV_DAYS) if w]
+    if any(w in {"none", "off", "no", "false"} for w in words):
+        if len(words) > 1:
+            raise ValueError("KOSPI_EXDIV_DAYS 写了 none 就不要再写别的日子")
+        return False, frozenset()
+    auto = "auto" in words
+    days = [w for w in words if w != "auto"]
+    return auto, parse_dates(",".join(days), "KOSPI_EXDIV_DAYS") if days else frozenset()
 
 
 def parse_kospi_hold(value: str) -> float:
@@ -1755,6 +1790,7 @@ class Config:
     kospi_beta_dynamic: bool = True  # fit the KR200 → KOSPI coefficient from the bot's own after-hours record (KOSPI_BETA is the prior; 1.117.0)
     kospi_proxies: dict[str, tuple[str, str, float]] = field(default_factory=dict)  # KOSPI_PROXIES (1.155.8): coin -> (dex, coin, scale) beside KR200; {} = KR200 alone
     kospi_proxies_hold: float = 0.015  # KOSPI_PROXIES_HOLD (1.155.8), as a fraction: KR200 this far from the median — nothing suggested, resting orders withdrawn; 0 = never
+    kospi_exdiv: tuple[bool, frozenset] = (True, frozenset())  # KOSPI_EXDIV_DAYS (1.155.31): (the year-end day worked out, days listed) — the evening before held
     holidays: dict[str, frozenset] = field(default_factory=dict)  # market -> non-trading weekdays
     hk_half_days: frozenset = frozenset()  # HKEX half days (close 12:10, futures 12:30, no night session)
     kr_late_days: frozenset = frozenset()  # KRX days that run one hour late (CSAT day: 10:00–16:30)
@@ -2132,6 +2168,7 @@ class Config:
             kospi_beta_dynamic=e.get("KOSPI_BETA_DYNAMIC", "on").strip().lower() not in {"off", "0", "false", "no"},
             kospi_proxies=parse_kospi_proxies(e.get("KOSPI_PROXIES", DEFAULT_KOSPI_PROXIES)),
             kospi_proxies_hold=parse_kospi_hold(e.get("KOSPI_PROXIES_HOLD", DEFAULT_KOSPI_PROXIES_HOLD)),
+            kospi_exdiv=parse_kospi_exdiv(e.get("KOSPI_EXDIV_DAYS", DEFAULT_KOSPI_EXDIV_DAYS)),
             holidays=holidays,
             hk_half_days=parse_dates(e.get("HK_HALF_DAYS", DEFAULT_SPECIAL_DAYS["HK_HALF"]), "HK_HALF_DAYS"),
             kr_late_days=parse_dates(e.get("KR_LATE_DAYS", DEFAULT_SPECIAL_DAYS["KR_LATE"]), "KR_LATE_DAYS"),
@@ -28048,7 +28085,9 @@ class Bot:
         move = median([own, *(p.move for p in parts)]) if parts else own
         effective = ref * D(str(math.exp(beta * move)))
         kr200 = f"KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}%"
-        remark = hold = ""
+        # 1.155.31: the close priced is the ex-dividend day's (KOSPI_EXDIV_DAYS) — held as an outlier KR200 is (below): the estimate
+        # shown with the reason, nothing suggested, resting orders withdrawn (stale); in the session the index carries the drop itself
+        remark, hold = "", self.kospi_exdiv_hold(target, holidays)
         if parts:
             pct = lambda x: (math.exp(x) - 1) * 100
             proxy_note = (f"HL 三合约中间值 {pct(move):+.3f}%（{kr200}｜{'｜'.join(p.text() for p in parts)}）"
@@ -28064,12 +28103,12 @@ class Bot:
                 # the reference (settle_on_strike). KR200 an outlier, the median is the nearer of the other two: it is this
                 # far from both
                 self.kospi_far_ms = now_ms
-                hold = f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）相差 {limit * 100:g}% 以上，不知道该信哪个"
+                hold = hold or f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）相差 {limit * 100:g}% 以上，不知道该信哪个"
             elif limit and now_ms - self.kospi_far_ms < KOSPI_HOLD_LINGER_MS:
                 # ... and until they have stood within it for ten minutes (KOSPI_HOLD_LINGER_MS: an order is not withdrawn
                 # and placed again at every look while the difference stands at the line)
-                hold = (f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）{hhmm(self.kospi_far_ms)} 还相差 {limit * 100:g}% 以上，"
-                        f"等回到 {limit * 100:g}% 以内满 {KOSPI_HOLD_LINGER_MS // 60_000} 分钟")
+                hold = hold or (f"KR200 {pct(own):+.2f}% 与另两个合约（{others}，已折算）{hhmm(self.kospi_far_ms)} 还相差 {limit * 100:g}% 以上，"
+                                f"等回到 {limit * 100:g}% 以内满 {KOSPI_HOLD_LINGER_MS // 60_000} 分钟")
             elif apart >= KOSPI_PARTS_APART:  # ... and far from it: the card says what it priced from
                 remark = f"KR200 {pct(own):+.2f}% 离另两个合约远（{others}，已折算）：按中间值 {pct(move):+.2f}% 定价"
         else:
@@ -28077,9 +28116,18 @@ class Bot:
         odds = close_odds("KOSPI", ref, effective, sigma, remaining, target, D("0.01"), ref_note, proxy_note,
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
         if not parts:
-            return odds
+            return dataclasses.replace(odds, warn=hold, stale=hold) if hold else odds  # (1.155.31: the ex-dividend evening's hold)
         return dataclasses.replace(odds, remark=remark, warn=hold or odds.warn, stale=hold or odds.stale,
                                    parts=(("KR200", own), *((p.name, p.move) for p in parts)))
+
+    def kospi_exdiv_hold(self, target: dt.date, holidays: frozenset) -> str:
+        """1.155.31: why the KOSPI card holds after hours ("" none) — the close it prices is an ex-dividend day's (KOSPI_EXDIV_DAYS:
+        the year-end one worked out, krx_year_end_exdiv, or one listed)."""
+        auto, days = self.config.kospi_exdiv
+        if target in days or (auto and target == krx_year_end_exdiv(target.year, holidays)):
+            return (f"{target:%m-%d} 是韩国除息日：开盘时指数会扣掉分红（往年约 0.7%～1.6%），盘后的合约价格不含这一跌，"
+                    "这一晚不下新单、挂着的撤掉；开盘后照常（KOSPI_EXDIV_DAYS）")
+        return ""
 
     @staticmethod
     def odds_row(odds: CloseOdds | str | None, label: str = "") -> str:
