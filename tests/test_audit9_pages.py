@@ -246,9 +246,9 @@ async def control(browser, url: str, sent: list) -> None:
     rows = await page.eval_on_selector_all("#cardlines .cl-row input[data-part=pick]", "els => els.length")
     await page.check(f"#cardlines .cl-list .cl-row:nth-child({min(rows, 6)}) input[data-part=pick]")
     # (1.155.29: the note while the bar that sets them is off the screen — a phone's window, the bar scrolled away above the list)
-    await page.set_viewport_size({"width": 390, "height": 520})
+    await page.set_viewport_size({"width": 390, "height": 400})
     await page.evaluate("(() => { const c = document.getElementById('cardlines'); scrollTo(0, scrollY + c.getBoundingClientRect().bottom - innerHeight + 10) })()")
-    await page.wait_for_function("!document.querySelector('#cardlines .cl-float').classList.contains('near')")
+    await page.wait_for_function("(() => { const b = document.querySelector('#cardlines .cl-bulk').getBoundingClientRect(); return b.bottom < 0 && !document.querySelector('#cardlines .cl-float').classList.contains('near') })()")
     note = await page.evaluate("(() => { const f = document.querySelector('#cardlines .cl-float'); return f && [f.textContent, getComputedStyle(f).position] })()")
     assert note and note[0].startswith("已勾 1 张") and note[1] == "sticky", note
     await page.click("#cardlines .cl-float button")

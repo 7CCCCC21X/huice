@@ -160,10 +160,14 @@ async def review_phone(browser, url: str) -> None:
           whole: row && row.textContent.includes(oid), rangebar: getComputedStyle(document.getElementById('rangebar')).position,
           theme: [document.getElementById('theme').getBoundingClientRect().top, document.querySelector('header .ttl').getBoundingClientRect().top],
           links: [...document.querySelectorAll('header #back, header #ctl')].length, btns: !!document.querySelector('.btns #back')} }""", LONG_OID)
-    assert r["sw"] <= r["vw"], ("a 77-digit id widened a phone's page", r)
+    assert r["sw"] <= 390, ("a 77-digit id widened a phone's page", r)  # (390, not innerWidth: a phone's emulation widens that with the page)
     assert r["badge"] == "挂单中（已成交 0/100 份）" and LONG_OID in r["title"] and not r["whole"], r
     assert r["t2"].endswith("#123456…234567"), r["t2"]
     assert r["rangebar"] == "static" and abs(r["theme"][0] - r["theme"][1]) <= 6 and r["links"] == 2 and not r["btns"], r
+    # ...and a status line long without any id kept within the phone too (the badge shortened, its whole on hover)
+    r = await page.evaluate("""oid => { const t = data.trades.find(x => x.order_id === oid); t.text = '状态未知，对账中（已成交 0/100 份；额度照旧占用；' + '这一段说明很长'.repeat(8) + '）';
+        renderList(); const b = [...document.querySelectorAll('#list .tr .badge')].find(x => x.title.includes('这一段说明很长')); return [document.documentElement.scrollWidth, innerWidth, !!b] }""", LONG_OID)
+    assert r[0] <= 390 and r[2], r
     assert not errors, errors
     await ctx.close()
     print("review phone ok")
@@ -198,6 +202,55 @@ async def review_desk(browser, url: str, jbot) -> None:
     # the day's line counts its ties
     r = await page.evaluate("dayLine([{pnl: 0, payout: 0.5, shares: 10, price: 0.5, status: 'settled'}, {pnl: 5, payout: 1, shares: 10, price: 0.5, status: 'settled'}, {pnl: -5, payout: 0, shares: 10, price: 0.5, status: 'settled'}]).textContent")
     assert "已结算 3 笔（赢 1 输 1 平 1）" in r, r
+    # the tiles: a loss under half a cent says +$0.00, in the colour of +$0.00 (it was red); its share of the cost not "-0.0%"
+    r = await page.evaluate("""() => { const rv = realView, d0 = {recent: data.recent, total: data.total}; window.realView = () => null;
+        data.recent = [{name: '今天', settled: 1, pnl: -0.004, wins: 0, losses: 1, ties: 0, cost: 1, rebate: 0}, {name: '近 7 天', settled: 1, pnl: -0.004, wins: 0, losses: 1, ties: 0, cost: 1, rebate: 0}];
+        data.total = {...data.total, settled: 1, pnl: -0.004, cost: 100, wins: 0, losses: 1, ties: 0, rebate: 0}; tiles();
+        const v = document.querySelector('#tiles .tile .v'), out = [v.textContent, v.className, document.getElementById('tiles').textContent.includes('+0.0%')];
+        window.realView = rv; Object.assign(data, d0); tiles(); return out }""")
+    assert r[0] == "+$0.00" and "bad" not in r[1] and r[2], r
+    # 周末数据: ③ ④ ⑤ folded; ④ with 偏离 second, as 按市场's
+    r = await page.evaluate("""() => { const out = wkPreopen({compare: [], weekends: [], levels: {levels: []}, cards: [], slots: [], hours: [], lead: [], recent: []}, '近 4 个周末');
+        const row = {name: 'BTC 15分涨跌', records: 3, markets: 3, filled: 10, volume: 4.9, settled: 1, wins: 1, losses: 0, ties: 0, pnl: 5.1, open: 0, open_cost: 0, resting: 2, marked: 0,
+          unrealized: 0, expected: 0.1, hit: 1, avg_fair: 0.5, luck: {bets: 4, ev: 0.1, pnl: 5.1, sigma: 2.5, z: 2.0, verdict: '样本不足'}};
+        const w = wkCards([row], '近 4 个周末')[0];
+        return [out.filter(n => n.tagName === 'DETAILS').map(d => [d.querySelector('summary').textContent.slice(0, 2), d.open]), [...w.querySelector('tr').cells].map(c => c.textContent)] }""")
+    assert r[0] == [["③ ", False], ["④ ", False], ["⑤ ", False]] and 0 < r[1].index("偏离") <= 3 < len(r[1]) - 1, r  # (near the front, as 按市场's — it was the last)
+    # 统计与风险: the group cap's refusals said once, the way to their rows in the analysis; paper records said
+    r = await page.evaluate("""() => { data.blocks = [{at: Date.now(), item: '恒生指数', label: '吃涨', price: 0.47, why: '组上限'}]; risk(); const t = document.getElementById('risk').textContent;
+        data.blocks = []; risk(); const d0 = {live: data.live, real: data.real, paper: data.paper};
+        Object.assign(data, {live: true, real: {recent: [], total: {open: 0, open_cost: 0, resting: 0}}, paper: {total: {trades: 3}}}); stats();
+        const paper = document.getElementById('stats').textContent.includes('这里的数字含模拟'); Object.assign(data, d0); stats();
+        return [t.includes('最近一周被组上限拦下 1 次'), t.includes('在“复盘分析 → 被拦下的机会”里看'), t.includes('组上限拦下的买入（最近一周）'), paper] }""")
+    assert r == [True, True, False, True], r
+    # the analysis' 开盘前预挂: its start-hour and weekend tables said where they are in full (they were the tables above again)
+    r = await page.evaluate("""() => { const row = {name: '10:00', records: 2, windows: 1, windows_filled: 1, filled: 10, volume: 4.7, settled: 1, wins: 1, losses: 0, ties: 0, pnl: 5.3, rebate: 0};
+        preopenSection({total: {windows: 1, records: 2, resting: 0, withdrawn: 0, windows_filled: 1, filled: 10, volume: 4.7, settled: 1, wins: 1, losses: 0, ties: 0, pnl: 5.3, rebate: 0},
+          resting_usd: 0, days: [], cards: [], hours: [row], weekly: [{...row, name: '周末'}], sides: [], recent: [], levels: [], ev: null});
+        const t = document.getElementById('a-preopen').textContent; return [t.includes('按开始小时的预期对实际在上面'), t.includes('周末和工作日分开的预挂盈亏在上面“周末数据”里'),
+          [...document.querySelectorAll('#a-preopen table')].some(x => x.textContent.includes('10:00') || x.textContent.includes('周末'))] }""")
+    assert r == [True, True, False], r
+    # the EV section given the same answer again: left as drawn
+    assert await page.evaluate("(() => { const s = document.querySelector('#a-ev svg'); evSection(evSection.ev); return !!s && document.querySelector('#a-ev svg') === s })()")
+    # a line of 按市场 opened in a short window: its records brought into view, below the bar; 收起 back to the line
+    await page.set_viewport_size({"width": 1280, "height": 340})
+    await page.evaluate("(() => { const c = document.getElementById('s-cards'); scrollTo(0, scrollY + c.getBoundingClientRect().top - 90) })()")
+    name = await page.evaluate("document.querySelector('#s-cards button.rowbtn').dataset.k")
+    await page.click("#s-cards button.rowbtn")
+    await page.wait_for_timeout(1200)
+    r = await page.evaluate("[Math.round(document.getElementById('s-detail').getBoundingClientRect().top), document.getElementById('rangebar').offsetHeight]")
+    assert r[1] <= r[0] <= r[1] + 40, ("the records in view, below the bar", r)
+    await page.click("#s-detail h3 button.lnk")
+    await page.wait_for_timeout(300)
+    r = await page.evaluate("k => { const b = document.querySelector('button.rowbtn[data-k=\"' + k + '\"]').getBoundingClientRect(); return [Math.round(b.top), Math.round(b.bottom), innerHeight] }", name)
+    assert 0 <= r[0] and r[1] <= r[2], ("back to the line", r)
+    await page.set_viewport_size({"width": 1280, "height": 720})
+    # a day of the summary opened: its records table's sums count the ties
+    await page.evaluate("scrollTo(0, 0)")
+    await page.click("#summary button.rowbtn")
+    await page.wait_for_selector("#d-detail tr.grp", timeout=10000)
+    r = await page.evaluate("[...document.querySelectorAll('#d-detail tr.grp')].map(tr => tr.textContent)")
+    assert any("平 1" in x for x in r), r  # (上证指数's group: the tie in its sums)
     # a part opened brought into view; a record's 收起这笔
     r = await page.evaluate("""async () => { const d = document.createElement('div'), e = document.createElement('div'); d.id = 'zzfar'; d.style.marginTop = '4000px'; d.textContent = 'x';
         e.style.height = '2000px'; document.body.append(d, e); scrollTo(0, 0); reveal('zzfar'); await new Promise(r => setTimeout(r, 1800));
@@ -216,7 +269,7 @@ async def review_desk(browser, url: str, jbot) -> None:
         tip = await page.text_content("#a-ev .evtip")
         assert "（北京时间）· 第 " in tip and "实际累计" in tip and "模型 EV" in tip and "实际 − 模型" in tip, tip
         assert await page.evaluate("document.querySelector('#a-ev .evchart .cur').style.display") == ""
-        await page.mouse.click(5, 5)
+        await page.evaluate("document.body.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, pointerType: 'touch'}))")  # (a tap elsewhere: no pointer leaving the chart)
         assert not await page.query_selector("#a-ev .evtip")
     else:
         raise AssertionError("no curve to read: the bot's records draw one")
@@ -227,6 +280,18 @@ async def review_desk(browser, url: str, jbot) -> None:
     r = await page.evaluate("""async () => { const q = Object.keys(cardsCache).find(k => k.includes('range=7d')); let n = 0; const f = summary; window.summary = (...a) => { n++; return f(...a) };
         await loadCards(q); await loadCards(q); window.summary = f; return [q, n] }""")
     assert r[0] and r[1] == 0, ("the same answer twice drew nothing", r)
+    r = await page.evaluate("async q => { for (let i = 0; i < 30; i++) cardsCache['zz' + i] = {at: 0, data: {}}; await loadCards(q); return [Object.keys(cardsCache).length, q in cardsCache] }", r[0])
+    assert r[0] <= 20 and r[1], ("the cache kept at 20", r)
+    # 市场涨跌统计 over two days, one picked: 只看和官方不一致的 counts that day's (it counted the whole span's)
+    r = await page.evaluate("""() => { const d1 = Date.parse('2026-12-01T02:00:00Z'), d2 = Date.parse('2026-12-02T02:00:00Z'), w = (s, r, o) => ({s, e: s + 300000, r, o, a: 1, b: 2});
+        const j = {name: 'BTC 5分', key: 'BTC-5M', range: '12-01 – 12-02', from: '2026-12-01', to: '2026-12-02', today: '2026-12-02', cycle_ms: 300000, ready: true,
+          counts: {total: 4, up: 3, down: 1, flat: 0}, days: [{d: '2026-12-01', label: '12-01', total: 1, up: 1, down: 0, flat: 0, best_up: 1, best_down: 0}, {d: '2026-12-02', label: '12-02', total: 3, up: 2, down: 1, flat: 0, best_up: 1, best_down: 1}],
+          windows: [w(d1, 'u', 'd'), w(d2, 'd', 'u'), w(d2 + 300000, 'u', 'd'), w(d2 + 600000, 'u', 'u')], hours: [], streaks: {},
+          checks: {n: 4, agree: 1, bad: [{s: d1, r: 'u', o: 'd'}, {s: d2, r: 'd', o: 'u'}, {s: d2 + 300000, r: 'u', o: 'd'}]}};
+        tallyOnly = false; tallyRender(j); const b = [...document.querySelectorAll('#tally button.lnk')].find(x => x.textContent.startsWith('只看和官方不一致的'));
+        const k = poDiag({name: 'BTC 15分涨跌 · 开盘前预挂', diag: null}, '今天', document.createElement('button'));
+        return [tallyDay, b && b.textContent, (k[0].querySelector('a') || {}).getAttribute ? k[0].querySelector('a').getAttribute('href') : null] }""")
+    assert r[0] == "2026-12-02" and r[1] == "只看和官方不一致的（2 场）" and r[2] and r[2].endswith("/control?q=BTC%2015%E5%88%86"), r
     # 市场涨跌统计: the span picked shown; read again by 刷新
     assert await page.evaluate("document.querySelector('#tallybody .tq[data-r=\"today\"]').classList.contains('on')")
     r = await page.evaluate("""async () => { let n = 0; const f = tallyLoad; window.tallyLoad = (...a) => { n++; return f(...a) }; document.getElementById('scref').click();
@@ -238,8 +303,8 @@ async def review_desk(browser, url: str, jbot) -> None:
         window.load.asked = false; b.click(); const v = asked; window.load = f; load.asked = false; return v }""")
     assert r is True, r
     # exports: closed, said, a second tap not sent; the date bar among what does not apply; "/" and Esc; dates closed by a tap elsewhere
-    assert "顶部选的日子" in await page.text_content("#exnote")
     await page.click("#exports > summary")
+    assert "顶部选的日子" in await page.text_content("#exnote")
     await page.evaluate("document.querySelector('#mcsv').addEventListener('click', e => e.preventDefault())")  # (nothing downloaded here)
     await page.click("#mcsv")
     r = await page.evaluate("[document.getElementById('exports').open, document.querySelector('#exports > summary').textContent, document.getElementById('mcsv').dataset.busy]")
@@ -386,7 +451,10 @@ async def browser_part() -> None:
             pass
         ctl = P.Controller(lbot)
         lbot.preopen = ctl
-        assert lbot.journal_summary_csv().startswith("\ufeff")  # (the live bot's lean analysis)
+        plain_rules = lbot.rules_review  # (the live bot's lean analysis: 规则吃单's review not read for summary.csv)
+        lbot.rules_review = lambda: (_ for _ in ()).throw(AssertionError("read for summary.csv"))
+        assert lbot.journal_summary_csv().startswith("\ufeff")
+        lbot.rules_review = plain_rules
         cweb = m.WebServer(lbot, 0, TOKEN)
         lbot.web = cweb
         ports = [await w.start() for w in (jweb, cweb)]

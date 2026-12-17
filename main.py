@@ -19880,9 +19880,9 @@ footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:v
 /* 1.155.29 (an outside UX audit, 12-17): the page is 9 screens on a laptop, 13 on a phone — 按市场's days were 1,500 px back up from 模型 EV.
    On a wide screen the bar stays at the top as the page scrolls (its note folded away there); a row of jumps under it, every width */
 .jnav{display:flex;gap:4px 14px;font-size:13px;margin:6px 2px 0;flex-wrap:wrap}.jnav a{text-decoration:none;white-space:nowrap;padding:2px 0}.jnav a:hover{text-decoration:underline}.jnav a[hidden]{display:none}
-@media (min-width:900px){.rangebar{position:sticky;top:0;z-index:6;background:var(--bg);padding:6px 6px 6px;margin-left:-6px;margin-right:-6px;border-radius:0 0 10px 10px;overflow-anchor:none}
+@media (min-width:900px){.rangebar{position:sticky;top:0;z-index:6;background:var(--bg);padding:6px 6px 6px;margin-left:-6px;margin-right:-6px;border-radius:0 0 10px 10px}
   .rangebar.stuck{box-shadow:0 1px 0 var(--line),0 6px 14px rgba(0,0,0,.07)}.rangebar.stuck .rnote{display:none}
-  .box,#plbox,#phbox,#filters{scroll-margin-top:calc(var(--rbh,0px) + 8px)}}
+  .box,#plbox,#phbox,#filters,#s-detail,#d-detail,#list .tr{scroll-margin-top:calc(var(--rbh,0px) + 8px)}}
 @media (max-width:899px){.jnav{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding:4px 24px 4px 0;-webkit-mask-image:linear-gradient(to right,#000 88%,transparent);mask-image:linear-gradient(to right,#000 88%,transparent)}.jnav::-webkit-scrollbar{display:none}.jnav a{padding:6px 0}}
 /* ...a wide table that scrolls sideways shows it: a shade at the edge with more beyond */
 .tbl{background:linear-gradient(to left,var(--card) 40%,transparent) right/28px 100% no-repeat local,radial-gradient(farthest-side at 100% 50%,color-mix(in srgb,var(--text) 18%,transparent),transparent) right/12px 100% no-repeat scroll,var(--card)}
@@ -20119,7 +20119,7 @@ function cat(t){if(t.status==="resting")return"rest";if(t.status==="filled")retu
 // line the id shortened
 function shortOid(id){const s=String(id);return s.length>16?s.slice(0,6)+"…"+s.slice(-6):s}
 function badge(t){const c=cat(t),full=String(t.state||t.text||""),s=t.state?full:full.replace(/真实订单 #\S+\s*/,"");
-  const b=$("span","badge"+(c==="ok"?" ok":c==="bad"?" bad":c==="pre"?" pre":""),s);if(s!==full)b.title=full;return b}
+  const b=$("span","badge"+(c==="ok"?" ok":c==="bad"?" bad":c==="pre"?" pre":""),s);if(s!==full||s.length>14)b.title=full;return b}  // (a long one may end in … on a phone)
 function perShare(t){return t.shares>0?t.expected_fill/t.shares:null}
 function sources(list,at){if(!list||!list.length)return $("p","small mut","没有记录行情来源");
   return table(["项目","来源","代码","类型","价格","报价时间","报价距下单","抓取时间"],list.map(x=>[x.what||"",x.source||"",x.symbol||"",x.type||"",
