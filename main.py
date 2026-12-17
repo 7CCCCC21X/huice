@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.34"
+VERSION = "1.155.35"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -22877,6 +22877,11 @@ class WebServer:
     # 1.155.30 (the eighth outside audit, 12-17): the control page's changes, kept (control_logged) — the reads (check, orders,
     # positions) are not changes. The last CONTROL_LOG_KEEP in the store; a setting's change also told to the owner's private chat
     CONTROL_LOGGED = frozenset({"set", "reset", "preset", "pause", "resume", "stop", "cancel", "release", "mode", "test", "redeem"})
+    # 1.155.35 (the owner's choice after the ninth outside audit): the trading actions taken on the control page told to the owner's
+    # private chat as a setting saved is — what was done, when, from which address, the answer's words (none of them came to Telegram:
+    # a pause, an emergency stop or a switch to LIVE=on by whoever had the key was in the change log alone)
+    CONTROL_TOLD = {"pause": "暂停开新仓", "resume": "恢复", "stop": "紧急停止", "cancel": "撤单", "release": "释放",
+                    "mode": "切换真实交易模式", "test": "挂单测试", "redeem": "领取已结算"}
     CONTROL_LOG_KEEP = 500
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
@@ -23661,12 +23666,16 @@ class WebServer:
         log line each, and a setting saved (set, preset, reset — not "nothing changed") told to the owner's private chat, so a change
         nobody made from the owner's browser is seen at once. Nothing secret is in it (CONTROL_KEYS hold none). 1.155.34 (the ninth
         outside audit, S-12): one refused (``ok`` false: a value out of range, a mode not allowed) kept too, marked — never told —
-        through the bot's writer, which Telegram's changes go through as well (Bot.control_log_add; /live log reads them)."""
+        through the bot's writer, which Telegram's changes go through as well (Bot.control_log_add; /live log reads them). 1.155.35: a
+        trading action (CONTROL_TOLD: a pause, an emergency stop, a mode switched …) told as a setting is, refused or partly failed too."""
         LOG.info("控制台操作（%s）：%s %s%s", client, action, "" if ok else "（没执行）", message[:500])
         wall = self.bot.control_log_add(action, client, message, ok, self.CONTROL_LOG_KEEP)
+        at = dt.datetime.fromtimestamp(wall / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
         if ok and action in {"set", "preset", "reset"} and "没有变化" not in message:
-            at = dt.datetime.fromtimestamp(wall / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
             self.bot.key_notice(f"⚙️ 控制台改了设置（北京时间 {at}，地址 {client}）：{message[:1500]}")
+        elif action in self.CONTROL_TOLD:  # (1.155.35: a refused or partly failed one too — an emergency stop whose cancels failed is one)
+            self.bot.key_notice(f"⚙️ 控制台操作：{self.CONTROL_TOLD[action]}（北京时间 {at}，地址 {client}）"
+                                + ("" if ok else "——没有完全成功") + f"：{message[:1500]}")
 
     def key_line(self) -> str:
         """/diag's 控制口令 line (1.155.25): the wrong control keys since the start, the last one's time, the locks — "" with none (the
