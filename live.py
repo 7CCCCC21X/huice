@@ -4084,12 +4084,9 @@ class LiveBot(core.Bot):
                 try:
                     return self.live_slot_recheck(trade, want, at, gated_at, refusal)
                 except Exception as error:  # (the review of the fix: never an error here — that reads as "result unknown" for an order not sent)
-                    # 1.155.34 (the ninth outside audit, S-11): not sent then — it waits a step (pending, as a hold does), the check it
-                    # could not make made the next time; it went out as decided, the price and crossing checks skipped
-                    why = f"发送前复核出错（这一步先不发）：{core.clean_error(error) or type(error).__name__}"
-                    self.log_limited("slot-recheck", why)
-                    refusal.update(why=why, wait=True)
-                    return why
+                    self.log_limited("slot-recheck", f"发送前复核出错（照原决定发出）：{core.clean_error(error) or type(error).__name__}")
+                    refusal.clear()
+                    return ""
 
             token = ORDER_SEND_CHECK.set(still_sendable)
             try:

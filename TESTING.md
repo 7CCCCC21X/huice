@@ -1,8 +1,33 @@
 # 测试与交付状态
 
-版本：1.155.33
+版本：1.155.34
 
 ## 已完成
+
+- 1.155.34（第九份外部审计，对 1.155.33：安全加固 18 项 S-01…S-18。用户贴来原文；四路并行逐条核对代码并实测——Web 与 HTTP、签名与链上、风控与 Telegram、对外请求——属实又不改行为的改，补测试、逐处撤回核对、跑三套全量测试）
+
+  **核实**：不属实或说重了的：S-05“gas 乘 1.25 多付钱”（链上按实际用量付）；S-09 读回内部地址（带密钥的头跨主机跳转时被去掉，TLS 也挡住内部地址）；S-01 单个没闭合的 `<script` 是线性的（多个才是平方级；漏掉的是相邻的 `<[^>]+>`，很多 `<` 时平方级）；S-02“每个字节重建一次 live_body”（每秒最多建一次，问题是每个字节一趟循环占满一个核、拖慢线程池里所有请求）；S-07“群里看得到中继路径”（实盘时 /diag 只在私聊回）、X-Control-Trust 早已遮住；S-14 X-Frame-Options 已由 frame-ancestors 覆盖；S-17 不可利用。属实的按下面改；会改下单、通知或配置行为的没改，列在回复里等用户定。另有三处一度改了又撤回：余额超过 10 分钟没刷新也停开新仓（模型那一步不跑时余额只在领取那一轮刷新，规则吃单会被停住；两条现有测试写明了这是有意的）、发送前复核出错就先不发（之前审查后有意定为照原决定发出，现有测试写明）、陌生人 /id /help 只在没设管理员时回（冒烟测试写明设了管理员也回，只是告诉对方自己的 ID）。
+
+  **做法**
+  - S-03 `login_refusal`：签登录消息前查：超过 4,096 字节；SIWE（“… wants you to sign in with your Ethereum account”）的域名不是 predict.fun 或其子域；普通钱包（没有 PREDICT_ACCOUNT）时正好 32 字节又不含 predict（personal_sign 32 字节等于 eth_sign 一个别人选的哈希）。拒签抛 RemoteError、记 auth_error；没提 predict 的照签、记一条警告。
+  - S-04：`build_order` 手续费率超过 `MAX_ORDER_FEE_BPS`（1,000）抛 ValueError；`limit_amounts` 价格到 $1 抛 ValueError；`outcome_for_side` 两个结果同一代币时不选（原来只有预挂检查）。
+  - S-05 `Chain.send`：节点估的 gas（×1.25 后）超过 `TX_GAS_MAX`（200 万）或 gas×价格超过 `TX_FEE_MAX_WEI`（0.02 BNB）抛 TxNotSent，不签；`set_approvals` 两种授权都带 `max_gas_price=approve_max_gas()`（LIVE_REDEEM_MAX_GWEI，没设时 `APPROVE_MAX_GWEI` 20 gwei），报错写明是哪个上限；命令行 `--approve` 也读 LIVE_REDEEM_MAX_GWEI。
+  - S-06 预挂 `stored(row)`：账本写盘（save、save_many、rename、rename_many、归档的插入和更新）一律去掉订单请求里的 signature，内存里的不动（`Controller.through` 借用的 Key 被拒时用同一个请求体再发一次）；启动读账本时旧版本留下的签名从内存删掉、把这些记录重写一遍。
+  - S-01：etnet 期货价的正则每个数字都要求是完整的一串数字逗号（`(?<![\d,])…(?![\d,])`，原来能在任意位置切开，3,000 位要约 73 秒）；`page_text` 和 `raw_snippet` 里没闭合的 script/style 一直删到末尾、标签里不含 `<`。
+  - S-02 实时推送：一次读 64 KB，读到数据后等满这一秒再看（原来每个字节一趟循环）。
+  - S-08：请求目标不以单个 `/` 开头（`//host/…`、`http://host/…`）回 400。
+  - S-13 `client_of`：不知道对端地址时不当代理；X-Forwarded-For 最后一项只留地址会用到的字符。
+  - S-14：CSP 的 script-src 换成三个页面内联脚本的 SHA-256（`page_scripts`，页面是固定文本，没有内联事件属性）；加 `Strict-Transport-Security: max-age=31536000`；“市场涨跌统计”的缓存名按 `tally_cache_name`（卡、起止日，和 `tally_payload` 同样的读法）。
+  - S-07：`register_secrets` 每个值整串也登记（带逗号、分号的 Key 原来拆成短片段，一个都不遮）；`add_secret` 登记机器人自己生成或从库里读出的网页口令；`main()` 先登记再读设置；`redact_secrets` 加 Basic、Cookie / Set-Cookie / Proxy-Authorization；/diag 的推送服务器名 `stream_server_name`：币安自己的带路由（/market），中继只写主机名。
+  - S-09 / S-16：`path_seg`：拼进 Predict 路径的值整段转义（含 `/`），空、`.`、`..` 拒绝，17 处都换上；`/market` 只把符合 slug 形状的词当 slug（小写）；`_http_get` 只读 http / https；urllib 的 opener 去掉 file、ftp、data 处理器；BINANCE_BASE_URL 带密码或没有主机名拒绝；`plain_ws_hosts`：BINANCE_WS_URL 用 ws:// 连外网时启动日志和 /diag 提醒。
+  - S-10 `poll_conflict`：getUpdates 连续两次 409 私聊提醒（`key_notice`），一小时内不重复，收到正常回答或别的错误就重新计数。
+  - S-12：改动记录的写入挪到 `Bot.control_log_add`，控制台和 Telegram 共用；控制台被拒的操作也记（`ok: false`，不提醒）；Telegram 的 /live（pause、resume、cancel、release、test、mode 带参数、redeem 但不含 redeem check）和 /preopen（on、off、pause、resume、weekend 带参数）答完记一条（client 写 Telegram，回答以 ❌ 开头算没执行）；`/live log` 看最近 20 条。
+  - S-15 `forwarded`：转发来的消息（forward_origin / forward_date / forward_from / forward_from_chat / forward_sender_name、经内联机器人发的、频道自动转发）不当命令。
+  - PREOPEN_LIMIT_GAP_PCT 的说明改成“0 = 不管涨跌停和临停”（0 时临停暂停也不看，原说明没写）。
+
+  **测试**：`test_audit12`（新）——登录消息：Predict 现在那条照签，超长、别的网站、子域伪装（predict.fun.evil.example、evilpredict.fun）、32 字节哈希都拒签，而且没调签名、没发 /auth；Predict 账户（Kernel）时 32 字节照签。费率 1,000 照签、1,001 拒；价格 $1 拒；同一代币不选。gas 估 300 万、价格 100 gwei、估 0 都不签、没发出去；授权：节点 25 gwei 时两种授权都停在“授权交易的默认上限 20 gwei”，设了 30 gwei 就五笔都发。预挂：发单那一刻文件里有哈希没签名、请求本身带签名；save、save_many、rename、rename_many、归档插入、归档更新都不写签名而内存保留；旧文件里带签名的记录启动时删掉并重写。3,000 位数字、1,500 个“1,”、20 万个 `<`、2.5 万个 `<script ` 都在 1.5 秒内。网页：四种非路径的目标 400；控制台页的 CSP 里有页面两个脚本的哈希、没有 unsafe-inline、有 HSTS；2 秒里灌 50 KB 进实时推送最多建 6 次（原来每字节一次）、连接不断开；X-Forwarded-For 去掉标记、保留 IPv6 / 端口 / 区号；涨跌统计四种写法只建一次。脱敏、/diag 名字、`main()` 顺序。Telegram：七种转发都不执行；十条命令只记会改状态的四条、被拒的标 ❌；/live log 最新的在前；409 两次提醒、一小时内不重复、别的错误重新计数；轮询循环里正常回答会重新计数。路径转义、只读 http(s)、opener、BINANCE_BASE_URL、ws:// 主机、/market 的 slug，以及四个模块里没有不转义的 Predict 路径。`test_audit11` 的改动记录改成“被拒的也记、标没执行、不提醒”，密钥登记数 5→6（PREOPEN_API_KEYS 整串也登记）；`test_preopen` 发单前写盘那条改成“哈希在、签名不在”。
+
+  **结果**：79 处改动逐处撤回再测，全部被抓到（第一轮 76 处；没抓到的 3 处是测试写得不准——涨跌统计的三种写法在旧缓存名下也是同一个、归档新插入那条被同批的更新覆盖、轮询重置没看最后计数——改准后这 3 处也抓到）。三套全量测试都是 PASSES_PLACEHOLDER（Python 3.13 且必须跑浏览器检查、Python 3.12、按镜像的文件布局）。
 
 - 1.155.33（盘后系数 β 每小时重算只读新增的快照；/diag 的卡顿遇到数据库读取时写出调用者。用户看 1.155.32 部署后的 /diag 时，主循环 10 分钟里有一次 3.3 秒、一次 1.0 秒卡在 main._each_text ← main.each ← main.items，选了"做"）
 
