@@ -130,6 +130,10 @@ FRESH_GAP_MS = 60_000   # ...and a window found listed no later than this after 
 # window (9 minutes for an hourly one) — /preopen 排队, 12-01. Is the market readable — and on sale, and bid on by others — by its id
 # before that? While a card's next window is awaited (awaiting, entered the range at most SNIFF_WINDOW_MS ago), the ids above the
 # highest known are read (sniff_round); a market found is kept (sniffed) with its book as then, and a fresh record of it carries that
+# The answer (1.155.32, 12-17): no. Read by its id a new market is REGISTERED / CANCEL_ONLY, not visible, its book empty (519
+# of the 522 fresh windows read so, 12-01–12-10); it turns OPEN and visible in the very moment its category answers (one
+# followed every 2 s, 12-17 08:15 UTC: OPEN at 08:19:31.7, the category at 08:19:32.2, 4,779 shares bid at 49¢ by 08:19:34.1).
+# Nothing can be placed on it earlier — the race is the first second after it opens. Kept: what /preopen 排队 says of it
 WRITES_KEEP_MS = 10_000  # 1.154.97: the most orders taken in a minute written to the ledger at most this often while it climbs (note_speed)
 SNIFF_S = 1.0            # a round this often (when it found nothing)
 SNIFF_SPAN = 3           # ...reading this many ids above the highest known, side by side
@@ -3709,6 +3713,12 @@ SPEED_LAST: dict = {}           # the last test's outcome — {"at": ms, "line":
 FINALS_YIELD_S = 5.0            # 1.154.54: a withdrawn order's late final read waits while a pair is being placed or a known window re-read — this long
 FINALS_YIELD_STEP_S = 0.05      #   at the most, looking again this often (Controller.behind_placements)
 ALLOWANCE_MS = 60_000           # the exchange allowance is read again this often, not before every pair
+# 1.155.32 (the owner picked it, 12-17, after an outside analysis of the queue): a placement that found the kept reading past
+# ALLOWANCE_MS waited for a chain read (an eth_call to BSC_RPC_URL's node) before it signed — the first pair of nearly every
+# listing, the reads coming only with placements — and with the node out of reach the read failed, and so did every placement
+# (ERROR_RETRY_MS on, again and again) until it was back. A reading no older than this that covers the pair is placed on as it
+# is, a fresh one read beside it (allowance_refresh); none kept, an older one, or one short of the pair: read and waited for
+ALLOWANCE_STALE_MS = 30 * 60_000
 PROBE_HOURS = 2.0      # /preopen probe: the quarters of the next this many hours, each card's at most PROBE_PER_CARD — five cards over a day
 PROBE_PER_CARD = 8     # were hundreds of reads, and the commands are answered one after another (1.130.6)
 PROBE_BUDGET_S = 15.0  # ...and this long at most: what is left is said, not read
@@ -4243,6 +4253,8 @@ class Controller:
         self.listed_at: dict[str, int] = {}  # card key -> when its latest window was first seen listed: the next listing is expected LISTING_CYCLE_MS on (poll_wait)
         self.allowance_cache: dict[str, tuple[int, int]] = {}  # exchange key -> (read at, allowance in wei)
         self.allowance_reads: dict[str, asyncio.Future] = {}  # ...and the read of it under way (allowance_read: one for every placement waiting)
+        self.allowance_tasks: set[asyncio.Task] = set()  # 1.155.32: the reads begun beside a placement (allowance_refresh), ended with the mode
+        self.allowance_notes: dict[str, str] = {}  # ...and, by exchange key, why the last of them failed — for /preopen, until it is read again
         self.details: dict[str, tuple[int, dict]] = {}  # market id -> (read at, its details): one read for every level of a window (1.154.2)
         self.detail_reads: dict[str, asyncio.Future] = {}  # market id -> the read of its details under way: the levels asking meanwhile share it (details_read, 1.154.60)
         for p in self.ledger.rows.values():
@@ -6695,10 +6707,12 @@ class Controller:
         if outcomes[0][0]["token"] == outcomes[1][0]["token"]:
             raise core.RemoteError("涨跌结果指向相同代币")
         exchange = live.exchange_key(info.neg_risk, info.yield_bearing)
-        cached = self.allowance_cache.get(exchange)
-        if cached is None or self.now() - cached[0] > ALLOWANCE_MS:
-            cached = await self.allowance_read(exchange)
-        if not cached[1] >= live.to_wei(pair_usd):
+        need, cached = live.to_wei(pair_usd), self.allowance_cache.get(exchange)
+        if cached is None or self.now() - cached[0] > ALLOWANCE_STALE_MS or not cached[1] >= need:
+            cached = await self.allowance_read(exchange)  # none kept, kept too long, or short of this pair: the chain's word first
+        elif self.now() - cached[0] > ALLOWANCE_MS:
+            self.allowance_refresh(exchange)  # 1.155.32: kept and enough — placed on it now, a fresh one read beside (not waited for)
+        if not cached[1] >= need:
             raise core.RemoteError("开盘前双边挂单授权额度不足")
         await home.ensure_auth()  # 1.154.33 (CR-10): the client the orders go out on (first_api for a fresh listing), before the lock — not self.api's alone
         async with self.account_lock:
@@ -6863,11 +6877,41 @@ class Controller:
                 try:
                     got = (self.now(), int(await self.owner.live.chain.allowance(exchange)))
                     self.allowance_cache[exchange] = got
+                    self.allowance_notes.pop(exchange, None)  # 1.155.32: read — whatever a read beside that failed said of it goes
                     return got
                 finally:
                     self.allowance_reads.pop(exchange, None)
             pending = self.allowance_reads[exchange] = asyncio.ensure_future(read())
         return await asyncio.shield(pending)  # (a placement cancelled meanwhile leaves the read to the others)
+
+    def allowance_refresh(self, exchange: str) -> None:
+        """1.155.32: ``exchange``'s allowance read again and not waited for — place_pair placed on the kept reading (ALLOWANCE_STALE_MS).
+        Nothing begun while a read of it is under way (allowance_read's own: a placement that must wait joins that one); ended with the
+        mode (allowance_tasks). One that fails leaves the kept reading as it is, says so in /preopen (allowance_notes, until a read of it
+        succeeds) and the log, and the next placement past ALLOWANCE_MS tries again."""
+        pending = self.allowance_reads.get(exchange)
+        if pending is not None and not pending.done():
+            return
+        task = asyncio.ensure_future(self.allowance_read(exchange))
+        self.allowance_tasks.add(task)
+
+        def done(read: asyncio.Future) -> None:
+            self.allowance_tasks.discard(read)
+            if read.cancelled() or read.exception() is None:
+                return  # (read: allowance_read itself took the word back)
+            error = read.exception()
+            why = core.clean_error(error) or type(error).__name__
+            kept = self.allowance_cache.get(exchange)  # (there: a read beside is begun only to keep one fresh)
+            age = f"{max(0, self.now() - kept[0]) // 60_000} 分钟前" if kept else "之前"
+            self.allowance_notes[exchange] = (f"授权额度：{hms(self.now())} 后台重读没成（{why}），先按 {age}读到的挂；"
+                                              f"超过 {ALLOWANCE_STALE_MS // 60_000} 分钟还没读成，挂单前就停下来等链上读数")
+            LOG.warning("开盘前授权额度后台重读没成（%s）：%s；先按 %s读到的挂", exchange, why, age)
+        task.add_done_callback(done)
+
+    @property
+    def allowance_note(self) -> str:
+        """/preopen's word on the allowance (1.155.32): each exchange's last read beside that failed, a line each; "" none."""
+        return "\n".join(self.allowance_notes.values())
 
     def apply_fill(self, order: dict, row: dict, pair: dict) -> None:
         # Fixed shares are the actual signed shares — the pair's own (a pair from older settings keeps its size), not an estimated count.
@@ -8757,7 +8801,8 @@ class Controller:
                         raise job.exception()
             finally:
                 bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
-                                          *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks, self.more_warm)
+                                          *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks, self.more_warm,
+                                          *self.allowance_tasks)
                         if task is not None]  # (1.155.18, the sixth outside audit, P2-12: the further keys' sign-ins too — more_warm ran on past the pools)  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
                 for job in [*stops, *jobs, *bulk]:
                     job.cancel()
@@ -8993,6 +9038,7 @@ class Controller:
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + f"\n最近问题：{self.error or '无'}"
+                + (f"\n{self.allowance_note}" if self.allowance_note else "")
                 + (f"\n暂不新挂：{why}" if why and state == "运行" else "")
                 + self.weekend_now()
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
