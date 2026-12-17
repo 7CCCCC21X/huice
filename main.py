@@ -58,7 +58,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.32"
+VERSION = "1.155.33"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -2381,14 +2381,15 @@ class Store:
             out.extend(zip(part, parse_rows([rows.pop(k) for k in part])))
         return out
 
-    def each(self, prefix: str) -> Any:
+    def each(self, prefix: str, start: str = "") -> Any:
         """The records under ``prefix`` one at a time, in the keys' order — what items() gives, never all of them parsed at
         once (1.154.25: the samples of sixty days — hundreds of thousands of rows — were a gigabyte held for the length of a
         pass over them). The queued records as they stood when the pass began, each in its key's place (the queued version
         of a record, not the table's; a queued delete skipped); the table as the pass's read finds it — a database on disk
         shows it as it stood at the pass's first row (and so shows every read made on this thread until the pass is over:
-        flush() first where that matters), one in memory as it stands at each row."""
-        texts = self._each_text(prefix)
+        flush() first where that matters), one in memory as it stands at each row. ``start`` (1.155.33): only the keys
+        from it on — the rows before it not read at all (the primary key's range), the queued ones before it skipped."""
+        texts = self._each_text(prefix, start)
         if self.path == ":memory:":  # (shown as it stands at each row: a row at a time, as before)
             for k, text in texts:
                 yield k, json.loads(text)
@@ -2399,11 +2400,14 @@ class Store:
         while part := list(itertools.islice(texts, PARSE_CHUNK)):
             yield from zip([k for k, _ in part], parse_rows([text for _, text in part]))
 
-    def _each_text(self, prefix: str) -> Any:
-        """each()'s rows before they are parsed: (key, JSON), the queued records in their places, a queued delete skipped."""
+    def _each_text(self, prefix: str, start: str = "") -> Any:
+        """each()'s rows before they are parsed: (key, JSON), the queued records in their places, a queued delete skipped;
+        from ``start`` on (each)."""
         overlay = self._overlay(prefix)  # before the table read (keys)
-        queued, i = sorted(overlay), 0
-        for k, text in self.conn.execute("SELECT k, v FROM records WHERE k >= ? AND k < ? ORDER BY k", self._bounds(prefix)):
+        low, high = self._bounds(prefix)
+        low = max(low, start)
+        queued, i = sorted(k for k in overlay if k >= low), 0
+        for k, text in self.conn.execute("SELECT k, v FROM records WHERE k >= ? AND k < ? ORDER BY k", (low, high)):
             while i < len(queued) and queued[i] < k:  # queued, not in the table (yet): in its place among the keys
                 if overlay[queued[i]] is not None:
                     yield queued[i], overlay[queued[i]]
@@ -2533,6 +2537,12 @@ class Store:
             if self.writer_conn is not None and not self.writer.is_alive():  # (1.154.76, P1-11: never under the thread still using it)
                 self.writer_conn.close()
         self.conn.close()
+
+
+# 1.155.33: the store's own reading and writing (its methods, parse_rows) — LoopWatch.where names a run of them by the outermost, the
+# caller after it. 12-17's /diag: "main._each_text ← main.each ← main.items 2 次共 4.3 秒（最长 3266 ms）", and not whose read it was.
+# Their code objects' ids (the functions keep them alive: the ids stay theirs), so a frame's code is looked up without hashing it
+STORE_CODES = frozenset(id(f.__code__) for f in (*(getattr(m, "__func__", m) for m in vars(Store).values()), parse_rows) if inspect.isfunction(f))
 
 
 class PendingData(ValueError):
@@ -6743,7 +6753,9 @@ BETA_PRIOR_DAYS = 10          # weight (in days) of the configured β when it is
 BETA_MIN_DAYS = 5             # fewer closed target days than this: the configured β stands
 BETA_BOUNDS = (0.3, 1.2)      # the blended β stays in this range (a proxy never moves the index several times over)
 BETA_REFRESH_SECONDS = 3600   # the fit is redone this often (new outcomes arrive once a day)
+BETA_FIELDS = ("target", "ref_raw", "ref", "move", "R", "mode", "warn")  # 1.155.33: a snapshot's fields the fit reads — all Bot.beta_snapshots keeps of it
 PRED_KEEP_DAYS = 400          # snapshots older than this are pruned (a year of /calib history, not an ever-growing table)
+BETA_REREAD_MS = 2 * PRED_EVERY_MS  # 1.155.33: an hourly refit reads the snapshots from this long before the newest it keeps (Bot.beta_snapshots)
 MARK_EVERY_MS = 2 * 3_600_000  # one saved snapshot of every priced Predict market (ladder levels included) per 2 hours
 MARK_KEEP_DAYS = 120           # ...kept this long: scored by /calib against the market's own middle once it has a result
 SHADOW_EVERY_MS = 5 * 60_000   # the daily crypto markets' taker chances, sampled this often for the threshold backtest (/calib)
@@ -7849,15 +7861,22 @@ class LoopWatch:
 
     @classmethod
     def where(cls, frame: Any) -> str:
-        """A stack in a few words: the innermost three functions of this code, the caller after each ←."""
+        """A stack in a few words: the innermost three functions of this code, the caller after each ←. 1.155.33: the store's
+        own functions in a row (STORE_CODES) are one name, the outermost of them — the call this code made — and the callers
+        of it fill the rest (12-17: main._each_text ← main.each ← main.items, 3.3 s, said nothing of whose read it was)."""
         names: list[str] = []
-        inner = ""
+        inner, in_store = "", False
         while frame is not None and len(names) < 3:
             base = os.path.basename(frame.f_code.co_filename)
             if not inner:
                 inner = f"{base.rsplit('.', 1)[0]}.{frame.f_code.co_name}"
             if base in cls.OWN:
-                names.append(f"{cls.OWN[base]}.{frame.f_code.co_name}")
+                name, store = f"{cls.OWN[base]}.{frame.f_code.co_name}", id(frame.f_code) in STORE_CODES
+                if store and in_store:
+                    names[-1] = name  # (the store's run: its outermost stands for it)
+                else:
+                    names.append(name)
+                in_store = store
             frame = frame.f_back
         return " ← ".join(names) or inner or "?"
 
@@ -24699,6 +24718,7 @@ class Bot:
         self.wsample_pruned = -1e9           # monotonic: when the old samples were last dropped
         self.shadow_pruned = 0.0
         self.beta_cache: dict[str, tuple[float, float, str]] = {}  # index -> (fitted at, β, how it was obtained)
+        self.beta_snaps: dict[str, dict] = {}  # 1.155.33: index -> its after-hours snapshots the fit reads, kept between refits (beta_snapshots)
         self.vol_errors: dict[str, str] = {}  # symbol -> why its exchange daily bars could not be read (σ is the prior)
         self.stopping = asyncio.Event()
         self.started = time.time()
@@ -27505,7 +27525,8 @@ class Bot:
         The slope b of ln(close / reference close) on the proxy's log move since that close, fitted (fit_proxy: every
         target day weighted once) on the bot's own after-hours snapshots of the last BETA_WINDOW_DAYS days whose close
         is known, blended with the configured prior as BETA_PRIOR_DAYS pseudo-days, β = (n·b + N0·prior) / (n + N0),
-        and kept within BETA_BOUNDS. Below BETA_MIN_DAYS closed target days the prior stands. Redone hourly."""
+        and kept within BETA_BOUNDS. Below BETA_MIN_DAYS closed target days the prior stands. Redone hourly — 1.155.33: on the
+        snapshots read the hour before and those saved since (beta_snapshots), the same rows in the same order as a read of all."""
         cached = self.beta_cache.get(key)
         if cached and time.monotonic() - cached[0] < BETA_REFRESH_SECONDS:
             return cached[1], cached[2]
@@ -27514,7 +27535,7 @@ class Bot:
             outcomes = {k.rsplit(":", 1)[-1]: float(v) for k, v in self.store.items(f"outcome:{key}:") if isinstance(v, (int, float))}
             since = now_ms - (BETA_WINDOW_DAYS + 7) * DAY_MS
             rows = []
-            for k, v in self.store.items(f"pred:{key}:"):
+            for k, v in self.beta_snapshots(key, since, again=cached is not None):
                 saved = k.rsplit(":", 1)[-1]
                 if (not saved.isdigit() or int(saved) < since or not isinstance(v, dict) or v.get("mode") != "盘后"
                         or v.get("warn")):
@@ -27537,6 +27558,33 @@ class Bot:
             note = f"β {prior:g}（暂定，未校准）·盘后样本 {days} 日，满 {BETA_MIN_DAYS} 日起自动回归"
         self.beta_cache[key] = (time.monotonic(), beta, note)
         return beta, note
+
+    def beta_snapshots(self, key: str, since: int, again: bool = False) -> list[tuple[str, dict]]:
+        """1.155.33: ``key``'s after-hours snapshots (mode 盘后, not held back: warn) saved at ``since`` or later, by key — the ones
+        of the store's that proxy_beta's fit reads, in the order it reads them — each with BETA_FIELDS alone. A first read (or
+        one after beta_cache was cleared) reads the store from ``since`` on, the older snapshots not at all; ``again`` (the
+        hourly refit of a β fitted before) only from BETA_REREAD_MS before the newest one kept, the ones older than ``since``
+        let go. 12-17's /diag: each refit read every snapshot the store keeps of the index (PRED_KEEP_DAYS, a year), 3.3 s and
+        1.0 s on the event loop once an hour — the same rows now, read a couple of them an hour."""
+        prefix, since = f"pred:{key}:", int(since)
+        snaps = self.__dict__.setdefault("beta_snaps", {})  # (a stand-in made without one: its own from here)
+        held = snaps.get(key) if again else None
+        if held is None:
+            held = snaps[key] = {"rows": {}, "newest": 0}
+            start = f"{prefix}{since}"
+        else:
+            start = f"{prefix}{max(since, held['newest'] - BETA_REREAD_MS)}"  # (the ms keys sort as their numbers: thirteen digits each)
+        for k, v in self.store.each(prefix, start):
+            held["rows"].pop(k, None)  # (read again: as it stands now)
+            saved = k.rsplit(":", 1)[-1]
+            if not saved.isdigit():
+                continue
+            held["newest"] = max(held["newest"], int(saved))
+            if isinstance(v, dict) and v.get("mode") == "盘后" and not v.get("warn"):
+                held["rows"][k] = {f: v[f] for f in BETA_FIELDS if f in v}
+        for k in [k for k in held["rows"] if int(k.rsplit(":", 1)[-1]) < since]:
+            del held["rows"][k]
+        return sorted(held["rows"].items())  # (in key order as kept — the ones from start on are read again in it — sorted all the same)
 
     def sse_sigma_extra(self, mode: str) -> float:
         """SSE_SIGMA_EXTRA (1.154.69) where it is in force: the SSE card's in-session σ (``mode`` 盘中) is priced that many times wider
