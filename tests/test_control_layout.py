@@ -55,7 +55,7 @@ const { chromium } = require('playwright');
     await page.addInitScript(k => sessionStorage.setItem('ctlkey', k), key);
     await page.goto(url);
     await page.waitForSelector('#gtabs .gtab', { timeout: 15000 });
-    const labels = () => page.$$eval('#cards .set > .ttl > b', els => els.map(e => e.textContent));
+    const labels = () => page.$$eval('#cards .set:not(.lad) > .ttl > b', els => els.map(e => e.textContent));
     const r = { errors };
     r.first = await page.$eval('#gtabs .gtab.sel', e => e.dataset.tab);
     r.tabs = await page.$$eval('#gtabs .gtab', els => els.map(e => e.textContent));

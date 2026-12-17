@@ -57,7 +57,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.27"
+VERSION = "1.155.28"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -21436,6 +21436,8 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 .cl{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);container-type:inline-size}
 .cl-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}.cl-head b{font-weight:600;font-size:14px}.cl-head .mut{font-size:12px}
 .cl-note{color:var(--muted);font-size:12px;margin:2px 0 8px}
+.set.lad{border-style:dashed}.lad textarea{display:block;width:100%;box-sizing:border-box;min-height:56px;resize:vertical;padding:8px 10px;margin:2px 0 0;font:inherit;font-size:16px;font-variant-numeric:tabular-nums;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:10px}
+.ladpv{margin:6px 0 2px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}.ladpv .bad{color:color-mix(in srgb,var(--up) 70%,var(--text))}.ladpv .warn{color:color-mix(in srgb,var(--warn) 70%,var(--text))}
 .cl-bulk{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
 .nw{white-space:nowrap}.st{overflow-wrap:anywhere}.cl-bulk.has{border-color:var(--best)}button.doing{opacity:.6;cursor:progress}button.doing::after{content:"…"}
 .cl-float{position:sticky;bottom:8px;z-index:3;display:flex;gap:10px;align-items:center;justify-content:space-between;margin:8px 0 0;padding:8px 12px;border:1px solid var(--best);border-radius:12px;background:var(--card);box-shadow:0 2px 10px rgba(0,0,0,.12)}
@@ -21512,6 +21514,7 @@ try{setTab=localStorage.getItem("ctlsettab")||"";hintsAll=localStorage.getItem("
   const v=JSON.parse(localStorage.getItem("ctldetail")||"{}");detailOpen=v&&typeof v==="object"?v:{SIM_MARKETS:!!v}}catch(e){}
 // the detail chips under a card: SIM_MARKETS excludes single markets (SIM_SKIP); a maker mode's card picks the markets it applies to
 const drafts={};  // custom values typed but not saved yet, per setting: a re-render (the poll) must not wipe them
+const ladderDrafts={};  // (1.155.28) a whole ladder typed in an import box (ladderCard), not saved yet: kept through a redraw
 let draftSeq=0;  // (1.154.89, C07: each a {v, n} — n numbers every edit, so that a save's answer clears only the value it sent)
 const DETAIL={SIM_MARKETS:{key:"SIM_SKIP",mode:"exclude"},SIM_MAKER_AFTER_HOURS_CENTS:{key:"SIM_MAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
   SIM_TAKER_AFTER_HOURS_CENTS:{key:"SIM_TAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
@@ -21971,6 +21974,80 @@ function cardLines(s){
       inl.append(inp,go,x);set.append(inl)}
     it.append(set);return it}}
 const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","规则":"规则","高级":"高级"};  // (1.155.17: a card's own group, its name from own_groups — tabName)
+// 1.155.28 (the owner: "加个自动识别导入的功能 各个市场的卡片 比如我输入47x19,46x24,45x25,44x33,43x32,42x56,41x56,40x101 就不用一个个
+// 输入第一个档，深档了"): a whole ladder pasted at once over a group's three settings — its highest level the first (the price, and the shares
+// a side), the rest the deeper ones — on every card's group (预挂: PREOPEN_PRICE_CENTS / SHARES / LEVELS) and on each card's own (its
+// PRICE_CENTS / SHARES / DEEP_LEVELS); one save for the three, asked first. The server checks them as it checks each (Config.from_env)
+const LADDER_MAX=16,LADDER_MIN_USD=1,LADDER_NONE=["none","无","不挂"];  // (PREOPEN_MAX_LEVELS, PREOPEN_MIN_SIDE_USD, PREOPEN_NO_DEEP)
+function ladderParse(text){  // "价格x份数" wherever it stands: 47x19、47×19、47ｘ19、47*19、47¢×19 份、0.47x19 (dollars); commas, 、, ;, spaces or lines between
+  const src=String(text||"").replace(/[\uff10-\uff19]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)).replace(/．/g,".");
+  const out={rungs:[],errors:[],skipped:[],sorted:false,empty:!src.trim()},seen=new Map();
+  const re=/(\d+(?:\.\d+)?)\s*(?:¢|c|美分)?\s*[xXｘＸ×✕*＊]\s*(\d+(?:\.\d+)?)/g;
+  for(const part of src.split(/[,，、;；\n\r]+/).map(x=>x.trim()).filter(Boolean)){const found=[...part.matchAll(re)],rest=part.replace(re," ").replace(/\s+/g," ").trim();
+    if(/\d/.test(rest))out.skipped.push(rest.slice(0,24));  // (what holds a number beside no pair — a typo, a pair broken apart: said, left out)
+    if(!found.length)continue;
+    for(const m of found){let p=Number(m[1]);const q=Number(m[2]),what=m[0].replace(/\s+/g,"");
+      if(p>0&&p<1&&m[1].includes("."))p=Math.round(p*1e4)/100;  // (0.47 = 47¢)
+      if(!Number.isInteger(p)||p<1||p>50){out.errors.push(what+"：价格要是 1～50 的整数美分");continue}
+      if(!Number.isInteger(q)||q<1||q>500){out.errors.push(what+"：份数要是 1～500 的整数");continue}
+      if(p*q/100<LADDER_MIN_USD){out.errors.push(what+"：一档每边不少于 $"+LADDER_MIN_USD+"（"+p+"¢×"+q+" 份只有 $"+(p*q/100).toFixed(2)+"）");continue}
+      if(seen.has(p)){out.errors.push(p+"¢ 写了两次（"+seen.get(p)+" 和 "+what+"）：一个价格只能一档");continue}
+      seen.set(p,what);out.rungs.push([p,q])}}
+  const was=out.rungs.map(r=>r[0]).join();out.rungs.sort((a,b)=>b[0]-a[0]);out.sorted=out.rungs.length>1&&out.rungs.map(r=>r[0]).join()!==was;
+  if(out.rungs.length>LADDER_MAX)out.errors.push("最多 "+LADDER_MAX+" 档（第一档加 "+(LADDER_MAX-1)+" 个更深的），现在 "+out.rungs.length+" 档");
+  if(!out.empty&&!out.rungs.length&&!out.errors.length)out.errors.push("没认出档位：格式是 价格x份数、逗号隔开，比如 47x19,46x24");
+  return out}
+const ladderSum=rungs=>rungs.reduce((a,[p,q])=>({n:a.n+q,usd:a.usd+p*q/100}),{n:0,usd:0});
+function ladderNow(S){  // the ladder the group quotes now: its own values, or — a card's own left at 0 / empty — the ones in force for it
+  const v=s=>s.value!==""&&s.value!=="0"?s.value:(s.inforce?s.inforce.value:s.value),rungs=[[Number(v(S.price)),Number(v(S.shares))]];
+  const deep=String(v(S.deep)||"").trim();
+  if(deep&&!LADDER_NONE.includes(deep.toLowerCase()))deep.split(/[,，]/).forEach(x=>{const m=/(\d+)\s*[xX×*:：]\s*(\d+)/.exec(x);if(m)rungs.push([Number(m[1]),Number(m[2])])});
+  return rungs.filter(([p,q])=>p>0&&q>0)}
+function ladderFor(s,done){  // the import box of the group a setting belongs to — before the first of its three settings drawn
+  const m=/^PREOPEN_(?:([A-Z0-9]+)_)?(PRICE_CENTS|SHARES|DEEP_LEVELS|LEVELS)$/.exec(s.key);if(!m)return null;
+  const stem=m[1]||"",id=stem||"ALL";  // (every card's deeper levels: PREOPEN_LEVELS; a card's own: its DEEP_LEVELS — BTC 5-minute's whole ladder of 1.154.37 is neither)
+  if((stem?m[2]==="LEVELS":m[2]==="DEEP_LEVELS")||done.has(id))return null;
+  const pre=stem?"PREOPEN_"+stem+"_":"PREOPEN_",keys={price:pre+"PRICE_CENTS",shares:pre+"SHARES",deep:stem?pre+"DEEP_LEVELS":"PREOPEN_LEVELS"};
+  const S={};for(const k in keys){S[k]=data.settings.find(x=>x.key===keys[k]);if(!S[k])return null}
+  done.add(id);return ladderCard({id,stem,keys,S,name:stem?tabName(s.group):"所有卡"})}
+function ladderCard(t){
+  const c=el("div","set lad");c.dataset.key="LADDER_"+t.id;
+  const now=ladderNow(t.S),sum=ladderSum(now),tt=el("div","ttl");tt.append(el("b","","一次填好整组档位（自动识别）"));
+  const cur=el("span","now");cur.append("当前 ",el("b","",now.map(([p,q])=>p+"x"+q).join(", ")),"（"+now.length+" 档，每边 "+sum.n+" 份、约 "+usd(sum.usd)+"）");
+  tt.append(cur);c.append(tt);
+  c.append(hintEl({key:"LADDER_"+t.id,hint:"把整串档位贴进来，比如 47x19,46x24,45x25：最高的一档当第一档，其余当更深的档。"+(t.stem?"只改"+t.name+"这张卡；":"管所有没单独设置的卡；")
+    +"第一档是价格和每边份数，其余写进“更深的价格档位”，顺序乱了自动排好，只有一档就不挂更深的档。也认 47×19、47*19、47¢×19 份、0.47x19，空格、换行、中文逗号、顿号都行；"
+    +"从 /preopen 复制的“两边各 47.0¢×30 份、46.0¢×50 份……”也能直接贴，别的字不算进去。保存前会再问一次。"}));
+  const ta=el("textarea");ta.rows=2;ta.placeholder="47x19,46x24,45x25,44x33,43x32,42x56,41x56,40x101";ta.autocomplete="off";ta.spellcheck=false;ta.dataset.part="ladder";
+  ta.disabled=!data.enabled;ta.setAttribute("aria-label",t.name+"的整组档位（价格x份数，逗号隔开）");ta.value=(ladderDrafts[t.id]||{}).v||"";
+  const pv=el("div","ladpv");pv.setAttribute("aria-live","polite");
+  const go=el("button","pri","保存这组档位");go.type="button";go.dataset.part="ladgo";
+  const fill=el("button","lnk","把当前的填进来改");fill.type="button";fill.dataset.part="ladfill";fill.disabled=!data.enabled;
+  const wipe=el("button","lnk","清空");wipe.type="button";wipe.dataset.part="ladclear";
+  const show=()=>{const r=ladderParse(ta.value);pv.replaceChildren();go.disabled=!data.enabled||!r.rungs.length||r.errors.length>0;
+    if(r.empty){pv.append(el("span","mut","贴进来以后，这里列出认出的档位"));return r}
+    if(r.rungs.length){const s=ladderSum(r.rungs),[p0,q0]=r.rungs[0],deep=r.rungs.slice(1),line=el("div","ladok");
+      line.append(el("b","","第一档 "+p0+"¢×"+q0+" 份"),deep.length?"；更深 "+deep.length+" 档："+deep.map(([p,q])=>p+"¢×"+q).join("、"):"；不挂更深的档");
+      pv.append(line,el("div","mut","共 "+r.rungs.length+" 档，每边合计 "+s.n+" 份、最多约 "+usd(s.usd)+"（涨跌两边约 "+usd(s.usd*2)+"）"+(r.sorted?"；已按价格从高到低排好":"")))}
+    r.errors.forEach(x=>pv.append(el("div","bad",x)));
+    if(r.skipped.length)pv.append(el("div","warn","没认出来、不算进去："+r.skipped.join("、")));
+    return r};
+  ta.addEventListener("input",()=>{if(ta.value.trim())ladderDrafts[t.id]={v:ta.value,n:++draftSeq};else delete ladderDrafts[t.id];show()});
+  fill.addEventListener("click",()=>{ta.value=now.map(([p,q])=>p+"x"+q).join(",");ladderDrafts[t.id]={v:ta.value,n:++draftSeq};show();ta.focus()});
+  wipe.addEventListener("click",()=>{ta.value="";delete ladderDrafts[t.id];show()});
+  go.addEventListener("click",()=>{const r=show();if(!r.rungs.length||r.errors.length){toast(r.errors[0]||"先把档位贴进框里",false);ta.focus();return}
+    const [p0,q0]=r.rungs[0],deep=r.rungs.slice(1),s=ladderSum(r.rungs),n=(ladderDrafts[t.id]||{}).n;
+    // (one level: every card's deeper levels empty — 只挂第一档, kept over an environment's ladder: CONTROL_CLEARABLE; a card's own none —
+    // its empty is 跟所有卡一样)
+    const values={[t.keys.price]:String(p0),[t.keys.shares]:String(q0),[t.keys.deep]:deep.length?deep.map(([p,q])=>p+"x"+q).join(","):t.stem?"none":""};
+    const keep=((data.settings.find(x=>x.key==="PREOPEN_KEEP_PLACED")||{}).value||"")==="on";
+    askAct({action:"set",values},"把"+(t.stem?t.name:"所有没单独设置的卡")+"的档位改成 "+r.rungs.length+" 档：第一档 "+p0+"¢×"+q0+" 份"
+      +(deep.length?"，更深 "+deep.map(([p,q])=>p+"¢×"+q).join("、"):"，不挂更深的档")+"。\n每边合计 "+s.n+" 份、最多约 "+usd(s.usd)+"（涨跌两边约 "+usd(s.usd*2)+"）。\n"
+      +(keep?"已经挂着的单照原样留到开场（“改设置只对新挂的生效”开着），新挂的按这组。":"已经挂着、和这组不一样的单会撤掉，按这组重挂。")+"继续？",
+      // (saved: the draft goes, and the box lets go of the focus — the page holds its redraw while one is typed in, and 当前 stood as it was)
+      {ok:"保存",label:"导入"+t.name+"的档位",onOk:()=>{const d=ladderDrafts[t.id];if(!d||d.n===n)delete ladderDrafts[t.id];if(document.activeElement===ta)ta.blur()}})});
+  ta.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();go.click()}});
+  const btns=el("div","opts");btns.append(go,fill,wipe);c.append(ta,pv,btns);show();return c}
 function renderSettings(){if(!data)return;
   const box=$("cards"),a=document.activeElement;
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
@@ -21986,14 +22063,15 @@ function renderSettings(){if(!data)return;
   // someone is typing a value or has a list open (1.155.25: cardLines' choices): leave the cards as they are — a box ticked is no reason.
   // 1.155.27 (the seventh outside audit, A1): a list only for SEL_HOLD_MS after it was last touched — one left focused (picked with the
   // keyboard, opened and dismissed) froze every card's figures until a tap elsewhere
-  if(a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS))return;
+  if(a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS))return;
   setSig=setSigNow();box.replaceChildren();  // (drawn: the poll draws them again when this changes — held above, it was not, and it will)
   const q=setQ.toLowerCase(),many=!!q||setTab==="已改"||setTab==="全部";
   const want=s=>q?(s.label+" "+s.hint+" "+s.key).toLowerCase().includes(q)||s.key===CL_KEY&&(data.card_lines||[]).some(r=>r.name.toLowerCase().includes(q))  // (1.155.25: a card's name finds its row)
     :setTab==="全部"||(setTab==="已改"?changed(s):s.group===setTab);
-  let n=0;
+  let n=0;const lads=new Set();
   groups.forEach(([g,title])=>{const items=shown.filter(s=>s.group===g&&want(s));if(!items.length)return;
-    if(many||title!==tabName(g))box.append(el("div","grp",title));items.forEach(s=>{const k=card(s);if(k){box.append(k);n++}})});
+    if(many||title!==tabName(g))box.append(el("div","grp",title));
+    items.forEach(s=>{const lc=ladderFor(s,lads);if(lc)box.append(lc);const k=card(s);if(k){box.append(k);n++}})});  // (1.155.28: the import box first)
   if(q)box.prepend(el("div","found",n?"找到 "+n+" 项（清空搜索框回到分组）":"没有找到含“"+setQ+"”的设置"));
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"))}
 $("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";

@@ -184,8 +184,8 @@ const { chromium } = require('playwright');
     const line = k => page.$eval(`#cards .set[data-key="${k}"] .ttl .now`, e => e.textContent);
     for (const t of ['预挂', '预挂5', '预挂15', '预挂E5', '预挂E15', '预挂B5', '预挂B15', '全部']) {
       await tab(t);
-      r.groups[t] = { now: await page.$$eval('#cards .set > .ttl .now', els => els.map(e => e.textContent)),
-                      bold: await page.$$eval('#cards .set > .ttl .now > b', els => els.map(e => e.textContent)),
+      r.groups[t] = { now: await page.$$eval('#cards .set:not(.lad) > .ttl .now', els => els.map(e => e.textContent)),
+                      bold: await page.$$eval('#cards .set:not(.lad) > .ttl .now > b', els => els.map(e => e.textContent)),
                       wide: await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]) };
     }
     await tab('预挂15');

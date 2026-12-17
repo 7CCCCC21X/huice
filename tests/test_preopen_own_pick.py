@@ -285,8 +285,8 @@ const { chromium } = require('playwright');
     r.toast = await page.textContent('#toast');
     await page.click(tab);
     r.gold = { title: await page.$$eval('#cards .grp', els => els.map(e => e.textContent)),
-               labels: await page.$$eval('#cards .set > .ttl > b', els => els.map(e => e.textContent)),
-               now: await page.$$eval('#cards .set > .ttl .now > b', els => els.map(e => e.textContent)),
+               labels: await page.$$eval('#cards .set:not(.lad) > .ttl > b', els => els.map(e => e.textContent)),
+               now: await page.$$eval('#cards .set:not(.lad) > .ttl .now > b', els => els.map(e => e.textContent)),
                wide: await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth) };
     if (name === 'phone') {  // gold's cancel time saved from its tab; then gold not picked: its tab goes
       const card = '#cards .set[data-key="PREOPEN_XAU15_CANCEL_SECONDS"]';

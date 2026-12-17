@@ -271,8 +271,8 @@ const { chromium } = require('playwright');
     for (const tab of ['预挂15', '预挂B5', '预挂B15']) {
       await page.click(`#gtabs .gtab[data-tab="${tab}"]`);
       r.groups[tab] = { title: await page.$$eval('#cards .grp', els => els.map(e => e.textContent)),
-                        labels: await page.$$eval('#cards .set > .ttl > b', els => els.map(e => e.textContent)),
-                        now: await page.$$eval('#cards .set > .ttl .now > b', els => els.map(e => e.textContent)),
+                        labels: await page.$$eval('#cards .set:not(.lad) > .ttl > b', els => els.map(e => e.textContent)),
+                        now: await page.$$eval('#cards .set:not(.lad) > .ttl .now > b', els => els.map(e => e.textContent)),
                         wide: await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth) };
     }
     if (name === 'phone') {  // one saved from the page: BNB 5-minute's cancel time, its 60 s
