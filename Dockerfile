@@ -19,11 +19,16 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r coincurve
 COPY main.py live.py preopen.py rules.py ./
 
 # Offline suites (no network, no token, no key): a failing test fails the build instead of shipping.
-# The headless-browser check in tests/test_web.py is skipped here because Chromium is not installed.
+# The suites' browser (Chromium) and Node parts are skipped here — neither is installed: run_all.py names each suite whose part
+# was skipped. They are run before every deploy outside the image (REQUIRE_BROWSER=1, TESTING.md).
 # 1.155.18 (the sixth outside audit, P3-11): in a stage of their own — the image the bot runs from carries the code alone (the tests
 # were copied in a layer of it and removed in the next: still there, in its history), and is built only once they pass (.tested)
+# 1.155.30 (the eighth outside audit, 12-17): and only with the native signer in place — the coincurve step above goes on without
+# its wheel (a platform without one, or a failed download), and the bot then signed every order in pure Python, 3.4 ms on the event
+# loop instead of 0.45, said only on /diag. A build that lost it stops here; the version running keeps running.
 FROM base AS test
 COPY tests ./tests
+RUN python -c "import eth_keys, sys; b = type(eth_keys.KeyAPI().backend).__name__; print('signer:', b); sys.exit(0 if b.lower().startswith('coincurve') else 'coincurve missing: orders would be signed in pure Python')"
 RUN python -m py_compile main.py live.py preopen.py rules.py && python tests/run_all.py && touch /app/.tested
 
 FROM base

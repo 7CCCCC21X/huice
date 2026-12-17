@@ -3265,6 +3265,10 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctl.card_hold(sk), "")
         clock.ms = was
         ctl.owner.stocks.live[sk.symbol] = quote("110000", quoted=clock.ms - 4 * 60_000, fetched=clock.ms - 120_000)
+        # 1.155.30 (the eighth outside audit, 12-17): the hold check_cards put on stays while the feed is quiet in session — it
+        # lifted on the first quiet minute, the next hour's windows bid again at the limit; a card not held is still not judged
+        self.assertEqual(ctl.card_hold(sk), ctl.card_holds["SKHYNIX-15M"] + p.STALE_HOLD, "a hold in force kept while the feed is quiet")
+        ctl.card_holds.pop("SKHYNIX-15M")
         self.assertEqual(ctl.card_hold(sk), "", "the feed itself quiet: nothing judged")
         unitree = next(r for r in m.WINDOW_UPDOWN_MARKETS if r.key == "UNITREE-15M")
         ctl.owner.stocks.live[unitree.symbol] = quote("90", "100", quoted=clock.ms - 4 * 60_000)

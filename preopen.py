@@ -104,6 +104,7 @@ FIRST_SNAPSHOT_GRACE_MS = 300_000  # 1.154.8: after a start, the status re-reads
 #                                    (every placement does) — this long at most, so a snapshot failing for good stops neither
 ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, the market's tokens could not be told) this long
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
+STALE_HOLD = "（行情超过 1 分钟没更新，先不恢复）"  # 1.155.30: a hold kept while the stock's feed is quiet in session (card_hold)
 CARD_CHECK_MS = 5_000     # the stock cards' limit / halt check (card_hold) this often
 CARD_HOLD_NEAR_MS = 60 * 60_000  # ...and a hold keeps back / withdraws only the windows starting within this (a day's windows stay: the hold is about the next ones)
 LUNCH = {"sh": (dt.time(11, 30), dt.time(13, 0)), "hk": (dt.time(12, 0), dt.time(13, 0))}  # the lunch breaks (Beijing time) the halt rule does not count (core.quiet_ms)
@@ -5528,7 +5529,15 @@ class Controller:
         q = self.exchange_quote(rolling)
         now = self.now()
         if q is None or not getattr(q, "last", None) or now - int(getattr(q, "fetched_ms", 0) or 0) > 60_000:
-            return ""  # no exchange quote, or the feed itself is quiet: nothing to judge by
+            # No exchange quote, or the feed itself is quiet: nothing to judge by. 1.155.30 (the eighth outside audit, 12-17): a
+            # hold already in force stays while the stock trades continuously — check_cards lifted it on the first stale minute
+            # (nothing judged read as nothing wrong), so a stock at its limit or halted had the next hour's windows bid again
+            # whenever the feed failed. Out of the session it lifts (the feed is fetched in the session alone; the next one judges
+            # anew); a card not held stays unheld (failing closed on every feed blip is the owner's call).
+            held = self.card_holds.get(rolling.key, "")
+            if held and self.in_continuous_trading(rolling, now):
+                return held if held.endswith(STALE_HOLD) else held + STALE_HOLD
+            return ""
         last, prev = float(q.last), float(getattr(q, "prev_close", None) or 0)
         if limit and prev > 0:  # an exchange with a daily price limit (1.134.0: HKEX has none — the halt rule alone)
             up, down = prev * (1 + limit), prev * (1 - limit)

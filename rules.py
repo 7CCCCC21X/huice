@@ -1,5 +1,6 @@
 """规则吃单 (RULE_TAKER, 1.153.0): a few fixed windows of the gold and oil 15-minute cards whose outcome is not the coin flip the
-book prices — gold's index stands still while CME is shut (an end equal to the start settles Up), the first window after the
+book prices — gold's index rises while CME is shut (until 2026-05 it stood still: the backtest counted an end equal to the start
+as Up, but Predict's own rules settle a tie 50-50 — 1.155.30, the eighth outside audit, 12-17), the first window after the
 daily reopen and gold's 05:15 New York window lean Down — are bought on the side the rule names whenever, before the window
 starts, the book offers that side at or under the rule's price. A taker: a LIMIT order at the rule's price for what the book
 shows there (never more than RULE_SHARES a window), what does not fill at once withdrawn a moment later. 1.154.15: with enough

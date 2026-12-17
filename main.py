@@ -24,6 +24,7 @@ import html
 import http.client
 import inspect
 import json
+import traceback
 import hmac
 import ipaddress
 import itertools
@@ -57,7 +58,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.29"
+VERSION = "1.155.30"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -203,9 +204,37 @@ def age_text(seconds: float) -> str:
     return f"{int(seconds // 3600)} 小时前"
 
 
+# 1.155.30 (the eighth outside audit, 12-17): the settings that hold a secret, whose own values redact_secrets masks wherever they
+# appear (register_secrets) — a bare private key (64 hex, with or without 0x) or a raw API / control key matched none of its patterns
+SECRET_SETTINGS = ("PREDICT_PRIVATE_KEY", "PREDICT_API_KEY", "PREDICT_BOOK_API_KEY", "PREOPEN_API_KEY", "PREOPEN_API_KEYS", "RULE_API_KEY",
+                   "TELEGRAM_BOT_TOKEN", "WEB_TOKEN", "WEB_CONTROL_KEY")
+SECRET_MIN_LENGTH = 12  # a value shorter than this is not masked: it could stand for unrelated text
+_SECRET_VALUES: "re.Pattern[str] | None" = None
+
+
+def register_secrets(env: Mapping) -> int:
+    """The configured secrets' exact values, masked by redact_secrets from now on (main(), once the environment is read): each of
+    SECRET_SETTINGS (a list's items one by one), a private key with and without its 0x in any case. Exact values alone — an
+    order's or a transaction's 0x hash stays readable. How many values are masked."""
+    global _SECRET_VALUES
+    values: set[str] = set()
+    for name in SECRET_SETTINGS:
+        for part in re.split(r"[\s,;]+", str(env.get(name) or "")):
+            if len(part) < SECRET_MIN_LENGTH:
+                continue
+            values.add(part)
+            if re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{64}", part):
+                bare = part[2:] if part[:2].lower() == "0x" else part
+                values |= {bare, "0x" + bare}
+    _SECRET_VALUES = re.compile("|".join(re.escape(v) for v in sorted(values, key=len, reverse=True)), re.IGNORECASE) if values else None
+    return len(values)
+
+
 def redact_secrets(text: str) -> str:
     """``text`` with the secrets an error or a log line could carry replaced: what clean_error keeps out, without its cut to 280
     characters (RedactingFormatter: every log line, tracebacks included, 1.155.14)."""
+    if _SECRET_VALUES is not None:  # (1.155.30: the configured secrets' own values first, wherever they stand)
+        text = _SECRET_VALUES.sub("[SECRET]", text)
     # 1.155.10 (outside audits, 12-04: B P2-06): an Authorization header's value, a JWT (Predict's sign-in), a WebSocket URL and the
     # web page's private path are kept out too — no error text carries one today, and none would reach a log or a chat if it did.
     # 1.155.14: a URL first, whole — each mark below has a space, and the URL rule after one cut its URL there and left the rest
@@ -529,7 +558,21 @@ def calendar_tables(holidays: dict[str, frozenset]) -> dict[str, frozenset]:
     # without a word — their last days are 2027's — while the warning watched the exchanges' tables only
     tables.update({"CME_EARLY_DAYS": CALENDAR.cme_early, "CME_CLOSED_DAYS": CALENDAR.cme_closed,
                    US_CALENDAR_NAME: US_MARKET_HOLIDAYS | US_HALF_DAYS})
+    # 1.155.30 (the eighth outside audit, 12-17): the half-day tables ran out without a word too — a half day missing reads as a
+    # full one (Hong Kong's afternoon priced on a closed market, the A50's T+1 session expected). KR_LATE_DAYS has a day a
+    # year, set when Korea announces it: calendar_warning asks for the year's from September instead (kr_late_warning)
+    tables.update({"HK_HALF_DAYS": CALENDAR.hk_half, "SG_HALF_DAYS": CALENDAR.sg_half})
     return tables
+
+
+def kr_late_warning(today: dt.date) -> str:
+    """1.155.30: "" or why KR_LATE_DAYS wants the year's CSAT day — from September, while no day of this year is set (the
+    exam is in mid-November; Korea opens an hour late that day: a day missing has the 15:3x print kept as the KRX close).
+    "none" (NoHolidays) says it is meant."""
+    days = CALENDAR.kr_late
+    if isinstance(days, NoHolidays) or today.month < 9 or any(day.year == today.year for day in days):
+        return ""
+    return f"KR_LATE_DAYS 还没有 {today.year} 年韩国高考（晚一小时开盘）的日子"
 
 
 def calendar_names(names: list[str]) -> str:
@@ -558,9 +601,11 @@ def calendar_warning(holidays: dict[str, frozenset], today: dt.date) -> str:
             ends.setdefault(max(days), []).append(name)
     parts.extend(f"{calendar_names(names)} 只配置到 {end.isoformat()}" + ("（已过期）" if end < today else "")
                  for end, names in sorted(ends.items()))
+    if late := kr_late_warning(today):
+        parts.append(late)
     if not parts:
         return ""
-    named = empty + [name for names in ends.values() for name in names]
+    named = empty + [name for names in ends.values() for name in names] + (["KR_LATE_DAYS"] if late else [])
     fix = "请在 Railway 变量补充休市日（确实没有休市日的写 none）"
     if named and all(name == US_CALENDAR_NAME for name in named):
         fix = "内置的美股假期表要随新版本更新"
@@ -1614,7 +1659,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "一张单就按这一场还能买的全部份数下，到达时有多少吃多少（1.154.15：之前按看到的份数下，还被单笔上限截断，一场要分几口吃）；"
      "规则吃单的单不再受 LIVE_MAX_ORDER_USD 限制——想每场少买就把这个数改小；账户里 USDT 不够时按买得起的份数下"),
     ("RULE_GOLD_SHUT_CENTS", "黄金休市 4 档：买涨不高于（¢）", "纽约 17:00–17:45、周一至周四 CME 每天休市的 4 个 15 分钟（北京冬令时 06:00–06:45，夏令时 05:00–05:45）："
-     "2025-12 至 2026-11 涨占 90%，每月最低 76%（到 2026-05 休市时指数不动、终点等于起点按涨结算；6 月起指数也在动，涨占 84%）。0 = 不做"),
+     "2025-12 至 2026-11 涨占 90%，每月最低 76%（到 2026-05 休市时指数不动，回测把终点等于起点算成涨；Predict 的规则是平局五五开，6 月起指数也在动、没有平局，涨占 84%）。0 = 不做"),
     ("RULE_GOLD_SHUT_LIVE_CENTS", "黄金休市 4 档·盘中：买涨不高于（¢）", "开场后也吃（1.154.14）：这一场开始后到结束前 130 秒（Predict 不收有效期不足 2 分钟的单），币安指数比这一场的起点高 0.005% 以上"
      "（涨已经领先）时，盘口有不高于这个价的涨就买；没领先不买——开场后价格本身已经反映涨跌，只看价格会买到正在输的一边。2026-06 起休市时指数也在动"
      "（整体涨 84%）：这 380 场里开场 2 分钟后涨领先的，最后涨占 98%（10 月最差，80%～92%）；只是不低于起点的 93%。开场后第 1 分钟最高按盘前的价格买。"
@@ -1636,7 +1681,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("RULE_OIL", "规则吃单：原油", "on = 做原油的规则（下面价格设为 0 的那条不做）；off = 原油一条都不做"),
     ("RULE_OIL_SHARES", "原油：每场最多买多少份", "1～100000：原油一个 15 分钟场次最多买这么多份（几次吃单合计）；一张单最多就是这一场还能买的全部份数，"
      "不再受 LIVE_MAX_ORDER_USD 限制（1.154.15，同黄金）"),
-    ("RULE_OIL_SHUT_CENTS", "原油休市 4 档：买跌不高于（¢）", "原油的同一时段（纽约 17:00–17:45，周一至周四）。指数不动时按涨结算，2026-04 至 11 跌只占 42%："
+    ("RULE_OIL_SHUT_CENTS", "原油休市 4 档：买跌不高于（¢）", "原油的同一时段（纽约 17:00–17:45，周一至周四）。2026-04 至 11 跌只占 42%（回测把指数不动的场次算成涨；Predict 的规则是平局五五开）："
      "45¢ 买跌每份约亏 3.6¢，所以默认 0 = 不做"),
     ("RULE_OIL_OPEN_CENTS", "原油开盘第一档：买跌不高于（¢）", "原油纽约 18:00、周一至周四重新开盘的第一个 15 分钟（北京冬令时 07:00）；2026 年跌占 59%："
      "50¢ 每份约赚 8¢（默认，1.153.2；55¢ 只剩约 3¢）。0 = 不做"),
@@ -2815,7 +2860,9 @@ def predict_burst_said(key: str, group: str = "下单撤单") -> tuple[int, int]
 def predict_buckets_short(key: str) -> str:
     """predict_buckets_line in a few words, for /diag's line on each key: the latest limit and what was left, by kind."""
     now = time.time()
-    groups = [s for s in (PREDICT_BUCKETS_SAID.get(key) or {}).values() if now - s["at"] <= BUCKET_FRESH_S]
+    # (1.155.30, the eighth outside audit: a copy taken first — a pool thread adds a group to this dict (predict_bucket_sample),
+    # and a loop-side walk over it that moment raised "dictionary changed size during iteration"; list() of a view runs whole under the GIL)
+    groups = [s for s in list((PREDICT_BUCKETS_SAID.get(key) or {}).values()) if now - s["at"] <= BUCKET_FRESH_S]
     words = []
     for kind, title in (("read", "General"), ("trade", "Trading（含读订单）")):
         seen = sorted((s for s in groups if s["kind"] == kind), key=lambda s: s["at"])
@@ -2829,7 +2876,7 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
     the last answer's count beside the bot's own, whose requests that count is (predict_bucket_whose); with ``app`` (the
     PREOPEN_APP_* figures as set: 0, 0 = not set), the figures to set — or how those set compare. "" with none said."""
     now = time.time()
-    groups = {g: s for g, s in (PREDICT_BUCKETS_SAID.get(key) or {}).items() if now - s["at"] <= BUCKET_FRESH_S}
+    groups = {g: s for g, s in list((PREDICT_BUCKETS_SAID.get(key) or {}).items()) if now - s["at"] <= BUCKET_FRESH_S}  # (1.155.30: a copy first, as above)
     if not groups:
         return ""
     hms = lambda at: dt.datetime.fromtimestamp(at, BEIJING).strftime("%H:%M:%S")
@@ -5456,12 +5503,15 @@ def a50_closed_note(now_ms: int) -> str:
 
 def a50_expiry(day: dt.date) -> bool:
     """SGX FTSE China A50 futures expire on the second-last business day of the month (weekdays; SGX holidays
-    aside): that evening the continuous series (CN00Y, Sina's CFD) moves to the next month's contract."""
+    aside): that evening the continuous series (CN00Y, Sina's CFD) moves to the next month's contract. 1.155.30 (the eighth
+    outside audit, 12-17): the SGX holidays were not aside — October 2027's expiry read as 10-28, an SGX holiday, a day late
+    (that evening's roll then read as a move of the SSE card's proxy)."""
+    business = lambda d: d.weekday() < 5 and d not in CALENDAR.sg_holidays
     last = dt.date(day.year + day.month // 12, day.month % 12 + 1, 1) - dt.timedelta(days=1)
-    while last.weekday() >= 5:
+    while not business(last):
         last -= dt.timedelta(days=1)
     second = last - dt.timedelta(days=1)
-    while second.weekday() >= 5:
+    while not business(second):
         second -= dt.timedelta(days=1)
     return day == second
 
@@ -6380,8 +6430,11 @@ class SessionCalendar:
 
     def configure(self, hk_half: frozenset, kr_late: frozenset, sg_holidays: frozenset = frozenset(),
                   sg_half: frozenset = frozenset(), cme_early: frozenset | None = None, cme_closed: frozenset | None = None) -> None:
-        self.hk_half, self.kr_late = frozenset(hk_half), frozenset(kr_late)
-        self.sg_holidays, self.sg_half = frozenset(sg_holidays), frozenset(sg_half)
+        # (1.155.30: a table given as a frozenset is kept as it is — "none" stays a NoHolidays, which calendar_warning takes as meant;
+        # the half-day tables and KR_LATE_DAYS are in the reminder since)
+        keep = lambda days: days if isinstance(days, frozenset) else frozenset(days)
+        self.hk_half, self.kr_late = keep(hk_half), keep(kr_late)
+        self.sg_holidays, self.sg_half = keep(sg_holidays), keep(sg_half)
         # (1.155.10: a table set to "none" stays a NoHolidays, which calendar_warning takes as meant)
         if cme_early is not None:
             self.cme_early = cme_early if isinstance(cme_early, frozenset) else frozenset(cme_early)
@@ -7662,6 +7715,11 @@ class LoopWatch:
     BEAT_S = 0.05
     STALL_MS = 100.0
     KEEP_S = 600.0
+    # 1.155.30 (the eighth outside audit, 12-17): a beat overdue this long — the loop held, so nothing on it runs: no cancel, no
+    # order's follow-up, and not the watchdog either (a coroutine: it ends run() only while the loop turns). The thread then ends
+    # the process (exit 1: Railway restarts it, restartPolicyType ALWAYS) and leaves a note the next start tells the owner. The
+    # longest holds measured are seconds (/diag 主循环); a resting model order otherwise stood unwatched until its market's end
+    HANG_S = 180.0
     OWN = {"main.py": "main", "live.py": "live", "preopen.py": "preopen", "rules.py": "rules"}
 
     def __init__(self) -> None:
@@ -7672,6 +7730,8 @@ class LoopWatch:
         self.ident = 0           # the loop's thread
         self.alive = False
         self.started = 0.0
+        self.hang_file = ""      # where a hang's note is left for the next start (Bot: beside the state database; "" none)
+        self.exit = os._exit     # (tests put their own here)
 
     async def run(self, stopping: asyncio.Event) -> None:
         self.ident, self.alive, self.started = threading.get_ident(), True, time.monotonic()
@@ -7703,6 +7763,9 @@ class LoopWatch:
             began = self.beat_at
             if not began or (time.monotonic() - began - self.BEAT_S) * 1000 < self.STALL_MS / 2:
                 continue
+            if (overdue := time.monotonic() - began - self.BEAT_S) >= self.HANG_S and self.alive:
+                self.hung(overdue)
+                return
             try:
                 where = self.where(sys._current_frames().get(self.ident))
             except Exception:  # (a look that failed names nothing; it never ends the thread)
@@ -7711,6 +7774,41 @@ class LoopWatch:
             if caught is None or caught[0] != began:
                 caught = self.caught = (began, {})
             caught[1][where] = caught[1].get(where, 0) + 1
+
+    def hung(self, overdue: float) -> None:
+        """1.155.30: the loop held HANG_S — its stack to the log, a note for the next start (hang_file), the process ended. Written
+        straight to stderr, not through logging: the loop's thread may hold a handler's lock."""
+        try:
+            frame = sys._current_frames().get(self.ident)
+            where = self.where(frame) if frame is not None else "没抓到是哪一段"
+            stack = "".join(traceback.format_stack(frame))[-6000:] if frame is not None else ""
+        except Exception:  # (whatever the look raised, the process still ends)
+            where, stack = "没抓到是哪一段", ""
+        with contextlib.suppress(Exception):
+            sys.stderr.write(f"主循环 {overdue:.0f} 秒没有动静（卡在 {where}）：退出，等 Railway 重启\n{stack}\n")
+            sys.stderr.flush()
+        if self.hang_file:
+            with contextlib.suppress(Exception):
+                Path(self.hang_file).write_text(json.dumps({"at": int(time.time() * 1000), "overdue": round(overdue), "where": where}, ensure_ascii=False))
+        self.exit(1)
+
+    def take_hang(self) -> str:
+        """The note a hang left at the last run (hung), as the owner's notice, and gone — "" without one."""
+        if not self.hang_file:
+            return ""
+        try:
+            raw = Path(self.hang_file).read_text()
+        except OSError:
+            return ""
+        with contextlib.suppress(OSError):
+            Path(self.hang_file).unlink()
+        try:
+            note = json.loads(raw)
+            at = dt.datetime.fromtimestamp(int(note["at"]) / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
+            return (f"⚠️ 上次运行时主循环 {int(note['overdue'])} 秒没有动静（卡在 {note.get('where') or '没抓到是哪一段'}，北京时间 {at}），"
+                    "机器人自己退出、已重新启动。卡住期间撤单和下单都停着；现在已恢复，挂着的单照常接管。")
+        except (ValueError, TypeError, KeyError):
+            return "⚠️ 上次运行时主循环长时间没有动静，机器人自己退出、已重新启动。"
 
     @classmethod
     def where(cls, frame: Any) -> str:
@@ -8024,7 +8122,7 @@ def predict_said_limits(key: str) -> tuple[int, int]:
     orders' own answers (下单撤单) said such a one alone, the orders' minute is unsaid: 0. 12-01 they said 320 a second (the
     trade burst) and the order reads (订单) 4,000 a minute — theirs, not the orders' (the console's Trading: 2,000)."""
     now = time.time()
-    groups = {g: s for g, s in (PREDICT_BUCKETS_SAID.get(key) or {}).items() if now - s["at"] <= BUCKET_FRESH_S}
+    groups = {g: s for g, s in list((PREDICT_BUCKETS_SAID.get(key) or {}).items()) if now - s["at"] <= BUCKET_FRESH_S}  # (1.155.30: a copy first, as above)
     lowest = lambda kind: min((bucket_minute(s) for s in groups.values() if s["kind"] == kind and bucket_minute(s)), default=0)
     orders = groups.get("下单撤单")
     return (0 if orders is not None and not bucket_minute(orders) else lowest("trade")), lowest("read")
@@ -22632,6 +22730,10 @@ class WebServer:
     # The pause is a write the store commits at the process's end (main: Store.close); the stop's and a withdrawal's requests go out
     # while the pools are there (closed, the next request makes a fresh one), and what they could not do their reply says
     CONTROL_WHILE_STOPPING = frozenset({"stop", "pause", "cancel"})
+    # 1.155.30 (the eighth outside audit, 12-17): the control page's changes, kept (control_logged) — the reads (check, orders,
+    # positions) are not changes. The last CONTROL_LOG_KEEP in the store; a setting's change also told to the owner's private chat
+    CONTROL_LOGGED = frozenset({"set", "reset", "preset", "pause", "resume", "stop", "cancel", "release", "mode", "test", "redeem"})
+    CONTROL_LOG_KEEP = 500
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
     STREAM_LIFE_SECONDS = 3600  # then the stream ends; the browser's EventSource reconnects by itself
@@ -23405,6 +23507,24 @@ class WebServer:
         except Exception as error:
             self.bot.log_limited("web-key-alert", f"控制口令输错的提醒没发出：{clean_error(error) or type(error).__name__}")
 
+    def control_logged(self, action: str, client: str, message: str) -> None:
+        """1.155.30 (the eighth outside audit, 12-17: "无不可篡改的变更审计日志"): a change made on the control page, kept — when, from
+        which address, what (the answer's own words: a setting's new value beside its old, 原 …). Saved settings overwrite
+        control:env in place, so which value stood when was nowhere: the last CONTROL_LOG_KEEP changes in the store (control:log), a
+        log line each, and a setting saved (set, preset, reset — not "nothing changed") told to the owner's private chat, so a change
+        nobody made from the owner's browser is seen at once. Nothing secret is in it (CONTROL_KEYS hold none)."""
+        wall = int(time.time() * 1000)
+        LOG.info("控制台操作（%s）：%s %s", client, action, message[:500])
+        try:
+            kept = self.bot.store.get("control:log")
+            kept = [e for e in kept if isinstance(e, dict)][-(self.CONTROL_LOG_KEEP - 1):] if isinstance(kept, list) else []
+            self.bot.store.put("control:log", kept + [{"at": wall, "client": client, "action": action, "message": message[:2000]}])
+        except Exception as error:
+            self.bot.log_limited("control-log", f"控制台改动没记下来：{clean_error(error) or type(error).__name__}")
+        if action in {"set", "preset", "reset"} and "没有变化" not in message:
+            at = dt.datetime.fromtimestamp(wall / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
+            self.bot.key_notice(f"⚙️ 控制台改了设置（北京时间 {at}，地址 {client}）：{message[:1500]}")
+
     def key_line(self) -> str:
         """/diag's 控制口令 line (1.155.25): the wrong control keys since the start, the last one's time, the locks — "" with none (the
         addresses stay out of it: /diag may be read where the private notice is not)."""
@@ -23476,6 +23596,8 @@ class WebServer:
             # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
             return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
         result = await self.bot.control_action(data)
+        if result.get("ok") and (act := str(data.get("action") or "")) in self.CONTROL_LOGGED:
+            self.control_logged(act, client, str(result.get("message") or ""))
         if held and result.get("ok") and str(data.get("action") or "") in {"stop", "pause"}:
             result = {**result, "message": f"{result.get('message') or ''}\n（机器人正在重新部署或重启：暂停在重新启动后仍然有效）"}
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
@@ -24456,6 +24578,8 @@ class Bot:
         self.fair_sig_at = -1e9
         self.sim_lock = asyncio.Lock()      # the step's decisions and the express lane never run side by side
         self.loop_watch = LoopWatch()       # how late the event loop runs and what held it (run starts it; /diag: 主循环)
+        if config.db_path != ":memory:":  # 1.155.30: a hang's note beside the state database (LoopWatch.hung), told at the next start
+            self.loop_watch.hang_file = str(Path(config.db_path).with_name("loop-hang.json"))
         self.sim_follow_readonly = False    # sim_why's look: the follow's settle clocks are read, never started or reset (1.138.0)
         self.sim_cooling_timers: dict[str, asyncio.TimerHandle] = {}  # slot -> the express look armed for its cooldown's end (sim_cooling_wake)
         self.sim_express_count = 0          # decisions made by the express lane (for /diag)
@@ -36483,6 +36607,11 @@ class Bot:
             self.deliver("notice:control-dropped", dropped_notice)
         if warning := calendar_warning(self.config.holidays, dt.datetime.now(BEIJING).date()):
             LOG.warning("%s", warning)
+        if (hang := self.loop_watch.take_hang()) and self.config.admin_id:  # 1.155.30: the last run ended itself on a held loop
+            async def hang_notice() -> None:
+                if await self.after_hello():
+                    await self.tell(self.config.admin_id, 0, hang)
+            self.deliver("notice:loop-hang", hang_notice)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
@@ -36675,6 +36804,7 @@ def main() -> int:
     store = None
     try:
         config = Config.from_env()
+        register_secrets(os.environ)  # 1.155.30: the secrets' own values masked in every log line and error from here on
         if args.check:
             return asyncio.run(check_market(config))
         if args.diag:

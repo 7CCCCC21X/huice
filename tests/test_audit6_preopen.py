@@ -503,9 +503,13 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await look(at(10, 46)), ("", ""), lead)
                 trade.update(kr="2026-11-06T11:46:00+09:00", kr_price="128,000", kr_change="28,000")  # SK at 128,000: within 2% of its limit up (130,000)...
                 self.assertEqual((await look(at(10, 47)))[1], "SK 海力士 现价 128,000.00 距涨停 130,000.00 不足 2%", lead)
-                self.assertEqual((await look(at(11, 0)))[1], "SK 海力士 现价 128,000.00 距涨停 130,000.00 不足 2%", f"{lead}: ...not trading, still held")
-                # the fetches stop (the feed's own round fails): nothing judged a minute on, whatever the quote said
-                self.assertEqual(await look(at(11, 1, 30), fetch=False), ("", ""), lead)
+                before = await look(at(11, 0))
+                self.assertEqual(before[1], "SK 海力士 现价 128,000.00 距涨停 130,000.00 不足 2%", f"{lead}: ...not trading, still held")
+                # the fetches stop (the feed's own round fails): nothing judged anew a minute on — 1.155.30 (the eighth outside audit,
+                # 12-17): a hold in force stays while the stocks trade (it lifted here, and the next hour's windows were bid again at
+                # the limit), said so; a card not held is not held for it
+                self.assertEqual(await look(at(11, 1, 30), fetch=False), tuple(h + p.STALE_HOLD if h else "" for h in before), lead)
+                self.assertTrue(all(before), "both held before the feed went quiet: 智谱 by its still trade time, SK by its limit")
             finally:
                 m.http_get = real
                 m.SOURCE_HEALTH.hosts.clear()

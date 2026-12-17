@@ -961,7 +961,10 @@ def calendars() -> None:
         early = m.calendar_warning(cfg.holidays, day("2027-10-30"))
         assert "CME_EARLY_DAYS 只配置到 2027-11-26" in early and "HOLIDAYS" not in early and "美股" not in early, early
         late = m.calendar_warning(cfg.holidays, day("2027-11-30"))
-        assert "CME_EARLY_DAYS 只配置到 2027-11-26（已过期）；CME_CLOSED_DAYS、美股假期（内置） 只配置到 2027-12-24。" in late, late
+        assert "CME_EARLY_DAYS 只配置到 2027-11-26（已过期）；CME_CLOSED_DAYS、美股假期（内置） 只配置到 2027-12-24；" in late, late
+        # (1.155.30: the half-day tables are named too as they run out, and KR_LATE_DAYS from September without the year's day)
+        assert late.endswith("KR_LATE_DAYS 还没有 2027 年韩国高考（晚一小时开盘）的日子。请在 Railway 变量补充休市日（确实没有休市日的写 none），"
+                             "内置的美股假期表要随新版本更新，否则假期会被当成交易日"), late
         assert "HOLIDAYS" not in late and "内置的美股假期表要随新版本更新" in late, late
         gone = m.calendar_warning(cfg.holidays, day("2027-12-26"))
         assert "CME_EARLY_DAYS 只配置到 2027-11-26（已过期）" in gone and "HOLIDAYS_CN/HK/KR/SG 只配置到 2028-01-01" in gone, gone
