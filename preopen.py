@@ -306,8 +306,17 @@ class Ledger:
             cursor = self.conn.execute("SELECT slug,body FROM pairs")
             while part := cursor.fetchmany(core.PARSE_CHUNK):
                 self.rows.update(zip([slug for slug, _ in part], core.parse_rows([body for _, body in part])))
+            signed = []
             for slug, row in self.rows.items():
                 self.index(slug, row)
+                orders = row.get("orders")
+                if isinstance(orders, dict) and any(unsigned(o) is not o for o in orders.values()):
+                    for order in orders.values():
+                        drop_signature(order)  # 1.155.34 (S-06): an earlier version's — a record placed when the process died, say
+                    signed.append(row)
+        if signed:
+            with self.conn:
+                self.conn.executemany("UPDATE pairs SET body=? WHERE slug=?", [(stored(row), row["slug"]) for row in signed])
         self.purged_count = purged_rows(self.conn)  # 1.155.10: archived records deleted, their counts kept (purge_archive)
         self.archived_count = self.archive_count() + self.purged_count  # (the status says how many: those kept as counts alone too)
 
@@ -609,7 +618,7 @@ class Ledger:
 
     def save(self, row: dict) -> None:
         try:
-            body = json.dumps(row, ensure_ascii=False)
+            body = stored(row)
             with self.conn:
                 self.conn.execute("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body", (row["slug"], body))
         finally:
@@ -644,7 +653,7 @@ class Ledger:
         try:
             with self.conn:
                 self.conn.executemany("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
-                                      [(row["slug"], json.dumps(row, ensure_ascii=False)) for row in rows])
+                                      [(row["slug"], stored(row)) for row in rows])
         finally:
             for row in rows:  # (1.154.76, P1-2: indexed as they stand, written or not — save)
                 self.rows[row["slug"]] = row
@@ -665,7 +674,7 @@ class Ledger:
         row["slug"] = new_slug
         with self.conn:
             self.conn.execute("DELETE FROM pairs WHERE slug=?", (slug,))
-            self.conn.execute("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body", (new_slug, json.dumps(row, ensure_ascii=False)))
+            self.conn.execute("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body", (new_slug, stored(row)))
         self.unindex(slug, row)
         self.rows[new_slug] = row
         self.index(new_slug, row)
@@ -686,7 +695,7 @@ class Ledger:
         with self.conn:  # (on disk first, as each is written under its new key: a write that fails leaves the records where they were)
             self.conn.executemany("DELETE FROM pairs WHERE slug=?", [(slug,) for slug, _, _ in moved])
             self.conn.executemany("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
-                                  [(new_slug, json.dumps({**row, "slug": new_slug}, ensure_ascii=False)) for _, new_slug, row in moved])
+                                  [(new_slug, stored({**row, "slug": new_slug})) for _, new_slug, row in moved])
         for slug, _, row in moved:
             self.rows.pop(slug)
             self.unindex(slug, row)
@@ -731,13 +740,13 @@ class Ledger:
                 # own count), not the archive counted whole before and after every chunk — two scans of a table of hundreds of
                 # thousands of rows, an hourly pass on the cancellation loop's turn
                 added = self.conn.executemany("INSERT INTO archive VALUES (?,?) ON CONFLICT(slug) DO NOTHING",
-                                              ((slug, json.dumps(self.rows[slug], ensure_ascii=False)) for slug in part)).rowcount
+                                              ((slug, stored(self.rows[slug])) for slug in part)).rowcount
                 if added != len(part):
                     # a record the archive held already — saved again after its move by a task that still had it — replaced there, in
                     # place, as it always was (the insert above left it). 1.154.53: ...and said in the file itself, with the rows, in
                     # one transaction: the counts kept of the archive across a restart (share_save) are the archive's only while none
                     # of its rows was replaced in place
-                    self.conn.executemany("UPDATE archive SET body=? WHERE slug=?", ((json.dumps(self.rows[slug], ensure_ascii=False), slug) for slug in part))
+                    self.conn.executemany("UPDATE archive SET body=? WHERE slug=?", ((stored(self.rows[slug]), slug) for slug in part))
                     share_gen_bump(self.conn)
                 self.conn.executemany("DELETE FROM pairs WHERE slug=?", ((slug,) for slug in part))
             for slug in part:  # (on disk first: a chunk that could not be written leaves its records where they were)
@@ -1392,7 +1401,7 @@ async def category_market(api: Any, slug: str) -> dict | None:
     null, a list — core.category_record, as the feed reads it) is a read that failed, not "not listed": it read as None, and a
     window known listed was then put aside for a minute ("已发布的场次读不到"), one not yet listed counted a miss."""
     try:
-        answer = await api.call("GET", f"/categories/{core.urllib.parse.quote(slug)}")
+        answer = await api.call("GET", f"/categories/{core.path_seg(slug)}")
     except core.RemoteError as error:
         if "HTTP 404" in str(error):
             return None
@@ -2510,6 +2519,27 @@ def drop_signature(order: dict) -> None:
     signed = ((order.get("body") or {}).get("data") or {}).get("order")
     if isinstance(signed, dict):
         signed.pop("signature", None)
+
+
+def unsigned(order: Any) -> Any:
+    """1.155.34 (the ninth outside audit, S-06): the order without its request's signature — itself when it carries none."""
+    signed = (((order.get("body") or {}).get("data") or {}).get("order") if isinstance(order, dict) else None)
+    if not isinstance(signed, dict) or "signature" not in signed:
+        return order
+    body, data = order["body"], order["body"]["data"]
+    return {**order, "body": {**body, "data": {**data, "order": {k: v for k, v in signed.items() if k != "signature"}}}}
+
+
+def stored(row: dict) -> str:
+    """1.155.34 (the ninth outside audit, S-06): a record as the ledger writes it — its orders' signatures left out. The pair was
+    saved signed before its requests went out (its hashes on disk first: a crash in between is reconciled by them), and the
+    signature stayed in the file (and its WAL) until the answer's save — for good when the process died between the two; nothing
+    reads it from disk (an order whose answer went missing is looked for by its hash, never sent again). The record in memory
+    keeps it for the request (Controller.through sends the same body once more on the mode's own key)."""
+    orders = row.get("orders")
+    if isinstance(orders, dict) and any(unsigned(o) is not o for o in orders.values()):
+        row = {**row, "orders": {side: unsigned(o) for side, o in orders.items()}}
+    return json.dumps(row, ensure_ascii=False)
 
 
 def read_rows(path: str) -> list[dict]:
@@ -4608,7 +4638,7 @@ class Controller:
     async def read_book(self, market_id: str) -> tuple[Any, str]:
         """A market's order book on the mode's low traffic (never ahead of an order): (the answer, "") or (None, why not)."""
         try:
-            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.urllib.parse.quote(market_id)}/orderbook"))
+            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.path_seg(market_id)}/orderbook"))
         except asyncio.CancelledError:
             raise
         except Exception as failure:
@@ -4738,7 +4768,7 @@ class Controller:
         """A market by its id on the mode's low traffic: its object, or None for a 404 (none by that id yet)."""
         self.sniff_stats["reads"] += 1
         try:
-            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{market_id}"))
+            answer = await self.through(self.api, lambda api: api.call("GET", f"/markets/{core.path_seg(market_id)}"))
         except core.RemoteError as error:
             if "HTTP 404" in str(error):
                 return None
@@ -8242,9 +8272,9 @@ class Controller:
                 best = pair
         if best is not None:
             digest = next(o["hash"] for o in best["orders"].values() if o.get("hash") and o["state"] == "open")
-            return True, f"/orders/{core.urllib.parse.quote(str(digest))}"
+            return True, f"/orders/{core.path_seg(digest)}"
         mid = next(reversed(self.details), None) if self.details else None
-        return (False, f"/markets/{core.urllib.parse.quote(str(mid))}") if mid else None
+        return (False, f"/markets/{core.path_seg(mid)}") if mid else None
 
     def speed_client(self) -> Any:
         """The client the test's reads go out on: the mode's key; a cooldown of its own — Predict's refusal of one of its

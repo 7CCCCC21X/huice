@@ -133,7 +133,7 @@ def secrets_masked() -> None:
     try:
         n = m.register_secrets({"PREDICT_PRIVATE_KEY": key, "PREDICT_API_KEY": "short", "WEB_CONTROL_KEY": "control-key-1234567",
                                 "PREOPEN_API_KEYS": "lane-key-aaaaaaaa1, lane-key-bbbbbbbb2", "TELEGRAM_BOT_TOKEN": "123:abc"})
-        assert n == 5, n
+        assert n == 6, n  # (1.155.34, the ninth outside audit, S-07: PREOPEN_API_KEYS's whole value too, beside its two keys)
         line = f"k {key} K 0x{key.upper()} tx {tx} short ctl control-key-1234567 lane lane-key-bbbbbbbb2"
         out = m.redact_secrets(line)
         assert key not in out.lower() and "control-key-1234567" not in out and "lane-key-bbbbbbbb2" not in out, out
@@ -174,13 +174,15 @@ async def control_log() -> None:
     # the same again: kept, not told (nothing changed)
     res = await post({"action": "set", "values": {"PREOPEN_CANCEL_SECONDS": "30"}})
     assert res["ok"] and "没有变化" in res["message"] and len(bot.store.get("control:log")) == 2 and len(told) == 1, (res, told)
-    # refused: neither kept nor told
+    # refused: kept, marked as not done (1.155.34, the ninth outside audit, S-12: an attempt is worth knowing too), never told
     res = await post({"action": "set", "values": {"PREOPEN_CANCEL_SECONDS": "abc"}})
-    assert not res["ok"] and len(bot.store.get("control:log")) == 2 and len(told) == 1, res
+    log = bot.store.get("control:log")
+    assert not res["ok"] and len(log) == 3 and log[-1]["ok"] is False and log[-1]["action"] == "set" and len(told) == 1, (res, log)
+    assert "ok" not in log[0] and "❌ 没执行" in bot.control_log_text() and bot.control_log_text().count("｜203.0.113.9｜set") == 3
     # a wrong key: not an action at all
     body = json.dumps({"key": "wrong-key-123456", "action": "reset"}).encode()
     await web.control(body_of(body), f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\n", "198.51.100.7")
-    assert len(bot.store.get("control:log")) == 2
+    assert len(bot.store.get("control:log")) == 3
     # reset: kept and told
     res = await post({"action": "reset"}, "198.51.100.8")
     log = bot.store.get("control:log")

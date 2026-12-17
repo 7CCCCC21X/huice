@@ -61,6 +61,19 @@ ZERO_HASH = "0x" + "0" * 64
 PROTOCOL_NAME, PROTOCOL_VERSION = "predict.fun CTF Exchange", "1"
 KERNEL_NAME, KERNEL_VERSION = "Kernel", "0.3.1"
 FAR_FUTURE = 4102444800  # 2100-01-01: a LIMIT order without an expiry, as the SDKs build it
+# 1.155.34 (the ninth outside audit, S-04): the highest fee rate an order is signed with — 10% (the bot's own PREDICT_FEE_BPS goes to 1000
+# too); Predict's markets state 100–200 (the up/down ones 200). An order whose market states more is refused before it is signed
+MAX_ORDER_FEE_BPS = 1_000
+# ...and the sign-in message (S-03): signed as Predict sends it ("Please sign this message to log in. By signing, you accept the Predict
+# Terms of Service … Timestamp: …", 180 bytes on 12-17), but not one that is a hash in disguise or a sign-in somewhere else (login_refusal)
+LOGIN_MAX_BYTES = 4096
+SIWE_RE = re.compile(r"^\s*(\S+) wants you to sign in with your Ethereum account", re.M)
+# ...and an on-chain transaction (S-05): its gas and its whole fee at most this — a redeem or an approval uses some 60,000–300,000 gas,
+# 0.0002 BNB at today's prices; a node quoting more is not signed with. Approvals at a gas price no higher than redeems (APPROVE_MAX_GWEI
+# when LIVE_REDEEM_MAX_GWEI is 0)
+TX_GAS_MAX = 2_000_000
+TX_FEE_MAX_WEI = 2 * 10 ** 16  # 0.02 BNB
+APPROVE_MAX_GWEI = 20
 TAKER_ORDER_SECONDS = 300  # a taker's LIMIT order expires five minutes after it is built (its rest is cancelled sooner)...
 ORDER_END_GRACE_SECONDS = 60  # ...and no later than this long after its market's end, as a maker's does (order_expiry, 1.150.0)...
 ORDER_MIN_SECONDS = 130       # ...or this long after the order is built, should that be later: none is signed for less — Predict refuses an
@@ -162,6 +175,8 @@ def limit_amounts(buy: bool, price_wei: int, qty_wei: int) -> dict:
     price, qty = tick_price(price_wei), retain_sig(qty_wei, 5)  # the price on the cent tick, the quantity to 5 significant digits (the SDK's rule)
     if price <= 0:
         raise ValueError("价格低于 1¢")
+    if price >= WEI:  # 1.155.34 (the ninth outside audit, S-04): a share pays $1 at the most — no engine bids that, none is signed
+        raise ValueError("价格不低于 $1：买入必亏，不下单")
     if qty < 10 ** 16:
         raise ValueError("数量不足 0.01 份")
     notional = price * qty // WEI
@@ -389,9 +404,29 @@ def order_word(kind: str, value: Any) -> bytes:
     raise ValueError(kind)
 
 
+def login_refusal(message: str, kernel: bool) -> str:
+    """1.155.34 (the ninth outside audit, S-03): why the sign-in message is not signed ("" to sign it). Predict's own (a line that names
+    the Predict Terms of Service, docs.predict.fun) passes. Refused: one over LOGIN_MAX_BYTES; a SIWE sign-in ("… wants you to sign in
+    with your Ethereum account") for a site other than predict.fun; and — the signer a plain wallet (no Predict account: ``kernel``
+    false) — one of exactly 32 bytes not naming Predict: personal_sign of 32 bytes is byte for byte eth_sign of a 32-byte hash, a
+    hash someone chose (a smart account's operation, a Safe's), and a hash so dressed cannot hold the word."""
+    raw = message.encode("utf-8")
+    if len(raw) > LOGIN_MAX_BYTES:
+        return f"Predict 的登录消息有 {len(raw)} 字节，超过 {LOGIN_MAX_BYTES}：不签"
+    if (siwe := SIWE_RE.search(message)) is not None:
+        host = siwe.group(1).split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0].lower()
+        if host != "predict.fun" and not host.endswith(".predict.fun"):
+            return f"登录消息要求登录别的网站（{host[:60] or '?'}），不是 Predict 的：不签"
+    if not kernel and len(raw) == 32 and "predict" not in message.lower():
+        return "登录消息正好 32 字节、又没提 Predict：签了它等于替人签一个任意的哈希，不签"
+    return ""
+
+
 def build_order(wallet: Wallet, token_id: str, maker_amount: int, taker_amount: int, fee_bps: int, expiration: int,
                 salt: int | None = None) -> dict:
     """An unsigned BUY order as the exchange reads it (every uint as a decimal string, as the SDKs send them)."""
+    if not 0 <= int(fee_bps) <= MAX_ORDER_FEE_BPS:  # 1.155.34 (S-04): never a fee rate over 10% signed into an order, whatever the market said
+        raise ValueError(f"市场的手续费率 {int(fee_bps)} 个基点超过上限 {MAX_ORDER_FEE_BPS}（10%），不下单")
     return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else salt),  # (1.155.18, P3-07: under MAX_SALT, as the SDKs)
             "maker": wallet.maker, "signer": wallet.maker, "taker": ZERO_ADDRESS, "tokenId": str(token_id),
             "makerAmount": str(maker_amount), "takerAmount": str(taker_amount), "expiration": str(int(expiration)),
@@ -1007,6 +1042,10 @@ class PredictApi:
             message = str(((data or {}).get("data") or {}).get("message") or "")
             if not message:
                 raise core.RemoteError("登录消息格式异常（应答字段：" + answer_shape(data) + "）")
+            if why := login_refusal(message, bool(getattr(self.wallet, "predict_account", ""))):  # 1.155.34 (S-03)
+                raise core.RemoteError(why)
+            if "predict" not in message.lower():  # (signed all the same: Predict may reword it — said, so a change is seen)
+                LOG.warning("Predict 的登录消息没提 Predict（%d 字节），照签：%s", len(message.encode()), core.brief_error(message, 120))
             answer = await self.call("POST", "/auth", {"signer": self.wallet.maker, "signature": self.wallet.sign_text(message),
                                                       "message": message}, priority=True)
             token = str(((answer or {}).get("data") or {}).get("token") or "")
@@ -1042,7 +1081,7 @@ class PredictApi:
     async def market(self, market_id: str, priority: bool = False) -> dict:
         """A market's details. ``priority`` (1.154.22): a read on an order's way — the rule taker's look at whether matching has
         opened, an offer already in hand — goes ahead of the key's other reads, as the order itself does."""
-        path = f"/markets/{core.urllib.parse.quote(str(market_id))}"
+        path = f"/markets/{core.path_seg(market_id)}"
         if priority or getattr(self, "relief", None) is None:
             data = await self.call("GET", path, priority=priority)
         else:  # 1.154.45: the bot's own client's, not on an order's way: as its other reads (relieved)
@@ -1157,7 +1196,7 @@ class PredictApi:
         it (404). Without a hash only the open list can be searched, by id."""
         if hash_:
             try:
-                data, _ = await relieved(self, f"/orders/{core.urllib.parse.quote(str(hash_))}")
+                data, _ = await relieved(self, f"/orders/{core.path_seg(hash_)}")
             except core.RemoteError as error:
                 if http_status(error) == 404:
                     return None
@@ -1749,12 +1788,22 @@ class Chain:
         finally:
             RPC_NODE.reset(pin)
 
-    async def send(self, to: str, data: bytes, value: int = 0, sent: Any = None, max_gas_price: int = 0) -> str:
+    def approve_max_gas(self) -> int:
+        """1.155.34 (the ninth outside audit, S-05): the highest gas price (wei) an approval is signed at — the redeems' cap
+        (LIVE_REDEEM_MAX_GWEI, set by the redeem pass), else APPROVE_MAX_GWEI: an approval had none."""
+        return int(self.redeem_max_gas or APPROVE_MAX_GWEI * 10 ** 9)
+
+    def approve_cap(self) -> str:
+        return "LIVE_REDEEM_MAX_GWEI" if self.redeem_max_gas else "授权交易的默认上限"
+
+    async def send(self, to: str, data: bytes, value: int = 0, sent: Any = None, max_gas_price: int = 0,
+                   cap: str = "LIVE_REDEEM_MAX_GWEI") -> str:
         """A transaction from the signing wallet (to the Kernel account, which executes it, for a Predict account);
         the hash once the node accepted it. ``sent`` (a coroutine function): told the transaction's hash once it is signed,
         before it is broadcast — no broadcast if it raises. The hash given and returned is a Sent: a str carrying the gas
         price signed with (1.150.0, GAS-STATS). ``max_gas_price`` (wei, 0 = none): a node's price above it is not signed at
-        (GasPriceHigh). Every call of one send goes to one node (RPC_NODE: the one that answered last)."""
+        (GasPriceHigh; ``cap`` names the limit in its message). 1.155.34 (S-05): nor a gas estimate over TX_GAS_MAX or a
+        whole fee over TX_FEE_MAX_WEI. Every call of one send goes to one node (RPC_NODE: the one that answered last)."""
         if self.wallet.predict_account:
             execution = bytes.fromhex(to[2:]) + value.to_bytes(32, "big") + data  # target ‖ value ‖ calldata
             data = self.encode("execute(bytes32,bytes)", ["bytes32", "bytes"], [bytes(32), execution])
@@ -1765,9 +1814,14 @@ class Chain:
                 nonce = int(str(await self.rpc("eth_getTransactionCount", [sender, "pending"])), 16)
                 gas_price = int(str(await self.rpc("eth_gasPrice", [])), 16)
                 if max_gas_price and gas_price > max_gas_price:
-                    raise GasPriceHigh(f"节点报的 gas 价格 {gas_price / 1e9:g} gwei 高于上限 LIVE_REDEEM_MAX_GWEI {max_gas_price / 1e9:g} gwei，交易没发出")
+                    raise GasPriceHigh(f"节点报的 gas 价格 {gas_price / 1e9:g} gwei 高于上限 {cap} {max_gas_price / 1e9:g} gwei，交易没发出")
                 estimate = await self.rpc("eth_estimateGas", [{"from": sender, "to": to, "data": "0x" + data.hex(), "value": hex(value)}])
                 gas = int(str(estimate), 16) * 125 // 100
+                # 1.155.34 (the ninth outside audit, S-05): a node's estimate or price this far off is not signed with (only gas used is
+                # paid, but a broken or lying node could still have every transaction signed at any price it named)
+                if not 0 < gas <= TX_GAS_MAX or gas * gas_price > TX_FEE_MAX_WEI:
+                    raise TxNotSent(f"节点估的 gas {gas:,} × 价格 {gas_price / 1e9:g} gwei 超过上限（{TX_GAS_MAX:,} gas、"
+                                    f"{TX_FEE_MAX_WEI / 1e18:g} BNB 一笔），交易没发出")
             except GasPriceHigh:
                 raise
             except core.RemoteError as error:
@@ -1916,14 +1970,14 @@ class Chain:
                         out.append((label, "已授权"))
                         continue
                     tx = await self.send(self.addresses["USDT"], self.encode("approve(address,uint256)", ["address", "uint256"],
-                                                                            [self.addresses[spender], MAX_UINT256]))
+                                                                            [self.addresses[spender], MAX_UINT256]), max_gas_price=self.approve_max_gas(), cap=self.approve_cap())
                 else:
                     token = kind.partition(":")[2]
                     if await self.approved_for_all(token, spender):
                         out.append((label, "已授权"))
                         continue
                     tx = await self.send(self.addresses[token], self.encode("setApprovalForAll(address,bool)", ["address", "bool"],
-                                                                           [self.addresses[spender], True]))
+                                                                           [self.addresses[spender], True]), max_gas_price=self.approve_max_gas(), cap=self.approve_cap())
                 if log:
                     log(f"{label}：已发送 {tx}，等待上链…")
                 await self.wait(tx)
@@ -2052,6 +2106,8 @@ def outcome_for_side(kind: str, side: str, outcomes: list[dict], touch_spec: Any
     high-barrier side first; its 跌 is the other outcome, bought as its own token (never a sale of the first)."""
     if len(outcomes) != 2 or not all(o.get("token") for o in outcomes):
         return None, "市场不是两个结果，或缺少结果代币编号"
+    if outcomes[0]["token"] == outcomes[1]["token"]:  # 1.155.34 (S-04): the pre-open mode's check, for every engine
+        return None, "两个结果指向同一个代币"
     names = [str(o.get("name") or "").strip().lower() for o in outcomes]
     if kind == "touch" and touch_spec is not None:
         want = "high" if side == "up" else "low"
@@ -4028,9 +4084,12 @@ class LiveBot(core.Bot):
                 try:
                     return self.live_slot_recheck(trade, want, at, gated_at, refusal)
                 except Exception as error:  # (the review of the fix: never an error here — that reads as "result unknown" for an order not sent)
-                    self.log_limited("slot-recheck", f"发送前复核出错（照原决定发出）：{core.clean_error(error) or type(error).__name__}")
-                    refusal.clear()
-                    return ""
+                    # 1.155.34 (the ninth outside audit, S-11): not sent then — it waits a step (pending, as a hold does), the check it
+                    # could not make made the next time; it went out as decided, the price and crossing checks skipped
+                    why = f"发送前复核出错（这一步先不发）：{core.clean_error(error) or type(error).__name__}"
+                    self.log_limited("slot-recheck", why)
+                    refusal.update(why=why, wait=True)
+                    return why
 
             token = ORDER_SEND_CHECK.set(still_sendable)
             try:
@@ -8241,6 +8300,8 @@ class LiveBot(core.Bot):
     async def cmd_live(self, req: core.Request) -> Any:
         words = [w.lower() for w in req.args]
         action = words[0] if words else ""
+        if action == "log":  # 1.155.34 (the ninth outside audit, S-12): the changes kept — the control page's and Telegram's
+            return self.control_log_text()
         if action in {"check", "redeem", "fills"} and self.reference_tasks:  # 1.131.1: reads or chain calls for seconds: answered in the background, the commands behind it not held
             async def later() -> None:
                 try:
@@ -10730,6 +10791,7 @@ async def live_approve(config: core.Config, yield_bearing: bool | None = None) -
     standard and the yield-bearing exchanges — since the bot trades yield-bearing markets too and `--approve` had no
     way to set those; True / False still does just one track."""
     trader = LiveTrader(config)
+    trader.chain.redeem_max_gas = int(float(getattr(config, "live_redeem_max_gwei", 0) or 0) * 10 ** 9)  # 1.155.34 (S-05): the approvals' cap too
     print(f"下单账户 {trader.wallet.maker}（{trader.wallet.kind}）；gas 由 {trader.wallet.signer} 支付；{CHAIN_NAMES.get(config.live_chain)}")
     try:
         bnb = await trader.chain.bnb_balance()

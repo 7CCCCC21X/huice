@@ -1527,8 +1527,10 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes, ["save", "save", "save"], "one write before the orders, one with each answer")
         before, file = seen[0]
         self.assertEqual((before, list(file)), (["save"], [c["slug"]]), "the first order leaves with the pair on file — written once")
-        self.assertEqual({side: (o["state"], o["hash"], bool(o["body"]["data"]["order"]["signature"])) for side, o in file[c["slug"]]["orders"].items()},
-                         {side: ("placing", o["hash"], True) for side, o in pair["orders"].items()}, "both hashes durable before either POST, the orders marked as going out")
+        self.assertEqual({side: (o["state"], o["hash"], "signature" in o["body"]["data"]["order"]) for side, o in file[c["slug"]]["orders"].items()},
+                         {side: ("placing", o["hash"], False) for side, o in pair["orders"].items()},
+                         "both hashes durable before either POST, the orders marked as going out — 1.155.34 (S-06): never their signatures")
+        self.assertTrue(all(str(body["data"]["order"]["signature"]).startswith("0x") for body in api.sent), "the requests themselves signed")
         self.assertEqual((file[c["slug"]]["phase"], "placed_ms" in file[c["slug"]]), ("active", False))
         self.assertEqual(({o["state"] for o in pair["orders"].values()}, pair["placed_ms"]), ({"open"}, clock.ms), "the moment it was placed: its last answer's")
         self.assertEqual(self.on_file(ctl.ledger), {c["slug"]: pair}, "on file as in memory, the moment included")

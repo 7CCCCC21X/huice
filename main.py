@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import bisect
 import collections
 import contextlib
@@ -20,6 +21,7 @@ import functools
 import gc
 import decimal
 import gzip
+import hashlib
 import html
 import http.client
 import inspect
@@ -210,16 +212,20 @@ SECRET_SETTINGS = ("PREDICT_PRIVATE_KEY", "PREDICT_API_KEY", "PREDICT_BOOK_API_K
                    "TELEGRAM_BOT_TOKEN", "WEB_TOKEN", "WEB_CONTROL_KEY")
 SECRET_MIN_LENGTH = 12  # a value shorter than this is not masked: it could stand for unrelated text
 _SECRET_VALUES: "re.Pattern[str] | None" = None
+_SECRET_ENV: dict = {}  # (what register_secrets was given last, and the values add_secret added: compiled together)
+_SECRET_ADDED: set[str] = set()
 
 
 def register_secrets(env: Mapping) -> int:
-    """The configured secrets' exact values, masked by redact_secrets from now on (main(), once the environment is read): each of
-    SECRET_SETTINGS (a list's items one by one), a private key with and without its 0x in any case. Exact values alone — an
-    order's or a transaction's 0x hash stays readable. How many values are masked."""
-    global _SECRET_VALUES
+    """The configured secrets' exact values, masked by redact_secrets from now on (main(), before the environment is read):
+    each of SECRET_SETTINGS whole and a list's items one by one, a private key with and without its 0x in any case. Exact values
+    alone — an order's or a transaction's 0x hash stays readable. How many values are masked. 1.155.34 (the ninth outside audit,
+    S-07): the whole value too — a key holding a comma or a semicolon was cut there, its parts (each short) masked as nothing."""
+    global _SECRET_VALUES, _SECRET_ENV
+    _SECRET_ENV = {name: str(env.get(name) or "") for name in SECRET_SETTINGS}
     values: set[str] = set()
-    for name in SECRET_SETTINGS:
-        for part in re.split(r"[\s,;]+", str(env.get(name) or "")):
+    for name, raw in [*_SECRET_ENV.items(), *(("", v) for v in _SECRET_ADDED)]:
+        for part in {raw.strip(), *re.split(r"[\s,;]+", raw)}:
             if len(part) < SECRET_MIN_LENGTH:
                 continue
             values.add(part)
@@ -228,6 +234,14 @@ def register_secrets(env: Mapping) -> int:
                 values |= {bare, "0x" + bare}
     _SECRET_VALUES = re.compile("|".join(re.escape(v) for v in sorted(values, key=len, reverse=True)), re.IGNORECASE) if values else None
     return len(values)
+
+
+def add_secret(value: str) -> None:
+    """1.155.34 (the ninth outside audit, S-07): a secret the bot made itself (the page's token when WEB_TOKEN is not set: stored,
+    in no setting) masked as the configured ones from now on — the page's path (/p/…) was, the bare token was not."""
+    if len(value := str(value or "").strip()) >= SECRET_MIN_LENGTH and value not in _SECRET_ADDED:
+        _SECRET_ADDED.add(value)
+        register_secrets(_SECRET_ENV)
 
 
 def redact_secrets(text: str) -> str:
@@ -241,6 +255,9 @@ def redact_secrets(text: str) -> str:
     # of it ("[URL] REDACTED]/sendMessage")
     text = re.sub(r"(?:https?|wss?)://\S+", "[URL]", text)
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    # 1.155.34 (the ninth outside audit, S-07): a Basic credential and a cookie or proxy login header's value as well
+    text = re.sub(r"(?i)\bbasic\s+[A-Za-z0-9+/=._-]{8,}", "Basic [REDACTED]", text)
+    text = re.sub(r"(?i)\b(set-cookie|cookie|proxy-authorization)(['\"]?\s*[:=]\s*['\"]?)[^\r\n'\"}]+", r"\1\2[REDACTED]", text)
     # 1.155.18 (the sixth outside audit, P3-10): the keys' own headers too — Predict's (x-api-key) and the console's (X-Control-Key,
     # X-Control-Trust) — as a header line or a dict's item ("x-api-key: …", 'x-api-key': '…')
     text = re.sub(r"(?i)(x-api-key|x-control-key|x-control-trust)(['\"]?\s*[:=]\s*['\"]?)[^\s'\",}]+", r"\1\2[REDACTED]", text)
@@ -374,6 +391,37 @@ def plain_rpc_hosts(urls: str) -> list[str]:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
         if parts.scheme != "http" or not host:
+            continue
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback or ip.is_private:
+                continue
+        except ValueError:
+            if host == "localhost" or host.endswith(".railway.internal"):
+                continue
+        if host not in out:
+            out.append(host)
+    return out
+
+
+def stream_server_name(base: str) -> str:
+    """/diag's name for a stream server (1.155.34, the ninth outside audit, S-07): Binance's own with its route (fstream.binance.com/market),
+    any other — a relay set in BINANCE_WS_URL — by its host alone: a relay's path can be its key."""
+    parts = urllib.parse.urlsplit(base)
+    host = (parts.hostname or "?").lower()
+    official = host.endswith((".binance.com", ".binance.vision")) or host in {"binance.com", "binance.vision"}
+    return host + (parts.path.rstrip("/") if official else "")
+
+
+def plain_ws_hosts(urls: Any) -> list[str]:
+    """1.155.34 (the ninth outside audit, S-16): the hosts of BINANCE_WS_URL's servers reached over plain ws:// (parse_ws_urls takes
+    them, as it did) that are not this machine or a private network — prices and a relay's path (its key) go in the clear there. Said
+    at the start and in /diag, as plain_rpc_hosts says BSC_RPC_URL's; hosts alone."""
+    out: list[str] = []
+    for url in urls or ():
+        parts = urllib.parse.urlsplit(str(url))
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "ws" or not host:
             continue
         try:
             ip = ipaddress.ip_address(host)
@@ -1189,7 +1237,7 @@ class PreopenSettings:
         deep = int_of("PREOPEN_DEEP_AHEAD_MINUTES", "0", True) or ahead
         limit_gap = float(e.get("PREOPEN_LIMIT_GAP_PCT", "2") or 0)
         if not 0 <= limit_gap <= 20:
-            raise ValueError("PREOPEN_LIMIT_GAP_PCT 0～20（0 = 不管涨跌停）")
+            raise ValueError("PREOPEN_LIMIT_GAP_PCT 0～20（0 = 不管涨跌停和临停）")
         open_quiet = int_of("PREOPEN_OPEN_QUIET_MINUTES", "15", True)
         if not 0 <= open_quiet <= 120:
             raise ValueError("PREOPEN_OPEN_QUIET_MINUTES 0～120（开盘后第一场固定不挂，这里只能再加长；0 按 15 算）")
@@ -2041,7 +2089,8 @@ class Config:
             raise ValueError("LIVE=on 需要 SIM=on 且 PREDICT=on（真实交易执行的是模拟交易的决定）")
         url = e.get("BINANCE_BASE_URL", "https://fapi.binance.com").rstrip("/")
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.query or parsed.fragment:
+        if (parsed.scheme != "https" or not parsed.netloc or not parsed.hostname or parsed.username or parsed.password is not None
+                or parsed.query or parsed.fragment):  # (1.155.34, S-16: a password with no user is an account too; a host there)
             raise ValueError("BINANCE_BASE_URL 必须是无账号、查询参数的 HTTPS 根地址")
         threshold = number(e.get("ALERT_THRESHOLD_PCT", "1"), "ALERT_THRESHOLD_PCT")
         if not D("0.01") <= threshold <= D(100):
@@ -3115,6 +3164,8 @@ def _http_get(url: str, payload: dict | None = None, timeout: int = 15,
     hdrs = {"User-Agent": f"CloseAlert/{VERSION}", "Accept": "application/json", "Accept-Encoding": "gzip",
             **({"Content-Type": "application/json"} if data is not None else {}), **(headers or {})}
     split = urllib.parse.urlsplit(url)
+    if split.scheme not in ("http", "https"):  # 1.155.34 (the ninth outside audit, S-16): no file:, ftp: or data: read, whatever asks
+        raise RemoteError(f"不支持的地址：{split.scheme or '没有协议'}://…（只读 http 和 https）")
     host = split.hostname or ""
     note_predict_sent(host, hdrs, "POST" if data is not None else "GET", split.path)  # 1.154.61 (never raises)
     if split.scheme != "https" or not host or _proxied(host):
@@ -3201,7 +3252,14 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 # 1.155.14 (outside audit E5): the opener urlopen uses when given no context — _http_urllib's: this handler for redirects, the one
 # TLS context (SSL_CONTEXT). urlopen with a context builds an opener of its own each time, with urllib's default handler
-urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=SSL_CONTEXT), _SafeRedirect))
+# 1.155.34 (the ninth outside audit, S-16): of urllib's handlers only the HTTP ones — no FileHandler, FTPHandler or DataHandler (build_opener
+# adds them): whatever URL reached urllib, it reads nothing but http(s) (UnknownHandler refuses the rest)
+_OPENER = urllib.request.OpenerDirector()
+for _handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+                 urllib.request.HTTPSHandler(context=SSL_CONTEXT), urllib.request.HTTPDefaultErrorHandler(), _SafeRedirect(),
+                 urllib.request.HTTPErrorProcessor()):
+    _OPENER.add_handler(_handler)
+urllib.request.install_opener(_OPENER)
 
 
 def _http_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: int, host: str) -> bytes:
@@ -4550,8 +4608,10 @@ def page_text(raw: bytes) -> str:
             continue
     else:
         text = raw.decode("utf-8", errors="ignore")
-    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
-    text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", text))
+    # 1.155.34 (the ninth outside audit, S-01): an unclosed script/style runs to the end (as a browser reads it) and a tag holds no
+    # "<" — both were quadratic on a page of many unclosed openings or "<" without ">" (100 KB: 4 s each, on the event loop)
+    text = re.sub(r"(?is)<(script|style)\b.*?(?:</\1>|\Z)", " ", text)
+    text = html.unescape(re.sub(r"(?s)<[^<>]+>", " ", text))
     return re.sub(r"\s+", " ", text)
 
 
@@ -4578,7 +4638,9 @@ def parse_etnet_futures(raw: bytes, now_ms: int, holidays: frozenset = frozenset
     pattern = (r"恒生指數期貨\((\d{2}/\d{4})\)\s*(日市|夜市)(.*?)"
                r"(?=恒生指數期貨\(\d{2}/\d{4}\)\s*(?:日市|夜市)|未平倉|恒生指數現貨|$)")
     for month, session, body in re.findall(pattern, text, flags=re.S):
-        m = re.search(r"[▲▼]?\s*([\d,]{4,})\s*([+-]?[\d,]+)\s*\(\s*([+-]?[\d.]+)%\s*\)", body)
+        # 1.155.34 (the ninth outside audit, S-01): each number a whole run of digits and commas — split at every point, a run of
+        # 1,000 of them in a block took 3 s (cubic: 4,000 past the 180-s hang watch), the regex holding the GIL meanwhile
+        m = re.search(r"[▲▼]?\s*(?<![\d,])([\d,]{4,})(?![\d,])\s*([+-]?[\d,]+)(?![\d,])\s*\(\s*([+-]?[\d.]+)%\s*\)", body)
         if not m:
             continue
         def field(label: str) -> D | None:
@@ -7496,6 +7558,16 @@ class VolBook:
 # Each daily "X up or down on <date>" market has one orderbook, quoted for 涨 (Up) on a 0–1 scale.
 # Buying 跌 at p is the same as selling 涨 at 1 − p, so for 跌 the prices are 1 − 卖1 (maker) / 1 − 买1 (taker).
 PREDICT_REST = "https://api.predict.fun/v1"
+
+
+def path_seg(value: Any) -> str:
+    """1.155.34 (the ninth outside audit, S-09): one segment of a Predict path — every character escaped but [A-Za-z0-9_.~-] (a "/"
+    too: urllib.parse.quote keeps it by default), and "", "." and ".." refused (RemoteError: no request goes out). The values
+    the bot puts there (digits, 0x hashes, [a-z0-9-] slugs) come out as before; none of them is a path of its own."""
+    text = str(value)
+    if text in ("", ".", ".."):
+        raise RemoteError(f"Predict 地址里的一段无效：{text!r}")
+    return urllib.parse.quote(text, safe="")
 PREDICT_SITE = "https://predict.fun/zh-cn/market/"
 PREDICT_ITEMS = (("HSI", "恒生指数", "hk"), ("KOSPI", "KOSPI", "kr"), ("SSE", "上证指数", "sh"))
 PREDICT_KEYS = {title: key for key, title, _ in PREDICT_ITEMS}
@@ -9283,7 +9355,7 @@ class PredictFeed:
         them (category_record; the review of 1.155.15: an error in an envelope, null or a list read as "not listed" once the
         GraphQL lookup's own failure no longer stood beside it)."""
         try:
-            raw = await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+            raw = await self.fetch(f"{PREDICT_REST}/categories/{path_seg(slug)}")
         except (RemoteError, TimeoutError, OSError) as error:
             if "HTTP 404" in str(error):
                 return []  # REST answered "no such category"
@@ -9303,7 +9375,7 @@ class PredictFeed:
         last = ""
         for key in keys:
             try:
-                data = await self.fetch(f"{PREDICT_REST}/markets/{urllib.parse.quote(key)}/orderbook")
+                data = await self.fetch(f"{PREDICT_REST}/markets/{path_seg(key)}/orderbook")
             except RemoteError as error:
                 last = clean_error(error)
                 if "429" in last or "401" in last or "403" in last:
@@ -9342,7 +9414,7 @@ class PredictFeed:
         every = PREDICT_STRIKE_EAGER_SECONDS if eager and known is None else PREDICT_STRIKE_SECONDS
         if raw is None or time.monotonic() - raw[1] >= every:
             with contextlib.suppress(Exception):  # best effort, as the details read below
-                raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}"), time.monotonic())
+                raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{path_seg(slug)}"), time.monotonic())
         if raw is not None:
             value = json_start_price(raw[0], market_id)
         if value is None:  # the market's details (read for the fee every PREDICT_META_SECONDS) may carry it: no request of its own
@@ -9370,7 +9442,7 @@ class PredictFeed:
 
     async def market_details(self, market_id: str) -> dict:
         """Outcome names in index order (the orderbook prices the first one), status and creation time, via REST."""
-        data = await self.fetch(f"{PREDICT_REST}/markets/{urllib.parse.quote(market_id)}")
+        data = await self.fetch(f"{PREDICT_REST}/markets/{path_seg(market_id)}")
         market = data.get("data", data) if isinstance(data, dict) else {}
         outcomes = market.get("outcomes") if isinstance(market, dict) else None
         if not isinstance(outcomes, list) or not outcomes:
@@ -15668,7 +15740,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x10", "47x40", "48x10,47x20,46x40", "48x10,47x20,46x40,43x40,40x40"], "unit": "", "empty": "只挂第一档"},
     "PREOPEN_DEEP_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["0", "60", "120", "240", "1440"], "unit": "分钟", "zero": "和第一档一样"},
-    "PREOPEN_LIMIT_GAP_PCT": {"kind": "number", "group": "预挂", "presets": ["0", "1", "2", "3", "5"], "unit": "%", "zero": "不管涨跌停"},
+    "PREOPEN_LIMIT_GAP_PCT": {"kind": "number", "group": "预挂", "presets": ["0", "1", "2", "3", "5"], "unit": "%", "zero": "不管涨跌停和临停"},
     "PREOPEN_OPEN_QUIET_MINUTES": {"kind": "number", "group": "预挂", "presets": ["15", "30", "60"], "unit": "分钟", "zero": "按 15 算（第一场固定不挂）"},
     "PREOPEN_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["60", "120", "240", "720", "1440"], "unit": "分钟", "captions": {"1440": "挂满"}},
     "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["3", "5", "10", "15", "20", "30", "60"], "unit": "秒"},  # (1.155.13: 3, 5)
@@ -22614,6 +22686,18 @@ $("totop").addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(pr
 """
 
 
+def page_scripts(*pages: str) -> str:
+    """1.155.34 (the ninth outside audit, S-14): the pages' inline scripts by their SHA-256 — CSP's script-src in place of
+    'unsafe-inline': a script that got into a page any other way would not run. The pages are fixed text (WebServer.pages,
+    nothing put into them), their scripts plain <script> elements, no handler in an attribute."""
+    found = {base64.b64encode(hashlib.sha256(s.encode("utf-8")).digest()).decode("ascii")
+             for page in pages for s in re.findall(r"(?s)<script>(.*?)</script>", page)}
+    return " ".join(f"'sha256-{h}'" for h in sorted(found)) or "'none'"
+
+
+PAGE_SCRIPTS = page_scripts(WEB_PAGE, JOURNAL_PAGE, CONTROL_PAGE)
+
+
 def accepts_gzip(header_block: str) -> bool:
     """Whether the request's Accept-Encoding lists gzip (any positive q), from the raw header lines after the request line."""
     for line in header_block.split("\r\n"):
@@ -23270,7 +23354,8 @@ class WebServer:
             # once per CACHE_SECONDS); one not ready yet (the candles still being read: it turns ready within seconds) is not kept.
             # Every request built it: 1.6 s at 60,000 pre-open records (4.4 s while the ledger's archive ran)
             arg = lambda key: (params.get(key) or [""])[0].strip()
-            name = "journal.json?tally" + "".join(f"&{k}={arg(k)[:40]}" for k in ("tally", "from", "to", "range"))
+            # (1.155.34, the ninth outside audit, S-14: kept by the card and the days it is for — each new spelling of the same was a build)
+            name = "journal.json?tally" + self.bot.tally_cache_name(arg("tally"), arg("from"), arg("to"), arg("range"))
             got: dict = {}
 
             def build() -> bytes:
@@ -23367,12 +23452,14 @@ class WebServer:
             # address: its own X-Forwarded-For was taken — a new address at each guess, past the per-address lock and the streams' cap
             # 1.155.27 (the seventh outside audit, A3): the shared space likewise — reached directly through Tailscale or a carrier's NAT
             # (100.64.0.0/10), a peer's own header was taken: a new address at each guess, and any text in the key notice
-            proxied = ip is None or ip.is_loopback or ((ip.is_private or ip in WebServer.PROXY_SHARED) and WebServer.private_proxy())
+            # (1.155.34, S-13: a peer not known is no proxy — never on TCP)
+            proxied = ip is not None and (ip.is_loopback or ((ip.is_private or ip in WebServer.PROXY_SHARED) and WebServer.private_proxy()))
         except ValueError:
             proxied = False
         lines = re.findall(r"(?im)^x-forwarded-for:[ \t]*([^\r\n]*)", head)
         if proxied and lines:
-            last = ",".join(lines).split(",")[-1].strip()
+            # (1.155.34, S-13: an address's characters alone — what a proxy writes there; any other text, markup or words, dropped)
+            last = re.sub(r"[^0-9A-Za-z.:%\[\]-]", "", ",".join(lines).split(",")[-1])
             if last:
                 return last[:64]
         return peer_ip or "-"
@@ -23563,21 +23650,17 @@ class WebServer:
         except Exception as error:
             self.bot.log_limited("web-key-alert", f"控制口令输错的提醒没发出：{clean_error(error) or type(error).__name__}")
 
-    def control_logged(self, action: str, client: str, message: str) -> None:
+    def control_logged(self, action: str, client: str, message: str, ok: bool = True) -> None:
         """1.155.30 (the eighth outside audit, 12-17: "无不可篡改的变更审计日志"): a change made on the control page, kept — when, from
         which address, what (the answer's own words: a setting's new value beside its old, 原 …). Saved settings overwrite
         control:env in place, so which value stood when was nowhere: the last CONTROL_LOG_KEEP changes in the store (control:log), a
         log line each, and a setting saved (set, preset, reset — not "nothing changed") told to the owner's private chat, so a change
-        nobody made from the owner's browser is seen at once. Nothing secret is in it (CONTROL_KEYS hold none)."""
-        wall = int(time.time() * 1000)
-        LOG.info("控制台操作（%s）：%s %s", client, action, message[:500])
-        try:
-            kept = self.bot.store.get("control:log")
-            kept = [e for e in kept if isinstance(e, dict)][-(self.CONTROL_LOG_KEEP - 1):] if isinstance(kept, list) else []
-            self.bot.store.put("control:log", kept + [{"at": wall, "client": client, "action": action, "message": message[:2000]}])
-        except Exception as error:
-            self.bot.log_limited("control-log", f"控制台改动没记下来：{clean_error(error) or type(error).__name__}")
-        if action in {"set", "preset", "reset"} and "没有变化" not in message:
+        nobody made from the owner's browser is seen at once. Nothing secret is in it (CONTROL_KEYS hold none). 1.155.34 (the ninth
+        outside audit, S-12): one refused (``ok`` false: a value out of range, a mode not allowed) kept too, marked — never told —
+        through the bot's writer, which Telegram's changes go through as well (Bot.control_log_add; /live log reads them)."""
+        LOG.info("控制台操作（%s）：%s %s%s", client, action, "" if ok else "（没执行）", message[:500])
+        wall = self.bot.control_log_add(action, client, message, ok, self.CONTROL_LOG_KEEP)
+        if ok and action in {"set", "preset", "reset"} and "没有变化" not in message:
             at = dt.datetime.fromtimestamp(wall / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
             self.bot.key_notice(f"⚙️ 控制台改了设置（北京时间 {at}，地址 {client}）：{message[:1500]}")
 
@@ -23652,8 +23735,8 @@ class WebServer:
             # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
             return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
         result = await self.bot.control_action(data)
-        if result.get("ok") and (act := str(data.get("action") or "")) in self.CONTROL_LOGGED:
-            self.control_logged(act, client, str(result.get("message") or ""))
+        if (act := str(data.get("action") or "")) in self.CONTROL_LOGGED:
+            self.control_logged(act, client, str(result.get("message") or ""), bool(result.get("ok")))
         if held and result.get("ok") and str(data.get("action") or "") in {"stop", "pause"}:
             result = {**result, "message": f"{result.get('message') or ''}\n（机器人正在重新部署或重启：暂停在重新启动后仍然有效）"}
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
@@ -23670,6 +23753,10 @@ class WebServer:
                 raise ValueError("header too large")
             request_line, _, rest = head.decode("latin-1").partition("\r\n")
             method, target, _ = request_line.split(" ", 2)
+            if not target.startswith("/") or target.startswith("//"):
+                # 1.155.34 (the ninth outside audit, S-08): a path, never "//host/…" or "http://host/…" — urlsplit took the host
+                # apart and served the page at its path: a page loaded at //other.example/p/<token>/… pointed its links there
+                raise ValueError("request target is not a path")
             gzip_ok = accepts_gzip(rest)
             split = urllib.parse.urlsplit(target)
             path, query = split.path, split.query
@@ -23719,7 +23806,9 @@ class WebServer:
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
                    "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
-                   "script-src 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'\r\n"
+                   # (1.155.34, the ninth outside audit, S-14: the pages' own scripts by their hashes, not any inline script; HTTPS kept)
+                   f"script-src {PAGE_SCRIPTS}; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'\r\n"
+                   "Strict-Transport-Security: max-age=31536000\r\n"
                    "Connection: close\r\n\r\n")
         with contextlib.suppress(Exception):
             writer.write(headers.encode("latin-1") + (b"" if method.upper() == "HEAD" else body))
@@ -23805,12 +23894,17 @@ class WebServer:
                     await asyncio.sleep(self.STREAM_SECONDS)
                     continue
                 if gone is None:
-                    gone = asyncio.ensure_future(reader.read(1))
+                    gone = asyncio.ensure_future(reader.read(65536))
+                paced = time.monotonic() + self.STREAM_SECONDS
                 await asyncio.wait({gone}, timeout=self.STREAM_SECONDS)
                 if gone.done():
                     if gone.cancelled() or gone.exception() is not None or not gone.result():
                         break  # the viewer left (EOF) or its side of the connection failed: the stream's place is free now
-                    gone = None  # (a byte from it — an event stream reads nothing: watched again)
+                    gone = None  # (bytes from it — an event stream reads nothing: dropped, watched again...
+                    # ...1.155.34, the ninth outside audit, S-02: after the rest of the second — a byte at a time, read one by one and
+                    # each a pass of this loop at once, a viewer sending them kept a core busy, 35–60 thousand passes a second)
+                    if (left := paced - time.monotonic()) > 0:
+                        await asyncio.sleep(left)
         except Exception:  # the viewer left (reset / broken pipe): nothing to report
             pass
         finally:
@@ -23850,9 +23944,9 @@ def raw_snippet(raw: Any, limit: int = 140) -> str:
             text = raw.decode("gbk", errors="replace")
     else:
         text = json.dumps(raw, ensure_ascii=False, default=str) if not isinstance(raw, str) else raw
-    text = re.sub(r"<(script|style)\b.*?</\1>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<(script|style)\b.*?(?:</\1>|\Z)", " ", text, flags=re.S | re.I)  # (1.155.34, S-01: as page_text)
     if text.lstrip().startswith("<"):  # an HTML error/block page: keep the words, drop the markup
-        text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+        text = html.unescape(re.sub(r"<[^<>]+>", " ", text))
     text = re.sub(r"\s+", " ", text).strip()
     return clean_error(text[:limit] + ("…" if len(text) > limit else "")) or "（空响应）"
 
@@ -24246,6 +24340,14 @@ def subscription_key(chat: int, thread: int) -> str:
     return f"{chat}:{thread}"
 
 
+def forwarded(message: dict) -> bool:
+    """1.155.34 (the ninth outside audit, S-15): a message forwarded (from anyone, the administrator too: is_admin reads the forwarder)
+    or sent through an inline bot — its text is not a command typed now (a week-old "/live resume" forwarded ran at once: the age
+    check reads the forward's own date)."""
+    return any(message.get(k) for k in ("forward_origin", "forward_date", "forward_from", "forward_from_chat", "forward_sender_name",
+                                         "via_bot", "is_automatic_forward"))
+
+
 def is_admin(message: dict, config: Config) -> bool:
     sender = message.get("from") or {}
     return bool(config.admin_id and not sender.get("is_bot") and sender.get("id") == config.admin_id)
@@ -24307,7 +24409,7 @@ COMMANDS: tuple[Command, ...] = (
             "筛选词和 /journal 一样；1 / 5 / 30 分钟后盘口中间价 − 成交价、模型公平价的变化，持续为负 = 挂单被信息领先的对手吃掉"),
     Command("market", "看 Predict 对一张卡当前市场的说法：市场号、结果名称、状态、起点价（startPrice）、详情里和价格有关的字段，以及卡片定价用的起点", "btc15分涨跌"),
     Command("sim", "模拟交易：净优势 ≥10¢ 时买 100 份，看长期是赚还是亏（只记账，不下单）"),
-    Command("live", "真实交易（LIVE=on）：钱包、余额、真实订单、持仓与风控；暂停/恢复/撤单/领取；fills 把账户持仓和记录逐项核对", "pause|resume|cancel all|redeem|redeem check|redeem forget 市场号|check|fills",
+    Command("live", "真实交易（LIVE=on）：钱包、余额、真实订单、持仓与风控；暂停/恢复/撤单/领取；fills 把账户持仓和记录逐项核对；log 看最近的改动记录", "pause|resume|cancel all|redeem|redeem check|redeem forget 市场号|check|fills|log",
             "LIVE=on 时模拟交易的每个决定都会在 Predict 真实下单；/live pause 停止开新仓，/live resume 恢复"),
     Command("preopen", "15 分钟市场开盘前双边预挂（PREOPEN_15M=on，真实交易）：状态；check 体检（限流、卡住的撤单、最近问题）；pause / resume 暂停恢复；probe 只读探测市场列表；"
             "排队 新发布的场次多快挂上、挂上时前面排了多少", "check|pause|resume|probe|排队"),
@@ -24556,10 +24658,13 @@ class Bot:
             # 1.155.10 (outside audits, 12-04: A §4): WEB_TOKEN set is the link from now on, kept as the stored one too — the one stored
             # before it (a link handed out, maybe leaked) came back the day WEB_TOKEN was removed again
             self.store.put("web_token", config.web_token)
+        add_secret(self.web_token)  # (1.155.34, S-07: one the bot made, or kept from an earlier WEB_TOKEN, is in no setting)
         self.web: WebServer | None = None
         self.vols = VolBook(config.prob_vol, self.store)
         if plain := plain_rpc_hosts(config.live_rpc):  # 1.155.27 (the seventh outside audit, B)
             LOG.warning("BSC_RPC_URL 的节点 %s 用的是 http://（明文）：建议改成 https://", "、".join(plain))
+        if plain := plain_ws_hosts(config.binance_ws_url):  # 1.155.34 (the ninth outside audit, S-16)
+            LOG.warning("BINANCE_WS_URL 的服务器 %s 用的是 ws://（明文）：建议改成 wss://", "、".join(plain))
         self.clocks: dict[str, tuple[float, int]] = {}  # 1.155.26: the stock cards' open-heavy clocks that passed their check (stock_clocks)
         if config.sigma_calib:
             with contextlib.suppress(Exception):
@@ -24986,16 +25091,19 @@ class Bot:
                        raw=text[len(parts[0]):].strip())
 
     async def process_message(self, message: dict) -> None:
+        if forwarded(message):
+            return  # 1.155.34 (the ninth outside audit, S-15): another's words, or the admin's own of another time — no command now
         req = self.parse_request(message)
         if req is None:
             return
         if not is_admin(message, self.config):
-            # Only /id and public help work before administrator configuration. Everything else
-            # is ignored so settings are never exposed to, or altered by, arbitrary group members.
+            # Only /id and public help (/start) answer anyone else — their own IDs, once in 10 s each (public_id_notice), what
+            # an owner needs before the administrator is configured and when an account changes. Everything else is ignored, so
+            # settings are never exposed to, or altered by, arbitrary group members.
             if req.command in {"/id", "/help"}:
                 await self.public_id_notice(req)
             return
-        markup, html_mode = None, False
+        markup, html_mode, change = None, False, False
         try:
             handler = self.handlers.get(req.command)
             if handler is None:
@@ -25005,6 +25113,7 @@ class Bot:
             elif why := self.group_refusal(req):
                 reply = why
             else:
+                change = self.telegram_change(req)
                 reply = handler(req)
             if inspect.isawaitable(reply):
                 reply = await reply
@@ -25018,6 +25127,9 @@ class Bot:
             LOG.exception("命令 %s 处理失败", req.command)
             reply = (f"❌ 命令执行失败：{clean_error(error) or type(error).__name__}\n"
                      "已写入日志；可发 /diag 检查数据源，或稍后重试。")
+        if change:  # 1.155.34 (the ninth outside audit, S-12): kept beside the control page's changes (/live log reads them)
+            said = reply if isinstance(reply, str) else ""
+            self.control_log_add(" ".join([req.command, *req.args])[:200], "Telegram", said, ok=not said.startswith("❌"))
         await self.answer(req, reply, markup, html_mode)
 
     async def answer(self, req: Request, reply: Any, markup: dict | None = None, html_mode: bool = False) -> None:
@@ -26866,7 +26978,8 @@ class Bot:
         key (sim_catalog, spaces and case aside) — one must match. ("", why not) otherwise."""
         squash = lambda s: re.sub(r"\s+", "", s).casefold()
         word = text.strip()
-        if "-" in word and " " not in word:
+        if "-" in word and " " not in word and PREDICT_SLUG_RE.fullmatch(word.lower()):  # (1.155.34, S-09: a slug's shape alone, put in a path)
+            word = word.lower()
             return word, next((k for k, s in self.predict_targets(now_ms).items() if s == word), "")
         key = squash(word)
         rows = self.sim_catalog(now_ms)
@@ -26916,7 +27029,7 @@ class Bot:
             fields = details.get("price_fields") or {}
             lines.append("详情里和价格有关的字段：" + ("、".join(f"{k}={v}" for k, v in fields.items()) if fields else "没有"))
         try:  # the category's REST record, afresh: where Predict's page reads the start price from (1.112.0)
-            raw = await self.predict.fetch(f"{PREDICT_REST}/categories/{urllib.parse.quote(slug)}")
+            raw = await self.predict.fetch(f"{PREDICT_REST}/categories/{path_seg(slug)}")
             self.predict.category_raw[slug] = (raw, time.monotonic())
             found = json_price_fields(raw)
             lines.append("类别 REST 里和价格有关的字段：" + ("、".join(found[:12]) + ("…" if len(found) > 12 else "") if found else "没有"))
@@ -32771,6 +32884,53 @@ class Bot:
                 + ("" if int(r.get("events", r["bets"])) >= EV_MIN_BETS else f"（独立场次 {int(r.get('events', r['bets']))} 场，不足 {EV_MIN_BETS} 场）")
                 + apart)
 
+    CONTROL_LOG_KEEP = 500  # (the changes kept: control:log)
+    # 1.155.34 (the ninth outside audit, S-12): the Telegram commands that change the trading — kept in control:log as the control page's
+    # are (client "Telegram"); a word alone (mode, weekend) answers with the usage or the value in force and changes nothing
+    TELEGRAM_CHANGES = {"/live": frozenset({"pause", "resume", "cancel", "release", "test", "mode", "redeem"}),
+                        "/preopen": frozenset({"on", "off", "pause", "resume", "weekend"})}
+
+    def control_log_add(self, action: str, client: str, message: str, ok: bool = True, keep: int = 0) -> int:
+        """1.155.30 (WebServer.control_logged), 1.155.34 (the ninth outside audit, S-12: here, for the control page and Telegram alike):
+        a change kept in the store (control:log) — when, from where, what (the answer's own words), and ``ok`` false for one refused
+        (kept too: an attempt is as worth knowing as a change). The last ``keep`` (CONTROL_LOG_KEEP) of them. When it was (wall ms)."""
+        wall = int(time.time() * 1000)
+        keep = int(keep or self.CONTROL_LOG_KEEP)
+        try:
+            kept = self.store.get("control:log")
+            kept = [e for e in kept if isinstance(e, dict)][-(keep - 1):] if isinstance(kept, list) and keep > 1 else []
+            entry = {"at": wall, "client": client, "action": action, "message": message[:2000]}
+            if not ok:
+                entry["ok"] = False
+            self.store.put("control:log", kept + [entry])
+        except Exception as error:
+            self.log_limited("control-log", f"控制台改动没记下来：{clean_error(error) or type(error).__name__}")
+        return wall
+
+    def control_log_text(self, count: int = 20) -> str:
+        """/live log (1.155.34, the ninth outside audit, S-12): the last ``count`` changes kept (control:log), the newest first —
+        the control page's and Telegram's, refused ones marked."""
+        kept = self.store.get("control:log")
+        rows = [e for e in kept if isinstance(e, dict)] if isinstance(kept, list) else []
+        if not rows:
+            return "还没有记下的改动（控制台和 Telegram 改设置、暂停恢复、撤单、领取等都会记在这里，最多 500 条）"
+        lines = [f"最近 {min(count, len(rows))} 条改动（共记下 {len(rows)} 条，最新的在前；北京时间）："]
+        for e in reversed(rows[-count:]):
+            at = dt.datetime.fromtimestamp(int(e.get("at") or 0) / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
+            said = re.sub(r"\s+", " ", str(e.get("message") or "")).strip()
+            lines.append(f"{at}｜{e.get('client') or '?'}｜{e.get('action') or '?'}" + ("｜❌ 没执行" if e.get("ok") is False else "")
+                         + (f"：{said[:160]}{'…' if len(said) > 160 else ''}" if said else ""))
+        return "\n".join(lines)
+
+    def telegram_change(self, req: Request) -> bool:
+        """Whether this Telegram command changes the trading (TELEGRAM_CHANGES): kept in control:log once answered."""
+        words = [w.lower() for w in req.args]
+        if not words or words[0] not in self.TELEGRAM_CHANGES.get(req.command, ()):
+            return False
+        if req.command == "/live" and words[0] == "redeem" and words[1:2] == ["check"]:
+            return False  # (read-only)
+        return not (words[0] in {"mode", "weekend"} and len(words) < 2)
+
     def key_notice(self, text: str) -> None:
         """1.155.25: a word to the owner about the control page's key (WebServer.key_alert) — the administrator's private chat alone (the
         address it names is no group's business); nothing without Telegram or an administrator. LiveBot's goes as its must-notices go."""
@@ -32798,6 +32958,14 @@ class Bot:
             async def send(sub: dict = sub, text: str = text) -> None:
                 await self.tell(sub["chat"], sub["thread"], text)
             self.deliver(f"sim:{self.sim_seq}:{sub_id}", send)
+
+    def tally_cache_name(self, key: str, frm: str = "", to: str = "", rng: str = "") -> str:
+        """1.155.34 (the ninth outside audit, S-14): what tally_payload answers for these arguments — its card and its days, as it
+        reads them — for the name its answer is kept under."""
+        card = tally_card(key) or tally_card("BTC-5M") or preopen_cards()[0]
+        today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, BEIJING).date()
+        d0, d1 = journal_days(frm, to, rng if rng in JOURNAL_RANGES else "", today, TALLY_MAX_DAYS)
+        return f"&card={card.key}&from={d0.isoformat()}&to={d1.isoformat()}"
 
     def tally_payload(self, key: str, frm: str = "", to: str = "", rng: str = "", ledger: list | None = None, raw: dict | None = None) -> dict:
         """journal.json?tally=<card>&from=<date>&to=<date> (or &range=today | yesterday | 7d) — the review page's 市场涨跌统计
@@ -35095,7 +35263,7 @@ class Bot:
         if self.config.binance_ws:  # the streams (1.89.2): does this deployment get market data over WebSocket at all? BTC's
             # trades asked of the futures server(s) in use, of spot's main host and of spot's data host (the control)
             for base in self.binance_streams["futures"].bases():
-                probes.append(("币安推送", f"合约 {base.partition('://')[2]}", lambda base=base: probe_stream(base + "/ws", "btcusdt@aggTrade"), stream_probe_detail))
+                probes.append(("币安推送", f"合约 {stream_server_name(base)}", lambda base=base: probe_stream(base + "/ws", "btcusdt@aggTrade"), stream_probe_detail))
             probes += [("币安推送", "现货主站 stream.binance.com", lambda: probe_stream(BINANCE_WS_SPOT[1] + "/ws", "btcusdt@aggTrade"), stream_probe_detail),
                        ("币安推送", "现货数据站 data-stream.binance.vision", lambda: probe_stream(BINANCE_WS_SPOT[0] + "/ws", "btcusdt@aggTrade"), stream_probe_detail)]
 
@@ -35277,7 +35445,7 @@ class Bot:
                 # yet: the first round since a start; every market's held absent; none of those asked had one) Predict is probed
                 # all the same (the GraphQL probe was that until 1.155.15). "Not listed" (HTTP 404) is Predict answering: None
                 try:
-                    return await ahead(f"{PREDICT_REST}/categories/{urllib.parse.quote(followed)}")
+                    return await ahead(f"{PREDICT_REST}/categories/{path_seg(followed)}")
                 except RemoteError as error:
                     if "HTTP 404" not in str(error):
                         raise
@@ -35296,7 +35464,7 @@ class Bot:
                 seen["book"], seen["gone"] = None, []
                 for book in fresh:
                     try:
-                        data = await ahead(f"{PREDICT_REST}/markets/{urllib.parse.quote(str(book.market_id))}/orderbook")
+                        data = await ahead(f"{PREDICT_REST}/markets/{path_seg(book.market_id)}/orderbook")
                     except RemoteError as error:
                         if "HTTP 404" not in str(error):
                             raise
@@ -35432,6 +35600,9 @@ class Bot:
         if plain := plain_rpc_hosts(getattr(self.config, "live_rpc", "")):  # 1.155.27 (the seventh outside audit, B)
             lines.append(f"⚠️ 链上节点：{'、'.join(plain)} 用的是 http://（明文）——路上的人能改余额、授权额度和交易回执的读数、"
                          "压下要广播的交易（改不了签好的交易，也拿不到私钥）。把 Railway 变量 BSC_RPC_URL 改成 https:// 的地址")
+        if plain := plain_ws_hosts(getattr(self.config, "binance_ws_url", ())):  # 1.155.34 (the ninth outside audit, S-16)
+            lines.append(f"⚠️ 币安推送：{'、'.join(plain)} 用的是 ws://（明文）——行情和中继地址里的口令路上都看得见、改得了。"
+                         "把 Railway 变量 BINANCE_WS_URL 改成 wss:// 的地址")
         if self.reference_state:
             lines.append("🔄 后台刷新")
             for name, _ in self.reference_jobs():
@@ -36620,6 +36791,7 @@ class Bot:
                 if not isinstance(updates, list):
                     raise ValueError("Telegram 更新格式异常")
                 failures = 0
+                self.poll_conflicts = 0
                 for update in updates:
                     if self.stopping.is_set():
                         break
@@ -36642,8 +36814,28 @@ class Bot:
             except Exception as error:
                 failures += 1
                 self.log_limited("poll", "TG 轮询异常：" + clean_error(error))
+                self.poll_conflict(error)  # 1.155.34
                 retry_after = getattr(error, "retry_after", 0)
                 await self.wait(max(retry_after, min(60, 2 ** min(failures, 6))))
+
+    CONFLICT_SAID_S = 3600.0  # 1.155.34: the administrator told of Telegram's 409 (another program polling) at most this often
+
+    def poll_conflict(self, error: Exception) -> None:
+        """1.155.34 (the ninth outside audit, S-10): Telegram answers getUpdates with 409 while another program polls with this bot's
+        token — most likely a second copy of the bot (another service, a run on a computer) with the same settings, trading beside
+        this one: each counting only its own orders against the limits, each withdrawing the other's as no one's. It was a log line a
+        minute. Two in a row: the administrator told, privately (key_notice), at most once an hour; any other answer resets the count."""
+        if not str(error).startswith("HTTP 409"):
+            self.poll_conflicts = 0
+            return
+        self.poll_conflicts = int(getattr(self, "poll_conflicts", 0) or 0) + 1
+        now = time.monotonic()
+        if self.poll_conflicts >= 2 and now - float(getattr(self, "conflict_said", -1e9)) >= self.CONFLICT_SAID_S:
+            self.conflict_said = now
+            self.key_notice("⚠️ Telegram 说另有一个程序在用这个机器人的 Token 收消息（HTTP 409，连续 "
+                            f"{self.poll_conflicts} 次）：很可能有第二份机器人在用同样的设置运行（另一个 Railway 服务、本机试跑）。"
+                            "两份同时跑会各自下单、各算各的限额，还会把对方的挂单当成没人管的撤掉。请确认只开着一份；"
+                            "这条提醒一小时内不再重复。")
 
     async def register_menu(self) -> None:
         """Publish the command list so Telegram shows the "菜单" button next to the input box.
@@ -36899,8 +37091,10 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     store = None
     try:
+        # 1.155.30: the secrets' own values masked in every log line and error from here on — 1.155.34 (the ninth outside audit, S-07):
+        # before the settings are read (an error reading them names the setting, never its value, today; and a line logged then)
+        register_secrets(os.environ)
         config = Config.from_env()
-        register_secrets(os.environ)  # 1.155.30: the secrets' own values masked in every log line and error from here on
         if args.check:
             return asyncio.run(check_market(config))
         if args.diag:

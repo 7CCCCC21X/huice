@@ -2542,7 +2542,7 @@ class RuleTaker:
         self.save(rec)
 
     async def book(self, market_id: str) -> tuple[tuple, tuple]:
-        answer = await self.api.call("GET", f"/markets/{core.urllib.parse.quote(market_id)}/orderbook")
+        answer = await self.api.call("GET", f"/markets/{core.path_seg(market_id)}/orderbook")
         data = answer.get("data", answer) if isinstance(answer, dict) else {}
         if not isinstance(data, dict) or ("bids" not in data and "asks" not in data):
             raise core.RemoteError("订单簿格式异常")
@@ -3618,14 +3618,14 @@ async def latency_probe(key: str, out: Callable[[str], None] = print, rounds: in
     slug, market_id = card.slug_of(now - now % card.window_ms), ""  # the BTC quarter hour running now: a market that is there
     try:
         began = time.perf_counter()
-        answer = json.loads(await core.predict_blocking(core._http_get, f"{core.PREDICT_REST}/categories/{slug}", None, 10, headers))
+        answer = json.loads(await core.predict_blocking(core._http_get, f"{core.PREDICT_REST}/categories/{core.path_seg(slug)}", None, 10, headers))
         found["first"] = (time.perf_counter() - began) * 1000
         markets = (answer.get("data", answer) if isinstance(answer, dict) else {}).get("markets") or []
         market_id = str(markets[0].get("id") or "") if markets else ""
         out(f"第一次请求（含新建连接）{found['first']:.0f} ms｜市场 {slug} → {market_id or '没找到'}")
     except Exception as error:
         out(f"读市场失败：{core.clean_error(error) or type(error).__name__}")
-    path = f"/markets/{market_id}/orderbook" if market_id else f"/categories/{slug}"
+    path = f"/markets/{core.path_seg(market_id)}/orderbook" if market_id else f"/categories/{core.path_seg(slug)}"
     refused: list[float] = []  # requests Predict answered with a refusal: there and back all the same
     why = ""
     for _ in range(rounds):
