@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.35"
+VERSION = "1.155.36"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -8697,6 +8697,130 @@ def category_record(data: Any) -> bool:
     return isinstance(data, dict) and data.get("success") is not False and isinstance(data.get("data"), dict) and bool(data["data"])
 
 
+# --- 1.155.36: Predict's two protocols ---------------------------------------------------------------------------------------
+# Predict, 12-17 (its developer changelog): a second protocol beside the one this bot trades on — the "Predict protocol", with an
+# exchange, an order type (no fee, no signer / nonce / signature type in it) and order endpoints of its own (POST /v2/orders).
+# New markets move to it over time and some long-running ones migrate (their legacy orders voided); the rest trade on the legacy
+# protocol until they resolve. A category's ``protocol`` (GET /v1/categories/<slug>: LEGACY or PREDICT) says which one its markets
+# trade on — a market's own record does not. This bot signs legacy orders only: one for a PREDICT market is refused by Predict,
+# or could never settle (signed for the legacy exchange, while the market's positions live on the new one). So a round on the new
+# protocol is passed over by every real-order path — the pre-open mode (preopen.candidate_problem), the rule-taker (rules.py) and
+# the model trader (LiveBot.live_room, live_send_block) — and build_order refuses its tokens whoever asks; the owner is told once a
+# series (protocol_skip), /preopen and /diag name the series and the rounds. The owner's choice of 12-18 ("先做提醒和跳过"): no
+# support for the new protocol yet.
+PREDICT_PROTOCOL = "PREDICT"
+PROTOCOL_KEEP = 20_000            # categories (and new-protocol outcome tokens) remembered; past it the oldest half let go
+PROTOCOL_ROUNDS_KEEP = 500        # a series' passed-over rounds kept by name (past it the oldest counted, not kept)
+PROTOCOLS: dict[str, str] = {}    # category slug -> the protocol its markets trade on, as its latest read stated it
+PROTOCOL_TOKENS: dict[str, str] = {}  # an outcome token (onChainId / positionId) of a new-protocol market -> its category's slug
+PROTOCOL_SKIPS: dict[str, dict] = {}  # series (a round's slug less its start) -> the rounds passed over: first_ms, last_ms, slug, rounds {slug: {who}}, gone
+PROTOCOL_WORDS = ("新协议场次：Predict 12-17 起新市场陆续改走新的“Predict 协议”（新的下单接口和签名），"
+                  "机器人还不会在新协议上下单，这一场跳过")
+
+
+def note_protocol(slug: str, answer: Any) -> str:
+    """The protocol a REST answer to /categories/<slug> states for the category's markets ("" when it states none), kept by slug
+    (PROTOCOLS); a PREDICT category's outcome tokens kept too (PROTOCOL_TOKENS: build_order refuses them, whoever asks)."""
+    record = answer.get("data") if isinstance(answer, dict) else None
+    if not isinstance(record, dict):
+        return ""
+    protocol = str(record.get("protocol") or "").strip().upper()
+    slug = str(slug or record.get("slug") or "")
+    if not protocol or not slug:
+        return protocol
+    PROTOCOLS.pop(slug, None)
+    PROTOCOLS[slug] = protocol  # (the latest read last: the oldest are let go first)
+    if protocol == PREDICT_PROTOCOL:
+        for market in record.get("markets") or ():
+            for outcome in (market.get("outcomes") or ()) if isinstance(market, dict) else ():
+                for name in ("onChainId", "positionId"):  # (the same figure on a new-protocol market; both kept all the same)
+                    if isinstance(outcome, dict) and (token := str(outcome.get(name) or "").strip()):
+                        PROTOCOL_TOKENS[token] = slug
+    for kept in (PROTOCOLS, PROTOCOL_TOKENS):
+        if len(kept) > PROTOCOL_KEEP:
+            for old in list(kept)[:len(kept) - PROTOCOL_KEEP // 2]:
+                kept.pop(old, None)
+    return protocol
+
+
+def protocol_of(market: Any) -> str:
+    """The protocol a market trades on as far as this process knows: its category's as last read (a market's record by its
+    ``categorySlug``; a string stands for the slug itself); "" when no read of it stated one (the legacy protocol, as before)."""
+    if isinstance(market, dict):
+        market = market.get("categorySlug") or market.get("slug") or ""
+    return PROTOCOLS.get(str(market or ""), "")
+
+
+def protocol_refusal(market: Any) -> str:
+    """Why no order goes to ``market`` (a market's record or its category's slug): one on Predict's new protocol (PROTOCOL_WORDS); ""."""
+    return PROTOCOL_WORDS if protocol_of(market) == PREDICT_PROTOCOL else ""
+
+
+def token_protocol_refusal(token: Any) -> str:
+    """...the same for an outcome token about to be signed for (build_order): one of a new-protocol market's; ""."""
+    return PROTOCOL_WORDS if str(token or "").strip() in PROTOCOL_TOKENS else ""
+
+
+def protocol_series(slug: str) -> str:
+    """A round's series: its slug less the start time at its end (btc-updown-15m-1797640200 → btc-updown-15m)."""
+    head, _, tail = str(slug).rpartition("-")
+    return head if head and tail.isdigit() else str(slug)
+
+
+def protocol_series_name(slug: str) -> str:
+    """The series a round belongs to, by its pre-open card's name where it has one (BTC-15M), else by its slug's stem."""
+    return next((card.key for card in preopen_cards() if card.start_of(slug) is not None), protocol_series(slug))
+
+
+def protocol_skip(slug: str, who: str, now_ms: int | None = None) -> str:
+    """A round on the new protocol that a trader (``who``: 预挂 / 规则吃单 / 原策略) passed over, kept by its series: the owner's notice
+    the first time a series is passed over, else "" (a series is told once a process; /preopen and /diag keep naming it)."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    stem = protocol_series(slug)
+    row = PROTOCOL_SKIPS.get(stem)
+    first = row is None
+    if first:
+        row = PROTOCOL_SKIPS[stem] = {"first_ms": now_ms, "last_ms": now_ms, "slug": str(slug), "rounds": {}, "gone": 0}
+    row["rounds"].setdefault(str(slug), set()).add(str(who))
+    row["last_ms"] = max(int(row["last_ms"]), now_ms)
+    if len(row["rounds"]) > PROTOCOL_ROUNDS_KEEP:
+        row["rounds"].pop(next(iter(row["rounds"])))
+        row["gone"] += 1
+    if not first:
+        return ""
+    return (f"⚠️ Predict 新协议：{protocol_series_name(slug)} 有场次改走 Predict 12-17 上线的新协议了（第一场 {slug}）。"
+            "机器人还不会在新协议上下单：这个系列走新协议的场次都会跳过——预挂、规则吃单、原策略都不在这些场次下单；旧协议的场次照常。"
+            "/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+
+
+def protocol_skips(who: str = "") -> list[tuple[str, int]]:
+    """(series name, rounds passed over) for each series with any — those ``who`` passed over when given — the latest first."""
+    out = []
+    for row in sorted(PROTOCOL_SKIPS.values(), key=lambda r: -int(r["last_ms"])):
+        n = sum(1 for whos in row["rounds"].values() if not who or who in whos) + (int(row["gone"]) if not who else 0)
+        if n:
+            out.append((protocol_series_name(row["slug"]), n))
+    return out
+
+
+def protocol_line() -> str:
+    """/diag's 新协议 line (1.155.36): the series whose rounds were passed over for the new protocol, by whom, since when — or how many
+    of the categories read so far stated each protocol; "" before any read stated one."""
+    if PROTOCOL_SKIPS:
+        series = protocol_skips()
+        by = collections.Counter(who for row in PROTOCOL_SKIPS.values() for whos in row["rounds"].values() for who in whos)
+        first = min(int(r["first_ms"]) for r in PROTOCOL_SKIPS.values())
+        last = max(int(r["last_ms"]) for r in PROTOCOL_SKIPS.values())
+        return ("、".join(f"{name} {n} 场" for name, n in series[:6]) + ("等" if len(series) > 6 else "")
+                + " 走新协议，没下单（" + "、".join(f"{who} {n} 场" for who, n in by.most_common()) + "）；"
+                + f"最早 {stamp(first, seconds=False)}、最近 {stamp(last, seconds=False)}。机器人还不会在新协议上下单，旧协议的场次照常")
+    if not PROTOCOLS:
+        return ""
+    fresh = sum(1 for p in PROTOCOLS.values() if p == PREDICT_PROTOCOL)
+    return (f"读到的 {len(PROTOCOLS)} 个分类" + (f"里 {fresh} 个走新协议（没有要在这些场次下的单）" if fresh else "都还走旧协议")
+            + "；碰到要下单的场次走新协议时跳过并私聊提醒")
+
+
 @dataclass(frozen=True)
 class PredictBook:
     key: str
@@ -9367,6 +9491,7 @@ class PredictFeed:
         found = predict_markets(raw)
         if not found and not category_record(raw):
             raise RemoteError("Predict 的类别应答里没有类别记录")
+        note_protocol(slug, raw)  # 1.155.36: which protocol its markets trade on (the model trader's real orders: LiveBot.live_room)
         self.category_raw[slug] = (raw, time.monotonic())  # kept: the start price may sit in it (strike)
         return found
 
@@ -9419,6 +9544,7 @@ class PredictFeed:
         if raw is None or time.monotonic() - raw[1] >= every:
             with contextlib.suppress(Exception):  # best effort, as the details read below
                 raw = self.category_raw[slug] = (await self.fetch(f"{PREDICT_REST}/categories/{path_seg(slug)}"), time.monotonic())
+                note_protocol(slug, raw[0])  # 1.155.36: a category that moved to the new protocol (a migration) known from this read on
         if raw is not None:
             value = json_start_price(raw[0], market_id)
         if value is None:  # the market's details (read for the fee every PREDICT_META_SECONDS) may carry it: no request of its own
@@ -35610,6 +35736,8 @@ class Bot:
             lines.append(f"📑 复盘数据：{warmed}")
         if web is not None and (keyed := web.key_line()):  # 1.155.25: wrong control keys
             lines.append(f"🔐 控制口令：{keyed}")
+        if protocol := protocol_line():  # 1.155.36: Predict's new protocol — the rounds passed over for it, or the categories read
+            lines.append(f"{'⚠️' if PROTOCOL_SKIPS else '🆕'} Predict 新协议：{protocol}")
         if plain := plain_rpc_hosts(getattr(self.config, "live_rpc", "")):  # 1.155.27 (the seventh outside audit, B)
             lines.append(f"⚠️ 链上节点：{'、'.join(plain)} 用的是 http://（明文）——路上的人能改余额、授权额度和交易回执的读数、"
                          "压下要广播的交易（改不了签好的交易，也拿不到私钥）。把 Railway 变量 BSC_RPC_URL 改成 https:// 的地址")

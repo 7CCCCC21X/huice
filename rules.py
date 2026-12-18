@@ -2210,6 +2210,12 @@ class RuleTaker:
                 w["word"] = f"市场标题和场次对不上：{problem}"
                 w["probe_ms"] = now + 10 * 60_000  # looked at again in ten minutes, not every two seconds
                 return
+            if why := core.protocol_refusal(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS): no order, told once a series
+                w["word"] = why
+                w["probe_ms"] = now + 10 * 60_000  # (as a title that does not match: looked at again in ten minutes)
+                if text := core.protocol_skip(slug, "规则吃单", now):
+                    self.notify(text, key="predict:protocol")
+                return
             w["market"], w["listed_ms"], w["status_ms"] = market, now, now  # the listing's own read carries the status
             if str(market.get("tradingStatus") or "").upper() == "OPEN":
                 w["open_ms"] = now
@@ -2581,6 +2587,9 @@ class RuleTaker:
             w["word"] = why
             return
         settings = self.settings  # (the look's: nothing waited for between its own check and here)
+        if why := core.protocol_refusal(w["market"]):  # 1.155.36: its category moved to Predict's new protocol since it was found
+            w["word"] = why
+            return
         info = live.parse_market(w["market"], self.owner.config.predict_fee_bps)
         outcome, assumed = live.outcome_for_side("updown", rule.side, info.outcomes)
         if outcome is None or assumed:

@@ -1,8 +1,16 @@
 # 测试与交付状态
 
-版本：1.155.35
+版本：1.155.36
 
 ## 已完成
+
+- 1.155.36（Predict 新协议的场次不下单、私聊提醒、/preopen 和 /diag 各一行。用户看完 Predict 12-17 的更新后选的：“先做提醒和跳过”）
+
+  **做法**：`main.note_protocol` 记下每次读到的分类走哪个协议（`PROTOCOLS`，按分类；新协议分类的结果代币另记 `PROTOCOL_TOKENS`；各 2 万条，超了丢最旧的一半）——在原策略的找市场（`PredictFeed.find`）、目标价重读（`strike`，迁移的分类从这次读起就知道）和预挂、规则吃单共用的 `preopen.category_market` 里记。`protocol_refusal` / `token_protocol_refusal` 给出原因 `PROTOCOL_WORDS`。三条下单路：预挂 `candidate_problem`（卡在选中之后、其他原因之前；`enqueue` 记进“没挂的已发布场次”并计数、提醒；`place_pair` 排队后分类变了也不挂）；规则吃单找到市场时不接（10 分钟后再看）、`place` 再拦一次；原策略 `live_room`（LIVE=off 的模拟不管）和 `live_send_block`（发出前再查）。`live.build_order` 拒签新协议代币，哪条路来的都一样。`protocol_skip` 按系列计场次（同一场只算一次），每个系列第一次私聊提醒（`predict:protocol` 进 `LIVE_NOTE_MUST`，不另限频）。/preopen 的“新协议：”一行只算预挂自己的；/diag 的“Predict 新协议：”一行（`protocol_line`）。
+
+  **测试**：`test_protocol_guard`（新）——记录表（没写协议的不记、大小写、最新一次读为准、超量丢最旧的一半、代币也一样）；签单拦截；按系列计数、只提醒一次、超量只计数；/diag 一行的三种样子；原策略的找市场和目标价重读都记；预挂：新协议场次不排队、记原因、提醒一次、/preopen 一行，改回旧协议照常排队；排队后分类变了不挂；规则吃单：不接、10 分钟后再看、只提醒一次、改回旧协议照常；找到之后分类变了不下单（同样流程旧协议会下单）；原策略：决定和发出前都拦、只提醒一次、梯子档位也拦、模拟不管、改回旧协议照常。
+
+  **结果**：RESULT_PLACEHOLDER
 
 - 1.155.35（控制台上的交易操作也私聊提醒。用户看完第九份审计的选项后选的：“网页急停类操作也私聊提醒”）
 

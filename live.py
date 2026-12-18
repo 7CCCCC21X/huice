@@ -427,6 +427,8 @@ def build_order(wallet: Wallet, token_id: str, maker_amount: int, taker_amount: 
     """An unsigned BUY order as the exchange reads it (every uint as a decimal string, as the SDKs send them)."""
     if not 0 <= int(fee_bps) <= MAX_ORDER_FEE_BPS:  # 1.155.34 (S-04): never a fee rate over 10% signed into an order, whatever the market said
         raise ValueError(f"市场的手续费率 {int(fee_bps)} 个基点超过上限 {MAX_ORDER_FEE_BPS}（10%），不下单")
+    if why := core.token_protocol_refusal(token_id):  # 1.155.36: never a legacy order for a market on Predict's new protocol, whoever asks
+        raise ValueError(why)
     return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else salt),  # (1.155.18, P3-07: under MAX_SALT, as the SDKs)
             "maker": wallet.maker, "signer": wallet.maker, "taker": ZERO_ADDRESS, "tokenId": str(token_id),
             "makerAmount": str(maker_amount), "takerAmount": str(taker_amount), "expiration": str(int(expiration)),
@@ -2852,6 +2854,12 @@ class LiveBot(core.Bot):
             return "开盘前固定双边预挂模式：普通模型策略不开新仓"
         if c.live_mode == "off":
             return ""  # paper trading, as the base class does it
+        slug = getattr(mk.book, "slug", "") or str(mk.market).split("#", 1)[0]
+        if why := core.protocol_refusal(slug):
+            # 1.155.36: a round on Predict's new protocol — this bot signs legacy orders only; the paper trade stands (paper only)
+            if text := core.protocol_skip(slug, "原策略"):
+                self.live_notify(text, key="predict:protocol")
+            return why
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"
         if gate := self.live_balance_gate():
@@ -3729,6 +3737,8 @@ class LiveBot(core.Bot):
             return f"LIVE={c.live_mode}，不下单"
         if not c.live_allowed:
             return "部署变量 LIVE_TRADING_ALLOWED=off，不下单"
+        if why := core.protocol_refusal(str(trade.get("market") or "").split("#", 1)[0]):
+            return why  # 1.155.36: its category moved to Predict's new protocol after the decision (live_room judged it on the legacy one)
         if paused := self.live_paused():
             return f"真实交易已暂停（{paused}）"
         if killed := self.live_killed():
@@ -8192,10 +8202,11 @@ class LiveBot(core.Bot):
     # are said whatever LIVE_NOTIFY says (it silences the orders' and fills' notices), and to the administrator's private chat
     # when no chat is subscribed (never /subscribe'd, /pause'd, suspended); each sendMessage tried up to LIVE_NOTE_TRIES times
     LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
-                                "preopen:reconcile", "web:key"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
+                                "preopen:reconcile", "web:key", "predict:protocol"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
-                       "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0}  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
+                       "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0,  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
+                       "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, core.protocol_skip)
     LIVE_NOTE_TRIES = 3
 
     def key_notice(self, text: str) -> None:

@@ -1072,6 +1072,8 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
             continue
         if rolling.key not in settings.markets:
             return "不在 PREOPEN_MARKETS 里"
+        if why := core.protocol_refusal(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS) — before every other reason
+            return why
         if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
             return weekend_words(settings) + f"（{weekend_knob(settings)}）"  # (1.154.87: the cards picked)
         if not rolling.on_grid(start):
@@ -1411,6 +1413,9 @@ async def category_market(api: Any, slug: str) -> dict | None:
         if not core.category_record(answer):
             raise core.RemoteError("Predict 的类别应答里没有类别记录")
         return None
+    # 1.155.36: which protocol the category's markets trade on (a market's own record does not say), kept by slug: a round on
+    # Predict's new protocol is no candidate (candidate_problem), nor the rule-taker's (rules.py) — core.protocol_of by categorySlug
+    core.note_protocol(slug, answer)
     node = category_node(answer)
     if node is not None and str(node.get("id")) == found[0]["id"] and listing_complete(node):
         return {**node, "categorySlug": slug, "id": str(node["id"]), "_from": "category"}
@@ -6623,7 +6628,11 @@ class Controller:
             self.keep_details(str(market["id"]), market)
         c = candidate(market, self.now(), self.owner.config, self.settings)
         if c is None:
-            self.note_skipped(slug, candidate_problem(market, self.now(), self.owner.config, self.settings))
+            why = candidate_problem(market, self.now(), self.owner.config, self.settings)
+            if why == core.PROTOCOL_WORDS:
+                self.protocol_skipped(slug)  # 1.155.36 (note_skipped as well)
+            else:
+                self.note_skipped(slug, why)
             return
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
@@ -6688,6 +6697,24 @@ class Controller:
             if isinstance(error, BaseException):
                 raise error
 
+    def protocol_line(self) -> str:
+        """/preopen's 新协议 line (1.155.36): the listed windows this mode passed over for Predict's new protocol, by card — or that none were."""
+        mine = core.protocol_skips("预挂")
+        if not mine:
+            return "\n新协议：还没碰到走 Predict 新协议的场次（碰到会跳过不挂，并私聊提醒一次）"
+        return ("\n⚠️ 新协议：" + "、".join(f"{name} {n} 场" for name, n in mine[:6]) + ("等" if len(mine) > 6 else "")
+                + " 走 Predict 的新协议，没挂（机器人还不会在新协议上下单；旧协议的场次照常挂）")
+
+    def protocol_skipped(self, slug: str) -> None:
+        """1.155.36: a listed window on Predict's new protocol — not placed (note_skipped), counted by its series (core.protocol_skip: /preopen's
+        and /diag's 新协议 line) and, the first time its series is seen, told to the owner (a must-notice: LiveBot.LIVE_NOTE_MUST)."""
+        self.note_skipped(slug, core.PROTOCOL_WORDS)
+        if text := core.protocol_skip(slug, "预挂", self.now()):
+            send = getattr(self.owner, "live_notify", None)
+            if callable(send):
+                with contextlib.suppress(Exception):
+                    send(text, key="predict:protocol")
+
     def note_skipped(self, slug: str, why: str) -> None:
         """A listed window not placed, and why (the status's 没挂的已发布场次; asked again SKIP_RETRY_MS on). 1.155.18 (the sixth outside audit,
         P2-16): past SKIPPED_KEEP the oldest half let go — every listing passed over was kept for good on a process up for weeks."""
@@ -6729,6 +6756,8 @@ class Controller:
         market = {**fresh, "categorySlug": c.get("window", c["slug"])}  # the window the category named: the details' own slug may differ
         current = candidate(market, self.now(), self.owner.config, self.settings)
         if current is None or current["slug"] != c.get("window", c["slug"]):
+            if core.protocol_refusal(market):  # 1.155.36: its category moved to Predict's new protocol while it waited here
+                self.protocol_skipped(str(c.get("window", c["slug"])))
             return ""
         info = live.parse_market(market, self.owner.config.predict_fee_bps)
         outcomes = [live.outcome_for_side("updown", side, info.outcomes) for side in ("up", "down")]
@@ -9068,6 +9097,7 @@ class Controller:
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + f"\n最近问题：{self.error or '无'}"
+                + self.protocol_line()
                 + (f"\n{self.allowance_note}" if self.allowance_note else "")
                 + (f"\n暂不新挂：{why}" if why and state == "运行" else "")
                 + self.weekend_now()
