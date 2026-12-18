@@ -1130,7 +1130,7 @@ def candidate(market: dict, now_ms: int, config: Any, settings: Settings) -> dic
     slug = str(market.get("categorySlug") or market.get("slug") or "")
     rolling, start = next((r, s) for r in core.preopen_cards() if (s := r.start_of(slug)) is not None)
     spec = rolling.window_spec(start)
-    timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own cancel time and signed expiry
+    timed = settings.timing(rolling.key, start)  # 1.152.0: BTC 5-minute's own cancel time and signed expiry (1.155.40: a US card's pre-market one)
     return {"slug": slug, "key": rolling.key, "market_id": str(market["id"]), "start_ms": start, "end_ms": rolling.end_of(start),  # 1.142.0: settled after the end
             "cancel_ms": start - timed.cancel_seconds * 1000, "expires": start // 1000 - timed.expiry_seconds,
             "day": dt.datetime.fromtimestamp(start / 1000, core.BEIJING).date().isoformat(), "name": spec.name}
@@ -1152,7 +1152,8 @@ def card_hours(rolling: Any, settings: Any = None) -> str:
     ("us", the regular session) are Predict's 23 hours ("us23": core.us23_session) under PREOPEN_US_HOURS=23h, the default
     (1.155.14 (美股 23 小时)). No ``settings``: the card's own, as the model trader keeps them (core.window_hours_hold)."""
     hours = getattr(rolling, "hours", "")
-    if hours == "us" and settings is not None and getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT) == "23h":
+    # (1.155.40: any part of the 23 hours beside the regular session — us_session_off keeps the windows to the parts chosen)
+    if hours == "us" and settings is not None and getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT) != "regular":
         return "us23"
     return hours
 
@@ -1207,16 +1208,39 @@ def market_shut(rolling: Any, start_ms: int, settings: Any = None) -> str:
         return f"{rolling.coin}休市（{SHUT_TEXT[hours]}）"
     if hours == "us23" and (auction := us_auction(start_ms)):
         return f"{rolling.coin}{auction}"
+    if hours == "us23" and (off := us_session_off(start_ms, settings)):
+        return f"{rolling.coin}{off}"
     return ""
+
+
+def us_session_off(start_ms: int, settings: Any) -> str:
+    """1.155.40: why a US stock card's window over Predict's 23 hours is not quoted for its part of them ("" when it is): PREOPEN_US_HOURS
+    names the parts quoted (core.us_session_of — the night, the pre-market, the regular session, the after-hours), and this one's is
+    not among them."""
+    part = core.us_session_of(start_ms)
+    if part in getattr(settings, "us_sessions", core.us_sessions_of(getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT))):
+        return ""
+    return f"{core.US_SESSION_NAMES[part]}（纽约 {core.US_SESSION_SPANS[part]}）的场次不挂（控制台“美股卡挂哪些时段”没选{core.US_SESSION_NAMES[part]}）"
 
 
 def us_hours_words(settings: Any, quiet: int) -> str:
     """1.155.14 (美股 23 小时): the hours the US stock cards are quoted in (PREOPEN_US_HOURS), as the status says them after the cards'
     names; ``quiet``: the minutes after a reopen in force (open_quiet_ms)."""
-    if getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT) == "23h":
+    hours = getattr(settings, "us_hours", core.PREOPEN_US_HOURS_DEFAULT)
+    pre = int(getattr(settings, "us_pre_cancel_seconds", 0) or 0)
+    # (1.155.40: the pre-market's own cancel time, where it is quoted)
+    pre_words = f"；盘前（纽约 04:00–09:30）开始的场次开场前 {pre} 秒撤单" if pre and hours != "regular" and "pre" in core.us_sessions_of(hours) else ""
+    if hours == "23h":
         return (f"挂 Predict 开的 23 小时（纽约时间 21:00 到次日 20:00，半日市到 13:00；每天 20:00–21:00、周末、美国假日不挂），"
-                f"重开后头 {quiet} 分钟、09:30 开盘和 16:00 收盘那一场不挂")
-    return f"只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历），开盘后头 {quiet} 分钟的不挂"
+                f"重开后头 {quiet} 分钟、09:30 开盘和 16:00 收盘那一场不挂" + pre_words)
+    if hours == "regular":
+        return f"只挂美股常规交易时段内的场次（纽约时间 09:30–16:00，美国假日、半日市按日历），开盘后头 {quiet} 分钟的不挂"
+    parts = core.us_sessions_of(hours)  # 1.155.40: some parts of the 23 hours
+    named = lambda keys: "、".join(f"{core.US_SESSION_NAMES[k]}（{core.US_SESSION_SPANS[k]}）" for k in keys)
+    return (f"只挂 Predict 23 小时里的{named(k for k in core.US_SESSION_KEYS if k in parts)}，"
+            f"不挂{'、'.join(core.US_SESSION_NAMES[k] for k in core.US_SESSION_KEYS if k not in parts)}（纽约时间；控制台“美股卡挂哪些时段”）"
+            + ("，09:30 开盘那一场不挂" if "regular" in parts else "") + ("，16:00 收盘那一场不挂" if "post" in parts else "")
+            + (f"，重开后头 {quiet} 分钟不挂" if "night" in parts else "") + pre_words)
 
 
 # 1.154.19 — a window whose outcome is known to lean is not one to bid on both sides of. The rule taker's windows this mode leaves
@@ -2188,15 +2212,16 @@ def cancel_study(qs: list[dict]) -> dict:
             "late_n": sum(1 for w in late if w[3] > SHARE_EPS), "late_pnl": round(sum(w[4] for w in late), 4), "buckets": buckets, "cuts": cuts}
 
 
-def cancel_study_text(name: str, study: dict, cancel_s: int | None = None) -> str:
+def cancel_study_text(name: str, study: dict, cancel_s: int | None = None, pre_s: int | None = None) -> str:
     """cancel_study in a few lines (/export 预挂明细): the spans, the cancel times, and the one that would have kept the most —
     1.154.82 (an outside audit, 11-28): compared on what is known (``known``: the shares read after their record's own cancel
-    left out of every cut, and said apart), not on a figure nobody has."""
+    left out of every cut, and said apart), not on a figure nobody has. 1.155.40: ``pre_s`` — a US stock card's pre-market cancel time
+    (PREOPEN_US_PRE_CANCEL_SECONDS, where it is set and the pre-market quoted), said beside the card's own."""
     usd = lambda x: f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
     if not study["n"]:
         return f"{name}：这段时间没有记下成交时刻的已结算成交" + (f"（{study['unknown']} 条是 1.151.0 之前的，没记时刻）" if study["unknown"] else "")
     lines = [f"📊 {name}：{study['n']} 条已结算的成交，合计 {usd(study['pnl'])}" + (f"（另 {study['unknown']} 条没记成交时刻）" if study["unknown"] else "")
-             + (f"；现在开场前 {cancel_s} 秒撤单" if cancel_s else "")]
+             + ((f"；现在开场前 {cancel_s} 秒撤单" + (f"（盘前开始的场次 {pre_s} 秒）" if pre_s and pre_s != cancel_s else "")) if cancel_s else "")]
     lines.append("按第一次看到成交的时刻：" + "；".join(f"{b['name']} {b['n']} 条 {usd(b['pnl'])}" for b in study["buckets"]))
     lines.append("如果开场前多久撤单（每一边的成交看到得早于它的照样成交，其余的避开；不早于当时撤单时间的照实际算）：" + "；".join(
         f"{c['label']} 还成交 {c['n']} 条 {usd(c['pnl'])}" + (f"（另 {c['late_n']} 条撤单后才读到，时刻不详 {usd(c['late_pnl'])}）" if c.get("late_n") else "")
@@ -6284,7 +6309,9 @@ class Controller:
                     # settings say now — resumable: nothing rests past its signature, and nothing is asked of it after. A pair
                     # kept as placed is withdrawn at the cancel time the settings say now as well: the cancel time is this
                     # code's own, in no order, and a change of it never withdrew anything to be signed again)
-                    cancel_ms = min(pair["start_ms"] - self.settings.timing(str(pair.get("key") or "")).cancel_seconds * 1000, int(pair["expires"]) * 1000)
+                    # (1.155.40: by the window's start — a US card's pre-market windows have a cancel time of their own)
+                    cancel_ms = min(pair["start_ms"] - self.settings.timing(str(pair.get("key") or ""), int(pair["start_ms"])).cancel_seconds * 1000,
+                                    int(pair["expires"]) * 1000)
                     if pair.get("cancel_ms") != cancel_ms:
                         # 1.154.20: saved only when its cancel time changes (the setting did). A restart with the same settings took
                         # over 12,000 resting pairs with a committed write each (synchronous=FULL: an fsync a pair, on the event loop)

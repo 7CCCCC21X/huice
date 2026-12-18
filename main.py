@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.39"
+VERSION = "1.155.40"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -981,6 +981,47 @@ PREOPEN_OWN_DEFAULT = frozenset(key for key, *_ in PREOPEN_OWN)
 PREOPEN_US_HOURS = ("23h", "regular")
 PREOPEN_US_HOURS_DEFAULT = "23h"
 PREOPEN_US_HOURS_23H = frozenset({"23h", "23", "23小时"})
+# 1.155.40 (the owner: "加个美股预挂只挂盘后的功能，盘前不挂，然后美股的盘前预挂可以单独设置撤单时间，一键设置包含这些"): Predict's 23 hours of a
+# US stock card in four parts, by a window's start on the New York clock — the night 21:00–04:00, the pre-market 04:00–09:30, the
+# regular session 09:30–16:00, the after-hours 16:00–20:00 (us_session_of). PREOPEN_US_HOURS quotes any of them: 23h all four, regular
+# the regular session alone (as before), or a list of them (post; regular,post; night,regular,post …) — each of the control page's
+# choices one click
+US_SESSIONS = (("night", "夜盘", "21:00–次日 04:00"), ("pre", "盘前", "04:00–09:30"), ("regular", "常规", "09:30–16:00"), ("post", "盘后", "16:00–20:00"))
+US_SESSION_KEYS = tuple(k for k, _, _ in US_SESSIONS)
+US_SESSION_NAMES = {k: name for k, name, _ in US_SESSIONS}
+US_SESSION_SPANS = {k: span for k, _, span in US_SESSIONS}
+US_SESSION_WORDS = {**{k: k for k in US_SESSION_KEYS}, **{name: k for k, name, _ in US_SESSIONS},
+                    "overnight": "night", "premarket": "pre", "pre-market": "pre", "afterhours": "post", "after-hours": "post", "postmarket": "post"}
+
+
+def us_hours_of(parts: Any) -> str:
+    """1.155.40: the PREOPEN_US_HOURS value naming a set of the four parts — 23h all of them, regular the regular session alone,
+    else the list in the clock's order (night,pre,regular,post)."""
+    chosen = [k for k in US_SESSION_KEYS if k in parts]
+    return "23h" if len(chosen) == len(US_SESSION_KEYS) else "regular" if chosen == ["regular"] else ",".join(chosen) or "regular"
+
+
+def us_hours_value(raw: Any) -> str:
+    """PREOPEN_US_HOURS as the settings keep it: 23h for Predict's whole 23 hours (empty, 23h / 23 / 23小时 or all), regular for the
+    regular session alone, and 1.155.40 the parts it names (night, pre, regular, post — or 夜盘, 盘前, 常规, 盘后 — comma separated) in
+    their order on the clock (us_hours_of: all four is 23h). A word not understood: regular, the narrower (as 1.155.14 read one)."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return PREOPEN_US_HOURS_DEFAULT
+    if text in PREOPEN_US_HOURS_23H or text == "all":
+        return "23h"
+    words = [w for w in re.split(r"[,，+、\s]+", text) if w]
+    parts = {US_SESSION_WORDS.get(w) for w in words}
+    if not words or None in parts:
+        return "regular"
+    return us_hours_of(parts)
+
+
+def us_sessions_of(value: str) -> frozenset:
+    """1.155.40: the parts a PREOPEN_US_HOURS value (us_hours_value's) quotes."""
+    if value == "23h":
+        return frozenset(US_SESSION_KEYS)
+    return frozenset(p for p in str(value or "").split(",") if p in US_SESSION_KEYS) or frozenset({"regular"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1073,6 +1114,9 @@ class PreopenSettings:
     # "us23"), but for the first after each reopen and the regular session's two auction windows; "regular": inside 09:30–16:00 New York
     # time alone, as from 1.151.0. A change is a change of the settings: the mode starts again, and what the new hours leave out is withdrawn
     us_hours: str = PREOPEN_US_HOURS_DEFAULT
+    # 1.155.40: PREOPEN_US_PRE_CANCEL_SECONDS — the cancel time of the twelve US stock cards' pre-market windows (starting 04:00–09:30 New
+    # York time: us_session_of); 0 = each card's own, else every card's (timing)
+    us_pre_cancel_seconds: int = 0
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
     # entry cut-off and horizon need not be a day card's or a quarter hour's (timing). 1.154.37 / 1.154.56: its own ladder — the whole
@@ -1110,16 +1154,24 @@ class PreopenSettings:
     def side_usd(self) -> float:
         return float(self.price * self.shares)
 
-    def timing(self, key: str) -> "PreopenSettings":
+    def timing(self, key: str, start_ms: int | None = None) -> "PreopenSettings":
         """The settings a card's windows are timed by (1.152.0): for a card with timing of its own (PREOPEN_OWN — BTC 5-minute's,
         1.154.75 ETH 5- and 15-minute's, 1.155.5 BTC 15-minute's and BNB's two) its own cancel, expiry, entry cut-off and horizon where
         set, each else the general one;
-        for every other card these settings as they are."""
+        for every other card these settings as they are. 1.155.40: a US stock card's window starting in the pre-market (``start_ms``
+        given: us_session_of) is cancelled at PREOPEN_US_PRE_CANCEL_SECONDS where that is set, before the card's own cancel time."""
         own = self.own_of(key)
-        if not own.timed:
-            return self
-        return dataclasses.replace(self, cancel_seconds=own.cancel_seconds or self.cancel_seconds, expiry_seconds=own.expiry_seconds or self.expiry_seconds,
-                                   entry_seconds=own.entry_seconds or self.entry_seconds, ahead_minutes=own.ahead_minutes or self.ahead_minutes)
+        timed = self if not own.timed else dataclasses.replace(
+            self, cancel_seconds=own.cancel_seconds or self.cancel_seconds, expiry_seconds=own.expiry_seconds or self.expiry_seconds,
+            entry_seconds=own.entry_seconds or self.entry_seconds, ahead_minutes=own.ahead_minutes or self.ahead_minutes)
+        if self.us_pre_cancel_seconds and start_ms is not None and key in us_card_keys() and us_session_of(start_ms) == "pre":
+            return dataclasses.replace(timed, cancel_seconds=self.us_pre_cancel_seconds)
+        return timed
+
+    @property
+    def us_sessions(self) -> frozenset:
+        """1.155.40: the parts of Predict's 23 hours a US stock card's windows are quoted in (PREOPEN_US_HOURS: us_sessions_of)."""
+        return us_sessions_of(self.us_hours)
 
     def levels_for(self, key: str) -> tuple:
         """The levels a card's windows are quoted at (1.154.37): a card's own ladder where it has one (PREOPEN_OWN, the first level
@@ -1190,8 +1242,7 @@ class PreopenSettings:
         # "yes" read off
         keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() in {"on", "1", "true", "yes"}
         predict_protocol = str(e.get("PREOPEN_PREDICT_PROTOCOL", "off")).strip().lower() in {"on", "1", "true", "yes"}  # 1.155.38
-        us_hours = str(e.get("PREOPEN_US_HOURS") or "").strip().lower() or PREOPEN_US_HOURS_DEFAULT  # 1.155.14 (美股 23 小时)
-        us_hours = "23h" if us_hours in PREOPEN_US_HOURS_23H else "regular"  # (a word not understood: the narrower — see PREOPEN_US_HOURS)
+        us_hours = us_hours_value(e.get("PREOPEN_US_HOURS"))  # 1.155.14 (美股 23 小时); 1.155.40: its parts (a word not understood: regular)
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
             app = [int(str(e.get(name, "0")).strip() or 0) for name in ("PREOPEN_APP_TRADING_PER_MIN", "PREOPEN_APP_GENERAL_PER_MIN")]
@@ -1275,9 +1326,19 @@ class PreopenSettings:
             item = PreopenOwn(*t, levels=rung(mine), price=D(o_cents) / 100, shares=D(o_shares), deep=None if o_deep is None else rung(o_deep), whole=rung(whole))
             if item != PREOPEN_NOTHING_OWN:
                 own.append((key, item))
+        # 1.155.40: the US stock cards' pre-market cancel time — in force before a card's own (timing), so it must stand with every card's
+        # signed expiry and entry cut-off it meets: the general ones, and those of a US card timed by itself
+        us_pre = int_of("PREOPEN_US_PRE_CANCEL_SECONDS", "0", True)
+        if us_pre < 0:
+            raise ValueError(f"美股盘前场次的撤单时间（PREOPEN_US_PRE_CANCEL_SECONDS）不能是负数，现在是 {us_pre}（0 = 跟各卡一样）")
+        if us_pre:
+            names = {key: name for key, _, name, _ in table}
+            for who, item in [("所有卡", PREOPEN_NOTHING_OWN)] + [(names.get(k, k), o) for k, o in own if k in us_card_keys()]:
+                if why := preopen_timing_problem(us_pre, item.expiry_seconds or expiry, item.entry_seconds or entry):
+                    raise ValueError(f"美股盘前场次的撤单时间（PREOPEN_US_PRE_CANCEL_SECONDS，0 = 跟各卡一样）按{who}的签名到期和新挂截止算：{why}")
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
-                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, db=cls.db_of(e),
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, us_pre_cancel_seconds=us_pre, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked)
 
@@ -1657,8 +1718,16 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "美国假日（前一天 20:00 到假日当天 21:00）、半日市 13:00 以后；每次重新开始后的第一场（21:00 那场，“开盘后几分钟内开始的场次不挂”可以再加长）；"
      "常规时段的两场竞价：09:30 开始的那场（开盘竞价）和 16:00 开始的那场（收盘竞价）——竞价在开场那一刻成交、指数跟着跳，交易所开场前就公布了买卖失衡，"
      "而我们的单要挂到开场前几秒。regular = 只挂常规时段（纽约 09:30–16:00）：跟以前一样，09:30 开盘后头几分钟的不挂。"
-     "留空 = 23h；填了别的值（不认识的）按 regular，挂得少的那种。"
-     "从 23h 改成 regular，已挂的夜盘、盘前、盘后场次按“设置不同”撤掉（不算再报价次数）。原策略不受影响：美股卡只在常规时段给建议。1.155.14"),
+     "1.155.40 起还能只挂其中几段（按场次开始的纽约时间分：夜盘 21:00–次日 04:00、盘前 04:00–09:30、常规 09:30–16:00、盘后 16:00–20:00；"
+     "北京时间冬令时盘前是 17:00–22:30、盘后 05:00–09:00，夏令时各早 1 小时），这里一键选：只挂盘后（post）、常规 + 盘后（regular,post）、"
+     "盘前不挂（night,regular,post：夜盘、常规、盘后照挂）。环境变量里可以写任意几段，逗号隔开（night、pre、regular、post，或夜盘、盘前、常规、盘后）。"
+     "竞价那两场、21:00 那场照样不挂。留空 = 23h；填了别的值（不认识的）按 regular，挂得少的那种。"
+     "改了以后，新设置不挂的那几段里已挂的场次按“设置不同”撤掉（不算再报价次数），比如从 23h 改成 regular，已挂的夜盘、盘前、盘后场次撤掉。"
+     "原策略不受影响：美股卡只在常规时段给建议。1.155.14"),
+    ("PREOPEN_US_PRE_CANCEL_SECONDS", "美股盘前场次：开场前几秒撤单", "1.155.40：只管美股 12 张卡在盘前开始的场次（纽约时间 04:00–09:30，北京时间冬令时 17:00–22:30、"
+     "夏令时 16:00–21:30）。0（默认）= 跟各卡平时的一样（单独设置过撤单时间的卡按它自己的，其余按所有卡的）。2～900 = 这几场改成开场前这么多秒撤单，"
+     "比卡自己的设置优先；其余时段不受影响。要比签名到期至少多 1 秒、比“距开场不足几秒不再新挂”至少少 60 秒（所有卡的、和单独设置过的美股卡各自的都要满足），"
+     "不满足就存不进去，并说先改哪一项。“美股卡挂哪些时段”不挂盘前时这一项不起作用。已挂的盘前场次改了马上按新的时间撤"),
     # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): which cards have settings of their own — a group (a tab) each
     ("PREOPEN_OWN_MARKETS", "单独设置哪几张卡", "点亮的卡多出一个自己的标签页（比如点亮“黄金”就多出“黄金 15分”），里面是同样的七项："
      "第一档价格、第一档每边份数、更深的价格档位、开场前几秒撤单、签名到期、距开场不足几秒不再新挂、只挂几分钟内开始的场次，"
@@ -11833,6 +11902,21 @@ def us_shuts(from_ms: int, to_ms: int) -> list[tuple[int, int]]:
 US23_OPEN_HOUR, US23_CLOSE_HOUR = 21, 20
 
 
+def us_session_of(start_ms: int) -> str:
+    """1.155.40: the part of Predict's 23 hours a US stock card's window starting at ``start_ms`` falls in (US_SESSIONS), by the New
+    York clock: pre from 04:00, regular from 09:30, post from 16:00, night from 21:00 (and before 04:00) — quarter hours' starts, none
+    astride two parts. (20:00–21:00 is no part: Predict lists none there, us23_shuts.)"""
+    clock = et_clock(start_ms)
+    minute = clock.hour * 60 + clock.minute
+    return "pre" if 240 <= minute < 570 else "regular" if 570 <= minute < 960 else "post" if 960 <= minute < 1200 else "night"
+
+
+@functools.lru_cache(maxsize=1)
+def us_card_keys() -> frozenset:
+    """1.155.40: the US stock cards — those kept to the US session (hours "us": the twelve)."""
+    return frozenset(c.key for c in WINDOW_UPDOWN_MARKETS if c.hours == "us")
+
+
 def us23_session(day: dt.date) -> tuple[int, int] | None:
     """(first window's start, last window's end) in ms of Predict's 23 hours for the US stock cards on a New York trading date
     (us_session not None): 21:00 New York time the evening before to 20:00 on it, 13:00 on a half day (US_HALF_DAYS: the
@@ -15888,7 +15972,10 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_15M": {"kind": "choice", "group": "预挂", "options": [["off", "off 关"], ["on", "on 开（需要 LIVE=on）"]]},
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none", "options": [["btc", "BTC"], ["eth", "ETH"], ["bnb", "BNB"], ["btc5", "BTC 5分"], ["eth5", "ETH 5分"], ["bnb5", "BNB 5分"], ["btc1h", "BTC 小时"], ["eth1h", "ETH 小时"], ["bnb1h", "BNB 小时"], ["btc1d", "BTC 日"], ["eth1d", "ETH 日"], ["bnb1d", "BNB 日"], ["xau", "黄金"], ["cl", "原油"], ["skhynix", "SK 海力士"], ["unitree", "宇树"], ["zhipu", "智谱"], ["mu", "美光"], ["sndk", "闪迪"], ["avgo", "博通"], ["spcx", "SPCX"], ["nvda", "英伟达"], ["googl", "谷歌"], ["meta", "Meta"], ["tsm", "台积电"], ["amzn", "亚马逊"], ["qqq", "纳指ETF"], ["spy", "标普ETF"], ["msft", "微软"]]},  # 1.130.7: pick the cards one by one; 1.134.0: 黄金、原油、智谱; 1.135.0: 美股 12 张; 1.136.0: "none" = the page's 一键全关
     "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["btc", "btc 周末只挂 BTC"], ["off", "off 周末不挂"]]},  # (btc: 1.154.86)
-    "PREOPEN_US_HOURS": {"kind": "choice", "group": "预挂", "options": [["23h", "23h Predict 开的 23 小时"], ["regular", "regular 只挂常规时段（纽约 09:30–16:00）"]]},  # 1.155.14 (美股 23 小时)
+    "PREOPEN_US_HOURS": {"kind": "choice", "group": "预挂", "options": [["23h", "23h Predict 开的 23 小时"], ["regular", "regular 只挂常规时段（纽约 09:30–16:00）"],
+                                                                        ["post", "只挂盘后（纽约 16:00–20:00）"], ["regular,post", "常规 + 盘后（盘前、夜盘不挂）"],
+                                                                        ["night,regular,post", "盘前不挂（夜盘、常规、盘后照挂）"]]},  # 1.155.14 (美股 23 小时; 1.155.40: the last three)
+    "PREOPEN_US_PRE_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["0", "10", "20", "30", "60", "120"], "unit": "秒", "zero": "跟各卡一样"},  # 1.155.40
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
     "PREOPEN_KEEP_PLACED": {"kind": "choice", "group": "预挂", "options": [["off", "off 不一样的撤掉重挂"], ["on", "on 已挂的不动，新挂的按新设置"]]},  # 1.155.4
     "PREOPEN_PREDICT_PROTOCOL": {"kind": "choice", "group": "预挂", "options": [["off", "off 新协议场次跳过"], ["on", "on 新协议场次也挂"]]},  # 1.155.38
@@ -26738,7 +26825,9 @@ class Bot:
         for ci, card in enumerate(cards):  # (the cards in the order asked, each card's windows by their start)
             qs = [(p, quote_of(p)) for p in rows if p.get("key") == card.key]
             settled = [(p, q) for p, q in qs if q["settled"]]
-            texts.append(cancel_study_text(tally_name(card), cancel_study([q for _, q in qs]), self.config.preopen.timing(card.key).cancel_seconds))
+            po = self.config.preopen  # (1.155.40: a US stock card's pre-market cancel time beside its own, where the pre-market is quoted)
+            pre_s = po.us_pre_cancel_seconds if card.key in us_card_keys() and "pre" in po.us_sessions else None
+            texts.append(cancel_study_text(tally_name(card), cancel_study([q for _, q in qs]), po.timing(card.key).cancel_seconds, pre_s))
             if not settled:
                 continue
             closes = await self.minute_closes(card, lo - 3_600_000, hi + 3_600_000)
@@ -34786,6 +34875,7 @@ class Bot:
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
                   "PREOPEN_PREDICT_PROTOCOL": flag(c.preopen.predict_protocol),  # 1.155.38
                   "PREOPEN_US_HOURS": c.preopen.us_hours,  # 1.155.14 (美股 23 小时)
+                  "PREOPEN_US_PRE_CANCEL_SECONDS": str(c.preopen.us_pre_cancel_seconds),  # 1.155.40
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
                   "PREOPEN_BTC5_CANCEL_SECONDS": str(c.preopen.btc5_cancel_seconds), "PREOPEN_BTC5_EXPIRY_SECONDS": str(c.preopen.btc5_expiry_seconds),

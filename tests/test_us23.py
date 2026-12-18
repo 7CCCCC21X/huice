@@ -125,8 +125,9 @@ class Us23Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(settings(), settings(PREOPEN_US_HOURS="regular"))
         self.assertEqual(dataclasses.replace(settings(), us_hours="regular"), settings(PREOPEN_US_HOURS="regular"))
         form = m.CONTROL_FORMS["PREOPEN_US_HOURS"]
-        self.assertEqual((form["kind"], form["group"], form["options"]),
+        self.assertEqual((form["kind"], form["group"], form["options"][:2]),
                          ("choice", "预挂", [["23h", "23h Predict 开的 23 小时"], ["regular", "regular 只挂常规时段（纽约 09:30–16:00）"]]))
+        self.assertEqual([v for v, _ in form["options"][2:]], ["post", "regular,post", "night,regular,post"], "1.155.40: three parts' choices (test_us_parts)")
         keys = [k for k, _, _ in m.CONTROL_KEYS]
         self.assertIn("PREOPEN_US_HOURS", m.CONTROL_KEY_SET)
         self.assertEqual(keys.index("PREOPEN_US_HOURS"), keys.index("PREOPEN_WEEKEND_MARKETS") + 1, "beside the other 'which windows' settings")

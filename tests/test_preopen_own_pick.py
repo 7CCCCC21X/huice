@@ -94,7 +94,8 @@ def the_table() -> None:
     assert said["PREOPEN_XAU15_SHARES"][1].startswith("只管 黄金 15 分钟卡（1.155.17）；0 = 跟所有卡一样"), said["PREOPEN_XAU15_SHARES"][1]
     # the picker: after the other 'which' settings (周末挂哪几张卡, 美股卡挂哪些时段 — the latter kept beside the former), the same chips
     keys = [k for k, _, _ in m.CONTROL_KEYS]
-    assert keys.index("PREOPEN_OWN_MARKETS") == keys.index("PREOPEN_US_HOURS") + 1 == keys.index("PREOPEN_WEEKEND_MARKETS") + 2
+    assert (keys.index("PREOPEN_OWN_MARKETS") == keys.index("PREOPEN_US_PRE_CANCEL_SECONDS") + 1 == keys.index("PREOPEN_US_HOURS") + 2
+            == keys.index("PREOPEN_WEEKEND_MARKETS") + 3)  # (1.155.40: the US stock cards' pre-market cancel time beside their hours)
     form = m.CONTROL_FORMS["PREOPEN_OWN_MARKETS"]
     assert (form["kind"], form["group"], form["none"], form["options"]) == ("multi", "预挂", "none", m.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]), form
     assert said["PREOPEN_OWN_MARKETS"][0] == "单独设置哪几张卡" and "默认点亮原来那六张：BTC、ETH、BNB 的 5 分和 15 分" in said["PREOPEN_OWN_MARKETS"][1]

@@ -1,8 +1,18 @@
 # 测试与交付状态
 
-版本：1.155.39
+版本：1.155.40
 
 ## 已完成
+
+- 1.155.40（美股预挂按时段挂：“美股卡挂哪些时段”多三个一键选项——只挂盘后、常规 + 盘后、盘前不挂；美股盘前场次单独的撤单时间 `PREOPEN_US_PRE_CANCEL_SECONDS`。用户看了对手成交分析后提的）
+
+  **做法**：`main.py`：`US_SESSIONS`（夜盘 21:00–04:00、盘前 04:00–09:30、常规 09:30–16:00、盘后 16:00–20:00，纽约时间）、`us_session_of`（按场次开始的纽约时间分段）、`us_hours_value` / `us_hours_of` / `us_sessions_of`（`PREOPEN_US_HOURS` 的值：23h、regular 照旧，另外可以是几段的列表，按钟点顺序写；四段全选 = 23h；不认识的词按 regular）、`PreopenSettings.us_sessions`；`us_card_keys`（12 张美股卡）；`PreopenSettings.timing(key, start_ms)`：美股卡盘前开始的场次用 `us_pre_cancel_seconds`，比卡自己的撤单时间优先；解析时按所有卡的、和单独设置过的美股卡各自的签名到期与新挂截止检查（`preopen_timing_problem`），不合就拒、说先改哪项；控制台 `PREOPEN_US_HOURS` 多三个选项、新增 `PREOPEN_US_PRE_CANCEL_SECONDS`。`preopen.py`：`card_hours` 除 regular 外都按 23 小时算；`market_shut` 加 `us_session_off`（没选的那段不挂，候选检查、发现场次、启动时撤单共用）；`candidate` 和接管时重算撤单时间都按场次开始时间取 `timing`；`/preopen` 美股那一句写挂哪几段、不挂哪几段、盘前几秒撤；`cancel_study_text`（`/export 预挂明细` 的撤单时间参考）美股卡那一行在“现在开场前几秒撤单”后面写出盘前的秒数。
+
+  **测试**：`test_us_parts`（新，11 项）——各种写法的解析（中英文、顺序、全选、不认识）、控制台选项和说明、在控制台保存（一键选项、撤单时间、存不进去时不变）；冬令时和夏令时各段的边界；每个组合在几天里实际挂的场次（和 23 小时的场次按段筛出来的完全一致，BTC 不受影响，regular 和以前逐场相同）；候选检查的原话；改设置重启后不再挂的段撤掉、要挂的段留着；盘前撤单时间（只管美股卡、只管盘前、比卡自己的优先、不带开始时间时照旧）；检查（太小、超过新挂截止、负数、单独设置过的美股卡、不是美股卡的不算）；接管已挂的盘前场次改用新撤单时间；`/preopen` 的说法；`/export 预挂明细` 美股卡写出盘前的撤单秒数（不挂盘前、没设、不是美股卡时不写）。`test_us23`、`test_preopen_own_pick` 的选项和设置顺序断言跟着改。
+
+  **反向核对**：38 处改动逐处撤回，全部被测试抓到。
+
+  **全量**：三套全量测试 199/199（Python 3.13、3.12、Docker 镜像），含浏览器检查。
 
 - 1.155.39（规则吃单上 Predict 新协议：开关 `RULE_PREDICT_PROTOCOL`，默认关；`/live ptest ioc`。“三套策略一起做”的第三步）
 
