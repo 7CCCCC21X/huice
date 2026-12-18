@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.38"
+VERSION = "1.155.39"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1348,6 +1348,8 @@ class RuleSettings:
     #                             rule taker sprints around that moment of every window (rules.RuleTaker.sprinting); 0 = no such moment
     tail: bool = True           # RULE_TAIL (1.154.55): on = it buys in a start's last two minutes too, with orders signed to outlive the start
     #                             (Predict takes none shorter than two minutes: rules.TAIL_LIFE_S); off = nothing nearer than rules.ORDER_BEFORE_MS
+    predict_protocol: bool = False  # RULE_PREDICT_PROTOCOL (1.155.39): on = it buys on rounds of Predict's new protocol too (an IOC bid under
+    #                                 /v2, its fee USDT on top); off = they are passed over (PROTOCOL_WORDS), as from 1.155.36
 
     @property
     def enabled(self) -> bool:
@@ -1411,12 +1413,13 @@ class RuleSettings:
         tail = str(e.get("RULE_TAIL", "on")).strip().lower() or "on"
         if tail not in {"on", "off"}:
             raise ValueError("RULE_TAIL 只能是 on（开场前最后 2 分钟也吃）或 off")
+        predict_protocol = str(e.get("RULE_PREDICT_PROTOCOL", "off")).strip().lower() in {"on", "1", "true", "yes"}  # 1.155.39
         if (any(not (c == 0 or 1 <= c <= 95) for c in cents.values()) or any(not 1 <= n <= 100_000 for n in shares.values())
                 or not 0 <= max_day <= 1_000_000):
             raise ValueError("RULE_*_CENTS 是 0（不做这条规则）或 1～95（¢，最高买价）；RULE_GOLD_SHARES、RULE_OIL_SHARES 每场最多买 1～100000 份；"
                              "RULE_MAX_DAY_USD 0～1000000（每天最多花多少，0 = 不限）")
         return cls(mode, tuple(cents.items()), frozenset(m for m, v in switches.items() if v == "on"), tuple(shares.items()), max_day, fast,
-                   tuple(live.items()), lead, tail == "on")
+                   tuple(live.items()), lead, tail == "on", predict_protocol=predict_protocol)
 
 
 def preopen_own_loss_key(stem: str, name: str) -> tuple[str, str, str]:
@@ -1798,6 +1801,11 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "“下单后约 2 分钟到期”，也就是最晚到开场后约 1 分 50 秒；为此这段时间的单只按盘口上当时有的份数下（正常全部成交、不留剩余），没成交的部分照常 1.5 秒后撤，"
      "没确认撤掉就每秒再撤，开场时还没撤掉会立刻发通知。剩下的风险：某张单没全成交、撤单又一直发不出去（Predict 接口故障）时，剩余部分可能在开场后的头两分钟按规则价成交，"
      "最多是这一场的份数上限。off = 开场前 130 秒起不再下单（1.154.52 的做法）。盘中（开场后）的最后 130 秒不受这项影响，一直不下单"),
+    ("RULE_PREDICT_PROTOCOL", "规则吃单：新协议的场次也买", "关（默认）= Predict 新协议（12-17 上线）的场次跳过不买，碰到时私聊说一次（1.155.36 起）。"
+     "开（1.155.39）= 新协议的场次也照规则买：下单走新接口（/v2），用 IOC 单——按规则价立即成交，没成交的部分 Predict 当场作废，不会留在簿上，"
+     "也就没有“撤单锁”的问题；手续费改成另付 USDT（按 费率 × 价格 ×（1 − 价格）× 份数，45¢ 约每份 0.5¢，比旧协议扣份额的少），"
+     "买入时 Predict 按最坏情况先预留约 2% 的手续费，所以余额和授权要比花费多出这一点。开之前先发 /live approve 给新协议交易所授权，"
+     "可以先用 /live ptest ioc <官方测试市场链接> 发一张不会成交的 IOC 单，确认 Predict 收这种单。旧协议的场次不受这项影响"),
 )
 CONTROL_KEY_SET = frozenset(k for k, _, _ in CONTROL_KEYS)
 # One-click combinations for the control page (一键搭配): the strategy settings only. What to trade (SIM_MARKETS, SIM_SKIP),
@@ -8733,7 +8741,7 @@ PROTOCOLS: dict[str, str] = {}    # category slug -> the protocol its markets tr
 PROTOCOL_TOKENS: dict[str, str] = {}  # an outcome token (onChainId / positionId) of a new-protocol market -> its category's slug
 PROTOCOL_SKIPS: dict[str, dict] = {}  # series (a round's slug less its start) -> the rounds passed over: first_ms, last_ms, slug, rounds {slug: {who}}, gone
 PROTOCOL_WORDS = ("新协议场次：Predict 12-17 起新市场陆续改走新的“Predict 协议”（新的下单接口和签名），这一场跳过"
-                  "（预挂要在控制台开“新协议的场次也挂”才挂；规则吃单、原策略还不会在新协议上下单）")  # (1.155.38: the pre-open mode can, switched on)
+                  "（预挂要在控制台开“新协议的场次也挂”、规则吃单要开“新协议的场次也买”才下单；原策略还不会在新协议上下单）")  # (1.155.38: the pre-open mode can, switched on; 1.155.39: the rule taker too)
 
 
 def note_protocol(slug: str, answer: Any) -> str:
@@ -8807,7 +8815,8 @@ def protocol_skip(slug: str, who: str, now_ms: int | None = None) -> str:
     if not first:
         return ""
     return (f"⚠️ Predict 新协议：{protocol_series_name(slug)} 有场次改走 Predict 12-17 上线的新协议了（第一场 {slug}）。"
-            "这个系列走新协议的场次：规则吃单、原策略还不会下单，跳过；预挂要在控制台打开“新协议的场次也挂”才挂（默认关，开之前先发 /live approve 授权）；"
+            "这个系列走新协议的场次：原策略还不会下单，跳过；预挂要在控制台打开“新协议的场次也挂”、规则吃单要打开“新协议的场次也买”才下单"
+            "（默认都关，开之前先发 /live approve 授权）；"
             "旧协议的场次照常。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
 
 
@@ -8831,8 +8840,8 @@ def protocol_line() -> str:
         last = max(int(r["last_ms"]) for r in PROTOCOL_SKIPS.values())
         return ("、".join(f"{name} {n} 场" for name, n in series[:6]) + ("等" if len(series) > 6 else "")
                 + " 走新协议，没下单（" + "、".join(f"{who} {n} 场" for who, n in by.most_common()) + "）；"
-                + f"最早 {stamp(first, seconds=False)}、最近 {stamp(last, seconds=False)}。规则吃单、原策略还不会在新协议上下单，"
-                "预挂开了“新协议的场次也挂”才挂；旧协议的场次照常")
+                + f"最早 {stamp(first, seconds=False)}、最近 {stamp(last, seconds=False)}。原策略还不会在新协议上下单，"
+                "预挂开了“新协议的场次也挂”才挂，规则吃单开了“新协议的场次也买”才买；旧协议的场次照常")
     if not PROTOCOLS:
         return ""
     fresh = sum(1 for p in PROTOCOLS.values() if p == PREDICT_PROTOCOL)
@@ -15936,6 +15945,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "RULE_LEAD_MINUTES": {"kind": "number", "group": "规则", "presets": ["0", "240", "300", "360"], "unit": "分钟", "zero": "不按这个时刻",
                           "captions": {"300": "5 小时"}},
     "RULE_TAIL": {"kind": "choice", "group": "规则", "options": [["on", "on 也吃（到开场前 15 秒）"], ["off", "off 不吃（到开场前 130 秒）"]]},  # 1.154.55
+    "RULE_PREDICT_PROTOCOL": {"kind": "choice", "group": "规则", "options": [["off", "off 新协议场次跳过"], ["on", "on 新协议场次也买"]]},  # 1.155.39
     "RULE_FAST_HOURS": {"kind": "text", "group": "规则", "presets": ["off", "01:00-07:00", "00:00-07:00", "00:55-02:00", "00:00-24:00"], "unit": "",
                         "captions": {"off": "不做每秒检查", "01:00-07:00": "凌晨 1 点到早上 7 点", "00:00-24:00": "全天"}},
     "SIM_EDGE_CENTS": {"kind": "number", "group": "策略", "presets": ["3", "5", "8", "10", "15", "20"], "unit": "¢"},
@@ -34797,7 +34807,7 @@ class Bot:
                   **{switch: flag(c.rules.on(mk)) for mk, (switch, _) in RULE_MARKET_KEYS.items()},
                   **{size: str(c.rules.shares_of(mk)) for mk, (_, size) in RULE_MARKET_KEYS.items()},
                   **{name: str(c.rules.live_price(key)) for key, name in RULE_LIVE_KEYS.items()},
-                  "RULE_FAST_HOURS": day_spans_text(c.rules.fast), "RULE_LEAD_MINUTES": str(c.rules.lead_minutes), "RULE_TAIL": flag(c.rules.tail),
+                  "RULE_FAST_HOURS": day_spans_text(c.rules.fast), "RULE_LEAD_MINUTES": str(c.rules.lead_minutes), "RULE_TAIL": flag(c.rules.tail), "RULE_PREDICT_PROTOCOL": flag(c.rules.predict_protocol),  # 1.155.39
                   "SOURCES_OFF": ",".join(sorted(c.sources_off)), "LIVE_MAX_ORDER_USD": plain(c.live_max_order_usd),
                   "LIVE_MAX_OPEN_USD": plain(c.live_max_open_usd), "LIVE_MAX_DAILY_LOSS_USD": plain(c.live_max_daily_loss_usd),
                   "LIVE_TAKER_WAIT_SECONDS": str(c.live_taker_wait), "LIVE_TAKER_PRICE": c.live_taker_price,

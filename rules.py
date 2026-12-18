@@ -204,6 +204,7 @@ CONFLICT_MISSES = 6           # ...and this many reads that found nothing (an an
 #                               its USDT is let go after both, 1.154.85: pending_usd)
 LAST_WITHDRAW_S = 4.0         # the taker's last act as it stops: its orders still on the book asked to be withdrawn, within this (1.154.26)
 DUST = 1e-6
+PREDICT_REMOVE_MAX = 100      # 1.155.39: POST /v2/orders/remove takes this many ids a request at the most (more is bad_request)
 FINAL_STATES = {"final", "rejected", "not_sent", "not_found"}
 NEVER_PLACED = {"rejected", "not_sent", "not_found"}
 MODES = {"off": "关", "paper": "只记录（不下单）", "on": "真实吃单"}
@@ -446,8 +447,52 @@ def records_differ(a: dict, b: dict) -> bool:
 
 def fee_share(avg: float, bps: int) -> float:
     """The part of a taker's shares Predict keeps as its fee: the fee (rate × min(p, 1 − p) a share) is taken in shares, not
-    USDT (README 1.119.1 / 1.150.0: 97.74 bought, 96.30 held)."""
+    USDT (README 1.119.1 / 1.150.0: 97.74 bought, 96.30 held). The legacy protocol's (1.155.39: one on the new protocol pays
+    its fee in USDT on top — fee_usd)."""
     return bps / 10_000 * min(avg, 1 - avg) / avg if avg > 0 else 0.0
+
+
+def is_v2(o: Any) -> bool:
+    """1.155.39: an order on Predict's new protocol (12-17) — placed, read and withdrawn under /v2, an IOC bid (what the book offers
+    at its price at once, the rest cancelled by Predict there and then), its fee paid in USDT on top of its spend."""
+    return isinstance(o, dict) and str(o.get("protocol") or "") == core.PREDICT_PROTOCOL
+
+
+def fee_usd(o: dict) -> float:
+    """The USDT fee an order's fills paid on the new protocol (1.155.39): Predict's own figure for the fills its matches were read
+    for (fee_paid, for fills_read shares: GET /v2/orders/matches), and for any filled beyond them the market's rate and exponent
+    worked out — at the order's average price while nothing was read (its limit while none is known: the most it can be up to
+    50¢, rate × p(1 − p) a share), at its limit for fills that came after a read. 0 for a legacy order: its fee is taken in shares
+    (fee_share)."""
+    if not is_v2(o):
+        return 0.0
+    shares = float(o.get("filled") or 0)
+    known = o.get("fee_paid") is not None
+    paid, read = (float(o["fee_paid"]), float(o.get("fills_read") or 0)) if known else (0.0, 0.0)
+    rest = shares - read
+    if rest <= DUST:
+        return paid
+    import live
+    price = float(o.get("limit") or 0) if known else order_avg(o)
+    return paid + live.predict_fill_fee(order_bps(o), int(o.get("fee_exp") or 1), live.to_wei(price), live.to_wei(rest)) / live.WEI
+
+
+def kept_shares(o: dict) -> float:
+    """The shares an order's fills left in the account: those bought less the fee Predict takes in shares — all of them on the new
+    protocol (1.155.39: its fee is USDT, fee_usd)."""
+    shares = float(o.get("filled") or 0)
+    return shares if is_v2(o) else shares * (1 - fee_share(order_avg(o), order_bps(o)))
+
+
+def hold_of(o: dict) -> float:
+    """The USDT an order's unfilled part may still take: its shares at its limit — and on the new protocol (1.155.39) its part of the
+    most its fee can be (fee_hold: what Predict holds on top of a bid that can take, live.predict_max_fee)."""
+    shares = float(o.get("shares") or 0)
+    rest = max(shares - float(o.get("filled") or 0), 0.0)
+    out = rest * float(o.get("limit") or 0)
+    if is_v2(o) and shares > 0:
+        out += float(o.get("fee_hold") or 0) * rest / shares
+    return out
 
 
 def order_avg(o: dict) -> float:
@@ -463,14 +508,14 @@ def filled(rec: dict) -> float:
 
 
 def cost(rec: dict) -> float:
-    """What the fills cost in USDT: each order's shares at its average price (its limit while Predict states none). The fee is paid
-    in shares (net), not here (1.153.3: it was added to the price as well)."""
-    return sum(float(o.get("filled") or 0) * order_avg(o) for o in rec.get("orders") or [])
+    """What the fills cost in USDT: each order's shares at its average price (its limit while Predict states none). The legacy fee is
+    paid in shares (net), not here (1.153.3: it was added to the price as well); the new protocol's in USDT, here (1.155.39: fee_usd)."""
+    return sum(float(o.get("filled") or 0) * order_avg(o) + fee_usd(o) for o in rec.get("orders") or [])
 
 
 def net(rec: dict) -> float:
-    """The shares the account holds of the fills: those bought less the fee Predict takes in shares."""
-    return sum(float(o.get("filled") or 0) * (1 - fee_share(order_avg(o), order_bps(o))) for o in rec.get("orders") or [])
+    """The shares the account holds of the fills: those bought less the fee Predict takes in shares (kept_shares)."""
+    return sum(kept_shares(o) for o in rec.get("orders") or [])
 
 
 def avg_price(rec: dict) -> float:
@@ -553,9 +598,9 @@ def spent_on(recs: dict[str, dict], day: str, mode: str) -> float:
             if day_of(int(o.get("at") or 0)) != day:
                 continue
             if o.get("state") in FINAL_STATES:
-                total += float(o.get("filled") or 0) * order_avg(o)
+                total += float(o.get("filled") or 0) * order_avg(o) + fee_usd(o)  # (1.155.39: the new protocol's fee is USDT spent)
             else:
-                total += float(o.get("shares") or 0) * float(o.get("limit") or 0)
+                total += float(o.get("shares") or 0) * float(o.get("limit") or 0) + (float(o.get("fee_hold") or 0) if is_v2(o) else 0.0)
     return total
 
 
@@ -855,11 +900,11 @@ def course_part(rec: dict) -> tuple[float, float, float | None]:
     settled), reckoned as the record's own (net, cost: the fee taken in shares)."""
     orders = [o for o in rec.get("orders") or [] if o.get("live")]
     shares = sum(float(o.get("filled") or 0) for o in orders)
-    spent = sum(float(o.get("filled") or 0) * order_avg(o) for o in orders)
+    spent = sum(float(o.get("filled") or 0) * order_avg(o) + fee_usd(o) for o in orders)  # (1.155.39: the new protocol's fee in USDT)
     up = {"up": 1.0, "down": 0.0, "split": 0.5}.get(str(rec.get("result") or ""))
     if rec.get("pnl") is None or up is None:
         return shares, spent, None
-    kept = sum(float(o.get("filled") or 0) * (1 - fee_share(order_avg(o), order_bps(o))) for o in orders)
+    kept = sum(kept_shares(o) for o in orders)
     return shares, spent, kept * (up if rec.get("side") == "up" else 1 - up) - spent
 
 
@@ -1313,8 +1358,20 @@ class RuleTaker:
 
     def configure(self, settings: Any) -> None:
         """The control page's values: the next tick plans with them (a rule switched off stops at once: its windows are dropped)."""
+        before = getattr(self, "settings", None)
         self.settings = settings
         self.planned_ms = 0
+        if getattr(settings, "predict_protocol", False) and not getattr(before, "predict_protocol", False):
+            # 1.155.39: the new protocol's rounds switched on — those passed over for it (looked for again ten minutes on) at the next tick
+            for w in getattr(self, "track", {}).values():
+                if w.get("market") is None and w.get("word") == core.PROTOCOL_WORDS:
+                    w["probe_ms"] = 0
+
+    def protocol_problem(self, market: Any) -> str:
+        """Why a round is not bought on for its protocol: one on Predict's new protocol while 新协议的场次也买 is off (RULE_PREDICT_PROTOCOL,
+        1.155.39 — core.PROTOCOL_WORDS, as 1.155.36 passed every such round over); "" for one it buys on."""
+        why = core.protocol_refusal(market)
+        return why if why and not getattr(self.settings, "predict_protocol", False) else ""
 
     # -- the gates --
     def block(self, usd: float, net: bool = False) -> str:
@@ -1386,7 +1443,8 @@ class RuleTaker:
         # them), as a 409's — the grace alone let an order go whatever its reads said: accepted by Predict, its answer lost, five
         # reads a 500, its 29 held at 90,000 ms and 0 at 90,001, a second order of 29 sent while the first's signature had 1,685 s
         # to run (and one the journal brought back at a start, its "at" before the restart: let go before its first read)
-        out = sum(max(float(o.get("shares") or 0) - float(o.get("filled") or 0), 0.0) * float(o.get("limit") or 0)
+        # (1.155.39: hold_of — an order on the new protocol with the most its fee can be, what Predict holds on top of its spend)
+        out = sum(hold_of(o)
                   for rec in self.recs.values() if rec.get("mode") == "on"
                   for o in rec.get("orders") or () if o.get("state") in PENDING_STATES and not o.get("paper")
                   and int(o.get("expires") or 0) * 1000 > now
@@ -1405,13 +1463,14 @@ class RuleTaker:
         """USDT this taker's real fills learned after ``since_wall_ms`` (the wall clock's ms) took — each such order's filled part at
         its price (pending_usd's own part; 1.155.18: the model trader's and the pre-open mode's balance checks count it too,
         LiveBot.live_spent_besides)."""
-        return sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0)
+        return sum(float(o.get("filled") or 0) * float(o.get("avg") or o.get("limit") or 0) + fee_usd(o)  # (1.155.39: the new protocol's fee in USDT)
                    for rec in self.recs.values() if rec.get("mode") == "on"
                    for o in rec.get("orders") or () if not o.get("paper") and int(o.get("fill_wall") or 0) > since_wall_ms)
 
     def before_send(self, body: dict) -> str:
         """Judged right before an order's bytes go out (preopen.safe_api): the gates again, and the window's start not passed."""
-        digest = str(body.get("data", {}).get("order", {}).get("hash") or "").lower()
+        import preopen
+        digest = str(preopen.signed_of(body).get("hash") or "").lower()  # (1.155.39: a /v2 body is not wrapped in data)
         slug = self.sending.get(digest)
         if slug is None:
             return "不是规则吃单这一刻要发的订单"
@@ -1446,7 +1505,7 @@ class RuleTaker:
         if edge > 0 and self.now() >= edge:
             return ((f"盘中：这一场结束前 {LIVE_STOP_MS // 1000} 秒内不再发单" if live_order else STOP_WORD)
                     + "（这张单在那之前决定，发出时已到这段时间）")
-        if why := self.block(float(order.get("shares") or 0) * float(order.get("limit") or 0)):
+        if why := self.block(float(order.get("shares") or 0) * float(order.get("limit") or 0) + (float(order.get("fee_hold") or 0) if is_v2(order) else 0.0)):
             return why
         if order.get("live") and (rule := RULE_OF.get(rec.get("rule"))) is not None:
             try:
@@ -2210,7 +2269,7 @@ class RuleTaker:
                 w["word"] = f"市场标题和场次对不上：{problem}"
                 w["probe_ms"] = now + 10 * 60_000  # looked at again in ten minutes, not every two seconds
                 return
-            if why := core.protocol_refusal(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS): no order, told once a series
+            if why := self.protocol_problem(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS): no order, told once a series (1.155.39: unless switched on)
                 w["word"] = why
                 w["probe_ms"] = now + 10 * 60_000  # (as a title that does not match: looked at again in ten minutes)
                 if text := core.protocol_skip(slug, "规则吃单", now):
@@ -2571,9 +2630,15 @@ class RuleTaker:
         rec = rec or self.new_record(slug, w, rule, int((outcome or {}).get("index_set") or 0), mode="paper")
         rec["index_set"] = int(rec.get("index_set") or 0) or int((outcome or {}).get("index_set") or 0)
         avg = walk(levels, take)
+        v2: dict = {}
+        if core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL:  # 1.155.39: booked as the new protocol books it — the fee USDT on top (fee_usd)
+            try:
+                v2 = {"protocol": core.PREDICT_PROTOCOL, "fee_exp": live.predict_fee_terms(w["market"], self.owner.config.predict_fee_bps)[2]}
+            except ValueError:
+                v2 = {"protocol": core.PREDICT_PROTOCOL, "fee_exp": 1}
         rec["orders"].append({"paper": True, "state": "final", "shares": float(take), "filled": float(take), "limit": float(limit),
                               "avg": float(avg), "fee_bps": info.fee_bps, "at": self.now(), **({"live": True} if course else {}),
-                              "book": [[float(p), float(q)] for p, q in levels[:5]]})
+                              "book": [[float(p), float(q)] for p, q in levels[:5]], **v2})
         self.save(rec)
         w["word"] = ("盘中 " if course else "") + f"只记录：{rule.word} {float(avg) * 100:.1f}¢ × {take:g} 份"
         self.notify(f"🧪 规则吃单{'·盘中' if course else ''}（只记录，没下单）：{rec['name']} 买{rule.word} 均价 {float(avg) * 100:.1f}¢ × {take:g} 份"
@@ -2583,11 +2648,22 @@ class RuleTaker:
         import live
         import preopen
         usd = float(take * limit)
+        # 1.155.39: a round on Predict's new protocol (switched on: protocol_problem) is bought with an IOC bid — what the book offers at
+        # the price at once, the rest cancelled by Predict there and then — whose fee is USDT on top of its spend: Predict holds the most
+        # it can be (live.predict_max_fee, about 2% at 200 bps), so the balance and the allowance must cover both
+        predict, terms = core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL, None
+        if predict:
+            try:
+                terms = live.predict_fee_terms(w["market"], self.owner.config.predict_fee_bps)
+            except ValueError as error:
+                w["word"] = f"新协议市场的手续费设置读不懂（{error}）：不下单"
+                return
+            usd += live.predict_max_fee(live.to_wei(take * limit), live.to_wei(take), *terms, "IOC") / live.WEI
         if why := self.block(usd, net=True):  # (1.154.33, CR-03: net of the orders still out, this turn's included)
             w["word"] = why
             return
         settings = self.settings  # (the look's: nothing waited for between its own check and here)
-        if why := core.protocol_refusal(w["market"]):  # 1.155.36: its category moved to Predict's new protocol since it was found
+        if why := self.protocol_problem(w["market"]):  # 1.155.36: its category moved to Predict's new protocol since it was found (1.155.39: switched off)
             w["word"] = why
             return
         info = live.parse_market(w["market"], self.owner.config.predict_fee_bps)
@@ -2595,7 +2671,12 @@ class RuleTaker:
         if outcome is None or assumed:
             w["word"] = f"认不出{rule.word}的代币：{assumed or '缺字段'}"
             return
-        exchange = live.exchange_key(info.neg_risk, info.yield_bearing)
+        if predict != live.predict_position(outcome["token"], info.condition_id):
+            # (1.155.39: the protocol its category states, and its outcome's own number — positionId = conditionId << 8 | outcome on the
+            # new protocol, a hash on the legacy one — tell one story or no order is signed: the wrong exchange's signature is refused)
+            w["word"] = "市场登记的协议和结果编号对不上（" + ("新协议的市场，结果却不是新协议的编号" if predict else "旧协议的市场，结果却是新协议的编号") + "）：不下单"
+            return
+        exchange = "PREDICT_EXCHANGE" if predict else live.exchange_key(info.neg_risk, info.yield_bearing)
         cached = self.allowance.get(exchange)
         # (1.154.15: an allowance without a limit is not spent by an order — not read again for ALLOWANCE_LONG_MS: outside the
         # hours that keep it fresh, warm, the read was a round trip to the chain between an offer and its order)
@@ -2603,7 +2684,7 @@ class RuleTaker:
             cached = (self.now(), int(await self.owner.live.chain.allowance(exchange)))
             self.allowance[exchange] = cached
         if cached[1] < live.to_wei(usd):
-            w["word"] = "交易所授权额度不足"
+            w["word"] = "交易所授权额度不足" + ("（新协议交易所：要够花费加最多的手续费，发 /live approve 补发授权）" if predict else "")
             return
         await self.api.ensure_auth()
         if self.settings != settings:  # 1.154.26 (audit 5): saved anew during the two waits above — as in look
@@ -2630,12 +2711,25 @@ class RuleTaker:
             take = min(take, sum((q for _, q in levels), D(0))).to_integral_value(rounding="ROUND_FLOOR")
             if take < 1 or float(take * limit) < 1.0:
                 return
-        amounts = live.limit_amounts(True, live.to_wei(limit), live.to_wei(take))
         wallet = self.owner.live.wallet
         identity = f"rule-v1|{self.owner.config.live_chain}|{wallet.maker.lower()}|{info.market_id}|{outcome['token']}|{w['start']}|{len(rec['orders'])}"
         salt = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % live.MAX_SALT
-        signed = live.build_order(wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, expires, salt=salt)
-        digest, signature = wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
+        hold = 0
+        if predict:
+            # (1.155.39: the new protocol's order — the market's own price step, no fee in it, the one Exchange; its amounts signed at the
+            # limit, the most a share may cost: Predict fills it at the asks' own prices up to that, the IOC's ``price``)
+            try:
+                amounts = live.predict_limit_amounts(True, live.to_wei(limit), live.to_wei(take), terms[3])
+                signed = live.build_predict_order(wallet, outcome["token"], amounts["maker"], amounts["taker"], expires, salt=salt, now_s=now / 1000)
+            except ValueError as error:
+                w["word"] = f"新协议订单没有签：{error}"
+                return
+            hold = live.predict_max_fee(amounts["maker"], amounts["taker"], *terms, "IOC")  # (no more than the allowance was read against: take only shrank)
+            digest, signature = wallet.sign_predict_order(signed)
+        else:
+            amounts = live.limit_amounts(True, live.to_wei(limit), live.to_wei(take))
+            signed = live.build_order(wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, expires, salt=salt)
+            digest, signature = wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
         book_ts, seen_wall = w.get("book_at") or (0, 0)
         order = {"hash": digest.lower(), "id": "", "state": "placing", "shares": float(take), "limit": float(limit), "filled": 0.0,
                  "avg": None, "fee_bps": info.fee_bps, "at": now, "expires": expires,
@@ -2651,13 +2745,19 @@ class RuleTaker:
                  "seen": float(sum(q for _, q in levels)),  # what the book in hand offered at the price (the order may ask for more)
                  # 1.154.14: placed in the window's course. 1.154.24: ...by a look the index's arrival brought — when it arrived
                  **({"live": True, **({"index_wall": int(w["index_wall"])} if w.get("index_wall") else {})} if course else {}),
-                 **({"tail": True} if tail else {})}  # 1.154.55: signed to outlive the start (its last two minutes): follow, tail_alarm
+                 **({"tail": True} if tail else {}),  # 1.154.55: signed to outlive the start (its last two minutes): follow, tail_alarm
+                 # 1.155.39: on Predict's new protocol — an IOC bid; its fee USDT, worked out with the market's exponent (fee_usd) until
+                 # its fills are read (fee_paid), and the most it can be held on top of the spend (hold_of, before_send)
+                 **({"protocol": core.PREDICT_PROTOCOL, "tif": "IOC", "fee_exp": terms[2], "fee_hold": hold / live.WEI} if predict else {})}
         w["open_told"] = True  # (the wait for matching to open is the first order's)
         rec["orders"].append(order)
         self.save(rec)
         self.decided[order["hash"]] = settings
-        body = {"data": {"order": {**signed, "signature": signature, "hash": digest}, "strategy": "LIMIT",
-                         "pricePerShare": str(amounts["price_per_share"])}}
+        if predict:  # (1.155.39: POST /v2/orders — not wrapped in data; IOC: nothing of it rests)
+            body = live.predict_taker_ioc(signed, signature, digest, amounts["price"])
+        else:
+            body = {"data": {"order": {**signed, "signature": signature, "hash": digest}, "strategy": "LIMIT",
+                             "pricePerShare": str(amounts["price_per_share"])}}
         # 1.154.12: the request itself — the hash onto the disk, the POST, its answer — goes beside the other windows' (send). The
         # looks still go one by one and the record above is made within this one, so the next window's look counts this order (the
         # day's cap) while it is on its way; the tick waits for every send before it follows the orders ("placing" = in flight)
@@ -2691,7 +2791,8 @@ class RuleTaker:
         self.sending[order["hash"]] = slug
         order["sent_wall"] = int(time.time() * 1000)  # 1.154.13: the request leaves (speed_stats)
         try:
-            result = await self.api.create_order(body)
+            # (1.155.39: an order on the new protocol to POST /v2/orders)
+            result = await (self.api.create_predict_order(body) if is_v2(order) else self.api.create_order(body))
             order.update(id=str(result.get("order_id") or ""), state="open", next_ms=self.now() + FILL_READ_MS)
             # 1.154.33 (an outside review, R07): Predict's own hash, where its answer gives one other than the one signed here, is the
             # one its reads answer to — kept, as the model trader and the pre-open mode keep it (api_hash); read by the local one
@@ -2903,8 +3004,8 @@ class RuleTaker:
             state = "unknown"
         late = now >= int(order.get("expires") or 0) * 1000 + GIVE_UP_MS
         self.reads += 1
-        try:  # (1.154.33, an outside review, R07: by Predict's own hash where its answer gave one — send)
-            row = await self.api.order(order.get("id") or "", order.get("api_hash") or order["hash"])
+        try:  # (1.154.33, an outside review, R07: by Predict's own hash where its answer gave one — send; 1.155.39: under /v2 for one there)
+            row = await self.read_order(self.api, order)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2939,6 +3040,10 @@ class RuleTaker:
             return
         order["id"] = str(row.get("id") or order.get("id") or "")
         self.ensure_tail_guard(rec, order, now)  # (1.155.18, P2-08: an order whose answer went missing, its id brought by this read)
+        if is_v2(order):  # 1.155.39: its record states no price it filled at — its matches do (v2_fills), read before the fills are booked
+            shares, _ = live.order_fill(row, float(order["shares"]))
+            if shares > DUST and abs(float(order.get("fills_read") or 0) - shares) > DUST and (avg := await self.v2_fills(order, shares)) is not None:
+                row = {**row, "averagePrice": avg}
         self.take_fills(rec, order, row)
         if float(order.get("filled") or 0) >= float(order["shares"]) - DUST:
             order["state"] = "final"
@@ -2987,22 +3092,65 @@ class RuleTaker:
             return None
         return None if live.cancel_cooling(main[0]) > 0 else main[0]
 
-    async def remove_ids(self, ids: list[str], clients: list | None = None) -> dict:
+    async def remove_ids(self, ids: list[str], clients: list | None = None, predict: bool = False) -> dict:
         """POST /orders/remove for ``ids`` on the first of ``clients`` (clients() by default) that answers: its answer; the last
         failure raised when none does. 1.154.33 (an outside review, CR-08): withdraw_one and the follow-up asked the taker's
         client alone (withdraw_all already went on to the bot's own) — in its key's cooldown an order answered after the stop
-        stood until the cooldown was over."""
+        stood until the cooldown was over. 1.155.39: ``predict`` — orders on the new protocol, POST /v2/orders/remove, a hundred
+        ids a request: its "removed" and "noop" (its "pending" — accepted, the book's word still to come — and "rejected" — not
+        removable yet — are neither: the order is read and asked again, as an id Predict did not answer for)."""
         failure: BaseException | None = None
         for api in clients or self.clients():
-            if not callable(getattr(api, "remove_orders", None)):
+            if not callable(getattr(api, "remove_predict_orders" if predict else "remove_orders", None)):
                 continue
             try:
-                return await api.remove_orders(ids)
+                if not predict:
+                    return await api.remove_orders(ids)
+                out: dict = {"removed": [], "noop": []}
+                for at in range(0, len(ids), PREDICT_REMOVE_MAX):
+                    got = await api.remove_predict_orders(list(ids[at:at + PREDICT_REMOVE_MAX]))
+                    out["removed"] += [str(i) for i in (got.get("removed") or [])]
+                    out["noop"] += [str(i) for i in (got.get("noop") or [])]
+                return out
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 failure = error
         raise failure or core.RemoteError("没有可用的撤单客户端")
+
+    @staticmethod
+    async def read_order(api: Any, order: dict, by_id: bool = True) -> dict | None:
+        """An order's record at Predict by its hash (Predict's own where its answer gave one: api_hash) — GET /v2/orders/{hash} for one on
+        the new protocol (1.155.39; None when Predict knows nothing of it), GET /v1/orders/{hash} for the rest (by its id where known
+        and ``by_id``)."""
+        digest = order.get("api_hash") or order["hash"]
+        if is_v2(order):
+            return await api.predict_order(digest)
+        return await api.order((order.get("id") or "") if by_id else "", digest)
+
+    async def v2_fills(self, order: dict, shares: float) -> str | None:
+        """1.155.39: what a new-protocol order's own record does not state — the prices its fills were made at (its ``price`` is the worst
+        average it accepted) and the fee it paid in USDT — from its matches (GET /v2/orders/matches by its hash): their average price,
+        a decimal string as take_fills reads a record's averagePrice, once they add up to the ``shares`` its record shows filled;
+        Predict's fee onto the order then (fee_paid), and the shares it was read for (fills_read). None — the fills booked at the
+        limit and the fee worked out at it, as before, read again at the order's next read and at its window's settlement — when
+        the matches do not add up yet (a settlement between the two reads) or the read failed (noted on the order)."""
+        import live
+        digest = order.get("api_hash") or order["hash"]
+        try:
+            self.reads += 1
+            got, spent, fee = live.predict_fills(await self.api.predict_matches([digest]), digest)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            order["fills_error"] = core.clean_error(error) or type(error).__name__
+            return None
+        if got <= 0 or abs(got / live.WEI - shares) > DUST:
+            order["fills_error"] = f"成交记录里这张单 {got / live.WEI:g} 份，订单记录 {shares:g} 份：还没对上，下次再读"
+            return None
+        order.pop("fills_error", None)
+        order.update(fee_paid=fee / live.WEI, fills_read=shares)
+        return str(D(spent) / D(got))
 
     async def look_up(self, order: dict) -> tuple[dict | None, str]:
         """An order whose placement's answer went missing, looked for by its hash on the first client that answers (clients()):
@@ -3010,10 +3158,10 @@ class RuleTaker:
         review, CR-08): on the taker's client alone, before — in its key's cooldown the stop found nothing and said 查不到."""
         why = ""
         for api in self.clients():
-            if not callable(getattr(api, "order", None)):
+            if not callable(getattr(api, "predict_order" if is_v2(order) else "order", None)):
                 continue
             try:
-                return await api.order("", order.get("api_hash") or order["hash"]), ""
+                return await self.read_order(api, order, by_id=False), ""  # (1.155.39: under /v2 for an order on the new protocol)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -3088,7 +3236,7 @@ class RuleTaker:
             return
         self.withdrawing.add(oid)
         try:
-            result = await self.remove_ids([oid], clients)
+            result = await (self.remove_ids([oid], clients, predict=True) if is_v2(order) else self.remove_ids([oid], clients))
         finally:
             self.withdrawing.discard(oid)
         if order.get("removed") or (order.get("state") != asked and order.get("state") not in REST_STATES):
@@ -3200,7 +3348,7 @@ class RuleTaker:
             return
         self.withdrawing.add(oid)
         try:
-            result = await self.remove_ids([oid])
+            result = await (self.remove_ids([oid], predict=True) if is_v2(order) else self.remove_ids([oid]))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -3261,17 +3409,24 @@ class RuleTaker:
             # follow's withdrawal of one of them waits for this answer, as for each other's: withdraw_rest)
             mine = {str(o["id"]) for _, o in resting} - self.withdrawing
             self.withdrawing |= mine
-            try:  # (the taker's client, then the bot's own: remove_ids)
-                result = await self.remove_ids([str(o["id"]) for _, o in resting])
-            except asyncio.CancelledError:
-                raise
-            except Exception as failed:
-                error = core.clean_error(failed) or type(failed).__name__
-            else:
-                done = {str(i) for i in (result.get("removed") or [])}
-                quiet = {str(i) for i in (result.get("noop") or [])} - done
+            # (the taker's client, then the bot's own: remove_ids — 1.155.39: the legacy orders and those on the new protocol side by
+            # side, each to its own endpoint; one part failing leaves the other's answer standing)
+            parts = [(predict, [str(o["id"]) for _, o in resting if is_v2(o) == predict]) for predict in (False, True)]
+            parts = [(predict, ids) for predict, ids in parts if ids]
+            try:
+                answers = await asyncio.gather(*((self.remove_ids(ids, predict=True) if predict else self.remove_ids(ids)) for predict, ids in parts),
+                                               return_exceptions=True)
             finally:
                 self.withdrawing -= mine
+            for answer in answers:
+                if isinstance(answer, asyncio.CancelledError):
+                    raise answer
+                if isinstance(answer, BaseException):
+                    error = error or core.clean_error(answer) or type(answer).__name__
+                    continue
+                done |= {str(i) for i in (answer.get("removed") or [])}
+                quiet |= {str(i) for i in (answer.get("noop") or [])}
+            quiet -= done
         now, off, gone = self.now(), 0, 0
         for rec, o in resting:
             if o.get("state") in FINAL_STATES or o.get("removed") or o.get("state") == "closing":
@@ -3329,8 +3484,11 @@ class RuleTaker:
             order["fill_wall"] = int(time.time() * 1000)  # 1.154.72: when the taker learned of it (pending_usd: spent after the balance was read)
             avg = float(order.get("avg") or order["limit"])
             rule = RULE_OF.get(rec.get("rule"))
+            # (1.155.39: on the new protocol the fee is USDT paid on top — Predict's figure once its fills are read, else worked out)
+            v2_note = "" if not is_v2(order) else (f"；新协议：手续费 ${fee_usd(order):,.4f} 另付" + ("" if order.get("fee_paid") is not None else "（按费率估算）")
+                                                  + ("" if order.get("avg_stated") else "，成交价还没读到，先按限价记"))
             self.notify(f"🎯 规则吃单{'·盘中' if order.get('live') else ''}成交：{rec['name']} 买{rule.word if rule else rec.get('side')} {avg * 100:.1f}¢ × {shares - before:g} 份"
-                        f"（累计 {shares:g}/{order['shares']:g}；{rule.name if rule else ''}{'盘中' if order.get('live') else ''} ≤{round(float(order.get('limit') or 0) * 100)}¢）")
+                        f"（累计 {shares:g}/{order['shares']:g}；{rule.name if rule else ''}{'盘中' if order.get('live') else ''} ≤{round(float(order.get('limit') or 0) * 100)}¢{v2_note}）")
 
     # -- the results --
     async def settle(self) -> None:
@@ -3371,6 +3529,12 @@ class RuleTaker:
                 self.save(rec)
                 continue
             pay = up if rec["side"] == "up" else 1 - up
+            for o in rec.get("orders") or []:
+                # (1.155.39: a new-protocol order whose fills' prices and fee were not read while it was followed — read now, else
+                # booked at its limit and the fee worked out at it: what they cost at the most)
+                if (is_v2(o) and not o.get("paper") and (got := float(o.get("filled") or 0)) > DUST
+                        and abs(float(o.get("fills_read") or 0) - got) > DUST and (avg := await self.v2_fills(o, got)) is not None):
+                    o.update(avg=float(avg), avg_stated=True)
             pnl = net(rec) * pay - cost(rec)  # the shares held (the fee taken in shares) paid out, less the USDT spent (1.153.3)
             rec.update(result="split" if up == 0.5 else "up" if up == 1.0 else "down", pnl=round(pnl, 6), settled_ms=now, settled_day=day_of(now))
             self.save(rec)
@@ -3521,6 +3685,17 @@ class RuleTaker:
                    + "——换一个部署区域试：在那个区域新建一个服务、启动命令填 python -u rules.py latency，量出来再比"
         return "网络（不含排队）：" + "｜".join(parts) + hint
 
+    def protocol_line(self) -> str:
+        """1.155.39: Predict's new protocol in a line (/rules): its rounds bought on or passed over (RULE_PREDICT_PROTOCOL), and this
+        taker's real orders there — how many, how many filled, the fee they paid in USDT."""
+        orders = [o for rec in self.recs.values() if rec.get("mode") == "on" for o in rec.get("orders") or [] if is_v2(o) and not o.get("paper")]
+        done = f"已下 {len(orders)} 张，{sum(1 for o in orders if float(o.get('filled') or 0) > DUST)} 张有成交，手续费 ${sum(fee_usd(o) for o in orders):,.2f}"
+        if not getattr(self.settings, "predict_protocol", False):
+            return ("新协议（Predict 12-17 上线）的场次：跳过（控制台“新协议的场次也买”关着；打开之前先发 /live approve 给新协议交易所授权）"
+                    + (f"；之前在新协议上{done}" if orders else ""))
+        return ("新协议（Predict 12-17 上线）的场次：也买（控制台“新协议的场次也买”开着）——用 IOC 单，按规则价立即成交，没成交的部分 Predict 当场作废；"
+                "手续费另付 USDT，买入时 Predict 先按最坏情况预留约 2%" + (f"｜{done}" if orders else "｜还没在新协议上下过单"))
+
     def speed_line(self, now: int) -> str:
         """The real orders against the clock, in a line (/rules, 1.154.13; the fastest of each, 1.154.15); "" before any."""
         sp = speed_stats(self.recs, now - 30 * core.DAY_MS)
@@ -3551,6 +3726,7 @@ class RuleTaker:
             lines.append(f"⏸ 现在不下单：{why}")
         if s.mode != "off":
             lines.append(self.fast_line(now))
+            lines.append(self.protocol_line())  # 1.155.39
             if first := self.first_line(now):
                 lines.append(first)
             if speed := self.speed_line(now):

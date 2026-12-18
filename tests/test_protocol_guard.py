@@ -144,7 +144,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         line = m.protocol_line()
         self.assertTrue(line.startswith("BTC-15M 1 场 走新协议，没下单（") and "预挂 1 场" in line and "原策略 1 场" in line, line)
         self.assertIn(f"最早 {m.stamp(at, seconds=False)}", line)
-        self.assertIn("规则吃单、原策略还不会在新协议上下单，预挂开了“新协议的场次也挂”才挂；旧协议的场次照常", line)  # (1.155.38)
+        self.assertIn("原策略还不会在新协议上下单，预挂开了“新协议的场次也挂”才挂，规则吃单开了“新协议的场次也买”才买；旧协议的场次照常", line)  # (1.155.39)
         bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off"}),
                     m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: at, config=None), None)
         self.assertIn(f"⚠️ Predict 新协议：{line}", bot.diag_state(at))

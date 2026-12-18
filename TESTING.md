@@ -1,8 +1,18 @@
 # 测试与交付状态
 
-版本：1.155.38
+版本：1.155.39
 
 ## 已完成
+
+- 1.155.39（规则吃单上 Predict 新协议：开关 `RULE_PREDICT_PROTOCOL`，默认关；`/live ptest ioc`。“三套策略一起做”的第三步）
+
+  **做法**：`live.py`：`predict_fee_terms`（市场的 taker / maker 费率、指数、小数位，读不懂或超出文档范围就不下单）、`predict_fill_fee`（一笔成交的手续费）、`predict_max_fee`（买单在花费之外最多被预留的手续费）照官方 SDK 的整数步骤和取整移植；`predict_taker_ioc`（IOC 请求体：价格 = 规则价、不发滑点、CANCEL_TAKER，签好的订单部分和只挂单的请求体共用 `predict_signed`）；`PredictApi.predict_matches`（按 1～25 个订单哈希读 `/v2/orders/matches`，一页 150 条）和 `predict_fills`（只加自己哈希的那几条腿，读不懂就报错）；`/live ptest ioc`（同一张 IOC 单、价格低于买价，Predict 回 NO_MARKET_MATCH 就不用撤；授权按“花费 + 最高手续费”查，第一次读到还挂着就隔 1 秒再读）。`rules.py`：`protocol_problem`（开关关着 = 1.155.36 的 PROTOCOL_WORDS）用在发现市场和下单两处；开关打开时把之前因新协议跳过的场次 `probe_ms` 清零；`place` 对新协议的场次：先按“花费 + 最高手续费”过余额闸门，授权看 `PREDICT_EXCHANGE`，市场登记的协议和结果编号（`predict_position`）对不上就不下单，`predict_limit_amounts` + `build_predict_order` + `sign_predict_order`，请求体 `predict_taker_ioc`，记录标 `protocol / tif / fee_exp / fee_hold`；`send` 发 `create_predict_order`；读单、按哈希找单走 `read_order`（新协议用 `/v2/orders/{hash}`）；新协议的单读到新成交时先读成交记录（`v2_fills`：加起来和订单记录的成交份数对上才用，写 `fee_paid / fills_read`，对不上或读失败就先按限价记、下次读单和结算时再读）；撤单 `remove_ids(predict=True)` 走 `/v2/orders/remove`、每次最多 100 张，急停时两种协议的单各走各的、同时发；`before_send` 按 `preopen.signed_of` 读请求体、闸门加上手续费预留。记账：`fee_usd`（读到的实付 + 之后新成交按限价估）、`kept_shares`（新协议的份额不扣手续费）、`hold_of`（在途的单加上手续费预留），用在 `cost / net / course_part / spent_on / spent_since / pending_usd`；只记录模式在新协议场次上也按新协议记。`/rules` 多一行 `protocol_line`。`main.py`：`RuleSettings.predict_protocol`、控制台一项、`PROTOCOL_WORDS` 和提醒、`/diag` 一行的说法。
+
+  **测试**：`test_predict_rules`（新，18 项）——开关关着跳过、打开后下一轮就找到并买；IOC 请求体逐项、哈希、到期、记录标记、手续费预留；IOC 当场作废不撤单、读成交记录拿到均价和手续费、份额全额计入持仓核对、成本含手续费、结算盈亏；成交记录读不到时按限价和费率估、通知写明、结算时补读；读完之后又多成交的部分按限价估；余额和授权要够“花费 + 预留”；读单时还挂着就走 /v2 撤；急停时两种协议各走各的接口、丢了应答的按哈希在 /v2 找、超过 100 张分批；协议和编号对不上、手续费设置读不懂都不下单；只记录模式；最后一道闸门读 /v2 请求体、算上手续费预留；发出途中暂停了就当场走 /v2 撤；盘中部分和读余额之后的花费算上手续费；不能撤新协议单的客户端跳过；设置和控制台；手续费公式和官方文档、SDK 的例子逐 wei 相同；成交记录的加总和读取；IOC 请求体；`/live ptest ioc`。`test_protocol_guard` 的提示语跟着改。
+
+  **反向核对**：80 处改动逐处撤回，全部被测试抓到（第一轮 79 处，漏的“最高手续费里 p(1−p) 向上取整”补了一个除不尽的例子后抓到）。
+
+  **全量**：三套全量测试 198/198（Python 3.13、3.12、Docker 镜像），含浏览器检查。
 
 - 1.155.38（预挂上 Predict 新协议：开关 `PREOPEN_PREDICT_PROTOCOL`，默认关；`/live approve`；新协议持仓经 Gateway 领取。“三套策略一起做”的第二步，1.155.37 的 `/live ptest` 线上测通后做的）
 

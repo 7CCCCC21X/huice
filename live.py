@@ -244,13 +244,124 @@ def build_predict_order(wallet: Any, position_id: Any, maker_amount: int, taker_
             "side": int(side), "expiration": int(expiration), "builder": ZERO_HASH}
 
 
+def predict_signed(order: dict, signature: str, digest: str) -> dict:
+    """A signed Predict-protocol order as POST /v2/orders takes it: its builder null (it signed 32 zero bytes: Predict's docs — leave
+    it out or send null), its signature, its hash the one worked out here (a mismatch is refused: create_order_hash_mismatch)."""
+    return {**{k: v for k, v in order.items() if k != "builder"}, "builder": None, "signature": signature, "hash": str(digest).lower()}
+
+
 def predict_post_only(order: dict, signature: str, digest: str, price_wei: int) -> dict:
-    """1.155.38: the POST /v2/orders body of a signed Predict-protocol order resting post-only (GTD): not wrapped in data; the
-    order's builder null (it signed 32 zero bytes: Predict's docs — leave it out or send null), its hash the one worked out here
-    (a mismatch is refused: create_order_hash_mismatch); the price a wei string; CANCEL_TAKER (a post-only order that would cross
-    is refused as post-only before self-trade prevention applies). /live ptest and the pre-open mode send this same body."""
-    return {"order": {**{k: v for k, v in order.items() if k != "builder"}, "builder": None, "signature": signature, "hash": str(digest).lower()},
-            "price": str(int(price_wei)), "timeInForce": "GTD", "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}
+    """1.155.38: the POST /v2/orders body of a signed Predict-protocol order resting post-only (GTD): not wrapped in data; the price
+    a wei string; CANCEL_TAKER (a post-only order that would cross is refused as post-only before self-trade prevention applies).
+    /live ptest and the pre-open mode send this same body."""
+    return {"order": predict_signed(order, signature, digest), "price": str(int(price_wei)), "timeInForce": "GTD", "isPostOnly": True,
+            "selfTradePrevention": "CANCEL_TAKER"}
+
+
+def predict_taker_ioc(order: dict, signature: str, digest: str, price_wei: int) -> dict:
+    """1.155.39: the POST /v2/orders body of a signed Predict-protocol bid that takes what the book offers at its price and no more
+    (IOC — Predict's docs, Time in force: "cancelled at once", the unfilled part never rests, so no removal lock holds it): ``price``
+    the worst average price it accepts — the price its amounts are signed at (no slippage: none sent, so its size is its takerAmount);
+    CANCEL_TAKER (it is cancelled rather than match a resting order of this account's). The rule taker's orders (rules.py)."""
+    return {"order": predict_signed(order, signature, digest), "price": str(int(price_wei)), "timeInForce": "IOC",
+            "selfTradePrevention": "CANCEL_TAKER"}
+
+
+PREDICT_PRICE_SLACK = 990_000_000_000_000_000  # (the SDK's: the lowest price a taking bid's fill can reach is the market's tick less 1%)
+
+
+def predict_fee_terms(market: dict, default_bps: int = 200) -> tuple[int, int, int, int]:
+    """1.155.39: a Predict-protocol market's fee terms as its record states them (Predict's docs, Fees: read from the market, not part of
+    the order): (taker rate feeRateBps, maker rate makerFeeBps, exponent feeExponent, decimalPrecision). A rate it does not state is
+    ``default_bps`` for a taker, 0 for a maker; an exponent 1; two decimals. ValueError for a figure outside what Predict documents
+    (rates 0–10,000 bps, exponent 1–10, 2 or 3 decimals) — no order is worked out on terms this code cannot read."""
+    def number(key: str, default: int) -> int:
+        value = market.get(key) if isinstance(market, dict) else None
+        if value in (None, ""):
+            return default
+        try:
+            return int(str(value))
+        except (TypeError, ValueError):
+            raise ValueError(f"市场的 {key} 读不懂：{value!r}") from None
+    taker, maker, exponent, decimals = number("feeRateBps", int(default_bps)), number("makerFeeBps", 0), number("feeExponent", 1), number("decimalPrecision", 2)
+    if not (0 <= taker <= 10_000 and 0 <= maker <= 10_000):
+        raise ValueError(f"市场的手续费率 {taker}／{maker} bps 不在 0～10000 之间")
+    if not 1 <= exponent <= 10:
+        raise ValueError(f"市场的手续费指数 {exponent} 不在 1～10 之间")
+    if decimals not in (2, 3):
+        raise ValueError(f"市场的价格小数位 {decimals} 不是 2 或 3")
+    return taker, maker, exponent, decimals
+
+
+def predict_fill_fee(rate_bps: Any, exponent: Any, price_wei: Any, shares_wei: Any) -> int:
+    """1.155.39: the fee one fill pays on Predict's new protocol, in USDT wei (Predict's docs, Fees; the SDK's get_predict_fill_fee, its
+    integer steps): rate / 10,000 × (p(1 − p))^exponent × shares, rounded down. A bid pays it on top of what it spends; an ask has it
+    taken from what it receives. 0 for no rate, no shares or a price outside (0, 1]."""
+    rate, e, price, shares = int(rate_bps), int(exponent), int(price_wei), int(shares_wei)
+    if rate <= 0 or price <= 0 or price > WEI or shares <= 0:
+        return 0
+    base, m = price * (WEI - price) // WEI, WEI
+    for _ in range(max(e, 0)):
+        m = m * base // WEI
+    return rate * m * shares // (10_000 * WEI)
+
+
+def predict_max_fee(maker_amount: Any, taker_amount: Any, taker_bps: Any, maker_bps: Any, exponent: Any, decimals: Any,
+                    time_in_force: str = "IOC", post_only: bool = False) -> int:
+    """1.155.39: what Predict holds for a bid's fee on top of its spend (Predict's docs, Fees: "The most a bid can be charged, whatever
+    price it fills at"; the SDK's get_predict_max_fee, its integer steps and roundings), in USDT wei, rounded up. Spending a fixed
+    amount, the fee per dollar follows (p(1 − p))^e / p: largest at the lowest price the order can reach — the market's tick less 1%
+    for one that can take — or at (e − 1)/(2e − 1), never above its signed price. A post-only GTD order only rests: its own price, the
+    maker rate; an IOC or FOK order only takes: the taker rate; a GTD one that can do both: the higher. The balance and the allowance
+    must cover the spend and this (create_order_insufficient_collateral_balance / _allowance)."""
+    maker, taker = int(maker_amount), int(taker_amount)
+    tif = str(time_in_force or "").upper()
+    resting_only = tif == "GTD" and bool(post_only)
+    can_take, can_rest = not resting_only, tif == "GTD"
+    rate = max(int(maker_bps), int(taker_bps))
+    if not can_take:
+        rate = int(maker_bps)
+    if not can_rest:
+        rate = int(taker_bps)
+    if rate <= 0 or taker <= 0 or maker <= 0:
+        return 0
+    signed = maker * WEI // taker
+    places = min(max(int(decimals), 0), 18)
+    floor_price = (WEI // 10 ** places) * PREDICT_PRICE_SLACK // WEI if can_take else signed
+    e = int(exponent)
+    peak = 0 if e <= 1 else (e - 1) * WEI // (2 * e - 1)
+    p = min(max(peak, floor_price), signed)
+    if p <= 0 or p > WEI:
+        return 0
+    shares = -(-maker * WEI // p)
+    base, m = -(-p * (WEI - p) // WEI), WEI
+    for _ in range(max(e, 0)):
+        m = -(-m * base // WEI)
+    return -(-rate * m * shares // (10_000 * WEI))
+
+
+def predict_fills(matches: Any, digest: str) -> tuple[int, int, int]:
+    """1.155.39: an order's own fills in GET /v2/orders/matches (predict_matches): (shares, USDT at the prices filled, fee) in wei, summed
+    over every leg whose hash is the order's — the taker's, or a maker's (an order that rested). A leg whose figures do not read
+    raises: a part of the fills unread is no total to book."""
+    want = str(digest or "").strip().lower()
+    shares = spent = fee = 0
+    for m in matches or ():
+        if not isinstance(m, dict) or not want:
+            continue
+        for leg in [m.get("taker"), *(m.get("makers") or [])]:
+            if not isinstance(leg, dict) or str(leg.get("hash") or "").strip().lower() != want:
+                continue
+            try:
+                amount, price, paid = int(str(leg.get("amount"))), int(str(leg.get("price"))), int(str(leg.get("fee") or "0"))
+            except (TypeError, ValueError):
+                raise core.RemoteError(f"成交记录里这张单的数量、价格或手续费读不懂（{core.brief_error(repr(leg), 80)}）") from None
+            if amount < 0 or not 0 <= price <= WEI or paid < 0:
+                raise core.RemoteError(f"成交记录里这张单的数字不合常理（数量 {amount}，价格 {price}，手续费 {paid}）")
+            shares += amount
+            spent += amount * price // WEI
+            fee += paid
+    return shares, spent, fee
 
 
 def predict_position(token: Any, condition_id: Any) -> bool:
@@ -1311,6 +1422,21 @@ class PredictApi:
             raise core.RemoteError("Predict 订单应答是空的（没有任何内容），这次没读到这张单")
         row = data.get("data", data) if isinstance(data, dict) else None
         return row if isinstance(row, dict) and (row.get("id") is not None or row.get("status")) else None
+
+    async def predict_matches(self, hashes: list[str]) -> list[dict]:
+        """1.155.39: GET /v2/orders/matches for these orders (1–25 hashes): the settled matches each took part in, newest first — one
+        page of 150 (a taking order fills through a few). Each match names its taker and makers (MatchLeg: hash, signer, side,
+        positionId, amount, price, fee — the fee always USDT). What a Predict-protocol order's own record does not state: the prices
+        it filled at and the fee it paid (predict_fills). An answer that says nothing is an error, never "no fills"."""
+        wanted = [str(h).strip().lower() for h in hashes if str(h or "").strip()]
+        if not 0 < len(wanted) <= 25:
+            raise ValueError("一次按 1～25 个订单哈希查成交")
+        query = core.urllib.parse.urlencode({"orderHashes": ",".join(wanted), "first": PREDICT_PAGE_MAX})
+        data = await self.call("GET", f"/v2/orders/matches?{query}")
+        if not isinstance(data, dict) or data.get("success") is False or not isinstance(data.get("data"), list):
+            raise core.RemoteError("Predict 成交记录应答读不懂：" + ((core.http_error_text(data) if isinstance(data, dict) else "")
+                                                         or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
+        return [m for m in data["data"] if isinstance(m, dict)]
 
     async def gateway_redeem_auth(self, positions: list[list[int]], amounts: list[list[int]]) -> dict:
         """1.155.38: POST /v1/gateway/authorize/redeem — Predict's signature for one Gateway.redeem of these positions (grouped by engine
@@ -9159,6 +9285,7 @@ class LiveBot(core.Bot):
 
     PTEST_EXPIRY_S = 600  # /live ptest: its order signed to expire in ten minutes, as /live test's
     PTEST_MAX_CENTS = 2.0  # ...and, without a price given, at most 2¢ and under the best bid: a dollar's worth that rests
+    PTEST_IOC_SETTLE_S = 1.0  # /live ptest ioc: an order its first read still finds open is read again this long on (Predict's speed bump)
 
     async def live_ptest_once(self, args: list[str], now_ms: int) -> str:
         """1.155.37: /live ptest <market link or slug> [shares] [price in cents] — the real order path of Predict's new protocol
@@ -9168,16 +9295,24 @@ class LiveBot(core.Bot):
         POST /v2/orders/remove and read once more. It rests seconds; signed for ten minutes should every step after the first
         fail. Only a category the API states on the new protocol (core.note_protocol); the official test markets are the place
         for it (two a day: predict.fun/market/…). Arguments held as /live test's: never at or above the best ask, worth
-        LIVE_MAX_ORDER_USD at the most (LIVE_TEST_HARD_USD under the hard switch), a price at or above the best bid refused."""
+        LIVE_MAX_ORDER_USD at the most (LIVE_TEST_HARD_USD under the hard switch), a price at or above the best bid refused.
+        1.155.39: /live ptest ioc <market> — the same bid sent as the rule taker sends its orders on the new protocol (IOC: what the
+        book offers at its price at once, the rest cancelled by Predict there and then), priced under the best bid, so it matches
+        nothing: the IOC body checked end to end — taken (201), closed by Predict unfilled (NO_MARKET_MATCH) — with nothing bought;
+        the allowance checked for the spend and the most its fee can be (predict_max_fee: Predict holds it)."""
         if not self.live.ready:
             return f"未就绪：{self.live.not_ready_why}"
         words = [a.strip() for a in args if a and a.strip()]
+        ioc = bool(words) and words[0].lower() == "ioc"
+        if ioc:
+            words = words[1:]
         numbers = [w for w in words if re.fullmatch(r"\d+(\.\d+)?", w)]
         named = next((w for w in words if w not in numbers), "")
         slug = named.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
         if not slug or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,200}", slug):
-            return ("用法：/live ptest <新协议市场的链接或 slug> [份数] [价格¢]。官方每天开一对测试市场，"
-                    "例如 /live ptest https://predict.fun/market/bitcoin-above-44-500-on-december-18th-2026")
+            return ("用法：/live ptest [ioc] <新协议市场的链接或 slug> [份数] [价格¢]。官方每天开一对测试市场，"
+                    "例如 /live ptest https://predict.fun/market/bitcoin-above-44-500-on-december-18th-2026；"
+                    "加 ioc 是按规则吃单的方式发（立即成交、没成交的当场作废），价格低于盘口买价、不会成交")
         shares_given = float(numbers[0]) if numbers else None
         cents_given = float(numbers[1]) if len(numbers) > 1 else None
         try:
@@ -9228,28 +9363,42 @@ class LiveBot(core.Bot):
         if notional > most + 1e-9:
             return f"❌ 测试单 ${notional:,.2f} 超过 ${most:g}：减少份数或降低价格（不给份数和价格时约 $1）"
         try:
+            amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
+            # 1.155.39: what Predict holds for the fee on top of the spend — 0 for a post-only bid where makers pay nothing (Predict's docs:
+            # a post-only order fills at its own price, at the maker rate); an IOC one the most it could be charged as a taker
+            taker_bps, maker_bps, exponent, _ = predict_fee_terms(market, int(self.config.predict_fee_bps))
+            hold = predict_max_fee(amounts["maker"], amounts["taker"], taker_bps, maker_bps, exponent, decimals, "IOC" if ioc else "GTD", not ioc)
+        except Exception as error:
+            return f"构造新协议测试订单失败：{core.clean_error(error) or type(error).__name__}"
+        try:
             allowance = await self.live.chain.allowance("PREDICT_EXCHANGE")
         except Exception as error:
             return f"读取新协议交易所的 USDT 授权失败：{core.clean_error(error) or type(error).__name__}"
-        if allowance < to_wei(notional):
+        if allowance < amounts["maker"] + hold:
             return ("❌ 新协议交易所（" + self.live.wallet.addresses["PREDICT_EXCHANGE"] + f"）的 USDT 授权只有 ${from_wei(allowance):,.2f}，"
-                    "不够这张测试单：发 /live approve 补发这一笔授权交易（签名钱包要有一点 BNB；命令行是 python main.py --approve），或在网站的新协议市场交易一次")
+                    f"不够这张测试单" + (f"（${notional:,.2f}，另加最多 ${from_wei(hold):,.4f} 手续费）" if hold else "")
+                    + "：发 /live approve 补发这一笔授权交易（签名钱包要有一点 BNB；命令行是 python main.py --approve），或在网站的新协议市场交易一次")
         try:
-            amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
             order = build_predict_order(self.live.wallet, position, amounts["maker"], amounts["taker"], int(now_ms // 1000) + self.PTEST_EXPIRY_S,
                                         now_s=now_ms / 1000)
             digest, signature = self.live.wallet.sign_predict_order(order)
         except Exception as error:
             return f"构造新协议测试订单失败：{core.clean_error(error) or type(error).__name__}"
         digest = digest.lower()
-        body = predict_post_only(order, signature, digest, amounts["price"])  # (1.155.38: the pre-open mode's body too)
+        # (1.155.38: the pre-open mode's body too; 1.155.39: an IOC one the rule taker's)
+        body = (predict_taker_ioc if ioc else predict_post_only)(order, signature, digest, amounts["price"])
         name = f"{record.get('title') or slug}｜{market.get('title') or ''}｜{outcome.get('name') or '结果 1'}"
-        lines = [f"🧪 新协议挂单测试（{self.live.wallet.kind}）：{name} 买 {core.cents(float(price))} × {float(shares):g} 份 ≈ ${notional:,.2f}，"
-                 f"只挂单（post-only）、10 分钟后到期；盘口最高买价 {core.cents(best_bid)}"]
+        if ioc:
+            lines = [f"🧪 新协议吃单测试（IOC，{self.live.wallet.kind}）：{name} 买 {core.cents(float(price))} × {float(shares):g} 份 ≈ ${notional:,.2f}，"
+                     f"按规则吃单的方式发：立即成交、没成交的部分 Predict 当场作废。价格低于盘口最高买价 {core.cents(best_bid)}（最低卖价 "
+                     f"{core.cents(best_ask)}），预期一份不成交、Predict 当场作废（NO_MARKET_MATCH）；手续费最多预留 ${from_wei(hold):,.4f}"]
+        else:
+            lines = [f"🧪 新协议挂单测试（{self.live.wallet.kind}）：{name} 买 {core.cents(float(price))} × {float(shares):g} 份 ≈ ${notional:,.2f}，"
+                     f"只挂单（post-only）、10 分钟后到期；盘口最高买价 {core.cents(best_bid)}"]
         lines += await self.live_test_leftovers(now_ms)
         own = len(lines)
         test = {"at": now_ms, "market": name, "market_id": str(market.get("id")), "price": float(price), "shares": float(shares), "hash": digest,
-                "order_id": "", "expires_ms": int(order["expiration"]) * 1000, "protocol": core.PREDICT_PROTOCOL}
+                "order_id": "", "expires_ms": int(order["expiration"]) * 1000, "protocol": core.PREDICT_PROTOCOL, **({"ioc": True} if ioc else {})}
         kept = self.store.get(self.LIVE_TEST_OPEN)
         kept = dict(kept) if isinstance(kept, dict) else {}
         try:  # (as /live test: its hash on disk before the request — an answer lost is found again by it)
@@ -9286,21 +9435,31 @@ class LiveBot(core.Bot):
         oid = test["order_id"] = result["order_id"]
         echoed = str(result.get("hash") or "").lower()
         lines.append(found or f"1/4 下单成功：订单 #{oid}" + ("" if not echoed or echoed == digest else f"（⚠️ Predict 回的哈希 {echoed[:12]}… 和本机算的不一样）"))
+        row = None
         try:
             row = await self.live.api.predict_order(digest)
-            lines.append("2/4 按哈希读回：" + (f"status {row.get('status')}，amount {row.get('amount')}，amountFilled {row.get('amountFilled')}"
+            if ioc and isinstance(row, dict) and str(row.get("status") or "").upper() == "OPEN":
+                # (an IOC order Predict holds a moment before the book — its speed bump, 150–250 ms on the up/down series: read once more)
+                await asyncio.sleep(self.PTEST_IOC_SETTLE_S)
+                row = await self.live.api.predict_order(digest)
+            lines.append("2/4 按哈希读回：" + (f"status {row.get('status')}" + (f"（{row.get('statusReason')}）" if row.get("statusReason") else "")
+                                           + f"，timeInForce {row.get('timeInForce') or '?'}，amount {row.get('amount')}，amountFilled {row.get('amountFilled')}"
                                            + (f"，撤单锁到 {row.get('removalLockedUntil')}" if row.get("removalLockedUntil") else "")
                                            if isinstance(row, dict) else "Predict 说没有这张单"))
         except Exception as error:
             lines.append(f"2/4 按哈希读回失败：{core.clean_error(error) or type(error).__name__}")
         cancelled = gone = False
-        try:
-            removed = await self.live.api.remove_predict_orders([oid])
-            cancelled = oid in removed["removed"] or oid in removed["pending"]
-            lines.append("3/4 撤单：" + ("已撤" if oid in removed["removed"] else "已受理、等撮合确认" if oid in removed["pending"]
-                                       else f"没撤成（noop {removed['noop']}，rejected {removed['rejected']}）"))
-        except Exception as error:
-            lines.append(f"3/4 撤单失败：{core.clean_error(error) or type(error).__name__}；这张单 10 分钟后自动过期，也可在网站撤")
+        if ioc and isinstance(row, dict) and str(row.get("status") or "").upper() not in {"", "OPEN"}:
+            cancelled = True  # (an IOC order: what did not fill Predict cancelled itself — nothing to remove)
+            lines.append("3/4 不用撤：IOC 单没成交的部分 Predict 已经当场作废")
+        else:
+            try:
+                removed = await self.live.api.remove_predict_orders([oid])
+                cancelled = oid in removed["removed"] or oid in removed["pending"]
+                lines.append("3/4 撤单：" + ("已撤" if oid in removed["removed"] else "已受理、等撮合确认" if oid in removed["pending"]
+                                           else f"没撤成（noop {removed['noop']}，rejected {removed['rejected']}）"))
+            except Exception as error:
+                lines.append(f"3/4 撤单失败：{core.clean_error(error) or type(error).__name__}；这张单 10 分钟后自动过期，也可在网站撤")
         try:
             final = await self.live.api.predict_order(digest)
             if final is None:
@@ -9963,6 +10122,7 @@ class LiveBot(core.Bot):
             lines.append("\n最近挂单测试：" + str(last).split("\n")[0].removeprefix("🧪 挂单测试 ") + "…（/live test 重跑）")
         lines.append("\n/live mode off|pause|on｜pause｜resume｜cancel all｜redeem｜redeem check｜redeem forget <市场号>｜check｜orders｜positions｜test [市场] [份数] [价格¢]"
                      "｜ptest <新协议市场链接> [份数] [价格¢]（1.155.37：在 Predict 新协议的市场上挂一张约 $1 的只挂单再撤掉）"
+                     "｜ptest ioc <新协议市场链接>（1.155.39：同样一张单按规则吃单的方式发——立即成交、没成交的当场作废；价格低于买价，不会成交）"
                      "｜approve [check]（1.155.38：发送缺的授权交易，含新协议交易所；check 只看不发）")
         if getattr(self, "preopen", None) is not None:
             # no html.escape here: the /live reply is sent with Bot.tell's to_html, which escapes the whole text once; escaping the
