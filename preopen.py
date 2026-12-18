@@ -6996,8 +6996,6 @@ class Controller:
             # as prepared, then again as placing a few lines on: each a wait for the disk, on the event loop, in front of both
             # requests). No other task runs between here and that save: nothing awaits
             self.ledger.hold(pair)
-            if v2:
-                self.__dict__["_v2_seen"] = True  # (v2_reads: the snapshot reads /v2's open orders from now on)
         sides: list[str] = []
         try:
             for side in ("up", "down"):
@@ -7836,7 +7834,7 @@ class Controller:
     def v2_reads(self) -> bool:
         """1.155.38: whether the account snapshot reads Predict's new protocol's open orders too (GET /v2/orders) — PREOPEN_PREDICT_PROTOCOL
         on, or a record of that protocol among the ledger's (the switch turned off with its orders still resting: they are read, withdrawn
-        and booked as ever). Looked for in the ledger once; a placement on that protocol sets it."""
+        and booked as ever: a change of the settings starts the mode afresh, which looks for them in the ledger once)."""
         if getattr(self.settings, "predict_protocol", False):
             return True
         if self.__dict__.get("_v2_seen") is None:

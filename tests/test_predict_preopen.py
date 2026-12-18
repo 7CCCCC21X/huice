@@ -243,6 +243,10 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         await legacy.account()
         self.assertEqual(lapi.v2_lists, 0, "off, no record of the new protocol: /v2 not read")
         legacy.ledger.close()
+        fresh, fapi, _ = controller([TP.market()], PREOPEN_PREDICT_PROTOCOL="on")
+        await fresh.account()
+        self.assertEqual(fapi.v2_lists, 1, "on, nothing placed yet: /v2 read (an order of the protocol resting there is seen)")
+        fresh.ledger.close()
         ctl2, api2, _, _ = await self.placed()
         ctl2.settings = dataclasses.replace(ctl2.settings, predict_protocol=False)
         ctl2.__dict__.pop("_v2_seen", None)
@@ -276,6 +280,12 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["removed"]), 4)
         self.assertTrue(all(o["state"] == "removed" for pair in (b, legacy) for o in pair["orders"].values()))
         ctl.ledger.close()
+        ctl3, api3, _, pairs3 = await self.placed(1)
+        await ctl3.remove_unrecorded(time.monotonic() + 5)
+        self.assertEqual(sorted(i for batch in api3.v2_removed for i in batch), sorted(o["id"] for o in pairs3[0]["orders"].values()),
+                         "the way out's withdrawal: under /v2 too")
+        self.assertEqual(api3.removed, [])
+        ctl3.ledger.close()
 
     def test_the_bodies_and_the_helpers(self):
         """The signed order and its price read off either body; its signature dropped from either (in place, and in the copy the ledger
@@ -313,6 +323,10 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
                          (["1", "3"], ["4"], ["5"], 3, 1, 0.5, "limited"))
         one = {"removed": ["1"]}
         self.assertIs(p.merge_removals([one]), one)
+        gone = v2_market()
+        for o in gone["outcomes"]:
+            o.pop("onChainId")
+        self.assertEqual([o["token"] for o in L.parse_market(gone, 200).outcomes], [str(COND << 8), str(COND << 8 | 1)], "positionId where onChainId is gone")
 
     async def test_a_resting_pair_survives_a_restart(self):
         """A resting pair of the new protocol as the settings say: taken over at a start (differs: nothing), its body read as /v2's."""
@@ -339,6 +353,9 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((f["hash"], f["window"], f["market"], f["index"], f["buy"], f["shares"], f["price"], f["tx"]),
                          ("0xmine", "btc-updown-15m-1", "123", 2, True, 5.0, 0.47, "0xt"))
         self.assertEqual(p.own_fills_v2(events, acct, {})[0]["window"], "", "a market of no record: another strategy's")
+        sold = copy.deepcopy(events)
+        sold[0]["makers"][0]["side"] = "ASK"
+        self.assertFalse(p.own_fills_v2(sold, acct, {})[0]["buy"], "an ask of the account's: a sale")
         self.assertEqual(p.own_fills_v2(events, "", {}), [])
         ctl, api, _, (pair,) = await self.placed()
         ctl.owner.live.wallet = types.SimpleNamespace(maker=acct)
@@ -466,6 +483,48 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         bot3.store.put(bot3.REDEEM_SENT + "601:1", {"at": T["NOW"], "tx": "0xgw", "amount": str(10 * L.WEI), "title": "new", "predict": True})
         booked, out = await bot3.live_redeem_sent(T["NOW"], [], {}, {})
         self.assertIn("live:redeemed:601:1", booked)
+        # Predict's authorization, as its docs show it (unwrapped) or in data; four fields or an error
+        client = L.PredictApi("https://api.predict.fun/v1", "k", None)
+        client.jwt, client.jwt_exp = "jwt", int(time.time()) + 3600
+        answers, bodies = [auth, {"success": True, "data": auth}, {"success": False, "message": "market has not resolved"}, {"validFrom": "1"}], []
+
+        async def post(method, path, payload=None, *a, **k):
+            bodies.append((method, path, payload))
+            return answers.pop(0)
+        client.call = post
+        self.assertEqual(await client.gateway_redeem_auth([[COND << 8]], [[10 * L.WEI]]), auth)
+        self.assertEqual(bodies[0], ("POST", "/gateway/authorize/redeem", {"positionIds": [[str(COND << 8)]], "amounts": [[str(10 * L.WEI)]]}))
+        self.assertEqual(await client.gateway_redeem_auth([[1]], [[1]]), auth, "in data")
+        for _ in range(2):
+            with self.assertRaises(m.RemoteError):
+                await client.gateway_redeem_auth([[1]], [[1]])
+        # the sent note of a Predict-protocol redeem says so (the receipt's payout is read by it): a real chain's send path
+        bot4 = T["make_bot"]()
+        await bot4.live_prepare()
+
+        class GatewayChain(L.Chain):
+            def __init__(self, fake):
+                self.__dict__["fake"] = fake
+
+            def __getattr__(self, name):
+                return getattr(self.__dict__["fake"], name)
+
+            async def gateway_redeem(self, positions, amounts, auth_, sent=None):
+                await sent("0xgw4")
+                return L.Redeemed("0xgw4", 12 * L.WEI, None)
+
+            async def position_balance(self, token, owner=None):
+                return 12 * L.WEI
+        bot4.live.chain = GatewayChain(bot4.live.chain)
+        bot4.live.api.markets["601"] = api.markets["601"]
+        bot4.live.api.positions_rows = [api.positions_rows[0]]
+        bot4.live.api.gateway_redeem_auth = gateway_redeem_auth
+        notes = []
+        real_put = bot4.store.put
+        bot4.store.put = lambda key, value: (notes.append((key, value)), real_put(key, value))[1]
+        await bot4.live_redeem_pass(T["NOW"])
+        sent_notes = [v for k, v in notes if k.startswith(bot4.REDEEM_SENT)]
+        self.assertTrue(sent_notes and sent_notes[0].get("predict") is True, sent_notes)
 
     async def test_live_approve(self):
         """/live approve: the approvals --approve sends, from Telegram — the legacy tracks, then the new Exchange's once they went through;
