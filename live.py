@@ -97,7 +97,12 @@ ADDRESSES: dict[int, dict[str, str]] = {
          "YIELD_BEARING_CONDITIONAL_TOKENS": "0x9400F8Ad57e9e0F352345935d6D3175975eb1d9F",
          "YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS": "0xF64b0b318AAf83BD9071110af24D24445719A07F",
          "USDT": "0x55d398326f99059fF775485246999027B3197955",
-         "ECDSA_VALIDATOR": "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57"},
+         "ECDSA_VALIDATOR": "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57",
+         # 1.155.37: the Predict protocol's (12-17; dev.predict.fun/predict/resources/deployed-contracts): one Exchange for every
+         # market on it, the Position contract that holds its shares, the Gateway that redeems them
+         "PREDICT_EXCHANGE": "0x00000000009b45227835cf7dFfe6385d4EE937CC",
+         "PREDICT_POSITION": "0x00000000000b18E1D8f3f0E671490cD0C727B19c",
+         "PREDICT_GATEWAY": "0x00000000002617C0f2EFfe3a27B1C482f9c41090"},
     97: {"CTF_EXCHANGE": "0x2A6413639BD3d73a20ed8C95F634Ce198ABbd2d7",
          "NEG_RISK_CTF_EXCHANGE": "0xd690b2bd441bE36431F6F6639D7Ad351e7B29680",
          "NEG_RISK_ADAPTER": "0x285c1B939380B130D7EBd09467b93faD4BA623Ed",
@@ -109,7 +114,10 @@ ADDRESSES: dict[int, dict[str, str]] = {
          "YIELD_BEARING_CONDITIONAL_TOKENS": "0x38BF1cbD66d174bb5F3037d7068E708861D68D7f",
          "YIELD_BEARING_NEG_RISK_CONDITIONAL_TOKENS": "0x26e865CbaAe99b62fbF9D18B55c25B5E079A93D5",
          "USDT": "0xB32171ecD878607FFc4F8FC0bCcE6852BB3149E0",
-         "ECDSA_VALIDATOR": "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57"},
+         "ECDSA_VALIDATOR": "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57",
+         "PREDICT_EXCHANGE": "0x888888aE7C528E2Cff3118c9035AF526829Ddb5D",
+         "PREDICT_POSITION": "0x888888679f1b49EfB69977d4B8a10a488F006086",
+         "PREDICT_GATEWAY": "0x888888Cc78Dd186D233dc9A25E309B2acaBf9411"},
 }
 RPC_URLS = {56: "https://bsc-dataseed.bnbchain.org/", 97: "https://bsc-testnet-dataseed.bnbchain.org/"}
 API_BASES = {56: core.PREDICT_REST, 97: "https://api-testnet.predict.fun/v1"}  # the testnet API needs no API key
@@ -118,6 +126,14 @@ ORDER_TYPES = [("salt", "uint256"), ("maker", "address"), ("signer", "address"),
                ("tokenId", "uint256"), ("makerAmount", "uint256"), ("takerAmount", "uint256"), ("expiration", "uint256"),
                ("nonce", "uint256"), ("feeRateBps", "uint256"), ("side", "uint8"), ("signatureType", "uint8")]
 DOMAIN_TYPES = [("name", "string"), ("version", "string"), ("chainId", "uint256"), ("verifyingContract", "address")]
+# 1.155.37: the Predict protocol's order (dev.predict.fun/predict/resources/order-signing): one Exchange for every market, no fee,
+# signer, taker, nonce or signature type in it; the outcome is its positionId; ``builder`` a 32-byte tag (zero: none). Its type hash
+# and the docs' example order's struct hash are checked in tests/test_predict_v2.py
+PREDICT_EXCHANGE_NAME, PREDICT_EXCHANGE_VERSION = "predict.fun Exchange", "1"
+PREDICT_ORDER_TYPES = [("salt", "uint256"), ("maker", "address"), ("positionId", "uint256"), ("makerAmount", "uint256"),
+                       ("takerAmount", "uint256"), ("side", "uint8"), ("expiration", "uint256"), ("builder", "bytes32")]
+PREDICT_EXPIRY_MIN_S = 120             # ...its expiration: at least two minutes ahead, for every time in force...
+PREDICT_EXPIRY_MAX_S = 30 * 86_400     # ...and at most thirty days (create_order_expiry_too_soon / _too_far)
 
 
 def exchange_key(neg_risk: bool, yield_bearing: bool) -> str:
@@ -182,6 +198,49 @@ def limit_amounts(buy: bool, price_wei: int, qty_wei: int) -> dict:
     notional = price * qty // WEI
     return {"price_per_share": price, "maker": notional if buy else qty, "taker": qty if buy else notional,
             "amount": qty, "last": price, "slippage_bps": 0, "min_out": False}
+
+
+def predict_limit_amounts(buy: bool, price_wei: int, qty_wei: int, decimals: int = 2) -> dict:
+    """1.155.37: a Predict-protocol GTD order's amounts (dev.predict.fun/predict/resources/order-signing, Amounts): a bid gives
+    price × shares / 10^18 USDT for its shares — exactly: Predict refuses a bid whose product does not divide
+    (create_order_limit_amounts_mismatch) — an ask its shares for that, rounded down. The price above 0, under $1 and on the
+    market's own tick (``decimals``: its decimalPrecision — create_order_price_precision_too_high past it); the shares rounded down
+    to the hundredth (a multiple of 10^decimals wei, so the product always divides). ``price`` is the request's own field (wei)."""
+    price, qty = int(price_wei), int(qty_wei) // 10 ** 16 * 10 ** 16
+    if not 0 <= int(decimals) <= 16:
+        raise ValueError(f"市场的价格小数位 {decimals} 不在 0～16 之间")
+    if price <= 0:
+        raise ValueError("价格必须大于 0")
+    if price >= WEI:
+        raise ValueError("价格不低于 $1：买入必亏，不下单")
+    if price % 10 ** (18 - int(decimals)):
+        raise ValueError(f"价格的小数位多于这个市场允许的 {int(decimals)} 位")
+    if qty < 10 ** 16:
+        raise ValueError("数量不足 0.01 份")
+    notional = price * qty // WEI
+    if buy and notional * WEI != price * qty:  # (never with the rounding above: the guard against a change that breaks it)
+        raise ValueError("买单的金额不是整数（价格 × 份数除不尽）")
+    return {"price": price, "maker": notional if buy else qty, "taker": qty if buy else notional, "amount": qty}
+
+
+def build_predict_order(wallet: Any, position_id: Any, maker_amount: int, taker_amount: int, expiration: int, side: int = 0,
+                        salt: int | None = None, now_s: float | None = None) -> dict:
+    """1.155.37: an unsigned Predict-protocol order (a BUY unless ``side`` is 1) as PREDICT_ORDER_TYPES signs it: the uints as decimal
+    strings, side and expiration numbers (the request's own spelling), ``builder`` zero. Its expiration between PREDICT_EXPIRY_MIN_S and
+    PREDICT_EXPIRY_MAX_S from now, its outcome a positionId of decimal digits — else ValueError: Predict would refuse it."""
+    now = time.time() if now_s is None else float(now_s)
+    if not now + PREDICT_EXPIRY_MIN_S <= int(expiration) <= now + PREDICT_EXPIRY_MAX_S:
+        raise ValueError(f"新协议订单的有效期要在 {PREDICT_EXPIRY_MIN_S // 60} 分钟到 {PREDICT_EXPIRY_MAX_S // 86_400} 天之间，不下单")
+    if int(side) not in (0, 1):
+        raise ValueError("订单方向只能是 0（买）或 1（卖）")
+    position = str(position_id).strip()
+    if not (position.isascii() and position.isdigit() and 0 < int(position) < 1 << 256):
+        raise ValueError("新协议订单缺少结果的 positionId")
+    if not (0 < int(maker_amount) < 1 << 256 and 0 < int(taker_amount) < 1 << 256):
+        raise ValueError("订单金额必须大于 0")
+    return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else int(salt)), "maker": wallet.maker,
+            "positionId": position, "makerAmount": str(int(maker_amount)), "takerAmount": str(int(taker_amount)),
+            "side": int(side), "expiration": int(expiration), "builder": ZERO_HASH}
 
 
 def _eth() -> Any:
@@ -278,6 +337,31 @@ class Wallet:
             return digest, self.kernel_sign_plain(digest)
         _, _, encode_typed_data, _, _, _ = _eth()
         signed = self.account.sign_message(encode_typed_data(full_message=self.typed_data(order, neg_risk, yield_bearing)))
+        return digest, "0x" + signed.signature.hex()
+
+    def predict_typed_data(self, order: dict) -> dict:
+        """1.155.37: a Predict-protocol order's EIP-712 typed data: the one Exchange's domain ("predict.fun Exchange", version 1) —
+        no variant by neg-risk or yield-bearing — and PREDICT_ORDER_TYPES."""
+        return {"types": {"EIP712Domain": [{"name": n, "type": t} for n, t in DOMAIN_TYPES],
+                          "Order": [{"name": n, "type": t} for n, t in PREDICT_ORDER_TYPES]},
+                "primaryType": "Order",
+                "domain": {"name": PREDICT_EXCHANGE_NAME, "version": PREDICT_EXCHANGE_VERSION, "chainId": self.chain_id,
+                           "verifyingContract": self.addresses["PREDICT_EXCHANGE"]},
+                "message": {name: order[name] for name, _ in PREDICT_ORDER_TYPES}}
+
+    def predict_order_hash(self, order: dict) -> str:
+        """...its hash: keccak256(0x1901 ‖ the Exchange's domain separator ‖ the order's struct hash), by eth_account's own encoder."""
+        _, _, encode_typed_data, hash_eip191, _, _ = _eth()
+        return "0x" + hash_eip191(encode_typed_data(full_message=self.predict_typed_data(order))).hex()
+
+    def sign_predict_order(self, order: dict) -> tuple[str, str]:
+        """(order hash, signature) of a Predict-protocol order. A plain wallet signs the typed data; a Predict account wraps the hash as
+        it wraps every signature of its (kernel_sign — the docs: "exactly as it signs a legacy one, with H the Predict order's hash")."""
+        digest = self.predict_order_hash(order)
+        if self.predict_account:
+            return digest, self.kernel_sign(digest)
+        _, _, encode_typed_data, _, _, _ = _eth()
+        signed = self.account.sign_message(encode_typed_data(full_message=self.predict_typed_data(order)))
         return digest, "0x" + signed.signature.hex()
 
     def direct_off(self, why: str) -> None:
@@ -868,10 +952,17 @@ class PredictApi:
         # 1.154.17: the last answered requests' round trips, (method, ms) — the request alone: after the key's pace and this client's
         # gate, in the pool's thread and back (/rules: how far Predict is — the rule taker's race is the network's)
         self.trips: collections.deque = collections.deque(maxlen=300)
-        self.orders_complete = self.positions_complete = True  # the last list read came whole (every page)
+        self.orders_complete = self.positions_complete = self.predict_orders_complete = True  # the last list read came whole (every page)
         # 1.154.7: path -> (requests, rows of a full page) of its last paged read: what Predict really gives a page (LIVE_ORDERS_PAGE asks
         # for ORDERS_PAGE; a server cap below it would go unseen) and how many pages a read took (the snapshot's pace counts requests)
         self.paged_stats: dict[str, tuple[int, int]] = {}
+
+    def url(self, path: str) -> str:
+        """A request's address: the base (…/v1) and the path — or, for a Predict-protocol path (1.155.37: /v2/…, the new protocol's
+        order endpoints), the API's root and the path."""
+        if path.startswith("/v2/"):
+            return (self.base[:-3] if self.base.endswith("/v1") else self.base) + path
+        return self.base + path
 
     def headers(self) -> dict[str, str]:
         out = {}
@@ -899,7 +990,7 @@ class PredictApi:
         now = time.monotonic()
         left = self.blocked_until - now
         apart = max(self.bucket_until("general_until"), self.bucket_until("orders_until"))
-        if (left > 0 and method == "POST" and path == "/orders/remove" and self.bucket_until("trade_until") <= now
+        if (left > 0 and method == "POST" and core.predict_tail(path) == "/orders/remove" and self.bucket_until("trade_until") <= now
                 and self.blocked_until <= apart):
             return 0.0
         return left
@@ -962,12 +1053,12 @@ class PredictApi:
         # here too: nothing goes out into it — refused by the client (status 0, retry_after), so an order is deferred, not failed
         if (left := self.cooling(method, path)) > 0:
             raise core.RemoteError(f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）", int(left) + 1)
-        if method == "POST" and path == "/orders" and (check := ORDER_SEND_CHECK.get()) is not None and (why := check()):
+        if method == "POST" and core.predict_tail(path) == "/orders" and (check := ORDER_SEND_CHECK.get()) is not None and (why := check()):
             raise SendRefused(why)  # 1.150.0: judged again inside the slot (see ORDER_SEND_CHECK) — never sent
         try:
             if (pool := getattr(self, "pool", None)) is not None:  # 1.154.23: threads of this client's own (the rule taker's: core.first_pool)
-                return await core.predict_blocking(core._http_get, self.base + path, payload, timeout, self.headers(), pool=pool)
-            return await core.predict_blocking(core._http_get, self.base + path, payload, timeout, self.headers())
+                return await core.predict_blocking(core._http_get, self.url(path), payload, timeout, self.headers(), pool=pool)
+            return await core.predict_blocking(core._http_get, self.url(path), payload, timeout, self.headers())
         except core.RemoteError as error:
             if error.retry_after or http_status(error) == 429:
                 until = time.monotonic() + max(error.retry_after, self.BACKOFF_SECONDS)
@@ -1126,6 +1217,60 @@ class PredictApi:
             raise core.RemoteError("撤单被拒绝：" + ((core.http_error_text(answer) if isinstance(answer, dict) else "")
                                                    or core.brief_error(json.dumps(answer, ensure_ascii=False), 120)))
         return {"removed": [str(i) for i in (data.get("removed") or [])], "noop": [str(i) for i in (data.get("noop") or [])]}
+
+    # --- 1.155.37: the Predict protocol's orders (dev.predict.fun/predict/trading/…): under /v2, on the API's root (url) — the body
+    # of an order or a removal not wrapped in "data"; the order's id a decimal string too large for a JavaScript number
+    async def create_predict_order(self, body: dict) -> dict:
+        """POST /v2/orders -> {"order_id", "hash", "removal_locked_until"}; success=false a refusal in Predict's own words
+        (OrderRejected), an answer that says nothing an error that leaves the order to be looked for by its hash — as create_order."""
+        answer = await self.authed("POST", "/v2/orders", body, timeout=20, priority=True)
+        data = answer.get("data") if isinstance(answer, dict) else None
+        if isinstance(answer, dict) and answer.get("success") is False:
+            # (its error code beside its words: /v2 names each rule an order broke — create_order_hash_mismatch, …_expiry_too_soon)
+            code, why = str(answer.get("error") or "") if isinstance(answer.get("error"), str) else "", core.http_error_text(answer)
+            raise OrderRejected("下单被拒绝：" + (f"{code}：" if code and code not in why else "") + (why or "Predict 没有说明原因"))
+        if not isinstance(data, dict):
+            raise core.RemoteError("下单应答没有可读的内容（订单可能已被接受，按哈希核对）：" + core.brief_error(json.dumps(answer, ensure_ascii=False), 120))
+        order_id = str(data.get("orderId") or data.get("id") or "")
+        if not order_id:
+            raise core.RemoteError("下单应答没有订单号：" + core.brief_error(json.dumps(answer, ensure_ascii=False), 120))
+        return {"order_id": order_id, "hash": str(data.get("orderHash") or data.get("hash") or "").lower(),
+                "removal_locked_until": data.get("removalLockedUntil")}
+
+    async def remove_predict_orders(self, ids: list[str]) -> dict:
+        """POST /v2/orders/remove, up to 100 ids -> {"removed", "noop", "rejected", "pending"}: rejected — not removable yet (its
+        removalLockedUntil not passed); pending — accepted, the book's confirmation still to come (until then it can match)."""
+        if not 0 < len(ids) <= 100:
+            raise ValueError("新协议一次最多撤 100 张单")
+        answer = await self.authed("POST", "/v2/orders/remove", {"ids": [str(i) for i in ids]}, timeout=API_TIMEOUT, priority=True)
+        data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else answer
+        if not isinstance(data, dict) or (isinstance(answer, dict) and answer.get("success") is False):
+            raise core.RemoteError("撤单被拒绝：" + ((core.http_error_text(answer) if isinstance(answer, dict) else "")
+                                                   or core.brief_error(json.dumps(answer, ensure_ascii=False), 120)))
+        return {k: [str(i) for i in (data.get(k) or [])] for k in ("removed", "noop", "rejected", "pending")}
+
+    async def predict_order(self, hash_: str) -> dict | None:
+        """GET /v2/orders/{hash}: one Predict-protocol order of this wallet's, open or closed — id, status (OPEN, FILLED, EXPIRED,
+        CANCELLED, INVALIDATED), statusReason, amount, amountFilled, amountRemaining, removalLockedUntil …; None when Predict knows
+        nothing of it (404). An answer that says nothing is an error, never "gone" (as order)."""
+        try:
+            data = await self.authed("GET", f"/v2/orders/{core.path_seg(hash_)}")
+        except core.RemoteError as error:
+            if http_status(error) == 404:
+                return None
+            raise
+        if isinstance(data, dict) and data.get("success") is False:
+            raise core.RemoteError("Predict 接口返回 success=false：" + (core.http_error_text(data) or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
+        if data == {}:
+            raise core.RemoteError("Predict 订单应答是空的（没有任何内容），这次没读到这张单")
+        row = data.get("data", data) if isinstance(data, dict) else None
+        return row if isinstance(row, dict) and (row.get("id") is not None or row.get("status")) else None
+
+    async def predict_orders(self, status: str = "OPEN", max_pages: int | None = None) -> list[dict]:
+        """GET /v2/orders (newest first), every page: the wallet's Predict-protocol orders of a status; predict_orders_complete says
+        whether the list came whole (ORDERS_PAGE a page: /v2 refuses a page size outside 1–150, where /v1 took the nearest)."""
+        rows, self.predict_orders_complete = await self.paged("/v2/orders", {"status": status}, max_pages=max_pages)
+        return rows
 
     ORDERS_PAGE = 50      # orders per page (the API pages with first / after and answers a cursor)
     ORDERS_PAGES_MAX = 20  # ...and this many pages at most in one read (1000 orders)
@@ -1936,8 +2081,12 @@ class Chain:
             return ""
         return "mined" if isinstance(found, dict) and found.get("blockNumber") else "queued"
 
-    def approval_steps(self, yield_bearing: bool) -> list[tuple[str, str, str]]:
-        """(label, kind, spender) for one market track, as the SDK's setApprovals sets them."""
+    def approval_steps(self, yield_bearing: bool, predict: bool = False) -> list[tuple[str, str, str]]:
+        """(label, kind, spender) for one market track, as the SDK's setApprovals sets them. 1.155.37: ``predict`` — the Predict
+        protocol's track (dev.predict.fun/predict/trading/approvals): one USDT allowance for its Exchange covers every market on it;
+        selling needs none (the Exchange moves positions by a permission of its own), nor do redeems."""
+        if predict:
+            return [("USDT 额度 → 新协议交易所", "20", "PREDICT_EXCHANGE")]
         prefix = "YIELD_BEARING_" if yield_bearing else ""
         ct, ex, nex, adapter = (prefix + k for k in ("CONDITIONAL_TOKENS", "CTF_EXCHANGE", "NEG_RISK_CTF_EXCHANGE", "NEG_RISK_ADAPTER"))
         # 1.150.0 (audit RDM-YB-NEGRISK-APPROVAL): the multi-outcome exchange and the adapter are operators on the track's
@@ -1952,9 +2101,9 @@ class Chain:
                 (f"{word}结果代币 → 多结果适配器", f"1155:{nct}", adapter),
                 (f"{word}USDT 额度 → 交易所", "20", ex), (f"{word}USDT 额度 → 多结果交易所", "20", nex)]
 
-    async def check_approvals(self, yield_bearing: bool = False) -> list[tuple[str, bool]]:
+    async def check_approvals(self, yield_bearing: bool = False, predict: bool = False) -> list[tuple[str, bool]]:
         out = []
-        for label, kind, spender in self.approval_steps(yield_bearing):
+        for label, kind, spender in self.approval_steps(yield_bearing, predict):
             if kind == "20":
                 ok = await self.allowance(spender) >= 10 ** 24  # a million USDT: effectively unlimited
             else:
@@ -1962,10 +2111,10 @@ class Chain:
             out.append((label, ok))
         return out
 
-    async def set_approvals(self, yield_bearing: bool = False, log: Any = None) -> list[tuple[str, str]]:
+    async def set_approvals(self, yield_bearing: bool = False, log: Any = None, predict: bool = False) -> list[tuple[str, str]]:
         """Every missing approval of one track, one transaction each; (label, outcome) per step."""
         out = []
-        for label, kind, spender in self.approval_steps(yield_bearing):
+        for label, kind, spender in self.approval_steps(yield_bearing, predict):
             try:
                 if kind == "20":
                     if await self.allowance(spender) >= 10 ** 24:
@@ -2255,7 +2404,7 @@ class LiveTrader:
             # for YIELD_BEARING_*_EXCHANGE (exchange_key), and live_room's gate only refuses a key it has read: with just the
             # two standard keys an account lacking the yield-bearing allowance sent orders Predict / the chain then rejected,
             # over and over, while the page said approvals were fine.
-            keys = [exchange_key(neg, yb) for yb in (False, True) for neg in (False, True)]
+            keys = [exchange_key(neg, yb) for yb in (False, True) for neg in (False, True)] + ["PREDICT_EXCHANGE"]  # (1.155.37: the new protocol's)
             found = await asyncio.gather(*(self.chain.allowance(k) for k in keys))
             self.approvals = {k: v >= 10 ** 20 for k, v in zip(keys, found)}  # ≥ 100 USDT of allowance counts as set (the page's ✓)
             self.allowances = {k: int(v) for k, v in zip(keys, found)}
@@ -2309,6 +2458,7 @@ class LiveTrader:
             lines.append("授权：交易所 USDT 额度 " + ("✓" if self.approvals.get("CTF_EXCHANGE") else "✗")
                          + "｜多结果交易所 " + ("✓" if self.approvals.get("NEG_RISK_CTF_EXCHANGE") else "✗")
                          + "｜收益型 " + ("✓" if yb_ok else "✗")
+                         + "｜新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗")
                          + ("" if std_ok else "（python main.py --approve，或在网站交易一次）")
                          + ("" if yb_ok or not std_ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"))
         else:
@@ -2345,6 +2495,7 @@ class LiveTrader:
             rows.append({"k": "授权", "v": "交易所 USDT 额度 " + ("✓" if self.approvals.get("CTF_EXCHANGE") else "✗")
                          + "，多结果交易所 " + ("✓" if self.approvals.get("NEG_RISK_CTF_EXCHANGE") else "✗")
                          + "，收益型交易所 " + ("✓" if yb_ok else "✗")
+                         + "，新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗")
                          + ("" if ok else "（python main.py --approve，或在网站交易一次）")
                          + ("" if yb_ok or not ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"),
                          "tone": "bad" if not ok else "ok" if yb_ok else "warn"})
@@ -8402,6 +8553,8 @@ class LiveBot(core.Bot):
             return self.live_release_command(words, now_ms)
         if action == "test":
             return await self.live_test(args, now_ms)
+        if action == "ptest":  # 1.155.37: the same test on a market of Predict's new protocol (/v2)
+            return await self.live_test(args, now_ms, predict=True)
         if action == "mode":
             return await self.live_set_mode(args[0] if args else "")
         if action == "redeem":
@@ -8646,8 +8799,9 @@ class LiveBot(core.Bot):
     LIVE_TEST_PRICE = 0.02  # never above this, and always under the best bid: it rests, it does not trade
     LIVE_TEST_HARD_USD = 2.0  # LIVE_TRADING_ALLOWED=off: the most a test is worth, whatever is saved (a minimum order at any price is under it)
 
-    async def live_test(self, args: list[str], now_ms: int) -> str:
-        """/live test and the page's 挂单测试: one at a time (live_test_once)."""
+    async def live_test(self, args: list[str], now_ms: int, predict: bool = False) -> str:
+        """/live test and the page's 挂单测试: one at a time (live_test_once); /live ptest the same on Predict's new protocol
+        (live_ptest_once, 1.155.37) — one at a time with the other kind too."""
         # 1.155.14 (an outside audit, 12-07: D3): a second test while one runs — Telegram beside the page, two tabs, the page asking
         # again after its own timeout — is refused: run side by side, the two shared "live:test", the verdict (live_test_failed)
         # and LIVE_TEST_OPEN's read-modify-write, so one test's record, its result or an unresolved order's hash was lost
@@ -8655,7 +8809,7 @@ class LiveBot(core.Bot):
             return "❌ 上一次挂单测试还没做完（下单、核对、撤单要几秒到一分多钟）：等它的结果出来再测"
         self.live_test_busy = True
         try:
-            return await self.live_test_once(args, now_ms)
+            return await (self.live_ptest_once(args, now_ms) if predict else self.live_test_once(args, now_ms))
         finally:
             self.live_test_busy = False
 
@@ -8824,6 +8978,167 @@ class LiveBot(core.Bot):
         # whose lookup failed — a line of live_test_leftovers — failed a clean one)
         return self.live_test_done(record, lines, ok=gone and not any("失败" in line for line in lines[own:]), unresolved=not gone)
 
+    PTEST_EXPIRY_S = 600  # /live ptest: its order signed to expire in ten minutes, as /live test's
+    PTEST_MAX_CENTS = 2.0  # ...and, without a price given, at most 2¢ and under the best bid: a dollar's worth that rests
+
+    async def live_ptest_once(self, args: list[str], now_ms: int) -> str:
+        """1.155.37: /live ptest <market link or slug> [shares] [price in cents] — the real order path of Predict's new protocol
+        checked end to end, as /live test checks the legacy one: a post-only GTD bid on the market's first outcome (on its own
+        tick: decimalPrecision), under the best bid, worth Predict's minimum of 1 USDT — signed for the one Exchange, sent to
+        POST /v2/orders with its hash (the API checks it: create_order_hash_mismatch), read back by that hash, removed through
+        POST /v2/orders/remove and read once more. It rests seconds; signed for ten minutes should every step after the first
+        fail. Only a category the API states on the new protocol (core.note_protocol); the official test markets are the place
+        for it (two a day: predict.fun/market/…). Arguments held as /live test's: never at or above the best ask, worth
+        LIVE_MAX_ORDER_USD at the most (LIVE_TEST_HARD_USD under the hard switch), a price at or above the best bid refused."""
+        if not self.live.ready:
+            return f"未就绪：{self.live.not_ready_why}"
+        words = [a.strip() for a in args if a and a.strip()]
+        numbers = [w for w in words if re.fullmatch(r"\d+(\.\d+)?", w)]
+        named = next((w for w in words if w not in numbers), "")
+        slug = named.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        if not slug or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,200}", slug):
+            return ("用法：/live ptest <新协议市场的链接或 slug> [份数] [价格¢]。官方每天开一对测试市场，"
+                    "例如 /live ptest https://predict.fun/market/bitcoin-above-44-500-on-december-18th-2026")
+        shares_given = float(numbers[0]) if numbers else None
+        cents_given = float(numbers[1]) if len(numbers) > 1 else None
+        try:
+            answer = await self.live.api.call("GET", f"/categories/{core.path_seg(slug)}")
+        except Exception as error:
+            return f"读取市场 {slug} 失败：{core.clean_error(error) or type(error).__name__}"
+        protocol = core.note_protocol(slug, answer)
+        if protocol != core.PREDICT_PROTOCOL:
+            return f"❌ {slug} 不是新协议的市场（分类写的是 {protocol or '没写'}）：旧协议的市场用 /live test 测"
+        record = answer.get("data") if isinstance(answer, dict) else None
+        market = next((m for m in (record.get("markets") or []) if isinstance(m, dict)), None) if isinstance(record, dict) else None
+        outcome = next((o for o in (market.get("outcomes") or []) if isinstance(o, dict)), None) if market else None
+        position = str((outcome or {}).get("positionId") or (outcome or {}).get("onChainId") or "")
+        if market is None or not position:
+            return f"❌ {slug} 的分类里没有可下单的市场或结果（positionId）"
+        if str(market.get("tradingStatus") or "").upper() not in {"OPEN", "MATCHING_NOT_ENABLED"}:
+            return f"❌ {slug} 现在不能下单（交易状态 {market.get('tradingStatus') or '?'}）"
+        try:
+            decimals = int(market.get("decimalPrecision") if market.get("decimalPrecision") is not None else 2)
+        except (TypeError, ValueError):
+            decimals = 2
+        tick = D(1).scaleb(-decimals)
+        try:
+            book = await self.live.api.call("GET", f"/markets/{core.path_seg(str(market.get('id')))}/orderbook")
+            levels = book.get("data", book) if isinstance(book, dict) else {}
+            bids, asks = core.predict_levels(levels.get("bids"), True), core.predict_levels(levels.get("asks"), False)
+        except Exception as error:
+            return f"读取 {slug} 的盘口失败：{core.clean_error(error) or type(error).__name__}"
+        best_bid = float(bids[0][0]) if bids else 0.0
+        best_ask = float(asks[0][0]) if asks else 1.0
+        if cents_given is not None:
+            price = D(str(cents_given)) / 100
+        else:
+            price = min(D(str(self.PTEST_MAX_CENTS)) / 100, (D(str(best_bid)) - tick) if bids else tick)
+        price = (price / tick).to_integral_value(rounding=decimal.ROUND_DOWN) * tick
+        if price <= 0:
+            return f"❌ {slug} 的最高买价只有 {core.cents(best_bid)}，放不下更低的测试挂单"
+        if float(price) >= best_ask - 1e-12 or (bids and float(price) >= best_bid - 1e-12):
+            return (f"❌ 测试价 {core.cents(float(price))} 不低于盘口最高买价 {core.cents(best_bid)}（最低卖价 {core.cents(best_ask)}）："
+                    "新协议的挂单测试只挂在最高买价之下")
+        shares = D(str(shares_given)) if shares_given is not None else (D(1) / price).to_integral_value(rounding=decimal.ROUND_CEILING)
+        shares = (shares * 100).to_integral_value(rounding=decimal.ROUND_DOWN) / 100
+        notional = float(price * shares)
+        c = self.config
+        most = c.live_max_order_usd if c.live_allowed else min(c.live_max_order_usd, self.LIVE_TEST_HARD_USD)
+        if notional < 1.0 - 1e-9:
+            return f"❌ 测试单 {core.cents(float(price))}×{float(shares):g} 份 = ${notional:,.2f}，低于新协议的最低买单 1 USDT：多给些份数"
+        if notional > most + 1e-9:
+            return f"❌ 测试单 ${notional:,.2f} 超过 ${most:g}：减少份数或降低价格（不给份数和价格时约 $1）"
+        try:
+            allowance = await self.live.chain.allowance("PREDICT_EXCHANGE")
+        except Exception as error:
+            return f"读取新协议交易所的 USDT 授权失败：{core.clean_error(error) or type(error).__name__}"
+        if allowance < to_wei(notional):
+            return ("❌ 新协议交易所（" + self.live.wallet.addresses["PREDICT_EXCHANGE"] + f"）的 USDT 授权只有 ${from_wei(allowance):,.2f}，"
+                    "不够这张测试单：运行 python main.py --approve（会补发这一笔授权交易，签名钱包要有一点 BNB），或在网站的新协议市场交易一次")
+        try:
+            amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
+            order = build_predict_order(self.live.wallet, position, amounts["maker"], amounts["taker"], int(now_ms // 1000) + self.PTEST_EXPIRY_S,
+                                        now_s=now_ms / 1000)
+            digest, signature = self.live.wallet.sign_predict_order(order)
+        except Exception as error:
+            return f"构造新协议测试订单失败：{core.clean_error(error) or type(error).__name__}"
+        digest = digest.lower()
+        body = {"order": {**{k: v for k, v in order.items() if k != "builder"}, "builder": None, "signature": signature, "hash": digest},
+                "price": str(amounts["price"]), "timeInForce": "GTD", "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}
+        name = f"{record.get('title') or slug}｜{market.get('title') or ''}｜{outcome.get('name') or '结果 1'}"
+        lines = [f"🧪 新协议挂单测试（{self.live.wallet.kind}）：{name} 买 {core.cents(float(price))} × {float(shares):g} 份 ≈ ${notional:,.2f}，"
+                 f"只挂单（post-only）、10 分钟后到期；盘口最高买价 {core.cents(best_bid)}"]
+        lines += await self.live_test_leftovers(now_ms)
+        own = len(lines)
+        test = {"at": now_ms, "market": name, "market_id": str(market.get("id")), "price": float(price), "shares": float(shares), "hash": digest,
+                "order_id": "", "expires_ms": int(order["expiration"]) * 1000, "protocol": core.PREDICT_PROTOCOL}
+        kept = self.store.get(self.LIVE_TEST_OPEN)
+        kept = dict(kept) if isinstance(kept, dict) else {}
+        try:  # (as /live test: its hash on disk before the request — an answer lost is found again by it)
+            self.store.put("live:test", {**test, "text": lines[0] + "\n（发送中，结果未知）"})
+            self.store.put(self.LIVE_TEST_OPEN, {**kept, digest: {k: test.get(k) for k in ("at", "market", "order_id", "shares", "expires_ms", "protocol")}})
+            mark = self.store.mark()
+            if not await core.store_wait(self.store.reached, mark):
+                raise core.RemoteError(self.store.write_error or "写入超时")
+        except Exception as error:
+            with contextlib.suppress(Exception):
+                self.store.put(self.LIVE_TEST_OPEN, kept)
+            return f"❌ 新协议挂单测试没有发出：记录写不进数据库（{core.clean_error(error) or type(error).__name__}）"
+        found = ""
+        try:
+            result = await self.live.api.create_predict_order(body)
+        except Exception as error:
+            text = core.clean_error(error) or type(error).__name__
+            limited = isinstance(error, core.RemoteError) and (http_status(error) == 429 or (error.retry_after and http_status(error) == 0))
+            duplicate = http_status(error) == 409 or "duplicate" in text.lower()
+            if limited or ((isinstance(error, OrderRejected) or refused_status(http_status(error))) and not duplicate):
+                lines.append(f"1/4 下单失败：{text}")
+                lines.append("请求体（不含签名）：" + json.dumps({**body, "order": {k: v for k, v in body["order"].items() if k != "signature"}}, ensure_ascii=False))
+                return self.live_test_done(test, lines, ok=False)
+            try:
+                row = await self.live.api.predict_order(digest)
+            except Exception as lookup:
+                lines.append(f"1/4 下单结果未知：{text}；按哈希查找也失败（{core.clean_error(lookup) or type(lookup).__name__}）：这张单若已被接受，10 分钟后自动过期")
+                return self.live_test_done(test, lines, ok=False, unresolved=True)
+            if not isinstance(row, dict) or row.get("id") in (None, ""):
+                lines.append(f"1/4 下单结果未知：{text}；按哈希查不到这张单，多半没有下成（若之后出现，10 分钟后自动过期）")
+                return self.live_test_done(test, lines, ok=False, unresolved=True)
+            result = {"order_id": str(row["id"]), "hash": digest, "removal_locked_until": row.get("removalLockedUntil")}
+            found = f"1/4 下单应答出错（{text}），但按哈希找到了订单 #{result['order_id']}（{row.get('status') or '?'}）：照常核对并撤掉"
+        oid = test["order_id"] = result["order_id"]
+        echoed = str(result.get("hash") or "").lower()
+        lines.append(found or f"1/4 下单成功：订单 #{oid}" + ("" if not echoed or echoed == digest else f"（⚠️ Predict 回的哈希 {echoed[:12]}… 和本机算的不一样）"))
+        try:
+            row = await self.live.api.predict_order(digest)
+            lines.append("2/4 按哈希读回：" + (f"status {row.get('status')}，amount {row.get('amount')}，amountFilled {row.get('amountFilled')}"
+                                           + (f"，撤单锁到 {row.get('removalLockedUntil')}" if row.get("removalLockedUntil") else "")
+                                           if isinstance(row, dict) else "Predict 说没有这张单"))
+        except Exception as error:
+            lines.append(f"2/4 按哈希读回失败：{core.clean_error(error) or type(error).__name__}")
+        cancelled = gone = False
+        try:
+            removed = await self.live.api.remove_predict_orders([oid])
+            cancelled = oid in removed["removed"] or oid in removed["pending"]
+            lines.append("3/4 撤单：" + ("已撤" if oid in removed["removed"] else "已受理、等撮合确认" if oid in removed["pending"]
+                                       else f"没撤成（noop {removed['noop']}，rejected {removed['rejected']}）"))
+        except Exception as error:
+            lines.append(f"3/4 撤单失败：{core.clean_error(error) or type(error).__name__}；这张单 10 分钟后自动过期，也可在网站撤")
+        try:
+            final = await self.live.api.predict_order(digest)
+            if final is None:
+                gone = cancelled
+                lines.append("4/4 最终状态：Predict 已不再列出这张单")
+            else:
+                filled, status = order_fill(final, float(shares))
+                gone = bool(status) and status != "OPEN"
+                lines.append(f"4/4 最终状态：{status or '未知'}" + (f"（{final.get('statusReason')}）" if final.get("statusReason") else "")
+                             + f"，成交 {filled:g}/{float(shares):g} 份" + ("；成交的份额留在账户里" if filled > 0 else ""))
+        except Exception as error:
+            lines.append(f"4/4 查询最终状态失败：{core.clean_error(error) or type(error).__name__}")
+        if not gone:
+            lines.append(f"⚠️ 没能确认测试单 #{oid} 已经撤掉：它 10 分钟后自动过期，也可在网站撤；下次测试前会先查它，还挂着就再撤")
+        return self.live_test_done(test, lines, ok=gone and not any("失败" in line for line in lines[own:]), unresolved=not gone)
+
     def live_test_hold(self, notional: float) -> str:
         """Why an order test at a price that may trade is not sent now: the operator's stops and caps a model order of
         its value would answer to before it opened a position — the hard switch, the mode, /live pause, today's loss stop
@@ -8881,7 +9196,7 @@ class LiveBot(core.Bot):
         kept = self.store.get(self.LIVE_TEST_OPEN)
         kept = dict(kept) if isinstance(kept, dict) else {}
         if unresolved and record.get("hash"):
-            kept[str(record["hash"]).lower()] = {k: record.get(k) for k in ("at", "market", "order_id", "shares", "expires_ms")}
+            kept[str(record["hash"]).lower()] = {k: record.get(k) for k in ("at", "market", "order_id", "shares", "expires_ms", "protocol")}
         else:
             kept.pop(str(record.get("hash") or "").lower(), None)
         if kept or self.store.get(self.LIVE_TEST_OPEN) is not None:
@@ -8904,8 +9219,9 @@ class LiveBot(core.Bot):
             name = f"之前的测试单（{core.stamp(int(rec.get('at') or 0), seconds=False)}，" + (f"#{oid}" if oid else f"哈希 {digest[:10]}…") + "）"
             if now_ms > int(rec.get("expires_ms") or 0) + self.LIVE_TEST_MARGIN_MS:
                 continue  # past its signed expiry: nothing more can fill
+            predict = rec.get("protocol") == core.PREDICT_PROTOCOL  # (1.155.37: a /live ptest's — read and removed under /v2)
             try:
-                row = await self.live.api.order(oid, digest)
+                row = await (self.live.api.predict_order(digest) if predict else self.live.api.order(oid, digest))
             except Exception as error:
                 left[digest] = rec
                 out.append(f"{name}查询失败（{core.clean_error(error) or type(error).__name__}）：下次测试再查，到期后自动失效")
@@ -8922,7 +9238,7 @@ class LiveBot(core.Bot):
                 continue
             oid = str(row.get("id") or oid)
             try:
-                removed = await self.live.api.remove_orders([oid])
+                removed = await (self.live.api.remove_predict_orders([oid]) if predict else self.live.api.remove_orders([oid]))
                 done = oid in removed["removed"]
             except Exception as error:
                 done, why = False, core.clean_error(error) or type(error).__name__
@@ -9467,7 +9783,8 @@ class LiveBot(core.Bot):
             lines.append("\n最近错误：\n" + "\n".join(self.live_errors[-3:]))
         if last := (self.store.get("live:test") or {}).get("text"):
             lines.append("\n最近挂单测试：" + str(last).split("\n")[0].removeprefix("🧪 挂单测试 ") + "…（/live test 重跑）")
-        lines.append("\n/live mode off|pause|on｜pause｜resume｜cancel all｜redeem｜redeem check｜redeem forget <市场号>｜check｜orders｜positions｜test [市场] [份数] [价格¢]")
+        lines.append("\n/live mode off|pause|on｜pause｜resume｜cancel all｜redeem｜redeem check｜redeem forget <市场号>｜check｜orders｜positions｜test [市场] [份数] [价格¢]"
+                     "｜ptest <新协议市场链接> [份数] [价格¢]（1.155.37：在 Predict 新协议的市场上挂一张约 $1 的只挂单再撤掉）")
         if getattr(self, "preopen", None) is not None:
             # no html.escape here: the /live reply is sent with Bot.tell's to_html, which escapes the whole text once; escaping the
             # status too showed "&amp;lt;" etc. for any &, < or > in it (e.g. a remote error in "最近问题：")
@@ -10787,6 +11104,8 @@ async def live_check(config: core.Config) -> int:
         for yb in (False, True):  # 1.150.0: both tracks; yield-bearing markets settle on their own exchanges
             for label, done in await trader.chain.check_approvals(yb):
                 print(f"{'OK' if done else 'MISSING'} 授权 {label}")
+        for label, done in await trader.chain.check_approvals(predict=True):  # 1.155.37: the Predict protocol's Exchange
+            print(f"{'OK' if done else 'MISSING'} 授权 {label}（新协议，没有也不影响旧协议市场）")
     except Exception as error:
         ok = False
         print(f"FAIL 授权读取: {core.clean_error(error) or type(error).__name__}")
@@ -10813,6 +11132,8 @@ async def live_approve(config: core.Config, yield_bearing: bool | None = None) -
     results = []
     for yb in ((False, True) if yield_bearing is None else (yield_bearing,)):
         results += await trader.chain.set_approvals(yb, log=print)
+    if yield_bearing is None and all(not outcome.startswith("失败") for _, outcome in results):
+        results += await trader.chain.set_approvals(log=print, predict=True)  # 1.155.37: the Predict protocol's Exchange (one USDT allowance)
     for label, outcome in results:
         print(f"{label}：{outcome}")
     return 0 if all(not outcome.startswith("失败") for _, outcome in results) else 1

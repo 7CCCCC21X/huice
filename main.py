@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.36"
+VERSION = "1.155.37"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -3133,17 +3133,19 @@ def _net_error(error: BaseException) -> RemoteError:
     return RemoteError(f"网络错误 ({type(error).__name__}{': ' + detail if detail else ''})")
 
 
-def _remote_error(host: str, code: int, retry_after: Any, raw: bytes, encoding: str) -> RemoteError:
-    """The RemoteError for an HTTP error answer: the status, the service's own words, Retry-After, the hints."""
+def _remote_error(host: str, code: int, retry_after: Any, raw: bytes, encoding: str, path: str = "") -> RemoteError:
+    """The RemoteError for an HTTP error answer: the status, the service's own words, Retry-After, the hints. ``path``: the
+    request's (1.155.37: on Predict's /v2 the rule a request broke, its error field, goes beside its words)."""
     retry = 0
     try:
         retry = max(0, int(retry_after or "0"))
     except (ValueError, TypeError):
         pass
-    description = ""
+    description = rule = ""
     try:
         body = json.loads(_inflate(raw, encoding or ""))
         description = http_error_text(body)
+        rule = body["error"] if isinstance(body.get("error"), str) else ""
         retry = max(retry, int(body.get("parameters", {}).get("retry_after", 0)))
     except (ValueError, TypeError, AttributeError, RemoteError):
         pass
@@ -3151,6 +3153,11 @@ def _remote_error(host: str, code: int, retry_after: Any, raw: bytes, encoding: 
         text = TELEGRAM_HINTS.get(code) or description or "接口请求失败"
     elif host.endswith("predict.fun"):  # Predict says what is wrong (minimum order value, closed market…): its words first
         text = description or HTTP_HINTS.get(code) or "接口请求失败"
+        # 1.155.37: the new protocol's endpoints (/v2/…) name the rule a request broke in the error field —
+        # create_order_min_order_value_not_met, create_order_insufficient_collateral_allowance, create_order_duplicate_order …
+        # ("match on error, never on message", Predict's docs) — and say it in words of their own: both are kept
+        if path.startswith("/v2/") and rule.strip() and rule.strip() not in text:
+            text = f"{rule.strip()[:80]}：{text}"
         if code == 403:
             text += "（Predict 不向受限地区开放交易：部署在美国等受限地区时读取正常、下单 403，把服务换到允许的地区）"
     else:
@@ -3283,7 +3290,8 @@ def _http_urllib(url: str, data: bytes | None, hdrs: dict[str, str], timeout: in
         raw = b""
         with contextlib.suppress(Exception):
             raw = error.read(4096)
-        raise _remote_error(host, error.code, error.headers.get("Retry-After"), raw, error.headers.get("Content-Encoding", "")) from None
+        raise _remote_error(host, error.code, error.headers.get("Retry-After"), raw, error.headers.get("Content-Encoding", ""),
+                            urllib.parse.urlsplit(url).path) from None
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         # Keep the underlying reason (DNS failure, refused, proxy 403, certificate...): /diag relies on it.
         reason = getattr(error, "reason", None) if isinstance(error, urllib.error.URLError) else None
@@ -3343,7 +3351,8 @@ def _http_keepalive(url: str, split: Any, data: bytes | None, hdrs: dict[str, st
                 raw = b""
                 with contextlib.suppress(Exception):
                     raw = response.read(4096)
-                raise _remote_error(host, status, response.getheader("Retry-After"), raw, response.getheader("Content-Encoding") or "")
+                raise _remote_error(host, status, response.getheader("Retry-After"), raw, response.getheader("Content-Encoding") or "",
+                                    split.path or "")
             location = response.getheader("Location")
             if 300 <= status < 400 and location and data is None:
                 # 1.155.10 (outside audits, 12-04: B P1-10): pooled again only once its answer was read to the end (the response
@@ -8423,9 +8432,9 @@ def predict_trading(method: str, path: str) -> bool:
     hash). 11-26 16:29–16:30, the first answers kept by kind (1.154.61) on the pre-open key: 登录、市场、分类 at 1,000 a
     minute, 订单 (GET /orders) and 下单撤单 at 2,000 — the console's two limits for that app (Trading 2,000, General 1,000),
     the order reads among the orders. 1.154.60 counted them as General, and at General 1,000 would have paced the account
-    snapshot's pages and every withdrawn order's final read to the 360 a minute General leaves the mode. ``path``
-    without the API's version (/v1)."""
-    tail = path.split("?", 1)[0].rstrip("/")
+    snapshot's pages and every withdrawn order's final read to the 360 a minute General leaves the mode. ``path`` with or
+    without the API's version (1.155.37: the Predict protocol's orders are under /v2 — predict_tail drops it)."""
+    tail = predict_tail(path)
     return tail == "/orders" or tail.startswith("/orders/")
 
 
@@ -33026,7 +33035,7 @@ class Bot:
     CONTROL_LOG_KEEP = 500  # (the changes kept: control:log)
     # 1.155.34 (the ninth outside audit, S-12): the Telegram commands that change the trading — kept in control:log as the control page's
     # are (client "Telegram"); a word alone (mode, weekend) answers with the usage or the value in force and changes nothing
-    TELEGRAM_CHANGES = {"/live": frozenset({"pause", "resume", "cancel", "release", "test", "mode", "redeem"}),
+    TELEGRAM_CHANGES = {"/live": frozenset({"pause", "resume", "cancel", "release", "test", "ptest", "mode", "redeem"}),
                         "/preopen": frozenset({"on", "off", "pause", "resume", "weekend"})}
 
     def control_log_add(self, action: str, client: str, message: str, ok: bool = True, keep: int = 0) -> int:

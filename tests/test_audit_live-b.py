@@ -168,7 +168,8 @@ async def live_yield_allowance():
     bot.live.chain = YieldlessChain()
     await bot.live_prepare()
     assert bot.live.approvals == {"CTF_EXCHANGE": True, "NEG_RISK_CTF_EXCHANGE": True,
-                                  "YIELD_BEARING_CTF_EXCHANGE": False, "YIELD_BEARING_NEG_RISK_CTF_EXCHANGE": False}, bot.live.approvals
+                                  "YIELD_BEARING_CTF_EXCHANGE": False, "YIELD_BEARING_NEG_RISK_CTF_EXCHANGE": False,
+                                  "PREDICT_EXCHANGE": True}, bot.live.approvals  # (1.155.37: the new protocol's Exchange read beside them)
     mk = hsi(0.70, [("0.55", "300")], [("0.58", "400")], NOW)
     # a standard market still passes; the same market flagged yield-bearing is refused, naming the track
     await bot.live_prefetch(NOW)
@@ -189,8 +190,8 @@ async def live_yield_allowance():
     calls = []
     class ApproveChain:
         async def bnb_balance(self, owner=None): return 10 ** 17
-        async def set_approvals(self, yb=False, log=None):
-            calls.append(("set", yb)); return [("x", "已授权")]
+        async def set_approvals(self, yb=False, log=None, predict=False):
+            calls.append(("set", "predict" if predict else yb)); return [("x", "已授权")]
         async def check_approvals(self, yb=False):
             calls.append(("check", yb)); return [("x", True)]
     real_trader = L.LiveTrader
@@ -200,7 +201,8 @@ async def live_yield_allowance():
     L.LiveTrader = FakeTrader
     try:
         assert await L.live_approve(bot.config) == 0
-        assert [c for c in calls if c[0] == "set"] == [("set", False), ("set", True)], calls
+        # (1.155.37: then the new protocol's Exchange, its own track)
+        assert [c for c in calls if c[0] == "set"] == [("set", False), ("set", True), ("set", "predict")], calls
     finally:
         L.LiveTrader = real_trader
 

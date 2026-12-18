@@ -1031,7 +1031,7 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
                 note(kind, until)
 
         async def send(self, method: str, path: str, payload: Any, timeout: int) -> bytes:
-            if path == "/orders" and method == "POST" and before_send is not None:
+            if core.predict_tail(path) == "/orders" and method == "POST" and before_send is not None:
                 why = before_send(payload)
                 if why:
                     raise NotSent(why)
@@ -1042,7 +1042,7 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
 
         async def call(self, method: str, path: str, *args: Any, **kwargs: Any) -> Any:
             answer = await super().call(method, path, *args, **kwargs)
-            if method == "POST" and path == "/orders" and isinstance(answer, dict) and answer.get("success") is False:
+            if method == "POST" and core.predict_tail(path) == "/orders" and isinstance(answer, dict) and answer.get("success") is False:
                 # 1.154.33 (an outside review, R17): Predict's refusal of an order in a 2xx answer, in its own words, is what the
                 # bot's own client makes of it (live.PredictApi.create_order): OrderRejected, the same text — a definite refusal
                 # to place_pair and to the rule taker (rules.RuleTaker.send) alike, its duplicate's wording ("already exists")
