@@ -60,7 +60,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.37"
+VERSION = "1.155.38"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1065,6 +1065,10 @@ class PreopenSettings:
     # what is signed into its orders — its price, its size, its place in the ladder, an expiry later than they say now — is not withdrawn
     # to be quoted again: it rests as placed until its window, and the settings hold for what is placed from now on (preopen.differs)
     keep_placed: bool = False  # PREOPEN_KEEP_PLACED
+    # 1.155.38 (the owner: "三套策略一起做" after Predict's new protocol of 12-17): on = the windows of a category on Predict's new protocol
+    # are quoted too — placed, withdrawn and read under /v2 (preopen: pair_v2), redeemed through its Gateway; off (the default) = passed
+    # over as from 1.155.36 (core.protocol_refusal). The legacy windows are the same either way
+    predict_protocol: bool = False  # PREOPEN_PREDICT_PROTOCOL
     # 1.155.14 (美股 23 小时): PREOPEN_US_HOURS — "23h" (the default): a US stock card's windows over Predict's 23 hours (preopen.card_hours:
     # "us23"), but for the first after each reopen and the regular session's two auction windows; "regular": inside 09:30–16:00 New York
     # time alone, as from 1.151.0. A change is a change of the settings: the mode starts again, and what the new hours leave out is withdrawn
@@ -1185,6 +1189,7 @@ class PreopenSettings:
         # 1.155.4; 1.155.10 (outside audits, 12-04: B P3-02): on / 1 / true / yes, as the other switches read "on" (LIVE_TRADING_ALLOWED) —
         # "yes" read off
         keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() in {"on", "1", "true", "yes"}
+        predict_protocol = str(e.get("PREOPEN_PREDICT_PROTOCOL", "off")).strip().lower() in {"on", "1", "true", "yes"}  # 1.155.38
         us_hours = str(e.get("PREOPEN_US_HOURS") or "").strip().lower() or PREOPEN_US_HOURS_DEFAULT  # 1.155.14 (美股 23 小时)
         us_hours = "23h" if us_hours in PREOPEN_US_HOURS_23H else "regular"  # (a word not understood: the narrower — see PREOPEN_US_HOURS)
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
@@ -1272,7 +1277,7 @@ class PreopenSettings:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
-                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, us_hours=us_hours, db=cls.db_of(e),
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked)
 
@@ -1667,6 +1672,10 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "③ 关掉一张卡、周末不挂、开盘后头几分钟不挂这些“这场不该挂”的照样撤。"
      "把份数改小、去掉亏钱的档这类为了少亏的改动，想马上生效就让这项关着：开着的话旧的大单要一直挂到各自开场；把这项从开改回关，留着的旧单会马上撤掉、按现在的设置重挂。"
      "/preopen 写着还有多少条按旧设置留着。1.155.4"),
+    ("PREOPEN_PREDICT_PROTOCOL", "新协议的场次也挂", "关（默认）= Predict 新协议（12-17 上线）的场次跳过不挂，碰到时私聊说一次（1.155.36 起）。"
+     "开 = 新协议的场次也照常预挂：同样的卡、档位、撤单时间和止损，下单、撤单、读单走新协议的接口，赢了经新协议的领取合约领取。"
+     "开之前先给新协议交易所授权：私聊机器人发 /live approve（一笔链上交易，签名钱包要有一点 BNB）。旧协议的场次开着关着都一样。"
+     "改了预挂会重启一次，已挂的单不动；关掉以后已经挂出去的新协议单照常撤、照常记账。1.155.38"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
     ("PREOPEN_PRICE_CENTS", "预挂价格（¢）", "1～50：涨跌两边都按这个价挂买单（默认 49）"),
     ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 15 档，如 48x20,47x40：每场每边在第一档之下再挂这些买单，每档一条记录；空 = 只挂第一档"),
@@ -8723,8 +8732,8 @@ PROTOCOL_ROUNDS_KEEP = 500        # a series' passed-over rounds kept by name (p
 PROTOCOLS: dict[str, str] = {}    # category slug -> the protocol its markets trade on, as its latest read stated it
 PROTOCOL_TOKENS: dict[str, str] = {}  # an outcome token (onChainId / positionId) of a new-protocol market -> its category's slug
 PROTOCOL_SKIPS: dict[str, dict] = {}  # series (a round's slug less its start) -> the rounds passed over: first_ms, last_ms, slug, rounds {slug: {who}}, gone
-PROTOCOL_WORDS = ("新协议场次：Predict 12-17 起新市场陆续改走新的“Predict 协议”（新的下单接口和签名），"
-                  "机器人还不会在新协议上下单，这一场跳过")
+PROTOCOL_WORDS = ("新协议场次：Predict 12-17 起新市场陆续改走新的“Predict 协议”（新的下单接口和签名），这一场跳过"
+                  "（预挂要在控制台开“新协议的场次也挂”才挂；规则吃单、原策略还不会在新协议上下单）")  # (1.155.38: the pre-open mode can, switched on)
 
 
 def note_protocol(slug: str, answer: Any) -> str:
@@ -8798,8 +8807,8 @@ def protocol_skip(slug: str, who: str, now_ms: int | None = None) -> str:
     if not first:
         return ""
     return (f"⚠️ Predict 新协议：{protocol_series_name(slug)} 有场次改走 Predict 12-17 上线的新协议了（第一场 {slug}）。"
-            "机器人还不会在新协议上下单：这个系列走新协议的场次都会跳过——预挂、规则吃单、原策略都不在这些场次下单；旧协议的场次照常。"
-            "/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+            "这个系列走新协议的场次：规则吃单、原策略还不会下单，跳过；预挂要在控制台打开“新协议的场次也挂”才挂（默认关，开之前先发 /live approve 授权）；"
+            "旧协议的场次照常。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
 
 
 def protocol_skips(who: str = "") -> list[tuple[str, int]]:
@@ -8822,7 +8831,8 @@ def protocol_line() -> str:
         last = max(int(r["last_ms"]) for r in PROTOCOL_SKIPS.values())
         return ("、".join(f"{name} {n} 场" for name, n in series[:6]) + ("等" if len(series) > 6 else "")
                 + " 走新协议，没下单（" + "、".join(f"{who} {n} 场" for who, n in by.most_common()) + "）；"
-                + f"最早 {stamp(first, seconds=False)}、最近 {stamp(last, seconds=False)}。机器人还不会在新协议上下单，旧协议的场次照常")
+                + f"最早 {stamp(first, seconds=False)}、最近 {stamp(last, seconds=False)}。规则吃单、原策略还不会在新协议上下单，"
+                "预挂开了“新协议的场次也挂”才挂；旧协议的场次照常")
     if not PROTOCOLS:
         return ""
     fresh = sum(1 for p in PROTOCOLS.values() if p == PREDICT_PROTOCOL)
@@ -15872,6 +15882,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_US_HOURS": {"kind": "choice", "group": "预挂", "options": [["23h", "23h Predict 开的 23 小时"], ["regular", "regular 只挂常规时段（纽约 09:30–16:00）"]]},  # 1.155.14 (美股 23 小时)
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
     "PREOPEN_KEEP_PLACED": {"kind": "choice", "group": "预挂", "options": [["off", "off 不一样的撤掉重挂"], ["on", "on 已挂的不动，新挂的按新设置"]]},  # 1.155.4
+    "PREOPEN_PREDICT_PROTOCOL": {"kind": "choice", "group": "预挂", "options": [["off", "off 新协议场次跳过"], ["on", "on 新协议场次也挂"]]},  # 1.155.38
     "PREOPEN_APP_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 自动（照 Predict 报的）"], ["off", "off 不自动"]]},  # 1.154.64
     "PREDICT_RATE_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 按各自报的限额"], ["off", "off 都按 220"]]},  # 1.154.66
     "PREOPEN_EXCLUSIVE": {"kind": "choice", "group": "预挂", "options": [["off", "off 两边同时跑"], ["on", "on 预挂时原策略不开新仓"]]},
@@ -33035,7 +33046,7 @@ class Bot:
     CONTROL_LOG_KEEP = 500  # (the changes kept: control:log)
     # 1.155.34 (the ninth outside audit, S-12): the Telegram commands that change the trading — kept in control:log as the control page's
     # are (client "Telegram"); a word alone (mode, weekend) answers with the usage or the value in force and changes nothing
-    TELEGRAM_CHANGES = {"/live": frozenset({"pause", "resume", "cancel", "release", "test", "ptest", "mode", "redeem"}),
+    TELEGRAM_CHANGES = {"/live": frozenset({"pause", "resume", "cancel", "release", "test", "ptest", "approve", "mode", "redeem"}),
                         "/preopen": frozenset({"on", "off", "pause", "resume", "weekend"})}
 
     def control_log_add(self, action: str, client: str, message: str, ok: bool = True, keep: int = 0) -> int:
@@ -34763,6 +34774,7 @@ class Bot:
                   "PREOPEN_OWN_MARKETS": ("all" if c.preopen.own_picked >= {key for key, *_ in preopen_own_table()} else "none" if not c.preopen.own_picked
                                           else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.own_picked)),  # 1.155.17
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
+                  "PREOPEN_PREDICT_PROTOCOL": flag(c.preopen.predict_protocol),  # 1.155.38
                   "PREOPEN_US_HOURS": c.preopen.us_hours,  # 1.155.14 (美股 23 小时)
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),

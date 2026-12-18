@@ -133,6 +133,7 @@ PREDICT_EXCHANGE_NAME, PREDICT_EXCHANGE_VERSION = "predict.fun Exchange", "1"
 PREDICT_ORDER_TYPES = [("salt", "uint256"), ("maker", "address"), ("positionId", "uint256"), ("makerAmount", "uint256"),
                        ("takerAmount", "uint256"), ("side", "uint8"), ("expiration", "uint256"), ("builder", "bytes32")]
 PREDICT_EXPIRY_MIN_S = 120             # ...its expiration: at least two minutes ahead, for every time in force...
+PREDICT_PAGE_MAX = 150                 # 1.155.38: a /v2 list's page at most — a ``first`` outside 1–150 is refused there (bad_request), /v1 took the nearest
 PREDICT_EXPIRY_MAX_S = 30 * 86_400     # ...and at most thirty days (create_order_expiry_too_soon / _too_far)
 
 
@@ -241,6 +242,29 @@ def build_predict_order(wallet: Any, position_id: Any, maker_amount: int, taker_
     return {"salt": str(random.SystemRandom().randint(0, MAX_SALT - 1) if salt is None else int(salt)), "maker": wallet.maker,
             "positionId": position, "makerAmount": str(int(maker_amount)), "takerAmount": str(int(taker_amount)),
             "side": int(side), "expiration": int(expiration), "builder": ZERO_HASH}
+
+
+def predict_post_only(order: dict, signature: str, digest: str, price_wei: int) -> dict:
+    """1.155.38: the POST /v2/orders body of a signed Predict-protocol order resting post-only (GTD): not wrapped in data; the
+    order's builder null (it signed 32 zero bytes: Predict's docs — leave it out or send null), its hash the one worked out here
+    (a mismatch is refused: create_order_hash_mismatch); the price a wei string; CANCEL_TAKER (a post-only order that would cross
+    is refused as post-only before self-trade prevention applies). /live ptest and the pre-open mode send this same body."""
+    return {"order": {**{k: v for k, v in order.items() if k != "builder"}, "builder": None, "signature": signature, "hash": str(digest).lower()},
+            "price": str(int(price_wei)), "timeInForce": "GTD", "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}
+
+
+def predict_position(token: Any, condition_id: Any) -> bool:
+    """1.155.38: whether an outcome is on Predict's new protocol, from its own figures: a Predict position's id is its condition with
+    the outcome's place in the last byte (positionId = conditionId << 8 | outcome: Predict's docs, and every new-protocol outcome
+    read on 12-18) — a legacy outcome token is a hash, no such number (1,030 legacy outcomes read on 12-18: none). No read, no
+    registry: what a restart does not forget (the redeem's rows, the pre-open mode's records)."""
+    try:
+        text = str(token).strip()
+        position = int(text, 16) if text.lower().startswith("0x") else int(text)
+        condition = int(str(condition_id).strip(), 16)
+    except (TypeError, ValueError):
+        return False
+    return condition > 0 and 0 < position < 1 << 256 and position >> 8 == condition
 
 
 def _eth() -> Any:
@@ -660,6 +684,16 @@ class RemoveLimit:
         return f"每批 {self.size()} 张（{'，'.join(seen) or '还没有实测'}；从 {REMOVE_START} 张起，全部应答就翻倍，最多 {REMOVE_MAX} 张）"
 
 
+class PredictRemoveLimit(RemoveLimit):
+    """1.155.38: the removal batch on Predict's new protocol — POST /v2/orders/remove takes 100 ids at the most (more is a
+    bad_request) — measured as RemoveLimit is, never past that, and kept apart from the legacy one (a /v2 answer says nothing of
+    /v1's ceiling, nor the other way round)."""
+    MOST = 100
+
+    def size(self) -> int:
+        return max(1, min(self.MOST, super().size()))
+
+
 def refused_status(status: int) -> bool:
     """A 4xx answer that says Predict refused the request — never 408 (Request Timeout). 1.154.76 (an outside audit, P2-1):
     a gateway's timeout, given while the request may have been taken all the same, was one of the "definite" refusals of
@@ -696,7 +730,7 @@ def cancel_cooling(api: Any) -> float:
 
 async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers: int = 4, patient: bool = True,
                             deadline: float | None = None, stop: Any = None, on_answer: Any = None,
-                            progress: dict | None = None, now_ms: Any = None) -> dict:
+                            progress: dict | None = None, now_ms: Any = None, remover: Any = None) -> dict:
     """``ids`` withdrawn (POST /orders/remove) in batches of ``limit.size()``, in the order given (the soonest first), at most
     ``workers`` requests at a time — the client's other slots stay free (an order, a window at its cancel time); each
     answer handed to ``on_answer(removed, noop)`` as it comes (1.141.0).
@@ -719,7 +753,10 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
     request failed every try, or Predict refused them alone); left (never sent: the deadline, the stop, a rate limit when
     impatient, a refusal of the request itself) — with why it stopped early (``halted``: "limited", "systemic",
     "refused" or ""), the requests made, the rate limits met, the seconds taken, the biggest batch answered whole and the
-    last errors."""
+    last errors.
+
+    ``remover`` (1.155.38): the request a batch goes out as, ``remover(api, ids)`` -> {"removed", "noop"} — POST /v1/orders/remove
+    (api.remove_orders) unless told: remove_predict_batch for orders on Predict's new protocol."""
     clock = now_ms or (lambda: int(time.time() * 1000))
     limit.refresh(clock())
     REMOVE_RUNS[0] += 1
@@ -874,7 +911,7 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
             state["busy"] += 1
             out["requests"] += 1
             try:
-                answer, error = await api.remove_orders(batch["ids"]), None
+                answer, error = await (api.remove_orders(batch["ids"]) if remover is None else remover(api, batch["ids"])), None
             except asyncio.CancelledError:
                 front.appendleft(batch)
                 raise
@@ -900,6 +937,15 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
     out["seconds"] = time.monotonic() - started
     note()
     return out
+
+
+async def remove_predict_batch(api: Any, ids: list) -> dict:
+    """remove_in_batches' remover for orders on Predict's new protocol (1.155.38): POST /v2/orders/remove — its "removed" and "noop" as
+    /v1's; "pending" (accepted, the book's word still to come: it may still match until then) and "rejected" (not removable yet: a
+    removal lock, a hash not known yet) left out of the answer, so the id is taken as one Predict did not answer for — sent again,
+    or left to the caller's next try (sending a removal again is harmless, Predict's docs say)."""
+    answer = await api.remove_predict_orders([str(i) for i in ids])
+    return {"success": True, "removed": list(answer.get("removed") or []), "noop": list(answer.get("noop") or [])}
 
 
 # 1.150.0 (audit LIVE-SEND-AFTER-PAUSE): the model trader's last check (live_send_gate) ran before create_order's own waits — a
@@ -1266,6 +1312,18 @@ class PredictApi:
         row = data.get("data", data) if isinstance(data, dict) else None
         return row if isinstance(row, dict) and (row.get("id") is not None or row.get("status")) else None
 
+    async def gateway_redeem_auth(self, positions: list[list[int]], amounts: list[list[int]]) -> dict:
+        """1.155.38: POST /v1/gateway/authorize/redeem — Predict's signature for one Gateway.redeem of these positions (grouped by engine
+        exactly as the call will be; decimal strings): {validFrom, refBlock, nonce, signature}, for this wallet alone and its current
+        nonce on the Gateway (one at a time, sent at once). Predict's docs show it unwrapped; a ``data`` wrapper is read too."""
+        answer = await self.authed("POST", "/gateway/authorize/redeem", {"positionIds": [[str(int(x)) for x in group] for group in positions],
+                                                                         "amounts": [[str(int(x)) for x in group] for group in amounts]})
+        data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else answer
+        if not isinstance(data, dict) or not all(data.get(k) not in (None, "") for k in ("validFrom", "refBlock", "nonce", "signature")):
+            raise core.RemoteError("Predict 没有给出领取授权：" + ((core.http_error_text(answer) if isinstance(answer, dict) else "")
+                                                         or core.brief_error(json.dumps(answer, ensure_ascii=False), 160)))
+        return data
+
     async def predict_orders(self, status: str = "OPEN", max_pages: int | None = None) -> list[dict]:
         """GET /v2/orders (newest first), every page: the wallet's Predict-protocol orders of a status; predict_orders_complete says
         whether the list came whole (ORDERS_PAGE a page: /v2 refuses a page size outside 1–150, where /v1 took the nearest)."""
@@ -1290,7 +1348,7 @@ class PredictApi:
         self.__dict__.setdefault("paging", {})[path] = 0
         via = None  # 1.154.45: the lent key's client once a page went out there (relieved): the pages after it stay on that key
         for _ in range(pages):
-            q = {**query, "first": self.ORDERS_PAGE}
+            q = {**query, "first": min(self.ORDERS_PAGE, PREDICT_PAGE_MAX) if path.startswith("/v2/") else self.ORDERS_PAGE}  # (1.155.38: LIVE_ORDERS_PAGE up to 500)
             if after:
                 q["after"] = after
             data, via = await relieved(self, f"{path}?{core.urllib.parse.urlencode(q)}", via)
@@ -1803,6 +1861,8 @@ class Sent(str):
 # PayoutRedemption, as both SDKs' ABIs declare it: on the conditional tokens contracts (redeemer, collateral, parent indexed;
 # data conditionId, indexSets, payout) and on the multi-outcome adapters (redeemer, conditionId indexed; data amounts, payout)
 PAYOUT_TOKENS_TOPIC = "0x2682012a4a4f1973119f1c9b90745d1bd91fa2bab387344f044cb3586864d18d"
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"  # ERC-20 Transfer(address,address,uint256) (1.155.38)
+GATEWAY_REDEEM = "redeem(uint256[][],uint256[][],(uint256,uint256,uint256,bytes))"  # the Predict protocol's Gateway (1.155.38; selector 0x38582fdd)
 PAYOUT_ADAPTER_TOPIC = "0x9140a6a270ef945260c03894b3c6b3b2695e9d5101feef0ff24fec960cfd3224"
 
 
@@ -2222,6 +2282,49 @@ class Chain:
         receipt = await self.wait(tx)
         return Redeemed(tx, self.redeem_payout(receipt, target, neg_risk), self.receipt_fee(receipt, getattr(tx, "gas_price", None)))
 
+    async def position_balance(self, position_id: Any, owner: str | None = None) -> int | None:
+        """1.155.38: the account's shares of a Predict-protocol position — balanceOf on the Position contract (ERC-1155). None when the
+        answer is shorter than a word; a failed read raises."""
+        out = await self.call(self.addresses["PREDICT_POSITION"], self.encode("balanceOf(address,uint256)", ["address", "uint256"],
+                                                                              [owner or self.wallet.maker, int(str(position_id).strip())]))
+        return int.from_bytes(out[:32], "big") if len(out) >= 32 else None
+
+    def usdt_received(self, receipt: Any) -> int | None:
+        """1.155.38: the USDT (wei) a mined transaction paid the account — its receipt's ERC-20 Transfer events of USDT to the account,
+        summed (a Predict-protocol redeem pays from the Gateway: no PayoutRedemption of the legacy contracts). None when the receipt
+        carries no logs to read."""
+        logs = receipt.get("logs") if isinstance(receipt, dict) else None
+        if not isinstance(logs, list):
+            return None
+        usdt, to, total = self.addresses["USDT"].lower(), "0x" + "0" * 24 + self.wallet.maker[2:].lower(), 0
+        for log in logs:
+            if not isinstance(log, dict) or str(log.get("address") or "").lower() != usdt:
+                continue
+            topics = [str(x).lower() for x in (log.get("topics") or [])]
+            if len(topics) >= 3 and topics[0] == TRANSFER_TOPIC and topics[2] == to:
+                with contextlib.suppress(ValueError):
+                    total += int(str(log.get("data") or "0x0"), 16)
+        return total
+
+    async def gateway_redeem(self, positions: list[list[int]], amounts: list[list[int]], auth: dict, sent: Any = None) -> Redeemed:
+        """1.155.38: resolved positions of Predict's new protocol redeemed — Gateway.redeem(positionIds[][], amounts[][], (validFrom,
+        refBlock, nonce, signature)), the positions grouped by engine as Predict signed the authorization for them (POST
+        /v1/gateway/authorize/redeem: this wallet's, its nonce on the Gateway — to be sent at once). Sent as every transaction of this
+        wallet is (a Predict account: through its Kernel, the signer paying the gas), under the redeems' gas cap. The hash once mined,
+        with the USDT it paid the account (usdt_received) and its gas. An authorization that cannot be read: nothing sent."""
+        try:
+            payload = (int(str(auth["validFrom"])), int(str(auth["refBlock"])), int(str(auth["nonce"])),
+                       bytes.fromhex(str(auth["signature"]).strip().removeprefix("0x")))
+        except (KeyError, TypeError, ValueError) as error:
+            raise TxNotSent(f"Predict 的领取授权读不懂（{type(error).__name__}），领取交易没有发出") from error
+        if not positions or len(positions) != len(amounts) or any(len(p) != len(a) or not p for p, a in zip(positions, amounts)):
+            raise TxNotSent("领取的持仓和数量对不上，领取交易没有发出")
+        data = self.encode(GATEWAY_REDEEM, ["uint256[][]", "uint256[][]", "(uint256,uint256,uint256,bytes)"],
+                           [[[int(x) for x in group] for group in positions], [[int(x) for x in group] for group in amounts], payload])
+        tx = await self.send(self.addresses["PREDICT_GATEWAY"], data, sent=sent, max_gas_price=self.redeem_max_gas)
+        receipt = await self.wait(tx)
+        return Redeemed(tx, self.usdt_received(receipt), self.receipt_fee(receipt, getattr(tx, "gas_price", None)))
+
 
 # --- the trader: wallet, API and chain together, with their readiness ---------------------------------------------------
 @dataclasses.dataclass
@@ -2240,7 +2343,7 @@ class MarketInfo:
 def parse_market(market: dict, default_fee: int) -> MarketInfo:
     rows = sorted((o for o in market.get("outcomes") or [] if isinstance(o, dict)), key=lambda o: int(o.get("indexSet") or 0))
     outcomes = [{"name": str(o.get("name") or ""), "index_set": int(o.get("indexSet") or i + 1),
-                 "token": str(o.get("onChainId") or o.get("tokenId") or o.get("token_id") or "")} for i, o in enumerate(rows)]
+                 "token": str(o.get("onChainId") or o.get("positionId") or o.get("tokenId") or o.get("token_id") or "")} for i, o in enumerate(rows)]
     fee = None
     with contextlib.suppress(TypeError, ValueError):
         stated = int(market.get("feeRateBps"))
@@ -2458,7 +2561,7 @@ class LiveTrader:
             lines.append("授权：交易所 USDT 额度 " + ("✓" if self.approvals.get("CTF_EXCHANGE") else "✗")
                          + "｜多结果交易所 " + ("✓" if self.approvals.get("NEG_RISK_CTF_EXCHANGE") else "✗")
                          + "｜收益型 " + ("✓" if yb_ok else "✗")
-                         + "｜新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗")
+                         + "｜新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗（/live approve）")
                          + ("" if std_ok else "（python main.py --approve，或在网站交易一次）")
                          + ("" if yb_ok or not std_ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"))
         else:
@@ -2495,7 +2598,7 @@ class LiveTrader:
             rows.append({"k": "授权", "v": "交易所 USDT 额度 " + ("✓" if self.approvals.get("CTF_EXCHANGE") else "✗")
                          + "，多结果交易所 " + ("✓" if self.approvals.get("NEG_RISK_CTF_EXCHANGE") else "✗")
                          + "，收益型交易所 " + ("✓" if yb_ok else "✗")
-                         + "，新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗")
+                         + "，新协议交易所 " + ("✓" if self.approvals.get("PREDICT_EXCHANGE") else "✗（/live approve）")
                          + ("" if ok else "（python main.py --approve，或在网站交易一次）")
                          + ("" if yb_ok or not ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"),
                          "tone": "bad" if not ok else "ok" if yb_ok else "warn"})
@@ -7511,7 +7614,8 @@ class LiveBot(core.Bot):
                     status = -1
                 if status == 1:
                     neg, yb = bool(note.get("neg_risk")), bool(note.get("yield_bearing"))
-                    paid = chain.redeem_payout(receipt, chain.redeem_target(neg, yb), neg)
+                    # (1.155.38: a Predict-protocol redeem's payout is the USDT the Gateway sent the account — no PayoutRedemption)
+                    paid = chain.usdt_received(receipt) if note.get("predict") else chain.redeem_payout(receipt, chain.redeem_target(neg, yb), neg)
                     errors.pop(key, None)
                     unsent_runs.pop(key, None)
                     self.live_redeem_failed.pop(key, None)
@@ -7564,6 +7668,30 @@ class LiveBot(core.Bot):
             self.store.delete_keys([sent_key])  # an hour on, never mined and unknown to the node twice: let go — redeemed again below
             self.live_redeem_note(key, f"领取 {title} 的交易 {tx} 一小时没上链、节点里也查不到：重新领取")
         return booked, out
+
+    async def live_position_amount(self, token: str, listed: int) -> int:
+        """1.155.38: what a Predict-protocol redeem names — the account's balance of the position on the Position contract (a redeem of
+        more than is held reverts), Predict's listed figure where the chain does not answer it, or answers nothing held."""
+        read = getattr(self.live.chain, "position_balance", None)
+        if not callable(read):
+            return listed
+        try:
+            held = await read(token)
+        except Exception:
+            return listed
+        return held if isinstance(held, int) and held > 0 else listed
+
+    async def live_gateway_redeem(self, position_id: int, amount: int, sent: Any = None) -> Redeemed:
+        """1.155.38: one resolved position on Predict's new protocol redeemed through its Gateway — Predict's authorization asked for
+        first (gateway_redeem_auth: this wallet's, its nonce on the Gateway — so one at a time and sent at once: the redeem lock and the
+        chain's send lock hold that), then Gateway.redeem. An authorization refused or not read: nothing sent (TxNotSent — the pass's
+        "tried again soon", no mark)."""
+        try:
+            auth = await self.live.api.gateway_redeem_auth([[int(position_id)]], [[int(amount)]])
+        except Exception as error:
+            raise TxNotSent(f"Predict 的领取授权没拿到（{core.clean_error(error) or type(error).__name__}），领取交易没有发出",
+                            int(getattr(error, "retry_after", 0) or 0)) from error
+        return await self.live.chain.gateway_redeem([[int(position_id)]], [[int(amount)]], auth, sent=sent)
 
     async def live_negrisk_amount(self, outcome: dict, info: MarketInfo, index_set: int, listed: int) -> int:
         """What a multi-outcome redeem names: the account's balance of the winning token on the chain, when one read says it.
@@ -7861,17 +7989,21 @@ class LiveBot(core.Bot):
                 # with the row; the kind stays (the counts, /live redeem, the ⛽ note count it as before).
                 seen.append({**entry, "kind": "claimable", **({"error": errors[key]} if key in errors else {})})
                 continue
-            if info.neg_risk:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
+            token = str(outcome.get("positionId") or outcome.get("onChainId") or "")
+            predict = predict_position(token, info.condition_id)  # 1.155.38: a position on Predict's new protocol — its Gateway's redeem
+            if predict:
+                amount = await self.live_position_amount(token, amount)
+            elif info.neg_risk:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
                 amount = await self.live_negrisk_amount(outcome, info, index_set, amount)
             sent_key = self.REDEEM_SENT + key.removeprefix("live:redeemed:")
 
             async def note_sent(tx_hash: str, sent_key: str = sent_key, title: str = entry["title"], name: str = str(outcome.get("name") or ""),
-                                neg: bool = info.neg_risk, yb: bool = info.yield_bearing) -> None:
+                                neg: bool = info.neg_risk, yb: bool = info.yield_bearing, predict: bool = predict) -> None:
                 """(RDM-RESTART-MID-SEND) the hash on disk before the broadcast, as an order's is (live_place): no note, no transaction.
                 (GAS-STATS) with the gas price it was signed with (Sent.gas_price): its fee once a later round reads its receipt."""
                 signed = getattr(tx_hash, "gas_price", None)
                 self.store.put(sent_key, {"at": now_ms, "tx": str(tx_hash), "amount": str(amount), "title": title, "outcome": name,
-                                          "neg_risk": neg, "yield_bearing": yb, "maker": self.live.wallet.maker,
+                                          "neg_risk": neg, "yield_bearing": yb, "maker": self.live.wallet.maker, **({"predict": True} if predict else {}),
                                           **({"gas_price": int(signed)} if isinstance(signed, int) else {})})
                 if not await asyncio.to_thread(self.store.flush):
                     raise TxNotSent(f"领取记录没写进数据库（{self.store.write_error or '超时'}），交易没发出")
@@ -7879,7 +8011,10 @@ class LiveBot(core.Bot):
             try:
                 # (a stand-in chain without the note: its redeem as before)
                 more = {"sent": note_sent} if isinstance(self.live.chain, Chain) else {}
-                tx = await self.live.chain.redeem(info.condition_id, index_set, amount, info.neg_risk, info.yield_bearing, **more)
+                if predict:  # (1.155.38: Predict's authorization, then Gateway.redeem — one position a transaction, as the legacy redeem)
+                    tx = await self.live_gateway_redeem(int(token), amount, **more)
+                else:
+                    tx = await self.live.chain.redeem(info.condition_id, index_set, amount, info.neg_risk, info.yield_bearing, **more)
             except Exception as error:
                 # (GAS-STATS) a redeem mined and reverted cost its gas all the same: counted, with its note's going (one transaction)
                 gas_paid = [self.live_redeem_fee_pair(error.fee, now_ms, reverted=True)] if isinstance(error, TxReverted) and error.fee is not None else []
@@ -8555,6 +8690,8 @@ class LiveBot(core.Bot):
             return await self.live_test(args, now_ms)
         if action == "ptest":  # 1.155.37: the same test on a market of Predict's new protocol (/v2)
             return await self.live_test(args, now_ms, predict=True)
+        if action == "approve":  # 1.155.38: python main.py --approve, from Telegram (/live approve check: read only)
+            return await self.live_approve_command(words)
         if action == "mode":
             return await self.live_set_mode(args[0] if args else "")
         if action == "redeem":
@@ -8793,6 +8930,48 @@ class LiveBot(core.Bot):
             except Exception:
                 out["rules"] = None
         return out
+
+    # --- the approvals, sent from Telegram (1.155.38) ----------------------------------------------------------------------
+    async def live_approve_command(self, words: list[str]) -> str:
+        """/live approve: what ``python main.py --approve`` does (live_approve), from Telegram — the owner of a bot on Railway has no
+        command line at hand, and the Predict protocol's Exchange (1.155.37) wants an allowance of its own. Every approval missing,
+        one on-chain transaction each from the signing wallet (gas in BNB, under the approvals' gas cap); what is in place is
+        skipped and costs nothing: the legacy exchanges' two tracks, then the new Exchange's USDT allowance once they went
+        through. One at a time. /live approve check: each approval read off the chain, nothing sent."""
+        chain = self.live.chain
+        if words[:1] == ["check"]:
+            try:
+                rows = [(label, ok, "") for yb in (False, True) for label, ok in await chain.check_approvals(yb)]
+                rows += [(label, ok, "（新协议）") for label, ok in await chain.check_approvals(predict=True)]
+            except Exception as error:
+                return f"读取授权失败：{core.clean_error(error) or type(error).__name__}"
+            return ("🔎 授权（链上现读，没有发送任何交易）\n" + "\n".join(f"{'✓' if ok else '✗'} {label}{tag}" for label, ok, tag in rows)
+                    + ("" if all(ok for _, ok, _ in rows) else "\n/live approve 发送缺的授权交易（每笔一点 BNB 作 gas）"))
+        if getattr(self, "live_approving", False):
+            return "❌ 上一次授权还在发送、等上链：等它的结果出来"
+        self.live_approving = True
+        try:
+            chain.redeem_max_gas = int(float(getattr(self.config, "live_redeem_max_gwei", 0) or 0) * 10 ** 9)  # (the approvals' cap, as --approve)
+            try:
+                bnb = await chain.bnb_balance()
+            except Exception as error:
+                return f"读取签名钱包的 BNB 余额失败：{core.clean_error(error) or type(error).__name__}；没有发送授权"
+            if bnb <= 0:
+                return f"签名钱包 {self.live.wallet.signer} 没有 BNB，付不了 gas：先转入约 0.005 BNB；没有发送授权"
+            results = []
+            for yb in (False, True):
+                results += await chain.set_approvals(yb)
+            if all(not outcome.startswith("失败") for _, outcome in results):
+                results += [(f"{label}（新协议）", outcome) for label, outcome in await chain.set_approvals(predict=True)]
+            with contextlib.suppress(Exception):
+                await self.live.refresh_approvals()  # the /live line at once, not at the next ten-minute read
+            failed = [label for label, outcome in results if outcome.startswith("失败")]
+            sent = [label for label, outcome in results if outcome.startswith("已完成")]
+            head = ("❌ 授权没有全部完成" if failed else "✅ 授权都已到位" + ("（这次发送了 " + str(len(sent)) + " 笔）" if sent else "（不用发送新的交易）"))
+            return (f"{head}：下单账户 {self.live.wallet.maker}（{self.live.wallet.kind}），gas 由 {self.live.wallet.signer} 支付\n"
+                    + "\n".join(f"{label}：{outcome}" for label, outcome in results))
+        finally:
+            self.live_approving = False
 
     # --- the order test: a tiny resting order, listed, cancelled ------------------------------------------------------------
     LIVE_TEST_SHARES = 5.0  # the floor; the exchange's minimum order value usually asks for more (50 shares at 2¢)
@@ -9054,7 +9233,7 @@ class LiveBot(core.Bot):
             return f"读取新协议交易所的 USDT 授权失败：{core.clean_error(error) or type(error).__name__}"
         if allowance < to_wei(notional):
             return ("❌ 新协议交易所（" + self.live.wallet.addresses["PREDICT_EXCHANGE"] + f"）的 USDT 授权只有 ${from_wei(allowance):,.2f}，"
-                    "不够这张测试单：运行 python main.py --approve（会补发这一笔授权交易，签名钱包要有一点 BNB），或在网站的新协议市场交易一次")
+                    "不够这张测试单：发 /live approve 补发这一笔授权交易（签名钱包要有一点 BNB；命令行是 python main.py --approve），或在网站的新协议市场交易一次")
         try:
             amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
             order = build_predict_order(self.live.wallet, position, amounts["maker"], amounts["taker"], int(now_ms // 1000) + self.PTEST_EXPIRY_S,
@@ -9063,8 +9242,7 @@ class LiveBot(core.Bot):
         except Exception as error:
             return f"构造新协议测试订单失败：{core.clean_error(error) or type(error).__name__}"
         digest = digest.lower()
-        body = {"order": {**{k: v for k, v in order.items() if k != "builder"}, "builder": None, "signature": signature, "hash": digest},
-                "price": str(amounts["price"]), "timeInForce": "GTD", "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}
+        body = predict_post_only(order, signature, digest, amounts["price"])  # (1.155.38: the pre-open mode's body too)
         name = f"{record.get('title') or slug}｜{market.get('title') or ''}｜{outcome.get('name') or '结果 1'}"
         lines = [f"🧪 新协议挂单测试（{self.live.wallet.kind}）：{name} 买 {core.cents(float(price))} × {float(shares):g} 份 ≈ ${notional:,.2f}，"
                  f"只挂单（post-only）、10 分钟后到期；盘口最高买价 {core.cents(best_bid)}"]
@@ -9784,7 +9962,8 @@ class LiveBot(core.Bot):
         if last := (self.store.get("live:test") or {}).get("text"):
             lines.append("\n最近挂单测试：" + str(last).split("\n")[0].removeprefix("🧪 挂单测试 ") + "…（/live test 重跑）")
         lines.append("\n/live mode off|pause|on｜pause｜resume｜cancel all｜redeem｜redeem check｜redeem forget <市场号>｜check｜orders｜positions｜test [市场] [份数] [价格¢]"
-                     "｜ptest <新协议市场链接> [份数] [价格¢]（1.155.37：在 Predict 新协议的市场上挂一张约 $1 的只挂单再撤掉）")
+                     "｜ptest <新协议市场链接> [份数] [价格¢]（1.155.37：在 Predict 新协议的市场上挂一张约 $1 的只挂单再撤掉）"
+                     "｜approve [check]（1.155.38：发送缺的授权交易，含新协议交易所；check 只看不发）")
         if getattr(self, "preopen", None) is not None:
             # no html.escape here: the /live reply is sent with Bot.tell's to_html, which escapes the whole text once; escaping the
             # status too showed "&amp;lt;" etc. for any &, < or > in it (e.g. a remote error in "最近问题：")

@@ -144,7 +144,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         line = m.protocol_line()
         self.assertTrue(line.startswith("BTC-15M 1 场 走新协议，没下单（") and "预挂 1 场" in line and "原策略 1 场" in line, line)
         self.assertIn(f"最早 {m.stamp(at, seconds=False)}", line)
-        self.assertIn("机器人还不会在新协议上下单，旧协议的场次照常", line)
+        self.assertIn("规则吃单、原策略还不会在新协议上下单，预挂开了“新协议的场次也挂”才挂；旧协议的场次照常", line)  # (1.155.38)
         bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off"}),
                     m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: at, config=None), None)
         self.assertIn(f"⚠️ Predict 新协议：{line}", bot.diag_state(at))
@@ -179,7 +179,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         notes = []
         ctl.owner.live_notify = lambda text, key="": notes.append((key, text))
         m.protocol_skip("eth-updown-5m-1797640200", "原策略")  # another trader's: not this mode's line
-        self.assertIn("\n新协议：还没碰到走 Predict 新协议的场次（碰到会跳过不挂，并私聊提醒一次）", ctl.status())
+        self.assertIn("\n新协议：还没碰到走 Predict 新协议的场次（控制台“新协议的场次也挂”关着：碰到会跳过不挂，并私聊提醒一次）", ctl.status())  # (1.155.38)
         await ctl.discover()
         self.assertEqual(ctl.queue.qsize(), 0, "not queued")
         self.assertEqual(ctl.skipped.get(slug), m.PROTOCOL_WORDS)
@@ -187,7 +187,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BTC-15M", notes[0][1])
         self.assertEqual(m.protocol_skips("预挂"), [("BTC-15M", 1)])
         self.assertEqual((api.sent, m.token_protocol_refusal(market["outcomes"][0]["onChainId"])), ([], m.PROTOCOL_WORDS))
-        self.assertIn("\n⚠️ 新协议：BTC-15M 1 场 走 Predict 的新协议，没挂（机器人还不会在新协议上下单；旧协议的场次照常挂）", ctl.status())
+        self.assertIn("\n⚠️ 新协议：BTC-15M 1 场 走 Predict 的新协议，没挂（控制台“新协议的场次也挂”关着；旧协议的场次照常挂）", ctl.status())  # (1.155.38)
         clock.ms += p.SKIP_RETRY_MS
         await ctl.discover()
         self.assertEqual((ctl.queue.qsize(), len(notes)), (0, 1), "looked at again: still passed over, not told again")

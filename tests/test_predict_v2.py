@@ -437,7 +437,7 @@ class PredictV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("低于新协议的最低买单 1 USDT", await bot.live_action("ptest", [SLUG, "10", "2"], bot.market.now_ms()))
         self.assertIn("用法：/live ptest", await bot.live_action("ptest", [], bot.market.now_ms()))
         bot.live.chain.allow = 0
-        self.assertIn("运行 python main.py --approve", await bot.live_action("ptest", [SLUG], bot.market.now_ms()))
+        self.assertIn("发 /live approve 补发这一笔授权交易", await bot.live_action("ptest", [SLUG], bot.market.now_ms()))
         self.assertFalse(any(kind == "create" for kind, *_ in api.v2_calls), "nothing sent")
         bot.live.chain.allow = 10 ** 30
         api.refuse = "create_order_min_order_value_not_met"

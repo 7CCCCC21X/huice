@@ -1,8 +1,16 @@
 # 测试与交付状态
 
-版本：1.155.37
+版本：1.155.38
 
 ## 已完成
+
+- 1.155.38（预挂上 Predict 新协议：开关 `PREOPEN_PREDICT_PROTOCOL`，默认关；`/live approve`；新协议持仓经 Gateway 领取。“三套策略一起做”的第二步，1.155.37 的 `/live ptest` 线上测通后做的）
+
+  **做法**：`preopen.py`：`protocol_problem`（开关关着 = 1.155.36 的 PROTOCOL_WORDS；开着时价位比整分粗的市场不挂）进 `candidate_problem`；`place_pair` 对新协议的场次：授权看 `PREDICT_EXCHANGE`，`predict_limit_amounts` + `build_predict_order`（到期按本模式的时钟判断）+ `sign_predict_order`，请求体用 `live.predict_post_only`（和 `/live ptest` 同一个），记录标 `protocol: PREDICT`（`pair_v2`），每张单记下市场的 taker 费率（`fee_bps`：返佣预估用，/v2 不签费率），发 `create_predict_order`。读单 `read_order`、单张撤单 `remove_one` 按记录的协议分路；批量撤单 `remove_ids` 把新协议的 id 交给 `live.remove_in_batches(..., remover=remove_predict_batch)`（`PredictRemoveLimit` 一批最多 100，pending / rejected 当作没应答、再撤），和旧协议的并行，结果 `merge_removals` 合并；没有新协议的 id 时和原来完全一样。账户快照在 `v2_reads()`（开关开着，或账本里有新协议的记录）时另读 `GET /v2/orders`（读不完整就停新挂），每行 `v2_row` 换成 /v1 的样子：买单占用的钱、按哈希对记录、成交都照旧算。请求体读写 `signed_of` / `body_price`（两种形状）：`before_send`、`differs`、`pair_quote`、`drop_signature` / `unsigned`、`order_token`（新协议是 positionId）、`order_fee_bps`。`safe_api.call` 对 /v2 的 success=false 拒绝带上错误码。对账在 `v2_reads()` 时另读 `/v2/orders/matches`（每页 ≤150），`own_fills_v2` 按市场对回窗口、按 positionId 末字节得结果。`/preopen` 的“新协议：”一行写开关。`main.py`：`PreopenSettings.predict_protocol`、控制台一项、`.env.example`；PROTOCOL_WORDS、私聊提醒和 /diag 一行改说法；`live.py`：`PredictApi.paged` 对 /v2 每页不超过 150；`parse_market` 没有 onChainId 时用 positionId；`predict_position`（positionId >> 8 == conditionId）；`Chain.position_balance` / `usdt_received` / `gateway_redeem`（`redeem(uint256[][],uint256[][],(uint256,uint256,uint256,bytes))`，0x38582fdd）；`PredictApi.gateway_redeem_auth`（POST /v1/gateway/authorize/redeem，读不出四项就报错）；领取一轮里新协议的赢家走 `live_gateway_redeem`（授权失败 = TxNotSent），数量按 `live_position_amount`，记下 `predict` 的已发记录回执按 `usdt_received` 记回款；`/live approve [check]`（`live_approve_command`，和 `--approve` 同一套，一次只跑一个，完了立刻重读授权）。
+
+  **测试**：`test_predict_preopen`（新，10 项）——开关（默认关、几种写法、控制台、/preopen 一行）和候选；新协议场次的挂单（两边都走 /v2、请求体逐项、哈希、授权、记录标记、签名不留、旧协议场次照旧）；账户快照读 /v2（占用的钱、编号、成交、读不完整停新挂、开关关且没记录时不读、有记录时照读）；撤单（单张按编号走 /v2、只受理的不算撤掉、按哈希读回、批量两种协议各走各的并合并）；请求体和小工具；重启接管（和设置一样的照常留着）；对账读 /v2 的成交；领取（判别、Gateway 调用逐字段解码、回执 USDT、领取一轮里新旧两边各走各的、授权失败不发、已发记录按 USDT 记回款）；`/live approve`（只看不发、按顺序发、旧的失败不发新的、没 BNB 不发、一次一个、改动记录、帮助、/live 提示）；分批上限、/v2 每页 150、拒绝带错误码。`test_protocol_guard`、`test_predict_v2` 跟着改提示文字。
+
+  **结果**：RESULT_PLACEHOLDER
 
 - 1.155.37（Predict 新协议的底层：新签名、/v2 下单撤单读单、新交易所授权、`/live ptest`。用户看完 Predict 12-17 的新协议长文后选的“三套策略一起做”，这是第一步；含 1.155.36）
 

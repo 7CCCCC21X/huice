@@ -1050,7 +1050,9 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
                 # money held and its hash looked up over and over until the order's end (here every two minutes until a quarter
                 # hour past the window: a day of look-ups for a window quoted a day ahead), its outcome kept from the model
                 # trader's positions check meanwhile
-                raise live.OrderRejected("下单被拒绝：" + (core.http_error_text(answer) or "Predict 没有说明原因"))
+                code = str(answer.get("error") or "") if path.startswith("/v2/") and isinstance(answer.get("error"), str) else ""
+                why = core.http_error_text(answer)  # (1.155.38: /v2 names the rule an order broke — its code beside its words, as create_predict_order)
+                raise live.OrderRejected("下单被拒绝：" + (f"{code}：" if code and code not in why else "") + (why or "Predict 没有说明原因"))
             # an explicit success=false is a refusal, whatever the status; a dict without the key passes, as the bot's own
             # client takes it (1.127.1: POST /orders/remove answers {"success": true, "removed": [...], "noop": [...]} with
             # no "data" key — requiring one read every cancel as a failure, and the withdrawn pairs kept their money)
@@ -1059,6 +1061,23 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
             return answer
 
     return Api(base, key, wallet)
+
+
+def protocol_problem(market: dict, settings: Settings) -> str:
+    """Why a listed market of Predict's new protocol is not quoted ("" when it is, or is not on it): the switch off
+    (PREOPEN_PREDICT_PROTOCOL, 1.155.38 — core.protocol_refusal's words, as from 1.155.36); on, a market whose price steps are
+    coarser than the whole cent every level is quoted at."""
+    if not core.protocol_refusal(market):
+        return ""
+    if not getattr(settings, "predict_protocol", False):
+        return core.protocol_refusal(market)
+    try:
+        decimals = int(market.get("decimalPrecision") if market.get("decimalPrecision") is not None else 2)
+    except (TypeError, ValueError):
+        decimals = -1
+    if not 2 <= decimals <= 16:
+        return f"新协议市场的价位精度（decimalPrecision {market.get('decimalPrecision')!r}）不是整分以下，挂不了整分的价"
+    return ""
 
 
 def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings) -> str:
@@ -1072,7 +1091,7 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
             continue
         if rolling.key not in settings.markets:
             return "不在 PREOPEN_MARKETS 里"
-        if why := core.protocol_refusal(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS) — before every other reason
+        if why := protocol_problem(market, settings):  # 1.155.36: a round on Predict's new protocol — before every other reason (1.155.38: unless PREOPEN_PREDICT_PROTOCOL)
             return why
         if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
             return weekend_words(settings) + f"（{weekend_knob(settings)}）"  # (1.154.87: the cards picked)
@@ -2428,10 +2447,8 @@ def order_token(order: dict) -> str:
     """The outcome token a record's order was signed for ("" for one without a signed body, or one whose body is not the
     shape the placement writes): what Ledger.index counts a record's tokens by — at every save, so nothing here may fail
     on a record's shape."""
-    signed = order.get("body")
-    for key in ("data", "order"):
-        signed = signed.get(key) if isinstance(signed, dict) else None
-    return str(signed.get("tokenId") or "") if isinstance(signed, dict) else ""
+    signed = signed_of(order.get("body")) if isinstance(order, dict) else {}
+    return str(signed.get("tokenId") or signed.get("positionId") or "")  # (1.155.38: a Predict-protocol order's outcome is its positionId)
 
 
 def window_of(pair: dict) -> str:
@@ -2506,11 +2523,93 @@ def pair_quote(pair: dict) -> tuple[float, float]:
     if pair.get("price") and pair.get("shares"):
         return float(pair["price"]), float(pair["shares"])
     for order in (pair.get("orders") or {}).values():
-        data = (order.get("body") or {}).get("data") or {}
-        signed = data.get("order") or {}
-        if signed.get("takerAmount") and data.get("pricePerShare"):
-            return float(D(str(data["pricePerShare"])) / live.WEI), float(D(str(signed["takerAmount"])) / live.WEI)
+        signed, price = signed_of(order.get("body")), body_price(order.get("body"))
+        if signed.get("takerAmount") and price:
+            return float(D(price) / live.WEI), float(D(str(signed["takerAmount"])) / live.WEI)
     return 0.0, 0.0
+
+
+def signed_of(body: Any) -> dict:
+    """The signed order inside a request body as the ledger keeps it: the legacy one's {"data": {"order": …}}, or the Predict
+    protocol's {"order": …} (1.155.38: /v2 does not wrap it in data). {} for any other shape — nothing here may fail on a record's."""
+    if not isinstance(body, dict):
+        return {}
+    data = body.get("data")
+    if isinstance(data, dict) and isinstance(data.get("order"), dict):
+        return data["order"]
+    order = body.get("order")
+    return order if isinstance(order, dict) else {}
+
+
+def body_price(body: Any) -> str:
+    """The price a request body names, in wei as a string: the legacy one's data.pricePerShare, the Predict protocol's price
+    (1.155.38) — "" when it names none."""
+    if not isinstance(body, dict):
+        return ""
+    data = body.get("data")
+    price = data.get("pricePerShare") if isinstance(data, dict) else body.get("price")
+    return str(price) if price not in (None, "") else ""
+
+
+def pair_v2(pair: Any) -> bool:
+    """1.155.38: a record placed on Predict's new protocol (its orders under /v2: placed, withdrawn and read there)."""
+    return isinstance(pair, dict) and str(pair.get("protocol") or "") == core.PREDICT_PROTOCOL
+
+
+async def read_order(api: Any, order: dict, pair: dict, digest: str | None = None) -> dict | None:
+    """An order's own record at Predict by its hash (``digest``: the order's — Predict's answer at the placement first — unless told):
+    GET /v2/orders/{hash} for a record on Predict's new protocol (1.155.38: None when Predict knows nothing of it), GET
+    /v1/orders/{hash} for the rest, as before (by its id where the record knows one: the legacy client's own)."""
+    if digest is None:
+        digest = order.get("api_hash") or order["hash"]
+        oid = order.get("id", "")
+    else:
+        oid = ""
+    if pair_v2(pair):
+        return await api.predict_order(digest)
+    return await api.order(oid, digest)
+
+
+async def remove_one(api: Any, oid: str, pair: dict) -> dict:
+    """One order withdrawn by its id: POST /v2/orders/remove for a record on Predict's new protocol (1.155.38: its "pending" — accepted,
+    not yet confirmed — not taken for removed: the order may still match until the book confirms it; read and withdrawn again on the
+    pair's next try), POST /v1/orders/remove for the rest."""
+    if pair_v2(pair):
+        return await api.remove_predict_orders([str(oid)])
+    return await api.remove_orders([oid])
+
+
+def merge_removals(results: list[dict]) -> dict:
+    """1.155.38: live.remove_in_batches' results for one withdrawal's two protocols as one — the lists joined, the counts summed, the
+    longest time, the first reason one stopped early. One result: itself."""
+    if len(results) == 1:
+        return results[0]
+    out: dict = {k: [] for k in ("removed", "noop", "unanswered", "failed", "left", "errors")}
+    out.update(requests=0, limited=0, seconds=0.0, biggest=0, halted="")
+    for r in results:
+        for k in ("removed", "noop", "unanswered", "failed", "left", "errors"):
+            out[k] += list(r.get(k) or [])
+        out["requests"] += int(r.get("requests") or 0)
+        out["limited"] += int(r.get("limited") or 0)
+        out["seconds"] = max(out["seconds"], float(r.get("seconds") or 0))
+        out["biggest"] = max(out["biggest"], int(r.get("biggest") or 0))
+        out["halted"] = out["halted"] or str(r.get("halted") or "")
+    return out
+
+
+def v2_row(row: dict) -> dict:
+    """1.155.38: an open order of Predict's new protocol (GET /v2/orders: its OrderState — side BID / ASK, price, amount, amountFilled,
+    hash) in the shape the account snapshot reads an open order in (/v1's): the side as the exchange numbers it (0 a bid), the USDT a
+    bid stakes as its makerAmount (price × size, as a /v2 bid signs it), its hash. A row that says no figure it can be read by raises."""
+    import live
+    try:
+        price, amount = int(str(row.get("price") or "0")), int(str(row.get("amount") or "0"))
+    except (TypeError, ValueError) as error:
+        raise core.RemoteError(f"新协议账户订单的价格或数量读不懂（{core.brief_error(repr(row.get('price')), 30)} × {core.brief_error(repr(row.get('amount')), 30)}），暂停新增订单") from error
+    bid = str(row.get("side") or "").upper() == "BID"
+    worth = price * amount // live.WEI
+    return {**row, "order": {"side": 0 if bid else 1, "makerAmount": str(worth if bid else amount), "takerAmount": str(amount if bid else worth),
+                             "hash": row.get("hash")}, "protocol": core.PREDICT_PROTOCOL}
 
 
 def drop_signature(order: dict) -> None:
@@ -2521,18 +2620,20 @@ def drop_signature(order: dict) -> None:
     the archive alike, for good, and nothing reads it after the request: an order whose answer went missing is looked for
     by its hash, never sent again. The rest of the request stays: resumable and pair_quote read its amounts and price,
     live_known_markets its token."""
-    signed = ((order.get("body") or {}).get("data") or {}).get("order")
-    if isinstance(signed, dict):
-        signed.pop("signature", None)
+    signed = signed_of(order.get("body")) if isinstance(order, dict) else {}
+    signed.pop("signature", None)  # (1.155.38: either shape of the request — signed_of)
 
 
 def unsigned(order: Any) -> Any:
     """1.155.34 (the ninth outside audit, S-06): the order without its request's signature — itself when it carries none."""
-    signed = (((order.get("body") or {}).get("data") or {}).get("order") if isinstance(order, dict) else None)
-    if not isinstance(signed, dict) or "signature" not in signed:
+    signed = signed_of(order.get("body")) if isinstance(order, dict) else {}
+    if "signature" not in signed:
         return order
-    body, data = order["body"], order["body"]["data"]
-    return {**order, "body": {**body, "data": {**data, "order": {k: v for k, v in signed.items() if k != "signature"}}}}
+    body, clean = order["body"], {k: v for k, v in signed.items() if k != "signature"}
+    data = body.get("data")
+    if isinstance(data, dict) and data.get("order") is signed:
+        return {**order, "body": {**body, "data": {**data, "order": clean}}}
+    return {**order, "body": {**body, "order": clean}}  # (1.155.38: a Predict-protocol request — not wrapped in data)
 
 
 def stored(row: dict) -> str:
@@ -2686,9 +2787,9 @@ REBATE_FEE_BPS = 200  # the taker rate where a record's order does not say it (a
 def order_fee_bps(order: dict | None) -> int:
     """The taker rate a record's order was signed with (feeRateBps: the market's own, what its takers pay), REBATE_FEE_BPS where
     the order says none."""
-    signed = (((order or {}).get("body") or {}).get("data") or {}).get("order") or {}
+    signed = signed_of((order or {}).get("body"))
     try:
-        bps = int(signed.get("feeRateBps"))
+        bps = int(signed["feeRateBps"] if signed.get("feeRateBps") is not None else (order or {}).get("fee_bps"))  # (1.155.38: /v2 signs no fee)
     except (TypeError, ValueError):
         return REBATE_FEE_BPS
     return bps if 0 <= bps <= 1000 else REBATE_FEE_BPS
@@ -3873,6 +3974,34 @@ def own_fills(events: Iterable[dict], account: str) -> list[dict]:
     return out
 
 
+def own_fills_v2(events: Iterable[dict], account: str, windows: dict[str, str]) -> list[dict]:
+    """1.155.38: the account's fills on Predict's new protocol (GET /v2/orders/matches: an OrderMatch each — marketId, transactionHash,
+    executedAt, its taker and makers, each leg's signer, hash, side BID / ASK, positionId, amount, price) in own_fills' shape. A match
+    names no category: the window is the one this mode's records place its market in (``windows``: market id -> window slug), "" for a
+    market of none of them (another strategy's). The outcome's index set from its positionId (its last byte is the outcome's place:
+    Yes / Up 0, No / Down 1)."""
+    who = str(account or "").lower()
+    out = []
+    for m in events:
+        if not isinstance(m, dict) or not who:
+            continue
+        taker, market = m.get("taker") or {}, str(m.get("marketId") or "")
+        tx = str(m.get("transactionHash") or "").lower()
+        base = f"{tx}|{str(taker.get('hash') or '').lower()}|{taker.get('amount') or ''}"
+        at = iso_ms(m.get("executedAt"))
+        for n, x in enumerate([taker, *(m.get("makers") or [])]):
+            if not isinstance(x, dict) or str(x.get("signer") or "").lower() != who:
+                continue
+            try:
+                index = (int(str(x.get("positionId") or "0")) & 0xFF) + 1
+            except (TypeError, ValueError):
+                index = 0
+            out.append({"key": f"v2|{base}|{n}", "hash": str(x.get("hash") or "").lower(), "window": windows.get(market, ""),
+                        "market": market, "index": index, "buy": str(x.get("side") or "").upper() != "ASK",
+                        "shares": wei_units(x.get("amount")), "price": wei_units(x.get("price")), "tx": tx, "at": at})
+    return out
+
+
 def rebate_rows(rows: Iterable[dict], in_usdt: bool) -> list[dict]:
     """Predict's maker rebates (GET /v1/maker-rebates): each its transaction (lower case: the fill's own — Predict pays the rebate
     in the trade), its worth — USDT as paid, outcome shares at the price Predict gives with them — when, and its key (a row read
@@ -4022,9 +4151,19 @@ class Reconcile:
         if not whole:  # (nothing of it taken: read again whole the next pass)
             self.error = f"要读的成交超过 {RECONCILE_PAGES * RECONCILE_PAGE:,} 笔，这次没读完，下个小时再读"
             return
+        fills = own_fills(events, account)
+        if self.ctl.v2_reads():
+            # 1.155.38: Predict's new protocol lists its fills apart (GET /v2/orders/matches, 150 a page at most) — read over the same span,
+            # whole or the pass is read again whole next time, each placed in the window its market's records are of
+            events, whole = await self.pages("/v2/orders/matches", {"signerAddress": account, "executedAfter": start, "executedBefore": end},
+                                             min(RECONCILE_PAGE, 150))
+            if not whole:
+                self.error = f"新协议要读的成交超过 {RECONCILE_PAGES * min(RECONCILE_PAGE, 150):,} 笔，这次没读完，下个小时再读"
+                return
+            fills += own_fills_v2(events, account, self.v2_windows())
         if not self.read_to or start > self.read_to:  # the first read, or one after a gap: the reads cover from here on
             self.read_from = start
-        for f in own_fills(events, account):
+        for f in fills:
             if f["key"] not in self.seen:
                 self.seen[f["key"]] = f["at"] or now
                 self.pending.setdefault(f["window"], []).append(f)
@@ -4067,6 +4206,11 @@ class Reconcile:
                     held[0] += r["worth"]
                     held[1] = max(held[1], r["at"] or now)
         self.rebate_to = end
+
+    def v2_windows(self) -> dict[str, str]:
+        """1.155.38: the market id -> window slug of this mode's records on Predict's new protocol (own_fills_v2: a /v2 match names its
+        market alone)."""
+        return {str(p.get("market_id") or ""): window_of(p) for p in list(self.ctl.ledger.rows.values()) if pair_v2(p) and p.get("market_id")}
 
     def other_hashes(self) -> set[str]:
         """The model trader's and the rule taker's orders' hashes (LiveBot.live_other_hashes): their fills are theirs."""
@@ -5662,7 +5806,7 @@ class Controller:
         # blocked_until); with no further key ready the borrowed key's too, here, as before. Cancels never pass here (POST /orders only)
         if why := self.blocked() or ("" if self.more_ready() else self.cooldown()):
             return why
-        digest = str(body.get("data", {}).get("order", {}).get("hash") or "").lower()
+        digest = str(signed_of(body).get("hash") or "").lower()  # (1.155.38: a Predict-protocol body is not wrapped in data)
         pair = self.ledger.holder(digest)  # (by the hash index: this walked every record, four times a pair — Audit PRE-LEDGER-GROWTH)
         if pair is None or pair["phase"] != "active" or self.now() >= pair["cancel_ms"]:
             return "市场已进入撤单阶段，不再发送"
@@ -5821,7 +5965,7 @@ class Controller:
             order["rechecked_ms"] = now
             before = float(order.get("filled") or 0)
             with contextlib.suppress(Exception):
-                row = await self.cancel_api.order(order.get("id", ""), order.get("api_hash") or order["hash"])
+                row = await read_order(self.cancel_api, order, pair)  # (1.155.38: /v2 for a Predict-protocol record)
                 if isinstance(row, dict) and row:
                     self.apply_fill(order, row, pair)
             if float(order.get("filled") or 0) > before + 1e-9:
@@ -5885,6 +6029,15 @@ class Controller:
             if not client.orders_complete:
                 raise core.RemoteError(f"账户挂单分页未读取完整（读了 {len(rows)} 条、{pages_read} 页仍没到底，上限 {getattr(client, 'ORDERS_PAGES_MAX', '?')} 页），暂停新增订单")
             self.account_pages = max(1, pages_read)
+            if self.v2_reads():
+                # 1.155.38: Predict's new protocol lists its open orders apart (GET /v2/orders; /v1's list has none of them) — read on the
+                # mode's own key, whole or not at all, each in /v1's shape (v2_row): its bids among the money reserved, its rows matched
+                # to the records by hash, its fills applied, as the legacy rows are
+                own = self.snapshot_client()
+                listed = await own.predict_orders("OPEN")
+                if not getattr(own, "predict_orders_complete", True):
+                    raise core.RemoteError(f"新协议账户挂单分页未读取完整（读了 {len(listed)} 条），暂停新增订单")
+                rows = [*rows, *(v2_row(r) for r in listed if isinstance(r, dict))]
             await self.give_way()  # 1.154.23: the digest below holds the loop a tenth of a second and more — after the rule taker's seconds
             other = self.unmanaged_rows(rows)
             known_core = {str(t.get("live", {}).get("order_id")) for t in self.owner.sim_trades().values() if isinstance(t.get("live"), dict)} if other else set()
@@ -6077,7 +6230,7 @@ class Controller:
         except (ValueError, ArithmeticError):
             return None  # (a record whose own price or size is no order's: nothing to keep it by)
         for order in pair["orders"].values():
-            signed = (order.get("body") or {}).get("data", {}).get("order", {})
+            signed = signed_of(order.get("body"))  # (1.155.38: either shape; a whole-cent price and whole shares sign the same amounts on both)
             if (order["state"] != "open" or not order.get("id")
                     or str(signed.get("makerAmount")) != str(amounts["maker"]) or str(signed.get("takerAmount")) != str(amounts["taker"])):
                 return None
@@ -6357,9 +6510,9 @@ class Controller:
                         self.off_book(by_id[oid])
             # patient whatever the count: the last try — no loop, no reconciliation follows — so a rate limit is waited out
             # and a failed batch tried again, within ``until`` (impatient, a few ids would not be sent into a cooldown at all)
-            result = await live.remove_in_batches(
-                self.bulk_client(), list(by_id), self.remove_limit(), workers=BULK_WORKERS, patient=True,
-                deadline=until, stop=self.owner.stopping.is_set, on_answer=answered, now_ms=self.now)
+            v2_ids = {str(o["id"]) for p in pairs if pair_v2(p) for o in p["orders"].values() if o.get("id")}  # (1.155.38: theirs under /v2)
+            result = await self.remove_ids(self.bulk_client(), list(by_id), v2_ids, workers=BULK_WORKERS, patient=True,
+                                           deadline=until, stop=self.owner.stopping.is_set, on_answer=answered, now_ms=self.now)
             LOG.warning("开盘前预挂不写记录直接撤：%d 张里撤掉 %d 张，%d 张已不在簿上，%d 张没撤成%s", len(by_id), len(result["removed"]),
                         len(result["noop"]) + len(result["unanswered"]), len(result["failed"]) + len(result["left"]),
                         f"（{result['errors'][-1]}）" if result["errors"] else "")
@@ -6699,11 +6852,17 @@ class Controller:
 
     def protocol_line(self) -> str:
         """/preopen's 新协议 line (1.155.36): the listed windows this mode passed over for Predict's new protocol, by card — or that none were."""
+        if getattr(self.settings, "predict_protocol", False):  # 1.155.38: PREOPEN_PREDICT_PROTOCOL on — its windows quoted under /v2
+            mine = [p for p in self.ledger.rows.values() if pair_v2(p)]
+            if not mine:
+                return "\n新协议：开（新协议的场次也挂，下单撤单走 /v2）：还没挂过新协议的场次"
+            resting = sum(1 for p in mine if p.get("phase") == "active")
+            return f"\n新协议：开（新协议的场次也挂，下单撤单走 /v2）：记录里 {len(mine)} 档，挂着 {resting} 档"
         mine = core.protocol_skips("预挂")
         if not mine:
-            return "\n新协议：还没碰到走 Predict 新协议的场次（碰到会跳过不挂，并私聊提醒一次）"
+            return "\n新协议：还没碰到走 Predict 新协议的场次（控制台“新协议的场次也挂”关着：碰到会跳过不挂，并私聊提醒一次）"
         return ("\n⚠️ 新协议：" + "、".join(f"{name} {n} 场" for name, n in mine[:6]) + ("等" if len(mine) > 6 else "")
-                + " 走 Predict 的新协议，没挂（机器人还不会在新协议上下单；旧协议的场次照常挂）")
+                + " 走 Predict 的新协议，没挂（控制台“新协议的场次也挂”关着；旧协议的场次照常挂）")
 
     def protocol_skipped(self, slug: str) -> None:
         """1.155.36: a listed window on Predict's new protocol — not placed (note_skipped), counted by its series (core.protocol_skip: /preopen's
@@ -6756,7 +6915,7 @@ class Controller:
         market = {**fresh, "categorySlug": c.get("window", c["slug"])}  # the window the category named: the details' own slug may differ
         current = candidate(market, self.now(), self.owner.config, self.settings)
         if current is None or current["slug"] != c.get("window", c["slug"]):
-            if core.protocol_refusal(market):  # 1.155.36: its category moved to Predict's new protocol while it waited here
+            if protocol_problem(market, self.settings) == core.PROTOCOL_WORDS:  # 1.155.36: its category moved to Predict's new protocol while it waited here (1.155.38: with the switch off)
                 self.protocol_skipped(str(c.get("window", c["slug"])))
             return ""
         info = live.parse_market(market, self.owner.config.predict_fee_bps)
@@ -6765,7 +6924,11 @@ class Controller:
             raise core.RemoteError("开盘前市场的涨跌代币无法确认")
         if outcomes[0][0]["token"] == outcomes[1][0]["token"]:
             raise core.RemoteError("涨跌结果指向相同代币")
-        exchange = live.exchange_key(info.neg_risk, info.yield_bearing)
+        # 1.155.38: a window of Predict's new protocol (candidate let it through: PREOPEN_PREDICT_PROTOCOL on) — its orders signed for the
+        # one Exchange of that protocol (its own USDT allowance), sent under /v2, the record marked so (pair_v2) for every read and removal
+        v2 = core.protocol_of(market) == core.PREDICT_PROTOCOL
+        decimals = int(market.get("decimalPrecision") if market.get("decimalPrecision") is not None else 2) if v2 else 2
+        exchange = "PREDICT_EXCHANGE" if v2 else live.exchange_key(info.neg_risk, info.yield_bearing)
         need, cached = live.to_wei(pair_usd), self.allowance_cache.get(exchange)
         if cached is None or self.now() - cached[0] > ALLOWANCE_STALE_MS or not cached[1] >= need:
             cached = await self.allowance_read(exchange)  # none kept, kept too long, or short of this pair: the chain's word first
@@ -6788,7 +6951,8 @@ class Controller:
                 self.room_held[c["slug"]] = (self.now(), why, str(c.get("name") or c["slug"]))
                 return "balance"
             self.room_held.pop(c["slug"], None)
-            amounts = live.limit_amounts(True, live.to_wei(price), live.to_wei(shares))
+            amounts = (live.predict_limit_amounts(True, live.to_wei(price), live.to_wei(shares), decimals) if v2
+                       else live.limit_amounts(True, live.to_wei(price), live.to_wei(shares)))
             orders = {}
             for side, (outcome, _) in zip(("up", "down"), outcomes):
                 identity = (f"preopen-v2|{self.owner.config.live_chain}|{self.owner.live.wallet.maker.lower()}|{current['market_id']}|"
@@ -6796,17 +6960,26 @@ class Controller:
                             + (f"|L{c['level']}" if c.get("level") else "")      # a deeper level: its own salt, whatever price the first level moves to
                             + (f"|{c['attempt']}" if c.get("attempt") else ""))  # a window quoted again: a new salt, the first attempt's unchanged
                 salt = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % live.MAX_SALT
-                signed = live.build_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, current["expires"], salt=salt)
-                digest, signature = self.owner.live.wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
+                if v2:
+                    # (its expiry judged on this mode's clock: Predict takes 2 minutes to 30 days — the entry cut-off keeps 125 s and more)
+                    signed = live.build_predict_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], current["expires"],
+                                                      salt=salt, now_s=self.now() / 1000)
+                    digest, signature = self.owner.live.wallet.sign_predict_order(signed)
+                    body = live.predict_post_only(signed, signature, digest, amounts["price"])
+                else:
+                    signed = live.build_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, current["expires"], salt=salt)
+                    digest, signature = self.owner.live.wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
+                    body = {"data": {"order": {**signed, "signature": signature, "hash": digest},
+                                     "strategy": "LIMIT", "pricePerShare": str(amounts["price_per_share"]),
+                                     "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}}
                 orders[side] = {"hash": digest.lower(), "id": "", "state": "prepared", "filled": 0.0, "index_set": int(outcome.get("index_set") or 0),
-                                "body": {"data": {"order": {**signed, "signature": signature, "hash": digest},
-                                                   "strategy": "LIMIT", "pricePerShare": str(amounts["price_per_share"]),
-                                                   "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}}}
+                                "body": body, **({"fee_bps": info.fee_bps} if v2 else {})}  # (1.155.38: /v2 signs no fee — the rebate estimate's rate kept here)
             pair = {**current, "slug": c["slug"], "window": current["slug"], "level": int(c.get("level") or 0),  # the record's key: the window's slug, #<level> for a deeper level
                     "attempt": int(c.get("attempt") or 0), "price": str(price), "shares": str(shares),
                     "phase": "active", "orders": orders, "created_ms": self.now(), "tries": 0, "retry_ms": 0,
                     "open_seen_ms": self.now() if str(market.get("tradingStatus") or "").upper() == "OPEN" else 0,
-                    "seen_ms": int(c.get("read_ms") or 0)}  # when the discovery read it listed (the 发现→挂上 of the status)
+                    "seen_ms": int(c.get("read_ms") or 0),  # when the discovery read it listed (the 发现→挂上 of the status)
+                    **({"protocol": core.PREDICT_PROTOCOL} if v2 else {})}  # 1.155.38 (pair_v2)
             missed = int(c.get("miss_ms") or 0)
             if c.get("fresh") and missed and 0 <= int(c.get("read_ms") or 0) - missed <= FRESH_GAP_MS:
                 # 1.154.90: found at its listing (a probe found it not listed yet a moment before) — the moments around it kept, its
@@ -6823,6 +6996,8 @@ class Controller:
             # as prepared, then again as placing a few lines on: each a wait for the disk, on the event loop, in front of both
             # requests). No other task runs between here and that save: nothing awaits
             self.ledger.hold(pair)
+            if v2:
+                self.__dict__["_v2_seen"] = True  # (v2_reads: the snapshot reads /v2's open orders from now on)
         sides: list[str] = []
         try:
             for side in ("up", "down"):
@@ -6848,7 +7023,8 @@ class Controller:
             try:
                 # 1.154.21: on the mode's key when it has a token now, else on the rule taker's idle one (through: that key's
                 # refusal — unprocessed — sends the order on the mode's own; the signed order is the same on either)
-                result = await self.through(home, lambda api: api.create_order(order["body"]), first=bool(c.get("fresh")) and not c.get("level"), trade=True)
+                result = await self.through(home, lambda api: (api.create_predict_order if pair_v2(pair) else api.create_order)(order["body"]),
+                                            first=bool(c.get("fresh")) and not c.get("level"), trade=True)  # (1.155.38: POST /v2/orders for a Predict-protocol window)
                 order.update(id=result["order_id"], api_hash=str(result.get("hash") or "").lower())
                 if order["state"] == "placing":  # (1.154.76, P0-4: an order another pass found by its hash and removed meanwhile stays removed)
                     order["state"] = "open"
@@ -7217,9 +7393,9 @@ class Controller:
         if late:
             await self.behind_placements()
         if late and self.api is getattr(self, "api_made", None):  # (the tests' own api stands for every client: read there as before)
-            row = await self.through(self.api, lambda api: api.order(order.get("id", ""), order.get("api_hash") or order["hash"]), trade=True, orders=True)  # (an order read: Trading, 1.154.63)
+            row = await self.through(self.api, lambda api: read_order(api, order, pair), trade=True, orders=True)  # (an order read: Trading, 1.154.63)
         else:
-            row = await self.cancel_api.order(order.get("id", ""), order.get("api_hash") or order["hash"])
+            row = await read_order(self.cancel_api, order, pair)  # (1.155.38: /v2 for a Predict-protocol record)
         if row:
             if not order.get("id") and row.get("id") is not None:
                 order["id"] = str(row["id"])
@@ -7317,7 +7493,7 @@ class Controller:
                 # Unknown submissions are reconciled by their original hash.
                 if not order.get("id"):
                     try:
-                        row = await self.cancel_api.order("", order["hash"])
+                        row = await read_order(self.cancel_api, order, pair, digest=order["hash"])  # (1.155.38: /v2 for a Predict-protocol record)
                     except Exception as error:
                         # 1.155.14 (an outside audit, 12-07: A1): noted, the pass goes on — the pair booked below (its next try) and the
                         # error raised at the end, for the caller to note as before
@@ -7340,7 +7516,7 @@ class Controller:
                         continue
                 pair.setdefault("cancel_sent_ms", self.now())
                 try:
-                    result = await self.cancel_now().remove_orders([order["id"]])
+                    result = await remove_one(self.cancel_now(), order["id"], pair)  # (1.155.38: /v2 for a Predict-protocol record)
                 except Exception as error:
                     # 1.155.14 (an independent re-check of A1): a removal that failed (a cooldown, a 5xx, a timeout) is noted as a
                     # failed look-up is — the pair's other order still withdrawn this pass, the pair booked below (its next try:
@@ -7483,7 +7659,7 @@ class Controller:
                 continue
             if order.get("id") in self.listed_ids and self.now() - self.account_at <= self.account_stale_ms():
                 continue  # one paginated account snapshot covers every healthy resting order
-            row = await self.through(self.api, lambda api: api.order(order["id"], order.get("api_hash") or order["hash"]), trade=True, orders=True)
+            row = await self.through(self.api, lambda api: read_order(api, order, pair), trade=True, orders=True)  # (1.155.38: /v2 for a Predict-protocol record)
             if row is None:
                 continue  # replication lag is not a zero-fill rejection
             read = True
@@ -7635,6 +7811,38 @@ class Controller:
         ready = self.more_cancel_ready()  # (1.155.18, P1-01: a further key whose reads cool down can still cancel)
         return ready[0] if ready else home
 
+    def v2_remove_limit(self) -> Any:
+        """1.155.38: the removal batch on Predict's new protocol (live.PredictRemoveLimit: 100 at the most) — this controller's own."""
+        if self.__dict__.get("_v2_remove_limit") is None:
+            import live
+            self.__dict__["_v2_remove_limit"] = live.PredictRemoveLimit()
+        return self.__dict__["_v2_remove_limit"]
+
+    async def remove_ids(self, client: Any, ids: list[str], v2_ids: set[str], **kw: Any) -> dict:
+        """live.remove_in_batches for this mode's ids, each protocol's on its own (1.155.38): the legacy ones as before (POST
+        /v1/orders/remove, Predict's measured batch — remove_limit), those of Predict's new protocol under /v2 (remove_predict_batch,
+        100 a request at the most — v2_remove_limit), the two side by side and their results merged (the progress shown is the legacy
+        one's when both go). No Predict-protocol id among them: the legacy call alone, exactly as before."""
+        import live
+        new = [i for i in ids if i in v2_ids]
+        if not new:
+            return await live.remove_in_batches(client, list(ids), self.remove_limit(), **kw)
+        legacy = [i for i in ids if i not in v2_ids]
+        jobs = [live.remove_in_batches(client, legacy, self.remove_limit(), **kw)] if legacy else []
+        jobs.append(live.remove_in_batches(client, new, self.v2_remove_limit(), remover=live.remove_predict_batch,
+                                           **{**kw, "progress": None if legacy else kw.get("progress")}))
+        return merge_removals(list(await asyncio.gather(*jobs)))
+
+    def v2_reads(self) -> bool:
+        """1.155.38: whether the account snapshot reads Predict's new protocol's open orders too (GET /v2/orders) — PREOPEN_PREDICT_PROTOCOL
+        on, or a record of that protocol among the ledger's (the switch turned off with its orders still resting: they are read, withdrawn
+        and booked as ever). Looked for in the ledger once; a placement on that protocol sets it."""
+        if getattr(self.settings, "predict_protocol", False):
+            return True
+        if self.__dict__.get("_v2_seen") is None:
+            self.__dict__["_v2_seen"] = any(pair_v2(p) for p in self.ledger.rows.values())
+        return bool(self.__dict__["_v2_seen"])
+
     def remove_limit(self) -> Any:
         """Predict's measured removal batch (live.RemoveLimit): the owner's, kept in its store across restarts; else this controller's own."""
         get = getattr(self.owner, "live_remove_limit", None)
@@ -7686,10 +7894,10 @@ class Controller:
             self.bulk_progress = progress  # the status shows the latest one under way
         try:
             if by_id:
-                result = await live.remove_in_batches(
-                    self.bulk_now() if patient else self.cancel_now(), list(by_id), limit, workers=BULK_WORKERS, patient=patient,
-                    deadline=time.monotonic() + deadline_s if deadline_s else None, stop=self.owner.stopping.is_set,
-                    on_answer=answered, progress=progress, now_ms=self.now)
+                result = await self.remove_ids(  # (1.155.38: a Predict-protocol record's ids under /v2, the rest as before)
+                    self.bulk_now() if patient else self.cancel_now(), list(by_id), {oid for oid, (p, _) in by_id.items() if pair_v2(p)},
+                    workers=BULK_WORKERS, patient=patient, deadline=time.monotonic() + deadline_s if deadline_s else None,
+                    stop=self.owner.stopping.is_set, on_answer=answered, progress=progress, now_ms=self.now)
         finally:
             self.bulk_slugs.subtract(slugs)
             for slug in slugs:
