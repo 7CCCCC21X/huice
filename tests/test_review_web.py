@@ -73,6 +73,7 @@ def book_of_every_state() -> dict:
         record(15, None, "settled", shares=10.0, payout=0.0, pnl=-4.0, settled=NOW - day),  # a paper record
         record(16, "done", "expired", SINCE, live={"final": "cancelled"}),       # opened at the day's first millisecond: today's
         record(17, "done", "expired", SINCE - 1, live={"final": "failed"}),      # ...a millisecond before it: not today's
+        record(18, "done", "resting", live={"final": "cancelled"}),              # its order ended, the record not yet closed: counted as resting, as ever
     ]
     return dict(rows)
 
@@ -102,10 +103,10 @@ class ControlPage(unittest.TestCase):
         self.assertEqual(trades.walks, 1, "one walk of the records (nine before)")
         ids = lambda rows: [int(tid.split("|")[0][2:]) for tid, _ in rows]
         self.assertEqual(ids(tally["active"]), [1, 2, 3, 4, 5, 6, 7, 8, 10], "in flight, resting or possibly so — in the records' order")
-        self.assertEqual(ids(tally["finished"]), [11, 12, 13, 14, 16, 17])
+        self.assertEqual(ids(tally["finished"]), [11, 12, 13, 14, 16, 17, 18])
         self.assertEqual(ids(tally["unknown"]), [8, 10])
         self.assertEqual({k: v for k, v in tally.items() if not isinstance(v, list)},
-                         {"resting": 8, "unconfirmed": 7, "oldest_cancel_s": 66, "placed_today": 11, "failed_today": 1})
+                         {"resting": 9, "unconfirmed": 7, "oldest_cancel_s": 66, "placed_today": 12, "failed_today": 1})
         self.assertEqual(tally, bot.live_tally_plain(trades, NOW, SINCE), "the figures of the nine walks")
         self.assertEqual(bot.live_tally(Walked(), NOW, SINCE)["oldest_cancel_s"], None, "no cancel unanswered: none, not 0")
         with audit_off():
@@ -126,13 +127,13 @@ class ControlPage(unittest.TestCase):
         self.assertEqual(m.TRADE_AUDIT_FAILS, [], "(the tests' cross-check of the one walk against the nine found nothing)")
         plain = bot.live_tally_plain(kept, NOW, SINCE)
         active, finished = plain["active"], plain["finished"]
-        self.assertEqual((len(active), len(finished)), (9, 61))
+        self.assertEqual((len(active), len(finished)), (9, 62))
         opened = lambda kv: kv[1].get("opened", 0)
         shown = sorted(active, key=opened, reverse=True) + sorted(finished, key=opened, reverse=True)[:max(10, 30 - len(active))]
         self.assertEqual([r["id"] for r in block["orders"]], [tid for tid, _ in shown])
         self.assertEqual(len(block["orders"]), 30)
         self.assertEqual((block["resting"], block["unconfirmed"], block["oldest_cancel_s"], block["placed_today"], block["failed_today"]),
-                         (8, 7, 66, 11 + 55, 1))
+                         (9, 7, 66, 12 + 55, 1))
         unknown = {"mk8|up|挂": ("撤单请求未获确认", 30), "mk10|up|挂": ("读不到", 5)}
         self.assertEqual([(u["id"], u["why"], u["age_s"]) for u in block["unknown"]],
                          [(tid, *unknown[tid]) for tid in kept if tid in unknown], "the unknown ones, in the kept records' own order")
@@ -166,7 +167,7 @@ SETTLE = {"key": "SKHYNIXUSDT", "target": "2026-10-05", "line": 1398000.0, "clos
 STUB = {"state": "off", "text": "", "private": True}
 
 
-def page_bot(live_key: bool = False, orders: str = "", market_id: str | None = "201") -> m.Bot:
+def page_bot(live_key: bool = False, orders: str = "", market_id: str | int | None = "201") -> m.Bot:
     """A bot whose trader prices the SK 海力士 card's book (tests/test_audit_control.py's CTRL-DATAJSON-LEAK fixture): with
     ``orders`` it rests 挂跌 and 挂涨 and holds 300 跌 shares a taker bought ("real": as real orders)."""
     env = {"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "SKHYNIXUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_WAYS": "both",
@@ -236,7 +237,8 @@ class ProbabilityPage(unittest.IsolatedAsyncioTestCase):
 
     def test_the_private_page_is_the_same_to_the_byte(self):
         for name, bot in (("no record", page_bot(live_key=True)), ("real orders resting and a position", page_bot(live_key=True, orders="real")),
-                          ("real orders kept, the key removed", page_bot(orders="real")), ("paper orders, a key configured", page_bot(live_key=True, orders="paper"))):
+                          ("real orders kept, the key removed", page_bot(orders="real")), ("paper orders, a key configured", page_bot(live_key=True, orders="paper")),
+                          ("a market id that came as a number", page_bot(live_key=True, orders="real", market_id=201))):
             with counted(bot) as whole:
                 was = body(bot, private_build=False)
             with counted(bot) as light:

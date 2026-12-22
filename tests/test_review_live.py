@@ -215,9 +215,12 @@ class ReviewLive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wallet.predict_order_hash(DOCS_ORDER), wallet.predict_order_hash_plain(DOCS_ORDER))
         self.assertEqual(L.order_word("bytes32", L.ZERO_HASH), bytes(32))
         self.assertEqual(L.order_word("bytes32", "0x" + "0a" * 32), bytes([10]) * 32)
-        for bad in ("0x" + "00" * 31, "0X" + "00" * 32, "00" * 33, "0x" + "zz" * 32, "0x" + "00 " * 21 + "0", bytes(32), None, 0):
+        # (the last two: blanks, which bytes.fromhex passes over — thirty-two bytes in a longer text, and the right length holding fewer)
+        for bad in ("0x" + "00" * 31, "0X" + "00" * 32, "00" * 33, "0x" + "zz" * 32, "0x" + "00 " * 21 + "0", bytes(32), None, 0,
+                    "0x" + "00 " * 32, "0x" + "00 " * 21 + " "):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 L.order_word("bytes32", bad)
+        self.assertEqual((len("0x" + "00 " * 21 + " "), len(bytes.fromhex("00 " * 32)), len(bytes.fromhex("00 " * 21 + " "))), (66, 32, 21))
 
     def test_random_orders_sign_as_eth_account_signs_them(self):
         """Random orders of every shape build_predict_order makes, both chains, a plain wallet and a Predict account: the direct hash

@@ -13,7 +13,9 @@ import asyncio
 import copy
 import dataclasses
 import json
+import math
 import pathlib
+import random
 import sys
 import types
 import unittest
@@ -577,6 +579,24 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
                 if n >= 1:
                     self.assertLessEqual(need(n, limit), usd, (cents, usd))
                 self.assertLessEqual(n, plain)
+        # the edge — a balance of exactly what k shares take, and the float just under it: there the one estimate is a share over
+        # (the float sum rounds) or a share under (the reserve is not quite a fixed part of the spend), and the step down / up
+        # after it is what gives the answer
+        for cents, usd, estimate, most in (("0.55", 41.5059414, 74, 73), ("0.67", 466.67159322, 683, 682),
+                                           ("0.22", 325.09248155999995, 1448, 1449), ("0.11", 272.36871816, 2427, 2428)):
+            limit = R.D(cents)
+            first = R.D(str(usd)) / limit
+            first = first.to_integral_value(rounding="ROUND_FLOOR")
+            self.assertEqual((R.D(str(usd)) * first / R.D(str(need(first, limit)))).to_integral_value(rounding="ROUND_FLOOR"), estimate,
+                             "(the estimate alone: a share off)")
+            self.assertEqual(t.fit(new, limit, usd), most, (cents, usd))
+        rnd = random.Random(41)
+        for _ in range(1500):
+            limit = R.D(rnd.randrange(1, 100)) / 100
+            k = R.D(rnd.choice([rnd.randrange(1, 60), rnd.randrange(1, 3000), rnd.randrange(1, 200_000)]))
+            at = need(k, limit)
+            self.assertEqual(t.fit(new, limit, at), k, f"{limit} x {k}: exactly what they take")
+            self.assertEqual(t.fit(new, limit, math.nextafter(at, 0.0)), k - 1, f"{limit} x {k}: the float under it")
         unreadable = {"market": v2_gold(feeExponent=0) | {"categorySlug": SLUG}}
         self.assertEqual(t.fit(unreadable, R.D("0.58"), 30.0), 51, "fee terms that do not read: place refuses that order itself")
 

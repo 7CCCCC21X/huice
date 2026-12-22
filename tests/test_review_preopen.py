@@ -167,6 +167,13 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
                 flying[0] -= 1
         api.remove_orders = remove_orders
 
+        hands, remove_ids = [], ctl.remove_ids
+
+        async def noted(*a, **k):
+            hands.append(k["workers"])
+            return await remove_ids(*a, **k)
+        ctl.remove_ids = noted
+
         async def withdraw(some, patient):
             most[0] = 0
             out = await ctl.cancel_many(some, "到时撤单或真实交易暂停", free=True, patient=patient)
@@ -178,6 +185,8 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await withdraw(pairs[36:], None), 2, "the few: one try each, as before")
         again = await TP.PreopenTests.book_of(self, ctl, api, 16)
         self.assertEqual(await withdraw(again, True), p.BULK_WORKERS, "a patient withdrawal (a pause, a settings change): four at a time, as before")
+        self.assertEqual(hands, [7, p.BULK_WORKERS, p.CANCEL_PARALLEL, p.BULK_WORKERS, p.BULK_WORKERS],
+                         "as many hands as there are batches — four at the least, as before; the cancel client's eight at the most")
         await self.finish(ctl)
 
     async def test_the_further_keys_cancel_clients_are_as_wide(self):
@@ -191,8 +200,8 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
         V.clear()
         self.addCleanup(V.clear)
         at = NOW + 3 * 3600_000
-        new = [V.v2_market(at=at + k * 900_000, mid=200 + k, cond=V.COND + k) for k in range(5)]
-        old = [TP.market(mid=300 + k, at=at + (5 + k) * 900_000) for k in range(2)]
+        new = [V.v2_market(at=at + k * 900_000, mid=200 + k, cond=V.COND + k) for k in range(6)]
+        old = [TP.market(mid=300 + k, at=at + (6 + k) * 900_000) for k in range(2)]
         for mk in new:
             V.predict(mk["categorySlug"])
         ctl, api, clock = V.controller([*new, *old], PREOPEN_PREDICT_PROTOCOL="on", PREOPEN_AHEAD_MINUTES="600", PREOPEN_MARKETS="btc")
@@ -201,7 +210,7 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
             c = p.candidate(mk, NOW, ctl.owner.config, ctl.settings)
             self.assertEqual(await ctl.place_pair(c), "")
             pairs.append(ctl.ledger.rows[c["slug"]])
-        self.assertEqual([p.pair_v2(q) for q in pairs], [True] * 5 + [False] * 2)
+        self.assertEqual([p.pair_v2(q) for q in pairs], [True] * 6 + [False] * 2)
         await ctl.account()
         down = lambda q: q["orders"]["down"]
         v2 = lambda q: api.v2[down(q)["hash"]]
@@ -210,19 +219,20 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
         v2(pairs[2]).update(status="CANCELLED", statusReason="SOMETHING_NEW", amountRemaining="0")        # a reason not known here: Predict's doing
         v2(pairs[3]).update(status="EXPIRED", statusReason=None, amountRemaining="0")                     # no reason given
         v2(pairs[4]).update(status="CANCELLED", statusReason="ONCHAIN", amountRemaining="0")              # the account's own, on the Exchange
-        api.rows[down(pairs[5])["hash"]].update(status="INVALIDATED")                                    # legacy: Predict's refusal, as ever
-        api.rows[down(pairs[6])["hash"]].update(status="CANCELLED", statusReason="REJECTED_POST_ONLY")  # legacy: judged by its status alone, as ever
+        v2(pairs[5]).update(status="CANCELLED", statusReason="user", amountRemaining="0")                # ...the reason in another case: its own all the same
+        api.rows[down(pairs[6])["hash"]].update(status="INVALIDATED")                                    # legacy: Predict's refusal, as ever
+        api.rows[down(pairs[7])["hash"]].update(status="CANCELLED", statusReason="REJECTED_POST_ONLY")  # legacy: judged by its status alone, as ever
         clock.ms += 11_000
         await ctl.account()  # (the snapshot no longer lists them)
         for pair in pairs:
             await ctl.monitor_pair(pair)
-        self.assertEqual([bool(down(q).get("refused")) for q in pairs], [True, False, True, False, False, True, False])
-        self.assertEqual([p.refused_pair(q) for q in pairs], [True, False, True, False, False, True, False])
+        self.assertEqual([bool(down(q).get("refused")) for q in pairs], [True, False, True, False, False, False, True, False])
+        self.assertEqual([p.refused_pair(q) for q in pairs], [True, False, True, False, False, False, True, False])
         self.assertEqual(down(pairs[0])["refused_why"], "CANCELLED：REJECTED_POST_ONLY")
         self.assertIn("挂上后被 Predict 作废（CANCELLED：REJECTED_POST_ONLY", p.refusal_words(pairs[0]))
         self.assertTrue(down(pairs[0])["refused_ctx"].get("crossing"), "named a post-only crossing, as an outright refusal that says so is")
         self.assertEqual(down(pairs[2])["refused_why"], "CANCELLED：SOMETHING_NEW")
-        self.assertEqual(down(pairs[5])["refused_why"], "INVALIDATED")
+        self.assertEqual(down(pairs[6])["refused_why"], "INVALIDATED")
         self.assertEqual(len(ctl.refusals), 3)
         self.assertTrue(all(q["phase"] != "active" for q in pairs), "a side ended unfilled: the other withdrawn, each of them")
         # each runs to its accounting (the withdrawn side's final read LATE_FILL_MS on); the refused level is not quoted again at once
@@ -231,7 +241,7 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
             await ctl.cancel_pair(pair, pair.get("reason") or "")
         await asyncio.gather(*list(ctl.settling.values()), return_exceptions=True)
         self.assertTrue(all(q.get("accounted") for q in pairs))
-        self.assertEqual([ctl.supersedable(q) for q in pairs], [False, True, False, True, True, False, True],
+        self.assertEqual([ctl.supersedable(q) for q in pairs], [False, True, False, True, True, True, False, True],
                          "Predict's refusal is quoted again REFUSED_RETRY_MS on — the new protocol's was quoted again at once, into the same book")
         clock.ms += p.REFUSED_RETRY_MS
         self.assertTrue(all(ctl.supersedable(q) for q in pairs))
@@ -254,7 +264,10 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
                     plain = p.window_starts(at, cfg, cfg.preopen)
                     self.assertEqual(p.window_starts(at, cfg, cfg.preopen, own), plain)
                     self.assertEqual(p.window_starts(at, cfg, cfg.preopen, own), plain, "and again from what is kept")
+                    self.assertEqual([(s, r.key) for r, s in plain], sorted((s, r.key) for r, s in plain), "soonest first, then by the card's key")
                 lists.add(tuple((r.key, s) for r, s in p.window_starts(moments[0], cfg, cfg.preopen)))
+            first, cards = p.window_starts(moments[0], configs[0], configs[0].preopen), [r.key for r in m.preopen_cards()]
+            self.assertNotEqual(first, sorted(first, key=lambda rs: (cards.index(rs[0].key), rs[1])), "(not the order they are worked out in: card by card)")
             self.assertEqual(len(lists), len(configs), "the settings really differ in their windows (a Friday morning: every card has its day ahead)")
             for at in moments[::9]:
                 for cfg in configs:  # one dict, a different settings object at every call
@@ -327,9 +340,11 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
         with audit_off():
             for k in range(60):  # five days, two hours a step
                 at = NOW + k * 2 * 3600_000
-                self.assertEqual(p.window_starts(at, cfg, cfg.preopen, kept), p.window_starts(at, cfg, cfg.preopen))
+                out = p.window_starts(at, cfg, cfg.preopen, kept)
+                self.assertEqual(out, p.window_starts(at, cfg, cfg.preopen))
                 sizes.append(len(kept["ok"]))
                 self.assertTrue(all(start >= at - 6 * 3600_000 for _, start in kept["ok"]), "none older than the last letting go leaves")
+                self.assertTrue(out and all((r.key, start) in kept["ok"] for r, start in out), "the windows ahead keep theirs: only those gone by are let go")
         self.assertLess(max(sizes), 4 * sizes[0], f"bounded: {sizes[:12]}")
         self.assertTrue(any(b < a for a, b in zip(sizes, sizes[1:])), "the windows gone by were dropped on the way")
         p.WINDOWS_KEPT_SLACK = was
