@@ -1374,11 +1374,12 @@ class RuleTaker:
         return why if why and not getattr(self.settings, "predict_protocol", False) else ""
 
     # -- the gates --
-    def block(self, usd: float, net: bool = False) -> str:
+    def block(self, usd: float, net: bool = False, pending: float | None = None) -> str:
         """Why no real order goes out now ("" to send): the mode, real trading off or paused, the day's loss stop, the account,
         the API's cooldown, the balance. ``net`` (1.154.33, an outside review, CR-03): the balance less what this taker's orders
         still out may take (pending_usd) — for an order being decided (place); not at its bytes (before_send: orders of one turn
-        go out side by side, and each would count the others there)."""
+        go out side by side, and each would count the others there). ``pending`` (1.155.41): that figure when the caller has it
+        in hand — the look worked it out to size the order, with nothing waited for since; worked out here when not given."""
         owner, c = self.owner, self.owner.config
         if self.settings.mode != "on":
             return f"规则吃单是“{MODES.get(self.settings.mode, self.settings.mode)}”，不下单"
@@ -1414,17 +1415,23 @@ class RuleTaker:
         usd_left = owner.live.usd() if callable(getattr(owner.live, "usd", None)) else None
         if usd_left is not None and usd_left < usd:
             return f"USDT 余额 ${usd_left:,.2f} 不足本单 ${usd:,.2f}"
-        if usd_left is not None and net and usd > 0 and (pending := self.pending_usd()) > DUST and usd_left - pending < usd:
+        if usd_left is None or not net or usd <= 0:
+            return ""
+        # 1.155.41: worked out once an order. pending_usd walks every record this taker keeps (ninety days of them) twice — its own
+        # walk and spent_since's — and an order met it three times between its offer and its signature: the look's to size it,
+        # here again, and a third time below when another strategy had filled since the balance was read. With 600 records that
+        # was a millisecond of the two the whole way took, and more with every window kept. The look's figure is handed in (place)
+        if pending is None:
+            pending = self.pending_usd()
+        if pending > DUST and usd_left - pending < usd:
             return f"USDT 余额 ${usd_left:,.2f}，在途的规则单还要 ${pending:,.2f}，剩下的不足本单 ${usd:,.2f}"
         # 1.155.18 (the sixth outside audit, P2-10): ...and what the model trader's and the pre-open mode's fills took since the balance
         # was read — the wallet is one, read once a minute, and each part counted its own fills alone: the model trader's $90 filled
         # a moment ago left this taker sizing its $90 on the $100 read before it (Predict refused it: 余额不足, the window lost)
         besides = getattr(owner, "live_spent_besides", None)
-        if usd_left is not None and net and usd > 0 and callable(besides) and (others := float(besides("rules"))) > DUST:
-            pending = self.pending_usd()
-            if usd_left - pending - others < usd:
-                return (f"USDT 余额 ${usd_left:,.2f}，读到之后其他策略又成交了 ${others:,.2f}"
-                        + (f"、在途的规则单还要 ${pending:,.2f}" if pending > DUST else "") + f"，剩下的不足本单 ${usd:,.2f}")
+        if callable(besides) and (others := float(besides("rules"))) > DUST and usd_left - pending - others < usd:
+            return (f"USDT 余额 ${usd_left:,.2f}，读到之后其他策略又成交了 ${others:,.2f}"
+                    + (f"、在途的规则单还要 ${pending:,.2f}" if pending > DUST else "") + f"，剩下的不足本单 ${usd:,.2f}")
         return ""
 
     def pending_usd(self) -> float:
@@ -2391,6 +2398,7 @@ class RuleTaker:
         there = sum(q for _, q in levels)
         take = min(there, room)
         predict = core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL
+        pending: float | None = None  # (what this taker's orders still out may take, once worked out below: handed to place — 1.155.41)
         if self.settings.mode == "on":
             # 1.154.15: the window bought at once. The offers in hand are first those of the window's orders already on their way;
             # with enough beyond them the order is for all the window may still buy — it takes what stands at the rule's price when
@@ -2448,7 +2456,7 @@ class RuleTaker:
         if self.settings.mode == "paper":
             self.paper(slug, w, rule, levels, take, limit, rec, course)
         else:
-            await self.place(slug, w, rule, levels, take, limit, rec, course)
+            await self.place(slug, w, rule, levels, take, limit, rec, course, pending)
 
     def observe(self, w: dict, rule: Rule, now: int, slug: str = "") -> bool:
         """The race's clock kept whatever this look may do (1.154.13): once an offer at the rule's price was seen, the book the
@@ -2679,7 +2687,8 @@ class RuleTaker:
         self.notify(f"🧪 规则吃单{'·盘中' if course else ''}（只记录，没下单）：{rec['name']} 买{rule.word} 均价 {float(avg) * 100:.1f}¢ × {take:g} 份"
                     f"（{rule.name}{'盘中' if course else ''} ≤{int(limit * 100)}¢）")
 
-    async def place(self, slug: str, w: dict, rule: Rule, levels: list, take: D, limit: D, rec: dict | None, course: bool = False) -> None:
+    async def place(self, slug: str, w: dict, rule: Rule, levels: list, take: D, limit: D, rec: dict | None, course: bool = False,
+                    pending: float | None = None) -> None:
         import live
         import preopen
         usd = float(take * limit)
@@ -2694,7 +2703,9 @@ class RuleTaker:
                 w["word"] = f"新协议市场的手续费设置读不懂（{error}）：不下单"
                 return
             usd += live.predict_max_fee(live.to_wei(take * limit), live.to_wei(take), *terms, "IOC") / live.WEI
-        if why := self.block(usd, net=True):  # (1.154.33, CR-03: net of the orders still out, this turn's included)
+        # (1.154.33, CR-03: net of the orders still out, this turn's included; 1.155.41: ``pending`` the look's own figure of them —
+        # nothing is waited for between its working out and here, so it is the one block would work out again)
+        if why := self.block(usd, net=True, pending=pending):
             w["word"] = why
             return
         settings = self.settings  # (the look's: nothing waited for between its own check and here)

@@ -632,6 +632,40 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         t.ensure_tail_guard(rec, legacy, clock.ms + 10_000)
         self.assertEqual((len(t.tail_tasks), t.tail_guarded), (1, {legacy["hash"]}), "a legacy order of those minutes: guarded as ever")
 
+    async def test_the_records_are_walked_once_an_order(self):
+        """1.155.41: what this taker's orders still out may take (pending_usd: every record kept, walked twice) is worked out once
+        between an offer and its order — the look's figure handed to the gate. It was worked out again there, and a third time when
+        another strategy had filled since the balance was read. Both protocols; the gate's verdicts as before."""
+        for legacy in (False, True):
+            clear()
+            t, api, clock, x = self.made(RULE_SHARES="40")
+            if legacy:
+                api.markets["901"] = TR.gold_market(TR.GOLD_0600)
+                api.listed.add(SLUG)
+                api.books["901"] = book40()
+            else:
+                listed(api, book=book40())
+            x.owner.live_spent_besides = lambda who: 5.0  # (another strategy filled $5 since the balance was read: the third walk's case)
+            walks, plain = [], t.pending_usd
+            t.pending_usd = lambda: walks.append(1) or plain()
+            await t.tick()
+            self.assertEqual(len(api.sent), 1, legacy)
+            self.assertEqual(len(walks), 1, f"legacy={legacy}: once an order")
+            # the gate by itself: the figure handed in is the one it goes by; none handed, it works it out
+            walks.clear()
+            x.state.usd = 30.0
+            self.assertEqual(t.block(10.0, net=True, pending=0.0), "")
+            self.assertIn("在途的规则单还要 $25.00，剩下的不足本单 $10.00", t.block(10.0, net=True, pending=25.0))
+            self.assertIn("读到之后其他策略又成交了 $5.00、在途的规则单还要 $16.00，剩下的不足本单 $10.00", t.block(10.0, net=True, pending=16.0))
+            self.assertIn("读到之后其他策略又成交了 $5.00，剩下的不足本单 $26.00", t.block(26.0, net=True, pending=0.0))
+            self.assertEqual(walks, [], "handed in: not worked out again")
+            own = plain()
+            self.assertGreater(own, 20.0, "the order just sent is still out")
+            self.assertIn(f"在途的规则单还要 ${own:,.2f}", t.block(10.0, net=True))
+            self.assertEqual(len(walks), 1, "not handed in: worked out here, once")
+            self.assertEqual(t.block(10.0), "", "not net (an order's bytes): the orders out are not counted, nor walked")
+            self.assertEqual(len(walks), 1)
+
     async def test_what_was_spent_and_bought_in_a_windows_course(self):
         """The spend learned since the balance was read, and a course's part of a record, carry the new protocol's fee; its shares
         are all held."""
