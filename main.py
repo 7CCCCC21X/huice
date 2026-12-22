@@ -54,7 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 D = decimal.Decimal
 UTC = dt.timezone.utc

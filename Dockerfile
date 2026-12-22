@@ -17,6 +17,12 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt
 # hash checked too, coincurve.lock.txt)
 RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r coincurve.lock.txt || echo "coincurve: no wheel for this platform, signing in pure Python"
 COPY main.py live.py preopen.py rules.py ./
+# 1.155.41: the four files' bytecode, made here and kept in the image the bot runs from. That image carried none (the test stage
+# compiled them and its files stay in that stage; PYTHONDONTWRITEBYTECODE above keeps a start from writing any): every start
+# compiled 62,000 lines of source before its first line ran — 2 s measured, and 136 MB resident after it where 41 MB is with the
+# bytecode there (the compiler's memory, freed and not handed back). Checked against each file's contents, not its time
+# (checked-hash): a builder that resets the files' times leaves it valid, and a changed file is compiled as before.
+RUN python -m compileall -q --invalidation-mode checked-hash main.py live.py preopen.py rules.py
 
 # Offline suites (no network, no token, no key): a failing test fails the build instead of shipping.
 # The suites' browser (Chromium) and Node parts are skipped here — neither is installed: run_all.py names each suite whose part
@@ -29,7 +35,9 @@ COPY main.py live.py preopen.py rules.py ./
 FROM base AS test
 COPY tests ./tests
 RUN python -c "import eth_keys, sys; b = type(eth_keys.KeyAPI().backend).__name__; print('signer:', b); sys.exit(0 if b.lower().startswith('coincurve') else 'coincurve missing: orders would be signed in pure Python')"
-RUN python -m py_compile main.py live.py preopen.py rules.py && python tests/run_all.py && touch /app/.tested
+# (1.155.41: no compiling here — the suites run on the bytecode made above, the same the image carries, and test_bytecode
+# checks it against the source)
+RUN python tests/run_all.py && touch /app/.tested
 
 FROM base
 COPY --from=test /app/.tested /app/.tested

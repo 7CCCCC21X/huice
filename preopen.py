@@ -6579,10 +6579,6 @@ class Controller:
                               + (f"，还有 {st['deferred']} 场下次再读" if st["deferred"] else "") + (f"，{st['pending']} 档在等撤单核对" if st["pending"] else "")
                               + (f"；停在 {st['stopped']}" if st["stopped"] else ""))
 
-    def sprinting(self) -> bool:
-        """Whether a card's next listing is expected any second (poll_wait: the fast poll): the pass probes the listings alone."""
-        return self.poll_wait() == FAST_POLL_S
-
     def wanted_levels(self, slug: str, start: int, strikes: dict, st: dict, card: str = "") -> list[tuple[str, int, D, D]]:
         """The levels of a window to quote now: (record key, level, price, shares) — not queued, not quoted, not past the
         failures cap, not waiting on a withdrawal's reconciliation (counted as pending), the deeper ones only near the start.
