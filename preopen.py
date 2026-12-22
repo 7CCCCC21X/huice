@@ -73,6 +73,7 @@ REFRESH_MS = 30_000       # an active window's market is read again this often (
 REFRESH_FAR_MS = 900_000  # ...a window starting more than an hour away: this often (a day's windows must not cost a read a second; 1.134.1: 15 min, was 5)
 ACCOUNT_PAGE_S = 1.5      # the account snapshot's pace: this long per page of open orders (1,140 orders = 23 pages every 35 s, not every 5), the poll at least
 REFRESH_BATCH = 8         # refresh_active: at most this many market reads an iteration, three at a time (a burst of due windows is spread)
+REFRESH_FAR_SHARE = 2     # ...this many of them kept for the windows more than an hour from their start, the rest going to the nearer ones first (1.155.41)
 # 1.154.21 — the rule taker's own key (RULE_API_KEY) borrowed while that taker is idle (Controller.lender). 11-17: this mode's key ran
 # at its pace all day (220 a minute: a new window's orders 13 s behind its listing, the account snapshot 481 s a read), the rule
 # taker's key idle but for its hours (01:00–07:00 Beijing) and the makers' moments
@@ -159,6 +160,7 @@ MONITOR_MS = 5_000        # an active pair's orders are looked at this often (mo
 SEND_MIN_LEFT_MS = 121_000
 DUPLICATE_WORDS = ("already exist", "already placed", "duplicate", "exists")  # Predict has the order: not a refusal
 REFUSED_STATUSES = {"REJECTED", "INVALIDATED", "FAILED"}  # an order's record ending so with nothing filled: Predict's deferred refusal
+PREDICT_OWN_REASONS = {"", "USER", "ONCHAIN"}  # 1.155.41: a new-protocol order's statusReason when the account itself took it off (or none given): no refusal (monitor_pair)
 # 1.154.65 — a level Predict refused is quoted again this long after the refusal, while its window starts this far ahead or more (and
 # within MAX_ATTEMPTS: a refusal counts as one). It never was: "the same order would be refused again" — but the commonest refusal,
 # a post-only bid that would cross, is a book's state, and books move (11-26, another deployment: 645 levels "不再报价" after a
@@ -181,6 +183,9 @@ MAX_ATTEMPTS = 5       # a window's quotes that ended by its own failure, at mos
 # are counted afresh from the records at the start: 3 or 4 is under 5), the refused ones REFUSED_RETRY_MS after their refusal as before
 BULK_MIN_IDS = 40        # more orders than this to withdraw at once (a pause, a settings change, the mode off) go in batches that wait out a rate limit (1.141.0)
 BULK_WORKERS = 4         # ...holding at most this many of the cancel client's requests (live.PredictApi.PARALLEL: one left for a window at its cancel time)
+CANCEL_PARALLEL = 8      # 1.155.41: a cancel time's batches, this many side by side (remove_pairs' one-try withdrawals; the cancel clients' gates)
+CANCEL_TURN_S = 0.5      # the cancellation loop's turn comes round this often (its housekeeping, the looks due, the retries)...
+CANCEL_WAKE_MIN_S = 0.002  # ...and sooner for a resting pair's cancel time (Controller.cancel_nap, 1.155.41) — never sooner than this after a turn
 SKIPPED_KEEP = 2000      # 1.155.18 (P2-16): the windows not placed kept (Controller.skipped: the status names the last three) — half go past it
 STOP_CANCEL_S = 600      # a controller that crashed withdraws for this long at most on its way out (was 12 s for any stop: a book of thousands mostly stayed)
 DEAD_WITHDRAW_S = 30     # a crashed controller's withdrawal from an operator's command: this long at most, the command waiting (1.141.1)
@@ -1325,14 +1330,30 @@ def weekend_knob(settings: Any) -> str:
     return "PREOPEN_WEEKEND_MARKETS" if getattr(settings, "weekend_pick", None) is not None and getattr(settings, "weekend_mode", "on") != "off" else "PREOPEN_WEEKEND"
 
 
-def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[Any, int]]:
+def window_starts(now_ms: int, config: Any, settings: Settings, kept: dict | None = None) -> list[tuple[Any, int]]:
     """The windows this mode looks for now: each configured card's quarter hours from PREOPEN_ENTRY_SECONDS ahead to
     PREOPEN_AHEAD_MINUTES ahead, whatever the day, on the card's exchange session, a stock card's first windows after each
     session open left out (session_opening), gold's and oil's in CME's shut too (market_shut), the weekend's when
     PREOPEN_WEEKEND is off — (card, start_ms), soonest first. 1.155.14 (美股 23 小时): a US stock card's over the hours
-    PREOPEN_US_HOURS says (card_hours), its two auction windows left out under 23h (market_shut)."""
+    PREOPEN_US_HOURS says (card_hours), its two auction windows left out under 23h (market_shut).
+
+    1.155.41: ``kept`` — a dict the caller keeps for this function (Controller.windows_kept): each window's verdict stays in it
+    for as long as the settings and the holiday table are the objects they were (both are replaced, never changed: the
+    settings are frozen, the table is made once a Config). The five tests ask the card, the start, the settings and the
+    calendar — none the clock: from one call to the next only the range moves, by a window a card every cycle. Worked out
+    from nothing at every discovery pass they took 35–52 ms of the event loop for a day of 29 cards (2,500 windows) — every
+    two seconds, twice a second around a listing, each time in one piece ahead of whatever else was due then: a window's
+    cancel at its time, the rule taker's order. The same list, element for element (the tests work both out at every call:
+    core.TRADE_AUDIT)."""
     out = []
     quiet_ms = open_quiet_ms(settings)
+    ok: dict | None = None
+    if kept is not None:
+        if kept.get("settings") is not settings or kept.get("holidays") is not config.holidays:
+            kept.clear()
+            kept.update(settings=settings, holidays=config.holidays, ok={})
+        ok = kept["ok"]
+    walked = 0
     for rolling in core.preopen_cards():
         if rolling.key not in settings.markets:
             continue
@@ -1340,12 +1361,29 @@ def window_starts(now_ms: int, config: Any, settings: Settings) -> list[tuple[An
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
         start = rolling.first_start(now_ms + timed.entry_cutoff * 1000)
         while start <= now_ms + timed.ahead_minutes * 60_000:
-            if (rolling.exists(start, holidays) and not market_shut(rolling, start, settings)
-                    and not session_opening(rolling, start, holidays, quiet_ms, settings)
-                    and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)):  # (1.154.86: btc)
+            walked += 1
+            good = ok.get((rolling.key, start)) if ok is not None else None
+            if good is None:
+                good = bool(rolling.exists(start, holidays) and not market_shut(rolling, start, settings)
+                            and not session_opening(rolling, start, holidays, quiet_ms, settings)
+                            and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start))  # (1.154.86: btc)
+                if ok is not None:
+                    ok[(rolling.key, start)] = good
+            if good:
                 out.append((rolling, start))
             start = rolling.next_start(start)  # a quarter hour, five minutes, an hour, a day (noon ET to noon ET: 23 or 25 hours over a switch)
-    return sorted(out, key=lambda rs: (rs[1], rs[0].key))
+    out.sort(key=lambda rs: (rs[1], rs[0].key))
+    if ok is not None:
+        if len(ok) > 2 * walked + WINDOWS_KEPT_SLACK:  # the windows gone by let go (a day adds some 2,900 at that size)
+            for key in [key for key in ok if key[1] < now_ms]:
+                del ok[key]
+        if core.TRADE_AUDIT:
+            plain = window_starts(now_ms, config, settings)
+            core.trade_audit("preopen_windows", out == plain, f"{len(out)} kept / {len(plain)} worked out")
+    return out
+
+
+WINDOWS_KEPT_SLACK = 5000  # window_starts' kept verdicts: those of windows gone by are dropped once they outnumber twice the range's by this many
 
 
 def window_slug(rolling: Any, start_ms: int) -> str:
@@ -4374,6 +4412,8 @@ class Controller:
         kept_cards = self.ledger.kept(CARD_STOP_KEY)  # 1.155.24: the cards their own loss line stopped today (check_card_stops): a restart keeps them
         self.card_stops: dict[str, dict] = {str(k): dict(v) for k, v in kept_cards.items() if isinstance(v, dict)} if isinstance(kept_cards, dict) else {}
         self.card_stop_until: dict[str, int] = {}  # card key -> the end (ms) of the Beijing day its line tripped on: its windows starting before it are stopped (card_stopped)
+        self.next_cancel_ms: float = float("inf")  # 1.155.41: the soonest cancel time still ahead among the resting pairs (due notes it; the cancellation loop wakes for it: cancel_nap)
+        self.windows_kept: dict = {}  # 1.155.41: window_starts' verdicts, kept across the discovery passes (its ``kept``)
         self.mark_card_stops()
         self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
         self.archive(self.now())
@@ -4476,6 +4516,9 @@ class Controller:
         # A separate request gate leaves cancellation capacity available even when
         # placement requests are queued or their HTTP responses are slow.
         self.cancel_api = safe_api(live.API_BASES[owner.config.live_chain], key, owner.live.wallet, None, shared)
+        # 1.155.41: ...CANCEL_PARALLEL of its requests in flight: a cancel time's batches go side by side (remove_pairs) — with
+        # five (PredictApi.PARALLEL) the sixth would stand a round trip behind the first
+        self.cancel_api.gate = asyncio.Semaphore(CANCEL_PARALLEL)
         # 1.141.1: the batch withdrawals have a client of their own: a window's cancel at its cancel time and the final reads keep
         # the cancel client's slots (four batches of hundreds held them for seconds)
         self.bulk_api = safe_api(live.API_BASES[owner.config.live_chain], key, owner.live.wallet, None, shared)
@@ -4522,6 +4565,7 @@ class Controller:
             client.gate = asyncio.Semaphore(FIRST_PARALLEL)
             self.more.append(client)
             self.more_cancel[id(client)] = safe_api(live.API_BASES[owner.config.live_chain], extra, owner.live.wallet, None, client)
+            self.more_cancel[id(client)].gate = asyncio.Semaphore(CANCEL_PARALLEL)  # (1.155.41: as the mode's own cancel client — cancel_now sends there while that one cools down)
         self.more_made = list(self.more)  # (the tests put their own in: used whatever the api)
         self.more_off: dict[int, tuple[float, str]] = {}  # id(client) -> (monotonic until, why): a key that refused a request outright (more_refused)
         self.more_warm: asyncio.Task | None = None  # those clients' sign-ins, kept fresh (more_keep_warm)
@@ -6617,7 +6661,7 @@ class Controller:
         found within a probe of its appearance and queued at once (1.133.0: it used to wait behind the older windows' reads,
         and for the end of the pass)."""
         per_card: dict[str, list[tuple[Any, int]]] = {}
-        for rolling, start in window_starts(self.now(), self.owner.config, self.settings):
+        for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             # (1.155.24: nor a window of a card its own loss line stopped — card_stopped. Left in, wanted_levels passed it by unasked:
             # as its group's sentinel the card was never seen listed, and the cards that follow it were read by the minute's full scan alone)
             if (start > known_before.get(rolling.key, 0) and not (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS)
@@ -6693,7 +6737,7 @@ class Controller:
         level now near its start), the soonest first, DISCOVER_READS a pass: the rest the next pass."""
         if self.fast():
             return await self.reread_known_fast(known_before, strikes, attempts, st)
-        for rolling, start in window_starts(self.now(), self.owner.config, self.settings):
+        for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             if start > known_before.get(rolling.key, 0) or (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
                 continue
             slug = window_slug(rolling, start)
@@ -6739,7 +6783,7 @@ class Controller:
         REREAD_WAIT_S, or a read that fails, ends the pass as there (what was answered before it is queued)."""
         todo: list[tuple[str, list]] = []
         batch = self.reread_batch()
-        for rolling, start in window_starts(self.now(), self.owner.config, self.settings):
+        for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             if start > known_before.get(rolling.key, 0) or (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
                 continue
             slug = window_slug(rolling, start)
@@ -6842,10 +6886,25 @@ class Controller:
         due = sorted((p for p in self.ledger.pending() if p["phase"] == "active" and self.now() - int(p.get("meta_ms") or 0) >= every(p)),
                      key=lambda p: int(p.get("meta_ms") or 0))  # the longest unread first; a burst of due windows is spread over iterations
         batch: dict[str, list[dict]] = {}  # market id -> its due records: one read a window, whatever its levels (1.136.1: four levels were four reads)
-        for pair in due:
-            key = str(pair["market_id"])
-            if key in batch or len(batch) < REFRESH_BATCH:
-                batch.setdefault(key, []).append(pair)
+        # 1.155.41: the windows within the hour of their start first (the longest unread of them first), REFRESH_FAR_SHARE of a
+        # pass's reads kept for the others. With a day of every card resting (2,500 windows) the far ones alone ask for more
+        # reads than a pass makes: every window was always due, and "the longest unread first" brought near and far round
+        # alike — each read every 25 minutes, a window in its last hour two or three times where REFRESH_MS says every 30 s,
+        # the last of them twelve minutes before its start. A market taken off for orders was seen, and its pair withdrawn,
+        # that much later. The same reads (138,000 a day): the near ones now every minute and a half, the far every hour and a half
+        hour = self.now() + 3_600_000
+        near, far = [p for p in due if p["start_ms"] <= hour], [p for p in due if p["start_ms"] > hour]
+        far_first: list[str] = []  # the far windows' share of this pass: as many markets as there are, REFRESH_FAR_SHARE at most
+        for pair in far:
+            if (key := str(pair["market_id"])) not in far_first:
+                far_first.append(key)
+                if len(far_first) >= REFRESH_FAR_SHARE:
+                    break
+        for pairs, most in ((near, REFRESH_BATCH - len(far_first)), (far, REFRESH_BATCH)):
+            for pair in pairs:
+                key = str(pair["market_id"])
+                if key in batch or len(batch) < most:
+                    batch.setdefault(key, []).append(pair)
         gate = asyncio.Semaphore(3)
 
         async def one(pairs: list[dict]) -> None:
@@ -7689,7 +7748,15 @@ class Controller:
                 self.ended(order, pair)  # its last word only LATE_FILL_MS after it was seen ended: "removed" till then, and read again (Audit PRE-LATE-FILL)
                 if order["filled"] <= 0:
                     rejected = True
-                    if str(row.get("status") or "").upper() in REFUSED_STATUSES:
+                    # 1.155.41: ...and on Predict's new protocol an order the book itself closed. There a post-only order that
+                    # would cross is answered 201 and closed right after as CANCELLED with statusReason REJECTED_POST_ONLY — no
+                    # status of REFUSED_STATUSES — so it was not taken for a refusal: nothing said why, and the level was quoted
+                    # again as soon as the pair was accounted (a minute on) at the same price into the same book, five times in a
+                    # few minutes (MAX_ATTEMPTS), each two orders, a removal and the reads. Any reason but the account's own
+                    # removal (USER through the API, ONCHAIN on the Exchange) is Predict's doing ("a value you don't recognise:
+                    # a closed order", its docs say)
+                    if (str(row.get("status") or "").upper() in REFUSED_STATUSES
+                            or (pair_v2(pair) and str(row.get("statusReason") or "").upper() not in PREDICT_OWN_REASONS)):
                         # Predict's deferred refusal (a post-only order that would cross) — what its record says of it, and when
                         # (1.154.65: the status's reasons; quoted again REFUSED_RETRY_MS on, supersedable)
                         order["refused"] = True
@@ -7915,9 +7982,15 @@ class Controller:
             self.bulk_progress = progress  # the status shows the latest one under way
         try:
             if by_id:
+                # 1.155.41: the one-try withdrawals (a cancel time's own orders, the last stretch's retry) send up to CANCEL_PARALLEL
+                # batches side by side. They went four at a time like the patient ones (BULK_WORKERS — sized when both shared a
+                # client): with more than four batches due at one cancel time — every card's windows at the hour — the fifth
+                # waited for the first answer, a round trip (0.2–0.6 s) into the two seconds a cancel has before its orders' signed
+                # expiry. The key's pacer bounds them as before (a cancel borrows a burst ahead, then keeps the key's pace)
+                workers = BULK_WORKERS if patient else min(CANCEL_PARALLEL, max(BULK_WORKERS, -(-len(by_id) // max(1, limit.size()))))
                 result = await self.remove_ids(  # (1.155.38: a Predict-protocol record's ids under /v2, the rest as before)
                     self.bulk_now() if patient else self.cancel_now(), list(by_id), {oid for oid, (p, _) in by_id.items() if pair_v2(p)},
-                    workers=BULK_WORKERS, patient=patient, deadline=time.monotonic() + deadline_s if deadline_s else None,
+                    workers=workers, patient=patient, deadline=time.monotonic() + deadline_s if deadline_s else None,
                     stop=self.owner.stopping.is_set, on_answer=answered, progress=progress, now_ms=self.now)
         finally:
             self.bulk_slugs.subtract(slugs)
@@ -8066,6 +8139,7 @@ class Controller:
         blocked = bool(self.withdrawing())  # an operator's stop withdraws the active pairs; not the stop itself (on_stop decides), not an account not verified yet
         stops = self.card_stop_until  # 1.155.24: a card its own loss line stopped — its windows that start before the day's end (card_stopped), the others left resting
         out, stopped = [], []
+        soonest = float("inf")  # 1.155.41: the soonest cancel time still ahead (next_cancel_ms: the loop wakes for it, cancel_nap)
         for p in self.ledger.pending():  # (1.154.20: the records not accounted — this runs twice a second)
             if p.get("accounted"):
                 continue
@@ -8080,8 +8154,12 @@ class Controller:
                     out.append(p)
             elif now_ms >= p["cancel_ms"] or blocked:
                 out.append(p)
-            elif stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0):
-                stopped.append(p)
+            else:
+                if p["cancel_ms"] < soonest:
+                    soonest = p["cancel_ms"]
+                if stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0):
+                    stopped.append(p)
+        self.next_cancel_ms = soonest
         if stopped:
             # 1.155.24: one round of the batch withdrawal's requests a pass, the soonest window first; the rest at the next
             # passes, half a second apart. A card's whole day taken in one pass (BTC 5-minute stopped at ten in the morning: some
@@ -8091,6 +8169,18 @@ class Controller:
             stopped.sort(key=lambda p: p["cancel_ms"])
             out += stopped[:self.card_stop_batch()]
         return sorted(out, key=lambda p: p["cancel_ms"])
+
+    def cancel_nap(self) -> float:
+        """1.155.41: how long the cancellation loop sleeps before its next turn — CANCEL_TURN_S as ever, cut short to the soonest
+        cancel time still ahead among the resting pairs (next_cancel_ms: due notes it every turn, on the walk it makes anyway).
+        The loop slept a fixed half second, so a window's removal left at whichever turn came next: anywhere up to half a
+        second after its cancel time, a quarter second on average (measured: median 278 ms, with the pre-open mode's own
+        work) — an eighth of the two seconds a cancel at 3 s before the start has before its orders' signed expiry at 1 s.
+        Now it leaves at its time (median 8 ms: the turn's own work). Only a time that was still ahead when due ran is ever
+        waited for — a pair at or past its time is due's to return — so the loop cannot spin; CANCEL_WAKE_MIN_S guards the rest
+        (a time reached while the turn worked: the next turn at once). A pair placed during the sleep is seen at the next
+        turn, CANCEL_TURN_S on at the most — as before."""
+        return min(CANCEL_TURN_S, max(CANCEL_WAKE_MIN_S, (self.next_cancel_ms - self.now()) / 1000))
 
     def card_stop_batch(self) -> int:
         """How many of a stopped card's pairs the cancellation loop withdraws in one pass (due; 1.155.24): one round of the batch
@@ -9060,7 +9150,7 @@ class Controller:
                             self.error = core.clean_error(error)
                 self.settling[key] = asyncio.create_task(settle(), name=key)
             self.settling = {k: t for k, t in self.settling.items() if not t.done()}
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(self.cancel_nap())  # (1.155.41: half a second, or till the next cancel time when that is sooner)
 
     async def run(self) -> None:
         jobs: list[asyncio.Task] = []
@@ -9206,7 +9296,7 @@ class Controller:
         strikes = self.ledger.strikes()
         windows: set[str] = set()
         pairs, usd = 0, 0.0
-        for rolling, start in window_starts(now, self.owner.config, self.settings):
+        for rolling, start in window_starts(now, self.owner.config, self.settings, self.windows_kept):
             if start > self.listed_by_card.get(rolling.key, 0):
                 continue
             if self.card_stopped(rolling.key, start):
