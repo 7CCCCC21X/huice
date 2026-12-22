@@ -485,16 +485,74 @@ class Wallet:
                 "message": {name: order[name] for name, _ in PREDICT_ORDER_TYPES}}
 
     def predict_order_hash(self, order: dict) -> str:
-        """...its hash: keccak256(0x1901 ‖ the Exchange's domain separator ‖ the order's struct hash), by eth_account's own encoder."""
+        """...its hash: keccak256(0x1901 ‖ the Exchange's domain separator ‖ the order's struct hash). 1.155.41: worked out directly
+        (predict_order_digest), beside eth_account's own encoder until sign_predict_order has checked one — as order_hash."""
+        digest = self.predict_order_digest(order)
+        if digest is None:
+            return self.predict_order_hash_plain(order)
+        text = "0x" + digest.hex()
+        if "PREDICT_EXCHANGE" not in self.direct_checked or core.TRADE_AUDIT:
+            plain = self.predict_order_hash_plain(order)
+            if text != plain:
+                self.direct_off(f"PREDICT_EXCHANGE: {text} / {plain}")
+                return plain
+        return text
+
+    def predict_order_hash_plain(self, order: dict) -> str:
+        """The hash by eth_account's own typed-data encoder: the reference the direct path is checked against (predict_order_digest),
+        and the way taken whenever that one is not sure."""
         _, _, encode_typed_data, hash_eip191, _, _ = _eth()
         return "0x" + hash_eip191(encode_typed_data(full_message=self.predict_typed_data(order))).hex()
 
+    def predict_order_digest(self, order: dict) -> bytes | None:
+        """1.155.41: a Predict-protocol order's EIP-712 hash worked out directly, as order_digest works out a legacy order's: the one
+        Exchange's domain hash and the Order type's hash kept, its eight fields a 32-byte word each. None when the direct path is
+        off, or for an order with a field it does not read for certain (order_word): the plain way then."""
+        parts = self.direct_parts()
+        if parts is None:
+            return None
+        try:
+            keccak = parts["keccak"]
+            domain = parts["domains"].get("PREDICT_EXCHANGE")
+            if domain is None:
+                domain = parts["domains"]["PREDICT_EXCHANGE"] = keccak(
+                    parts["domain_type"] + keccak(text=PREDICT_EXCHANGE_NAME) + keccak(text=PREDICT_EXCHANGE_VERSION)
+                    + order_word("uint256", self.chain_id) + order_word("address", self.addresses["PREDICT_EXCHANGE"]))
+            kind_hash = parts.get("predict_order_type")
+            if kind_hash is None:
+                kind_hash = parts["predict_order_type"] = keccak(text="Order(" + ",".join(f"{kind} {name}" for name, kind in PREDICT_ORDER_TYPES) + ")")
+            return keccak(b"\x19\x01" + domain + keccak(kind_hash + b"".join(order_word(kind, order[name]) for name, kind in PREDICT_ORDER_TYPES)))
+        except Exception:
+            return None
+
     def sign_predict_order(self, order: dict) -> tuple[str, str]:
         """(order hash, signature) of a Predict-protocol order. A plain wallet signs the typed data; a Predict account wraps the hash as
-        it wraps every signature of its (kernel_sign — the docs: "exactly as it signs a legacy one, with H the Predict order's hash")."""
-        digest = self.predict_order_hash(order)
+        it wraps every signature of its (kernel_sign — the docs: "exactly as it signs a legacy one, with H the Predict order's hash").
+        1.155.41: the hash worked out directly and signed as it is, what sign_order has done for a legacy order since 1.154.40 —
+        sign_predict_order_plain's answer to the byte, checked against it on the first order (every order in the tests), and the way
+        back to it for good if they ever differ. The new order type came after 1.154.40 and went the plain way alone: eth_account's
+        encoder twice an order and the key object built anew — 0.51 ms an order against a legacy one's 0.14 (a Predict account: 0.30
+        against 0.16), on the event loop, two a pair of the pre-open mode's and one in the taker's race."""
+        digest = self.predict_order_digest(order)
+        if digest is None:
+            return self.sign_predict_order_plain(order)
+        try:
+            signed = "0x" + digest.hex(), (self.kernel_sign("0x" + digest.hex()) if self.predict_account else "0x" + self.sign_digest(digest).hex())
+        except Exception as error:  # (never seen: a signature the direct way cannot make is made the plain way)
+            return self.direct_off(f"{type(error).__name__}: {error}") or self.sign_predict_order_plain(order)
+        if "PREDICT_EXCHANGE" not in self.direct_checked or core.TRADE_AUDIT:
+            plain = self.sign_predict_order_plain(order)
+            if signed != plain:
+                self.direct_off(f"PREDICT_EXCHANGE: {signed[0]} / {plain[0]}")
+                return plain
+            self.direct_checked.add("PREDICT_EXCHANGE")
+        return signed
+
+    def sign_predict_order_plain(self, order: dict) -> tuple[str, str]:
+        """sign_predict_order by eth_account's own encoder and sign_message: the reference (what 1.155.37–1.155.40 did for every order)."""
+        digest = self.predict_order_hash_plain(order)
         if self.predict_account:
-            return digest, self.kernel_sign(digest)
+            return digest, self.kernel_sign_plain(digest)
         _, _, encode_typed_data, _, _, _ = _eth()
         signed = self.account.sign_message(encode_typed_data(full_message=self.predict_typed_data(order)))
         return digest, "0x" + signed.signature.hex()
@@ -620,6 +678,13 @@ def order_word(kind: str, value: Any) -> bytes:
         if not 0 <= number < 1 << int(kind[4:]):
             raise ValueError("uint range")
         return number.to_bytes(32, "big")
+    if kind == "bytes32":  # (1.155.41: a Predict-protocol order's builder — 0x and sixty-four hex digits, as build_predict_order writes it)
+        if not (isinstance(value, str) and len(value) == 66 and value[:2] == "0x"):
+            raise ValueError("bytes32")
+        word = bytes.fromhex(value[2:])
+        if len(word) != 32:  # (fromhex passes blanks over)
+            raise ValueError("bytes32")
+        return word
     raise ValueError(kind)
 
 
@@ -803,6 +868,15 @@ class PredictRemoveLimit(RemoveLimit):
 
     def size(self) -> int:
         return max(1, min(self.MOST, super().size()))
+
+    def note_cap(self, n: int, now_ms: int, run: int, proven: bool = False) -> None:
+        """1.155.41: not on a tail left out of an answer (``proven``). Under /v1 a clean tail meant Predict took no more than the head
+        at a time; /v2 states its ceiling (MOST, a bad_request beyond) and leaves out of "removed" and "noop" what it calls
+        "pending" — accepted, the book's word still to come — a usual answer, and a tail when the book confirms a request's ids in
+        their order. Taken for a ceiling, it halved the batch for an hour (and for REMOVE_CAP_DAYS once a second withdrawal met
+        the same). A request refused or timed out whose halves pass still lowers it."""
+        if not proven:
+            super().note_cap(n, now_ms, run)
 
 
 def refused_status(status: int) -> bool:
@@ -5572,6 +5646,31 @@ class LiveBot(core.Bot):
             with contextlib.suppress(Exception):
                 store.put("predict_remove_limit", limit.as_dict())
 
+    async def live_remove_unrecorded(self, ids: list, v2: set, **how: Any) -> dict:
+        """1.155.41: orders no record explains, each withdrawn at its own protocol's endpoint — the legacy ones as ever (POST
+        /v1/orders/remove, the measured batch), those the account's list marks as the new protocol's (preopen.v2_row: "protocol")
+        under /v2 (remove_predict_batch, a hundred a request at the most), side by side, the answers joined (preopen.merge_removals).
+        Since 1.155.38 the account's list holds /v2's open orders too, and their ids went to /v1 with the rest: the order stayed
+        (and should /v1 refuse the whole request for an id it does not know, the legacy ones in it stayed as well). None of the
+        new protocol among them: the legacy call alone, as before."""
+        limit = self.live_remove_limit()
+        new = [i for i in ids if i in v2]
+        legacy = [i for i in ids if i not in v2]
+        jobs = [remove_in_batches(self.live.api, legacy, limit, stop=self.stopping.is_set, **how)] if legacy or not new else []
+        results: list[dict] = []
+        if new and callable(getattr(self.live.api, "remove_predict_orders", None)):
+            if getattr(self, "live_v2_remove_limit", None) is None:
+                self.live_v2_remove_limit = PredictRemoveLimit()
+            jobs.append(remove_in_batches(self.live.api, new, self.live_v2_remove_limit, stop=self.stopping.is_set, remover=remove_predict_batch, **how))
+        elif new:  # (a client that cannot withdraw under /v2: said so, never sent to /v1)
+            results.append({"removed": [], "noop": [], "unanswered": [], "failed": list(new), "left": [], "errors": ["这个客户端撤不了新协议的挂单"]})
+        results = [*(await asyncio.gather(*jobs)), *results]
+        self.live_remove_saved(limit)
+        if len(results) == 1:
+            return results[0]
+        from preopen import merge_removals
+        return merge_removals(results)
+
     async def live_orphan_sweep(self, now_ms: int) -> None:
         """The account's unrecorded open orders on this bot's own markets, seen so for LIVE_ORPHAN_GRACE_MS, are
         withdrawn (LIVE_ORPHAN_CANCEL, 1.136.2): a record lost or wrongly ended leaves its order resting as one nobody
@@ -5588,9 +5687,9 @@ class LiveBot(core.Bot):
             return
         from preopen import order_brief
         ids = list(due)[:50]
-        limit = self.live_remove_limit()
-        result = await remove_in_batches(self.live.api, ids, limit, workers=2, patient=False, stop=self.stopping.is_set)  # 1.141.0: at the measured batch size
-        self.live_remove_saved(limit)
+        # (1.155.41: one of the new protocol — the account's list says which — under /v2, live_remove_unrecorded)
+        v2 = {i for i in ids if (self.live_unrecorded_rows.get(i) or {}).get("protocol") == core.PREDICT_PROTOCOL}
+        result = await self.live_remove_unrecorded(ids, v2, workers=2, patient=False)  # 1.141.0: at the measured batch size
         # 1.154.33 (an outside review, R16): an id Predict's answer left out of both its lists (unanswered: one try, impatient) was
         # counted with the "nothing to remove" ones — named so in the notice, dropped from the unrecorded list and timed afresh from
         # the next list (LIVE_ORPHAN_GRACE_MS once more) while it may well rest. Kept as the failed ones are: as seen, asked again
@@ -8722,7 +8821,10 @@ class LiveBot(core.Bot):
         action = words[0] if words else ""
         if action == "log":  # 1.155.34 (the ninth outside audit, S-12): the changes kept — the control page's and Telegram's
             return self.control_log_text()
-        if action in {"check", "redeem", "fills"} and self.reference_tasks:  # 1.131.1: reads or chain calls for seconds: answered in the background, the commands behind it not held
+        # 1.155.41: /live approve too (not "approve check", a read) — each missing approval is a transaction waited for on the chain,
+        # and the commands behind it (/live pause, /live cancel all) took effect only when the last was through; one slow receipt
+        # past the loop's 90 seconds, and the command was cut with what had gone through unsaid
+        if (action in {"check", "redeem", "fills"} or (action == "approve" and words[1:2] != ["check"])) and self.reference_tasks:  # 1.131.1: reads or chain calls for seconds: answered in the background, the commands behind it not held
             async def later() -> None:
                 try:
                     answer = await self.live_action(action, req.args[1:], self.market.now_ms())
@@ -8742,7 +8844,8 @@ class LiveBot(core.Bot):
                 return "领取自检中，结果随后发来"
             if action == "redeem" and words[1:2] == ["forget"]:  # (RDM-MARKS-PERMANENT) it redeems nothing: not 领取中
                 return "清除记录中，结果随后发来"
-            return {"check": "自检中，结果随后发来", "redeem": "领取中，结果随后发来", "fills": "持仓核对中，结果随后发来"}[action]
+            return {"check": "自检中，结果随后发来", "redeem": "领取中，结果随后发来", "fills": "持仓核对中，结果随后发来",
+                    "approve": "授权发送中（缺的每笔发一笔交易、等它上链），结果随后发来"}[action]
         return await self.live_action(action, req.args[1:], self.market.now_ms())
 
     PAUSE_BACK = "没有暂停的状态（会接着下单）"  # what a restart returns to while a pause is not in the database (control_unkept)
@@ -8854,7 +8957,17 @@ class LiveBot(core.Bot):
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
             rows = await self.live.api.orders("OPEN")
-            return "Predict 上的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in rows[:20]) or "无")
+            text = "Predict 上的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in rows[:20]) or "无")
+            if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
+                # 1.155.41: ...and the new protocol's (GET /v2/orders — /v1's list holds none of them: it read "无" with orders resting there)
+                try:
+                    listed = await read_v2("OPEN", max_pages=1)
+                    text += "\n新协议（/v2）的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in listed[:20]) or "无")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    text += f"\n新协议（/v2）的开放订单没读到：{core.clean_error(error) or type(error).__name__}"
+            return text
         if action == "positions":
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
@@ -9740,6 +9853,7 @@ class LiveBot(core.Bot):
         if not words:
             return "用法：/live cancel all（撤掉本策略的全部真实挂单）、/live cancel account（撤掉账户上的全部挂单，含手动单）或 /live cancel <订单号>；/live release <订单号> 把状态未知的订单按不存在处理"
         extra: list[str] = []  # the account's orders this bot has no record of
+        extra_v2: set[str] = set()  # 1.155.41: ...those of them on Predict's new protocol (withdrawn under /v2)
         cut = ""  # 1.154.26: why the account's list is not known whole ("" when it is)
         older: set[str] = set()  # ...the ids the pre-open mode's snapshot alone names (not this command's own read: they may be gone by now)
         snapshot_age = 0         # ...and how old that snapshot is, seconds
@@ -9758,6 +9872,23 @@ class LiveBot(core.Bot):
             # (rules_withdraw); listed here too they went out twice and were reported as orders nobody here placed
             rule_ids, rule_hashes = self.rules_withdrawable()
             rows = await self.live.api.orders("OPEN")
+            whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
+            v2_cut = ""
+            if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
+                # 1.155.41: ...and the new protocol's open orders (GET /v2/orders: /v1's list holds none of them), each in /v1's shape
+                # and marked (preopen.v2_row). With /v1's list whole this command never looked there: a stray order of the new
+                # protocol stayed, the reply "没有真实挂单可撤。". Not read whole: the snapshot fills it in as it does /v1's; not
+                # read at all: the reply says so and is not a success
+                from preopen import v2_row
+                try:
+                    listed = await read_v2("OPEN")
+                    whole = whole and getattr(self.live.api, "predict_orders_complete", True)
+                    rows = rows + [v2_row(r) for r in listed if isinstance(r, dict)]
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    v2_cut = (f"新协议（/v2）的挂单列表没读到（{core.clean_error(error) or type(error).__name__}）："
+                              "那边没有记录的挂单这次没撤，再发一次 /live cancel account")
             # 1.154.26 (the audit of 11-18, 2): this read stops at ORDERS_PAGES_MAX pages (1,000 orders at 50 a page) and says so
             # (orders_complete — read here with nothing run since the read returned: this read's own word) — and with the pre-open
             # mode's thousands on the book it always stops there. Nobody looked: an order beyond the cut (a manual one, one whose
@@ -9766,7 +9897,7 @@ class LiveBot(core.Bot):
             # or two and taken while under LIVE_SNAPSHOT_MAX_AGE_MS old — an order placed since and listed past the cut is
             # the one thing it cannot know; the reply says how old it is); with none young enough the reply says the list
             # was cut and where, and is not a success
-            if not getattr(self.live.api, "orders_complete", True):
+            if not whole:
                 if self.live_snapshot_fresh(now_ms):
                     seen = {str(r.get("id")) for r in rows}
                     added = [r for r in self.preopen.account_rows if str(r.get("id")) not in seen]
@@ -9799,6 +9930,8 @@ class LiveBot(core.Bot):
                                 o["id"] = rid
                         preopen.ledger.save(pair)
                 extra.append(rid)
+            extra_v2 = {str(r.get("id")) for r in rows if r.get("protocol") == core.PREDICT_PROTOCOL} & set(extra)
+            cut = cut or v2_cut
             # 1.150.0 (audit FR-CANCEL-ACCOUNT-STALE-KEY): that read is the whole account's — every page, many of them beside the
             # pre-open mode's thousands — and nothing holds the express lane meanwhile: this command takes no sim_lock, and the lane
             # sends its cancels and quotes a freed slot again outside it (sim_express_after, live_requote_freed). A record taken
@@ -9842,10 +9975,8 @@ class LiveBot(core.Bot):
         acting = {**targets, **again}
         problems = [cut] if cut else []
         if extra:
-            limit = self.live_remove_limit()
-            result = await remove_in_batches(self.live.api, extra, limit, workers=3, patient=True, deadline=time.monotonic() + 60,
-                                             stop=self.stopping.is_set)  # 1.141.0: was one request for them all
-            self.live_remove_saved(limit)
+            # (1.155.41: those of the new protocol under /v2 — live_remove_unrecorded)
+            result = await self.live_remove_unrecorded(extra, extra_v2, workers=3, patient=True, deadline=time.monotonic() + 60)  # 1.141.0: was one request for them all
             self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in set(result["removed"])]
             # 1.154.26 (the audit of 11-18, 2): an id Predict left out of every answer — neither removed nor "nothing to remove",
             # three tries — was counted with those it said needed no removal ("称无需撤") under a ✅: it may well still rest.
