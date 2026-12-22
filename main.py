@@ -22961,6 +22961,9 @@ def accepts_gzip(header_block: str) -> bool:
     return False
 
 
+PRIVATE_TAKER = {"state": "off", "text": "", "private": True}  # a priced book's 距吃单 block as data.json carries it with a real account behind the trader
+
+
 def page_payload(payload: dict, private: bool = False) -> dict:
     """odds_payload() as data.json carries it: the server's edge chips (four per book, eleven fields each) are left out of
     every book block. The page computes its own from the depth for the trade size the viewer picks and never reads them;
@@ -22978,7 +22981,7 @@ def page_payload(payload: dict, private: bool = False) -> dict:
     def without(block: dict) -> dict:
         out = {k: v for k, v in block.items() if k != "edges" and not (private and k == "maker")}
         if private and "taker" in out:
-            out["taker"] = {"state": "off", "text": "", "private": True}
+            out["taker"] = dict(PRIVATE_TAKER)
         return out
     items = []
     for item in payload.get("items") or []:
@@ -23531,7 +23534,9 @@ class WebServer:
                 # before the first real order is never served after it.
                 private = self.account_private()
                 return 200, "application/json; charset=utf-8", self.cached("data.json?private" if private else "data.json", lambda: self.json_body(
-                    page_payload(self.bot.odds_payload(), private)))
+                    # (1.155.41: a private page's own build — the trader's lines page_payload drops are not worked out for it;
+                    # any other page's asked for exactly as before)
+                    page_payload(self.bot.odds_payload(private=True) if private else self.bot.odds_payload(), private)))
             if parts[2] == "journal":
                 return 200, "text/html; charset=utf-8", self.pages["journal"]
             if parts[2] in self.HEAVY:
@@ -28611,8 +28616,16 @@ class Bot:
                        odds.unit, odds.beta, odds.mode, sigma_day=odds.sigma_day, widen=odds.widen),
             warn=odds.warn, stale=odds.stale, remark=odds.remark, parts=odds.parts, clock=odds.clock, time_share=odds.time_share)  # (1.155.26)
 
-    def odds_payload(self) -> dict:
-        """JSON for the web page: one entry per item, numbers raw, text already plain."""
+    def odds_payload(self, private: bool = False) -> dict:
+        """JSON for the web page: one entry per item, numbers raw, text already plain.
+
+        ``private`` (1.155.41; data.json's route with a real account behind the trader — WebServer.account_private): the
+        trader's own lines are not worked out. page_payload(…, private=True) drops every one of them from this payload —
+        each book's 挂单 line, the nearest markets, and all of each 距吃单 block but the fact that it is there — yet they were
+        built first at every poll of every open page: a taker's gap and a maker's verdict for each of the seventy-odd
+        priced markets, 17 ms of the build's 72 on the event loop every five seconds (measured, 16,000 records). Here a
+        priced book gets the stub page_payload leaves it, and nothing else of the three: data.json's body is the same to
+        the byte (the tests build both)."""
         now_ms = self.market.now_ms()
         items, hidden = [], 0
         for title, odds in (self.odds_items(now_ms) if self.config.probability else []):
@@ -28656,12 +28669,14 @@ class Bot:
             items.extend(self.safe_card(c.spec.name, c.spec.key, "crypto", self.cap_payload, c, now_ms) for c in self.caps.values())
         if self.config.sim and self.config.predict:
             try:
-                gaps = self.sim_taker_gaps(now_ms)
+                # (1.155.41, private: which books the trader prices — sim_taker_gaps' own keys — and no gap worked out for any)
+                gaps = ({str(mk.book.market_id): dict(PRIVATE_TAKER) for mk in self.sim_markets(now_ms) if mk.book.market_id not in (None, "")}
+                        if private else self.sim_taker_gaps(now_ms))
             except Exception as error:  # the cards stand without it
                 self.log_limited("taker-gap", f"距吃单计算失败：{clean_error(error) or type(error).__name__}")
                 gaps = {}
             try:
-                makers = self.sim_maker_lines(now_ms)
+                makers = {} if private else self.sim_maker_lines(now_ms)
             except Exception as error:  # the cards stand without it
                 self.log_limited("maker-line", f"挂单判断计算失败：{clean_error(error) or type(error).__name__}")
                 makers = {}
@@ -28675,7 +28690,7 @@ class Bot:
                         block["taker"] = gaps[str(block["market_id"])]
                     if isinstance(block, dict) and str(block.get("market_id") or "") in makers:
                         block["maker"] = makers[str(block["market_id"])]
-            near = self.sim_near(gaps)
+            near = [] if private else self.sim_near(gaps)
             items.append(self.safe_card("模拟交易", "SIM", "sim", lambda: {"name": "模拟交易", "symbol": "SIM", "group": "sim",
                                                                           "kind": "sim", "sim": self.sim_report(public=True), "near": near}))
         today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()

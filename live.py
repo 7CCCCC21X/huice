@@ -39,6 +39,7 @@ import contextvars
 import dataclasses
 import datetime as dt
 import decimal
+import heapq
 import itertools
 import json
 import math
@@ -2821,6 +2822,7 @@ def money(x: float) -> str:
 
 
 # --- the bot: the paper trader's decisions, sent to Predict ------------------------------------------------------------
+UNCONFIRMED = frozenset({"pending", "placing", "cancelling", "unknown"})  # ...of them, those Predict has not confirmed either way (live_status' count)
 PLACING = {"pending", "placing", "open", "cancelling", "unknown"}  # a trade whose order is in flight, resting, or possibly so (unknown: being reconciled)
 
 
@@ -9087,14 +9089,15 @@ class LiveBot(core.Bot):
         recent orders (with what the page may cancel), the positions last read, the latest failures."""
         c = self.config
         trades = self.sim_trades()
-        live = [(tid, t) for tid, t in trades.items() if isinstance(t.get("live"), dict)]
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         since = int(today.timestamp() * 1000)
         rows = []
-        active = [(tid, t) for tid, t in live if t["live"].get("state") in PLACING]
-        finished = [(tid, t) for tid, t in live if t["live"].get("state") not in PLACING]
+        tally = self.live_tally(trades, now_ms, since)
+        active, finished = tally["active"], tally["finished"]
+        # (1.155.41: the newest few of the finished — heapq.nlargest, by its documentation sorted(..., reverse=True)[:n], equal keys
+        # in the records' order too; every finished record of the day's thousands was sorted to show at most thirty)
         shown = (sorted(active, key=lambda kv: kv[1].get("opened", 0), reverse=True)
-                 + sorted(finished, key=lambda kv: kv[1].get("opened", 0), reverse=True)[:max(10, 30 - len(active))])
+                 + heapq.nlargest(max(10, 30 - len(active)), finished, key=lambda kv: kv[1].get("opened", 0)))
         for tid, t in shown:
             st = t["live"]
             rows.append({"id": tid, "opened": core.stamp(t["opened"], seconds=False), "item": t["item"], "label": t["label"],
@@ -9118,12 +9121,10 @@ class LiveBot(core.Bot):
                 "loss_floor": self.live_resumed_floor(),  # 1.150.0: where the loss stop stands after today's /live resume (None: at the cap)
                 # (1.154.89, C01: ...and where it would stand if 恢复 lifted today's standing stop now — the figure the resume keeps)
                 "resume_floor": self.live_line_after_resume(cap, own_pnl + pre_pnl + rule_pnl) if killed and cap else None,
-                "resting": sum(t["status"] == "resting" for _, t in live),
-                "unconfirmed": sum(t["live"].get("state") in {"pending", "placing", "cancelling", "unknown"} for _, t in live),
+                "resting": tally["resting"], "unconfirmed": tally["unconfirmed"],
                 "synced_at": core.stamp(self.live_synced_at) if self.live_synced_at else "",
                 "sync_age_s": (now_ms - self.live_synced_at) // 1000 if self.live_synced_at else None, "hold": self.live_send_hold(now_ms),
-                "unknown": self.live_unknown_rows(live, now_ms),
-                "oldest_cancel_s": max([(now_ms - int((t.get("withdrawn") or {}).get("at") or now_ms)) // 1000 for _, t in live if t["live"].get("state") == "cancelling"], default=None),
+                "unknown": self.live_unknown_rows(tally["unknown"], now_ms), "oldest_cancel_s": tally["oldest_cancel_s"],
                 "unknown_open": [dict(u) for u in self.live_unknown_open], "orphans": [dict(o) for o in self.live_orphans[-20:]], "allowed": c.live_allowed,
                 "orders_complete": bool(getattr(self.live.api, "orders_complete", True)), "positions_complete": bool(getattr(self.live.api, "positions_complete", True)),
                 # 1.154.4: the step's own read stops at this bot's pages on purpose (1.137.1) while the pre-open mode's snapshot shows the
@@ -9132,8 +9133,7 @@ class LiveBot(core.Bot):
                 "whole_max_s": self.LIVE_SNAPSHOT_MAX_AGE_MS // 1000,
                 "gate": (f"未就绪：{self.live.not_ready_why}" if not self.live.ready else self.live_balance_gate() or self.live_send_hold(now_ms)),
                 "balance_age_s": int(time.time() - self.live.balance[2]) if self.live.balance else None, "balance_error": self.live.balance_error,
-                "placed_today": sum(int(t["opened"]) >= since for _, t in live),
-                "failed_today": sum(int(t["opened"]) >= since and t["live"].get("final") == "failed" for _, t in live),
+                "placed_today": tally["placed_today"], "failed_today": tally["failed_today"],
                 "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms),
                 "positions_total": len(positions),  # 1.154.89: the page lists 30 of them at the most — and says so past that
                 "positions_at": core.stamp(at * 1000) if at else "", "errors": self.live_errors[-5:],
@@ -9141,6 +9141,60 @@ class LiveBot(core.Bot):
                 # 1.155.10 (outside audits, 12-04: A §4 4b): the other order paths' orders believed still on the book — the
                 # page's stop / cancel answers counted the model trader's alone ("还剩 0 张" with pre-open orders resting)
                 "others_open": self.live_others_open(now_ms)}
+
+    def live_tally(self, trades: Any, now_ms: int, since: int) -> dict:
+        """1.155.41: what live_status counts of the records with a real order, from ONE walk of them — the ones in flight or
+        resting (``active``) and the rest (``finished``), those in an unknown state (``unknown``: live_unknown_rows' rows, in
+        the records' order), how many rest, how many Predict has not confirmed, the oldest cancel still unanswered, the
+        orders placed and failed since ``since`` (the Beijing day's start). They were nine walks: the list of every real
+        order, two filters of it, five sums and the unknown ones' — 0.1 s of the event loop with 16,000 records kept, at
+        each of the control page's five-second polls (measured: the page's whole build 148–176 ms, 81–85 with this), ahead
+        of whatever was due then: a window's cancel at its time, a taker's order. The same figures (the tests work out both:
+        core.TRADE_AUDIT)."""
+        active, finished, unknown = [], [], []
+        resting = unconfirmed = placed = failed = 0
+        oldest = None
+        for tid, t in trades.items():
+            st = t.get("live")
+            if not isinstance(st, dict):
+                continue
+            state = st.get("state")
+            (active if state in PLACING else finished).append((tid, t))
+            if t["status"] == "resting":
+                resting += 1
+            if state in UNCONFIRMED:
+                unconfirmed += 1
+                if state == "cancelling":
+                    age = (now_ms - int((t.get("withdrawn") or {}).get("at") or now_ms)) // 1000
+                    oldest = age if oldest is None or age > oldest else oldest
+                elif state == "unknown":
+                    unknown.append((tid, t))
+            if int(t["opened"]) >= since:
+                placed += 1
+                failed += st.get("final") == "failed"
+        out = {"active": active, "finished": finished, "unknown": unknown, "resting": resting, "unconfirmed": unconfirmed,
+               "oldest_cancel_s": oldest, "placed_today": placed, "failed_today": failed}
+        if core.TRADE_AUDIT:
+            plain = self.live_tally_plain(trades, now_ms, since)
+            core.trade_audit("live_tally", out == plain, {k: (out[k] if not isinstance(out[k], list) else len(out[k]),
+                                                              plain[k] if not isinstance(plain[k], list) else len(plain[k]))
+                                                          for k in out if out[k] != plain[k]})
+        return out
+
+    @staticmethod
+    def live_tally_plain(trades: Any, now_ms: int, since: int) -> dict:
+        """live_tally's figures as live_status worked them out before 1.155.41, each by its own walk: what the tests hold the
+        one walk against (core.TRADE_AUDIT) — not run in production."""
+        live = [(tid, t) for tid, t in trades.items() if isinstance(t.get("live"), dict)]
+        return {"active": [(tid, t) for tid, t in live if t["live"].get("state") in PLACING],
+                "finished": [(tid, t) for tid, t in live if t["live"].get("state") not in PLACING],
+                "unknown": [(tid, t) for tid, t in live if t["live"].get("state") == "unknown"],
+                "resting": sum(t["status"] == "resting" for _, t in live),
+                "unconfirmed": sum(t["live"].get("state") in {"pending", "placing", "cancelling", "unknown"} for _, t in live),
+                "oldest_cancel_s": max([(now_ms - int((t.get("withdrawn") or {}).get("at") or now_ms)) // 1000
+                                        for _, t in live if t["live"].get("state") == "cancelling"], default=None),
+                "placed_today": sum(int(t["opened"]) >= since for _, t in live),
+                "failed_today": sum(int(t["opened"]) >= since and t["live"].get("final") == "failed" for _, t in live)}
 
     def live_others_open(self, now_ms: int) -> dict:
         """The pre-open mode's and the rule taker's orders believed still resting ({"preopen": n, "rules": n}); None for a path
