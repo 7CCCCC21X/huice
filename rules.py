@@ -1990,7 +1990,10 @@ class RuleTaker:
                 if w["market"] is not None:
                     with contextlib.suppress(Exception):
                         info = live.parse_market(w["market"], self.owner.config.predict_fee_bps)
-                        exchanges.add(live.exchange_key(info.neg_risk, info.yield_bearing))
+                        # (1.155.41: the exchange place will ask for — the new protocol's one for a round there. Its allowance was
+                        # never read here: such an order waited for the chain between its offer and its signature, each hour's first)
+                        exchanges.add("PREDICT_EXCHANGE" if core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL
+                                      else live.exchange_key(info.neg_risk, info.yield_bearing))
             for exchange in sorted(exchanges):
                 self.allowance[exchange] = (self.now(), int(await self.owner.live.chain.allowance(exchange)))
         except asyncio.CancelledError:
@@ -2387,6 +2390,7 @@ class RuleTaker:
         room = D(str(size)) - D(str(held(rec) if rec else 0.0))
         there = sum(q for _, q in levels)
         take = min(there, room)
+        predict = core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL
         if self.settings.mode == "on":
             # 1.154.15: the window bought at once. The offers in hand are first those of the window's orders already on their way;
             # with enough beyond them the order is for all the window may still buy — it takes what stands at the rule's price when
@@ -2405,13 +2409,18 @@ class RuleTaker:
             # is — 11-18 01:45, 46 shares in the first book of a ladder of 506: the order for all the window may buy then, not after
             # the next push)
             # (1.154.55: never in the start's last two minutes — an order there outlives the start, so it asks for what stands and no more)
-            take = room if not tail and fresh >= SWEEP_SHARES and (fresh >= room / SWEEP_PART or self.sprinting(w, now)) else min(fresh, room)
+            # 1.155.41: ...nor on Predict's new protocol. An IOC's price there bounds the AVERAGE its fills are made at (Predict's
+            # docs: "the worst average price you accept"; its Exchange checks what the taker spent and received in all — the legacy
+            # one checked order against order): an order for more than stands at the rule's price could take dearer offers too while
+            # the cheap ones hold its average down. It asks for what the book in hand shows at the price and no more
+            sweep = not tail and not predict and fresh >= SWEEP_SHARES and (fresh >= room / SWEEP_PART or self.sprinting(w, now))
+            take = room if sweep else min(fresh, room)
             usd_left = self.owner.live.usd() if callable(getattr(self.owner.live, "usd", None)) else None
             if usd_left is not None:  # no more than the USDT at hand buys at the order's price
                 # 1.154.33 (an outside review, CR-03): ...less what this taker's orders still out may take — those of this very turn
                 # too (several windows' orders go out side by side, each sized on the whole balance before)
                 pending = self.pending_usd()
-                afford = (D(str(max(usd_left - pending, 0.0))) / limit).to_integral_value(rounding="ROUND_FLOOR")
+                afford = self.fit(w, limit, max(usd_left - pending, 0.0))  # (1.155.41: on the new protocol with the fee's reserve — fit)
                 if afford < 1 or float(afford * limit) < 1.0:
                     w["word"] = (f"USDT 余额 ${usd_left:,.2f}，在途的规则单还要 ${pending:,.2f}，剩下的不够一张最小订单" if pending > DUST
                                  else f"USDT 余额 ${usd_left:,.2f} 不够一张最小订单")
@@ -2419,7 +2428,7 @@ class RuleTaker:
                 take = min(take, afford)
         if self.settings.max_day_usd:
             left = self.settings.max_day_usd - spent_on(self.recs, day_of(now), self.settings.mode)
-            take = min(take, D(str(max(left, 0.0))) / limit)
+            take = min(take, self.fit(w, limit, max(left, 0.0), whole=False))  # (1.155.41: ...the day's cap likewise)
             if left < 1.0:
                 w["word"] = f"今天已花 ${self.settings.max_day_usd - left:,.2f}，到了每天上限 ${self.settings.max_day_usd:g}（RULE_MAX_DAY_USD）"
                 return
@@ -2459,6 +2468,32 @@ class RuleTaker:
         noted = self.clock_offers(w, float(sum(q for _, q in offered(bids, asks, rule.side, limit))), now, int(stamp[0]))
         return self.clock_bids(w, slug, rule.side, bidding(bids, asks, rule.side), limit - RIVAL_BELOW, self.record(slug), now,
                                int(stamp[0]), got[2]) or noted
+
+    def fit(self, w: dict, limit: D, usd: float, whole: bool = True) -> D:
+        """The most shares ``usd`` pays for at ``limit``: usd / limit (whole shares when ``whole``) — and on a round of Predict's new
+        protocol (1.155.41) the most whole shares whose spend AND the fee's reserve on top of it fit: place's own sum
+        (live.predict_max_fee, about 2% of the spend at 200 bps). Sized on the spend alone, an order the balance bound was
+        refused whole by place's check, at every look (51 shares at 58¢ on $30: $30.17 asked of it), where a legacy round buys
+        what the balance pays for; and the day's cap was passed by the reserve."""
+        import live
+        plain = D(str(usd)) / limit
+        terms = None
+        if core.protocol_of(w["market"]) == core.PREDICT_PROTOCOL:
+            with contextlib.suppress(ValueError):  # (fee terms that do not read: place refuses that order itself, and says so)
+                terms = live.predict_fee_terms(w["market"], self.owner.config.predict_fee_bps)
+        if terms is None:
+            return plain.to_integral_value(rounding="ROUND_FLOOR") if whole else plain
+
+        def need(n: D) -> float:  # (place's sum, to the float)
+            return float(n * limit) + live.predict_max_fee(live.to_wei(n * limit), live.to_wei(n), *terms, "IOC") / live.WEI
+        n = plain.to_integral_value(rounding="ROUND_FLOOR")
+        if n >= 1:  # (the reserve is all but a fixed part of the spend: one estimate, then a step or two)
+            n = (D(str(usd)) * n / D(str(need(n)))).to_integral_value(rounding="ROUND_FLOOR")
+        while n >= 1 and need(n) > usd:
+            n -= 1
+        while need(n + 1) <= usd:
+            n += 1
+        return n
 
     def own_asks(self, slug: str, side: str) -> dict[D, D]:
         """The pre-open mode's resting bids on this window's other side, as offers of ``side`` (price -> shares): its Up bid at
@@ -2717,7 +2752,8 @@ class RuleTaker:
         hold = 0
         if predict:
             # (1.155.39: the new protocol's order — the market's own price step, no fee in it, the one Exchange; its amounts signed at the
-            # limit, the most a share may cost: Predict fills it at the asks' own prices up to that, the IOC's ``price``)
+            # limit, the IOC's ``price``. 1.155.41: that is the most its fills may cost on AVERAGE, Predict's "worst average price" — not
+            # a share's own bound as a legacy LIMIT's is: so it is for no more than stood at the limit in the book in hand, look)
             try:
                 amounts = live.predict_limit_amounts(True, live.to_wei(limit), live.to_wei(take), terms[3])
                 signed = live.build_predict_order(wallet, outcome["token"], amounts["maker"], amounts["taker"], expires, salt=salt, now_s=now / 1000)
@@ -3252,10 +3288,12 @@ class RuleTaker:
         from ``due``) while the loop runs — one an order. 1.155.18 (the sixth outside audit, P2-08): not at its answer alone (send)
         — also when a read brings the id of one whose answer went missing (follow_order), and at a start for one an earlier run
         left out (run): those were followed by the tick alone, and a read that hung there kept the rest on the book into the
-        window."""
+        window. 1.155.41: none for an IOC (an order on the new protocol) — nothing of it rests, Predict cancels what it did not
+        fill there and then: its guard asked /v2/orders/remove for an order already cancelled, one write more on the taker's key
+        in the tail's rush. Its read tells the rest, and follow still withdraws one that read finds open (a settlement under way)."""
         key = str(order.get("hash") or order.get("id") or "")
         if (not order.get("tail") or not self.running or order.get("paper") or order.get("state") not in REST_STATES
-                or not order.get("id") or order.get("removed") or not key or key in self.tail_guarded):
+                or not order.get("id") or order.get("removed") or not key or key in self.tail_guarded or order.get("tif") == "IOC"):
             return
         self.tail_guarded.add(key)
         guard = asyncio.create_task(self.tail_guard(rec, order, due), name="rules-tail-guard")

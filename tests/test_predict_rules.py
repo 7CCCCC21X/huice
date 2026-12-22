@@ -151,6 +151,12 @@ def taker(mode="on", **env):
     return t, api, clock, x
 
 
+def book40() -> dict:
+    """Forty shares on offer at the rule's price. 1.155.41: an order on the new protocol asks for what the book in hand shows there
+    and no more — so the tests of an order partly filled show it forty and give it thirty (the ten at 57¢ gone before it came)."""
+    return {"bids": [], "asks": [[0.49, 20], [0.51, 10], [0.57, 10], [0.60, 30]]}
+
+
 def listed(api, book=None, market=None):
     api.markets["901"] = market or v2_gold()
     api.listed.add(SLUG)
@@ -205,7 +211,7 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         its matches give the prices (20 at 49¢, 10 at 51¢) and the fee; the account holds all 30 (the fee was USDT); the cost
         carries the fee; settled, the P&L is the 30 paid out less that cost."""
         t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        listed(api, book=book40())
         api.fill[1] = 30.0
         api.legs[1] = [(20, 0.49, fee(0.49, 20)), (10, 0.51, fee(0.51, 10))]
         await t.tick()
@@ -272,7 +278,7 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         58¢, Predict's formula all the same), said so in the notice; read again at the order's next read and at its settlement,
         which books Predict's own figures. Matches that do not add up to the record's fills yet are not taken."""
         t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        listed(api, book=book40())
         api.fill[1] = 30.0
         api.legs[1] = [(20, 0.49, fee(0.49, 20)), (10, 0.51, fee(0.51, 10))]
         api.matches_fail = True
@@ -316,7 +322,7 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         their fee worked out on top of Predict's figure for the 30 already read; read again, and Predict's figures taken once the
         matches add up — at the latest at the settlement."""
         t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        listed(api, book=book40())
         api.fill[1] = 30.0
         api.legs[1] = [(20, 0.49, fee(0.49, 20)), (10, 0.51, fee(0.51, 10))]
         await t.tick()
@@ -349,18 +355,27 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(rec["pnl"], 32 - (20 * 0.49 + 10 * 0.51 + 2 * 0.55 + paid + fee(0.55, 2)), 6)
 
     async def test_the_balance_and_the_allowance_cover_the_fee_too(self):
-        """Predict holds the most the fee can be on top of the spend: a balance or an allowance enough for the spend alone is no
-        ground for the order (said so); enough for both, it goes."""
-        t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        """Predict holds the most the fee can be on top of the spend. 1.155.41: a balance enough for the spend alone buys what it
+        pays for with that hold on top — it bought nothing before, the whole order refused at every look where a legacy round buys
+        what it can. An allowance enough for the spend alone is no ground for the order (said so); enough for both, it goes."""
         spend = 40 * LIMIT
         hold = L.predict_max_fee(L.to_wei(spend), 40 * L.WEI, 200, 0, 1, 2, "IOC") / L.WEI
-        x.state.usd = spend + hold / 2
-        await t.tick()
-        self.assertEqual(api.sent, [])
-        self.assertIn("不足本单", t.track[SLUG]["word"])
-        self.assertIn(f"${spend + hold:,.2f}", t.track[SLUG]["word"])
+        t0, api0, clock0, x0 = self.made(RULE_SHARES="40")
+        listed(api0, book=book40())
+        x0.state.usd = spend + hold / 2
+        await t0.tick()
+        self.assertEqual(len(api0.sent), 1, "sized to the balance, the hold counted")
+        o = api0.sent[0]["order"]
+        need = lambda n: n * LIMIT + L.predict_max_fee(L.to_wei(n * LIMIT), n * L.WEI, 200, 0, 1, 2, "IOC") / L.WEI
+        self.assertEqual(int(o["takerAmount"]), 39 * L.WEI)
+        self.assertLessEqual(need(39), x0.state.usd)
+        self.assertGreater(need(40), x0.state.usd, "one share more and the balance would not cover it")
+        self.assertAlmostEqual(t0.pending_usd(), need(39), 9)
+        t, api, clock, x = self.made(RULE_SHARES="40")
+        listed(api, book={"bids": [], "asks": []})
         x.state.usd = 1000.0
+        await t.tick()  # (the round found, nothing on offer yet)
+        api.books["901"] = book40()
         allowed = {"PREDICT_EXCHANGE": L.to_wei(spend) + L.to_wei(hold) // 2}
 
         async def allowance(key):
@@ -382,7 +397,7 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
     async def test_an_order_still_open_is_withdrawn_under_v2(self):
         """An IOC order its read still finds open (a settlement under way): withdrawn by its id through /v2/orders/remove, never /v1."""
         t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        listed(api, book=book40())
         api.fill[1] = 30.0
         api.ioc_open = True
         await t.tick()
@@ -469,7 +484,7 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         """The last check before the bytes leave holds the fee too: a balance that fell under the spend and the fee's hold since the
         look — no order (said so). An order answered after real trading was paused meanwhile: withdrawn at once, under /v2."""
         t, api, clock, x = self.made(RULE_SHARES="40")
-        listed(api)
+        listed(api, book=book40())
         spend = 40 * LIMIT
         hold = L.predict_max_fee(L.to_wei(spend), 40 * L.WEI, 200, 0, 1, 2, "IOC") / L.WEI
         api.on_send = lambda: setattr(x.state, "usd", spend + hold / 2)
@@ -486,6 +501,136 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         order = t2.record(SLUG)["orders"][0]
         self.assertEqual(api2.v2_removed, [[order["id"]]], "withdrawn at once, under /v2")
         self.assertEqual(api2.v1_used, [])
+
+    async def test_an_order_asks_for_no_more_than_stands_at_the_rules_price(self):
+        """1.155.41. An IOC's price on the new protocol bounds the AVERAGE of its fills (Predict: "the worst average price you
+        accept"; its Exchange checks the taker's whole spend), not each share: 46 on offer at 30¢, 200 at 62¢, the rule ≤58¢, the
+        window 150 — the order for all 150 that a legacy round sends (its LIMIT order binds every share: 1.154.15's sweep) could
+        take 104 of the 62¢ ones at an average of 52¢. It asks for the 46. What shows at the price after it is another order's,
+        beyond what the first may still take."""
+        book = {"bids": [], "asks": [[0.30, 46], [0.62, 200]]}
+        t, api, clock, x = self.made(RULE_SHARES="150")
+        listed(api, book=copy.deepcopy(book))
+        await t.tick()
+        self.assertEqual(len(api.sent), 1)
+        o = api.sent[0]["order"]
+        self.assertEqual((int(o["takerAmount"]), int(o["makerAmount"])), (46 * L.WEI, 46 * L.to_wei(LIMIT)))
+        self.assertEqual(api.sent[0]["price"], str(L.to_wei(LIMIT)))
+        self.assertEqual(t.record(SLUG)["orders"][0]["seen"], 46.0)
+        api.books["901"] = {"bids": [], "asks": [[0.50, 100], [0.62, 200]]}  # a ladder's next steps, the first order's answer not read yet
+        t.track[SLUG]["look_ms"] = 0
+        clock.ms += 300
+        await t.tick()
+        self.assertEqual(len(api.sent), 2, "what stands beyond the first order's claim: a second order, at once")
+        self.assertEqual(int(api.sent[1]["order"]["takerAmount"]), 54 * L.WEI, "100 on offer less the 46 the first may still take")
+        # a legacy round, the same book: the order for all the window may buy, as ever
+        clear()
+        t2, api2, clock2, x2 = self.made(RULE_SHARES="150")
+        api2.markets["901"] = TR.gold_market(TR.GOLD_0600)
+        api2.listed.add(SLUG)
+        api2.books["901"] = copy.deepcopy(book)
+        await t2.tick()
+        self.assertEqual(len(api2.sent), 1)
+        legacy = api2.sent[0]["data"]["order"]
+        self.assertEqual(int(legacy["takerAmount"]), 150 * L.WEI)
+        self.assertEqual(api2.sent[0]["data"]["strategy"], "LIMIT")
+
+    async def test_the_days_cap_holds_the_fee_too(self):
+        """1.155.41: RULE_MAX_DAY_USD on a new-protocol round — the order sized so its spend and the most its fee can be stay
+        within the cap (51 shares at 58¢ were $30.17 of a $30 cap); a legacy round's as before."""
+        t, api, clock, x = self.made(RULE_SHARES="100", RULE_MAX_DAY_USD="30")
+        listed(api, book={"bids": [], "asks": [[0.49, 300]]})
+        await t.tick()
+        o = api.sent[0]["order"]
+        self.assertEqual(int(o["takerAmount"]), 50 * L.WEI)
+        spent = R.spent_on(t.recs, R.day_of(clock.ms), "on")
+        self.assertLessEqual(spent, 30.0)
+        self.assertAlmostEqual(spent, 50 * LIMIT + L.predict_max_fee(L.to_wei(50 * LIMIT), 50 * L.WEI, 200, 0, 1, 2, "IOC") / L.WEI, 9)
+        clear()
+        t2, api2, clock2, x2 = self.made(RULE_SHARES="100", RULE_MAX_DAY_USD="30")
+        api2.markets["901"] = TR.gold_market(TR.GOLD_0600)
+        api2.listed.add(SLUG)
+        api2.books["901"] = {"bids": [], "asks": [[0.49, 300]]}
+        await t2.tick()
+        self.assertEqual(int(api2.sent[0]["data"]["order"]["takerAmount"]), 51 * L.WEI, "a legacy round: its fee is taken in shares")
+
+    def test_fit(self):
+        """fit: a legacy round's size is usd / limit as it always was; a new-protocol round's is the most whole shares whose spend
+        and reserve fit — place's own sum to the float, one share more over it."""
+        t, api, clock, x = self.made()
+        legacy = {"market": TR.gold_market(TR.GOLD_0600) | {"categorySlug": "xau-updown-15m-1"}}
+        new = {"market": v2_gold() | {"categorySlug": SLUG}}
+        m.PROTOCOLS[SLUG] = m.PREDICT_PROTOCOL
+        terms = L.predict_fee_terms(new["market"], 200)
+        need = lambda n, limit: float(n * limit) + L.predict_max_fee(L.to_wei(n * limit), L.to_wei(n), *terms, "IOC") / L.WEI
+        for cents in (1, 7, 33, 49, 50, 58, 77, 99):
+            limit = R.D(cents) / 100
+            for usd in (0.0, 0.5, 1.0, 1.02, 29.58, 30.0, 30.17, 123.456, 999.99, 25_000.0):
+                plain = R.D(str(usd)) / limit
+                self.assertEqual(t.fit(legacy, limit, usd), plain.to_integral_value(rounding="ROUND_FLOOR"))
+                self.assertEqual(t.fit(legacy, limit, usd, whole=False), plain)
+                n = t.fit(new, limit, usd)
+                self.assertEqual(n, n.to_integral_value())
+                self.assertEqual(t.fit(new, limit, usd, whole=False), n)
+                self.assertGreaterEqual(n, 0)
+                self.assertGreater(need(n + 1, limit), usd, (cents, usd))
+                if n >= 1:
+                    self.assertLessEqual(need(n, limit), usd, (cents, usd))
+                self.assertLessEqual(n, plain)
+        unreadable = {"market": v2_gold(feeExponent=0) | {"categorySlug": SLUG}}
+        self.assertEqual(t.fit(unreadable, R.D("0.58"), 30.0), 51, "fee terms that do not read: place refuses that order itself")
+
+    async def test_warm_reads_the_allowance_an_order_will_ask_for(self):
+        """1.155.41: the preparation before an offer shows (warm) reads the new protocol's Exchange for a round there — it read the
+        legacy exchange's, which no order of that round asks for, and the order then waited for the chain between its offer and its
+        signature. With it in hand the order makes no chain read."""
+        asked = []
+
+        async def allowance(key):
+            asked.append(key)
+            return 2 ** 256 - 1
+        t, api, clock, x = self.made(RULE_SHARES="40")
+        listed(api, book={"bids": [], "asks": []})
+        x.owner.live.chain = types.SimpleNamespace(allowance=allowance)
+        t.allowance.clear()
+        await t.tick()
+        await t.warm()
+        self.assertEqual(asked, ["PREDICT_EXCHANGE"])
+        self.assertEqual(sorted(t.allowance), ["PREDICT_EXCHANGE"])
+        asked.clear()
+        api.books["901"] = {"bids": [], "asks": [[0.49, 300]]}
+        t.track[SLUG]["look_ms"] = 0
+        clock.ms += 1_000
+        await t.tick()
+        self.assertEqual(len(api.sent), 1)
+        self.assertEqual(asked, [], "in hand: nothing asked of the chain between the offer and the order")
+        clear()
+        asked.clear()
+        t2, api2, clock2, x2 = self.made(RULE_SHARES="40")
+        api2.markets["901"] = TR.gold_market(TR.GOLD_0600)
+        api2.listed.add(SLUG)
+        api2.books["901"] = {"bids": [], "asks": []}
+        x2.owner.live.chain = types.SimpleNamespace(allowance=allowance)
+        t2.allowance.clear()
+        await t2.tick()
+        await t2.warm()
+        self.assertEqual(asked, ["CTF_EXCHANGE"], "a legacy round: its own exchange, as before")
+
+    async def test_an_ioc_of_the_last_two_minutes_gets_no_guard(self):
+        """1.155.41: the guard of the start's last two minutes withdraws what may rest into the window — a LIMIT order's rest. An IOC
+        rests nothing (Predict cancels what it did not fill there and then): no guard, no removal asked for an order already closed."""
+        t, api, clock, x = self.made()
+        t.running = True
+        self.addCleanup(lambda: [task.cancel() for task in list(t.tail_tasks)])
+        rec = {"slug": SLUG, "name": "金", "mode": "on", "orders": []}
+        base = {"id": "56787576552609415", "state": "open", "tail": True, "shares": 10.0, "filled": 0.0, "limit": 0.5,
+                "expires": clock.ms // 1000 + 150}
+        ioc = {**base, "hash": "0x" + "b2" * 32, "protocol": "PREDICT", "tif": "IOC"}
+        t.ensure_tail_guard(rec, ioc, clock.ms)
+        self.assertEqual((len(t.tail_tasks), t.tail_guarded), (0, set()))
+        legacy = {**base, "id": "7", "hash": "0x" + "a1" * 32}
+        t.ensure_tail_guard(rec, legacy, clock.ms + 10_000)
+        self.assertEqual((len(t.tail_tasks), t.tail_guarded), (1, {legacy["hash"]}), "a legacy order of those minutes: guarded as ever")
 
     async def test_what_was_spent_and_bought_in_a_windows_course(self):
         """The spend learned since the balance was read, and a course's part of a record, carry the new protocol's fee; its shares
