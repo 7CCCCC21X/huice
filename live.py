@@ -11215,8 +11215,8 @@ class LiveBot(core.Bot):
     def preopen_down(self) -> str:
         """1.155.44: the pre-open mode on and its start failing: why, and what to do — for /preopen and the control page. "" while it
         runs, or is off."""
-        why = getattr(self, "preopen_start_why", "")
-        if not why or self.preopen is not None or not self.config.preopen.enabled:
+        why = getattr(self, "preopen_start_why", "")  # ("" once one was made: preopen_start)
+        if not why or not self.config.preopen.enabled:
             return ""
         handed = getattr(self, "preopen_handed", None) is not None  # (after a hand-over its orders were withdrawn: preopen_start_failed)
         return f"{why}（会自动再试）" + ("" if handed else f"。{self.preopen_file_hint()}")

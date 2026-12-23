@@ -9,6 +9,7 @@ Offline.
 Run: python tests/test_audit8_preopen.py
 """
 import asyncio
+import dataclasses
 import json
 import pathlib
 import sys
@@ -347,15 +348,20 @@ class Batches(unittest.IsolatedAsyncioTestCase):
     async def test_a_halts_leftovers_go_in_batches_at_once(self):
         ctl, api, clock = self.ctl, self.api, self.clock
         pair = (await T.PreopenTests.book_of(self, ctl, api, 1))[0]
-        pair.update(phase="closing", reason="停牌", retry_ms=clock.ms + 3_600_000)  # (withdrawn by the hold; its own retry an hour on)
+        # (a stock card's window in half an hour, its card halted; the clock stands still: the pair's own retry, 15 s on, never comes)
+        ctl.settings = dataclasses.replace(ctl.settings, markets=frozenset({*ctl.settings.markets, "SKHYNIX-15M"}))
+        pair.update(key="SKHYNIX-15M", start_ms=clock.ms + 1_800_000, cancel_ms=clock.ms + 1_770_000)
         ctl.ledger.save(pair)
+        ctl.card_hold = lambda rolling: "停牌" if rolling.key == "SKHYNIX-15M" else ""
         ids = set(P.removable_ids(pair))
-        told = {"n": 0}
+        answer, asked = api.remove_orders, []
 
-        async def check_cards(now_ms):
-            told["n"] += 1
-            return ([pair], set(ids)) if told["n"] == 1 else ([], set())
-        ctl.check_cards = check_cards
+        async def remove(some):  # the halt's own withdrawal meets a rate limit: nothing of it sent
+            asked.append(set(some))
+            if len(asked) == 1:
+                raise m.RemoteError("HTTP 429: Too Many Requests", 1)
+            return await answer(some)
+        api.remove_orders = remove
         batches, plain = [], ctl.remove_pairs
 
         async def remove_pairs(pairs, patient=None, deadline_s=None):

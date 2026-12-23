@@ -78,6 +78,14 @@ class Chat:
         self.sent.append((chat, text))
 
 
+class Market(m.Binance):
+    """Binance for a whole run: nothing asked of the network."""
+    def now_ms(self): return NOW
+    async def sync_clock(self): pass
+    async def prices(self): return {}
+    async def get(self, path, **p): return []
+
+
 def every_key() -> list[str]:
     """Every setting the bot reads: the template's, the control page's, those the code asks the environment for."""
     source = (ROOT / "main.py").read_text(encoding="utf-8")
@@ -141,6 +149,24 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(set(config.safe_names), named, config.safe)
                 self.assertEqual(len(config.safe.split("\n")), len(named))
 
+    def test_one_that_needs_anothers_value_waits_for_it(self):
+        """Two hundred seconds before the start reads only beside an entry limit of four hundred — which comes after it: neither is wrong."""
+        pair = {"PREOPEN_CANCEL_SECONDS": "200", "PREOPEN_ENTRY_SECONDS": "400"}
+        with self.assertRaises(ValueError):
+            m.Config.from_env({**ENV, "PREOPEN_CANCEL_SECONDS": "200"})
+        for wrong in ({"POLL_SECONDS": "abc"}, {"POLL_SECONDS": "abc", "FX_RATES": "abc"}):
+            config = safe_of({**ENV, **pair, **wrong})
+            self.assertEqual(set(config.safe_names), set(wrong), config.safe)
+            self.assertEqual((config.preopen.cancel_seconds, config.preopen.entry_seconds), (200, 400))
+
+    def test_a_number_that_is_none_is_said_in_plain_words(self):
+        for key, value, why in (("PREOPEN_POLL_SECONDS", "abc", "必须是数字"), ("PREOPEN_POLL_SECONDS", "nan", "必须是数字"), ("PREOPEN_MAX_OPEN_USD", "£ 5", "必须是数字"),
+                                ("PREOPEN_MAX_OPEN_USD", "nan", "必须是数字"), ("PORT", "http", "必须是整数"), ("PORT", "99999", "必须在 0～65535 之间")):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(safe_of({**ENV, key: value}).safe, f"{key}：{why}")
+                with self.assertRaisesRegex(ValueError, f"^{key} {why}$"):  # (a one-off run's message names it too)
+                    m.Config.from_env({**ENV, key: value})
+
     def test_what_is_right_stays_as_configured(self):
         config = safe_of({**ENV, "POLL_SECONDS": "abc", "LIVE_MAX_ORDER_USD": "77", "PREOPEN_MARKETS": "btc,eth", "STATE_DB": "/data/a.sqlite3", "PREOPEN_DB": "/data/b.sqlite3"})
         self.assertEqual((config.live_max_order_usd, config.preopen.markets, config.db_path, config.preopen.db, config.admin_id),
@@ -183,6 +209,10 @@ class SettingsTests(unittest.TestCase):
         text = m.safe_text(config)
         for want in ("❗ 有变量填错", "不下单，只开 Telegram、控制台和撤单", "• POLL_SECONDS：必须是整数", "全部撤掉", "/live redeem", "Railway"):
             self.assertIn(want, text)
+        # without an account there is none to withdraw from: neither word
+        alone = m.safe_text(safe_of({**{k: v for k, v in ENV.items() if not k.startswith("PREDICT_") and k != "LIVE"}, "POLL_SECONDS": "abc"}))
+        self.assertNotIn("撤不了单", alone)
+        self.assertNotIn("全部撤掉", alone)
         # as configured, nothing of it
         plain = m.Config.from_env(ENV)
         self.assertEqual((plain.safe, plain.safe_names, plain.safe_head, plain.live_shut, m.safe_text(plain), plain.live_mode, plain.live_allowed), ("", (), "", "", "", "on", True))
@@ -317,6 +347,8 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c for c in api.calls if c[0] == "create"], made, "a card with 15¢ of edge at every step: nothing opened")
         (trade,) = [t for t in bot.sim_trades().values() if isinstance(t.get("live"), dict)]
         self.assertEqual(trade["withdrawn"]["why"], bot.SAFE_WITHDRAW)
+        paper = {k: v for k, v in trade.items() if k != "live"} | {"status": "resting"}
+        self.assertNotEqual(bot.sim_withdraw_reason(paper, None, at), bot.SAFE_WITHDRAW, "a paper order rests nowhere: as ever")
 
     async def test_the_gates_name_the_safe_mode(self):
         bot = safe_bot()
@@ -348,6 +380,9 @@ class OrderTests(unittest.IsolatedAsyncioTestCase):
         for data in ({"action": "set", "values": {"LIVE": "on"}}, {"action": "set", "values": {"SIM_SHARES": "50"}}, {"action": "reset"}, {"action": "preset", "name": "x"}):
             answer = await bot.control_action(data)
             self.assertEqual((answer["ok"], answer["message"]), (False, m.SAFE_NO_SAVE), data)
+        self.assertEqual(bot.control_set({"SIM_SHARES": "50"}), {"ok": False, "message": m.SAFE_NO_SAVE})
+        for word in ("on", "off", "btc"):  # (commands that save a setting: past control_action)
+            self.assertIn(m.SAFE_NO_SAVE, str(await bot.cmd_preopen(m.Request("/preopen", ["weekend", word], ADMIN, 0, ADMIN))) + str(bot.telegram.sent))
         self.assertEqual(bot.store.get("control:env"), kept)
         self.assertEqual((bot.config.live_mode, bot.live.api.calls), ("pause", []))
         # …while the pause, the withdrawals and the redeeming stay at hand
@@ -398,6 +433,60 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             chat.refused, chat.webhook = None, ""
             with self.assertRaisesRegex(RuntimeError, "重启"):
                 await asyncio.wait_for(loop, 2)
+
+    async def test_a_refused_token_leaves_the_saved_settings_in_force(self):
+        store = m.Store(":memory:")
+        store.put("control:env", {"SIM_SHARES": "33"})
+        bot = bot_of(m.Config.from_env({**ENV, "PREOPEN_15M": "off", "RULE_TAKER": "off"}), store=store, chat=Chat(refused=m.RemoteError("HTTP 401: Unauthorized")))
+        self.assertEqual(bot.config.sim_shares, 33)
+        await bot.telegram_first()
+        self.assertEqual((bot.config.safe_names, bot.config.sim_shares, store.get("control:env")), (("TELEGRAM_BOT_TOKEN",), 33, {"SIM_SHARES": "33"}))
+
+    async def test_it_is_asked_again_only_now_and_then(self):
+        with mock.patch.object(m.Bot, "TELEGRAM_SHUT_AGAIN_S", 30.0):
+            bot = bot_of(m.Config.from_env({**ENV, "PREOPEN_15M": "off", "RULE_TAKER": "off"}), chat=Chat(refused=m.RemoteError("HTTP 401: Unauthorized")))
+            await bot.telegram_first()
+            asked, slept = len(bot.telegram.calls), []
+
+            async def wait(seconds):
+                slept.append(seconds)
+                if len(slept) > 3:
+                    bot.stopping.set()
+                await asyncio.sleep(0)
+                bot.hello_next = 0.0  # (its time come)
+            bot.wait = wait
+            await asyncio.wait_for(bot.commands_loop(), 2)
+            self.assertEqual(len(slept), 4)
+            self.assertTrue(all(29.0 < x <= 30.0 for x in slept[:1]), f"half a minute after the start's own tries: {slept}")
+            self.assertEqual(len(bot.telegram.calls), asked + 3, "one question a time")
+            bot.stopping.clear()
+            slept.clear()
+            bot.hello_next = 0.0
+
+            async def still(seconds):
+                slept.append(seconds)
+                if len(slept) > 1:
+                    bot.stopping.set()
+            bot.wait = still
+            await asyncio.wait_for(bot.commands_loop(), 2)
+            self.assertTrue(slept[0] == 0.0 and 29.0 < slept[1] <= 30.0, f"refused once more: half a minute again: {slept}")
+
+    async def test_a_stop_between_the_tries_is_no_safe_mode(self):
+        bot = bot_of(m.Config.from_env({**ENV, "PREOPEN_15M": "off", "RULE_TAKER": "off"}), chat=Chat(refused=m.RemoteError("HTTP 401: Unauthorized")))
+
+        async def wait(seconds):
+            bot.stopping.set()
+        bot.wait = wait
+        await bot.telegram_first()
+        self.assertEqual((bot.config.safe, bot.telegram_shut, bot.telegram.shut, bot.config.live_mode), ("", False, False, "on"))
+
+    async def test_refused_only_after_an_outage_ends_the_process_as_before(self):
+        """Out of reach at the start, refused later: not the safe mode's own refusal — the process ends, and the next start finds it."""
+        bot = bot_of(m.Config.from_env({**ENV, "PREOPEN_15M": "off", "RULE_TAKER": "off"}), chat=Chat(down=m._net_error(ConnectionResetError(104, "reset"))))
+        await bot.telegram_first()
+        bot.telegram.down, bot.telegram.refused, bot.hello_next = None, m.RemoteError("HTTP 401: Unauthorized"), 0.0
+        with self.assertRaisesRegex(m.RemoteError, "401"):
+            await asyncio.wait_for(bot.commands_loop(), 2)
 
     async def test_without_an_account_the_refusal_ends_the_start(self):
         config = m.Config.from_env({"TELEGRAM_BOT_TOKEN": TOKEN, "STATE_DB": ":memory:"})
@@ -472,23 +561,52 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waits, [60.0, 120.0, 240.0, 480.0, 600.0, 600.0])
         self.assertEqual(bot.telegram.sent, [(ADMIN, m.safe_text(bot.config))])
 
+    async def test_a_stop_ends_the_telling(self):
+        bot = safe_bot(chat=Chat(down=m.RemoteError("Telegram: Bad Gateway")))
+        waits = []
+
+        async def wait(seconds):
+            waits.append(seconds)
+            bot.stopping.set()
+            if len(waits) > 3:
+                raise AssertionError("the bot has been told to stop")
+        bot.wait = wait
+        await bot.safe_notice()
+        self.assertEqual(waits, [60.0])
+
     async def test_a_sign_in_that_goes_through_later_is_told_too(self):
         """Told first that nothing can be withdrawn, the administrator hears when it can — LIVE_NOTIFY off, nobody subscribed."""
         bot = safe_bot({"POLL_SECONDS": "abc", "LIVE_NOTIFY": "off"})
         self.assertFalse(bot.live.signed_in)
+        self.assertTrue(bot.live_notify("❌ 安全模式：Predict 没登录上", key="safe"))  # (what the start said: _run_live)
+        await bot.drain_deliveries()
+        self.assertEqual(bot.telegram.sent, [(ADMIN, "❌ 安全模式：Predict 没登录上")])
+        bot.telegram.sent.clear()
         bot.live_last_signin = -1e9
         await bot.live_ensure_ready()
         await bot.drain_deliveries()
         self.assertTrue(bot.live.signed_in)
         self.assertEqual(bot.telegram.sent, [(ADMIN, "✅ Predict 登录成功：挂着的单能撤、账能查了（安全模式，不下单）。")])
 
+    async def test_the_start_says_whether_the_orders_can_be_withdrawn(self):
+        async def loops(bot):  # (Bot.run: Telegram's check passed; the loops themselves are not this test's)
+            bot.telegram_ok = True
+            return 0
+        for refused, head in ((None, "🔒 安全模式：已登录 Predict 撤单、查账，不下单\n"), ("HTTP 502: Bad Gateway", "❌ 安全模式：Predict 没登录上，挂着的单暂时撤不了（每分钟自动重试；着急就到 predict.fun 自己撤）\n")):
+            bot = safe_bot({"POLL_SECONDS": "abc", "LIVE_NOTIFY": "off"})
+            if refused:
+                async def ensure_auth(): raise m.RemoteError(refused)
+                bot.live.api.ensure_auth = ensure_auth
+            with mock.patch.object(m.Bot, "run", loops):
+                self.assertEqual(await bot._run_live(), 0)
+            bot.live_redeem_loop_task.cancel()
+            await bot.drain_deliveries()
+            self.assertEqual(bot.live.signed_in, refused is None)
+            (text,) = [t for _, t in bot.telegram.sent]
+            self.assertTrue(text.startswith(head), text)
+
     async def test_the_whole_run(self):
         """run() with a variable that does not read: the loops up, the notice out, the page's state served, a stop as ever."""
-        class Market(m.Binance):
-            def now_ms(self): return NOW
-            async def sync_clock(self): pass
-            async def prices(self): return {}
-            async def get(self, path, **p): return []
         config = safe_of({**ENV, "POLL_SECONDS": "abc", "PREOPEN_15M": "off", "RULE_TAKER": "off", "LIVE_NOTIFY": "off", "SYMBOLS": "UNITREEUSDT", "BASELINE_MODE": "manual", "HSI_FUTURES": "off", "KOSPI_INDEX": "off",
                           "SSE_INDEX": "off", "BNB_TOUCH": "off", "PROBABILITY": "off", "WEB": "off"})
         bot = bot_of(config)
@@ -506,6 +624,28 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c for c in bot.live.api.calls if c[0] == "create"], [])
         bot.stopping.set()
         self.assertEqual(await asyncio.wait_for(runner, 30), 0)
+
+    async def test_the_whole_run_without_a_token(self):
+        """The same with no token at all: signed in for the withdrawals, the log says what is out, nothing asked of Telegram."""
+        config = m.start_config({**ENV, "TELEGRAM_BOT_TOKEN": "", "PREOPEN_15M": "off", "RULE_TAKER": "off", "SYMBOLS": "UNITREEUSDT", "BASELINE_MODE": "manual", "HSI_FUTURES": "off",
+                                 "KOSPI_INDEX": "off", "SSE_INDEX": "off", "BNB_TOUCH": "off", "PROBABILITY": "off", "WEB": "off"})
+        bot = bot_of(config)
+        bot.market = Market(config)
+        with self.assertLogs(m.LOG, "WARNING") as log:
+            runner = asyncio.create_task(bot.run())
+            for _ in range(300):
+                await asyncio.sleep(0.01)
+                if bot.live.signed_in and any("Telegram 用不了" in line for line in log.output) or runner.done():
+                    break
+            self.assertFalse(runner.done(), runner)
+            await asyncio.sleep(0.1)
+            bot.stopping.set()
+            self.assertEqual(await asyncio.wait_for(runner, 30), 0)
+        said = [line for line in log.output if "Telegram 用不了" in line or "启动时 Telegram 不可用" in line]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("没有命令和提醒，撤单和控制台照常", said[0])
+        self.assertTrue(bot.live.signed_in)
+        self.assertEqual((bot.telegram.calls, bot.telegram.sent), ([], []))
 
 
 class LedgerTests(unittest.IsolatedAsyncioTestCase):
@@ -541,7 +681,7 @@ class LedgerTests(unittest.IsolatedAsyncioTestCase):
             status = bot.live_status(NOW)
             self.assertIn("not a database", status["preopen_down"])
             bot.control_payload(); bot.live.summary_lines()
-            self.assertTrue(any("没有启动成功" in str(e) for e in status["errors"]), status["errors"])
+            self.assertEqual(sum("没有启动成功" in str(e) for e in status["errors"]), 1, ("the page keeps ten lines: not one a try", status["errors"]))
             # the file replaced (or PREOPEN_DB pointed at another): the next try starts it, and nothing says it is down
             pathlib.Path(path).unlink()
             made = []
@@ -552,6 +692,30 @@ class LedgerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(made), 1)
             self.assertEqual((bot.preopen_start_tries, bot.preopen_down()), (0, ""))
             made[0].conn.close() if hasattr(made[0], "conn") else made[0].close()
+
+    async def test_it_is_told_when_it_runs_after_all(self):
+        bot = bot_of(m.Config.from_env({**ENV, **TRADER, "RULE_TAKER": "off", "PREOPEN_EXCLUSIVE": "off", "LIVE_NOTIFY": "off"}))
+        bot.preopen_retry = lambda seconds, why: None
+
+        def refuse(owner): raise sqlite3.OperationalError("disk I/O error")
+        bot.preopen_factory = refuse
+        await bot.preopen_apply()
+        await bot.drain_deliveries()
+        self.assertEqual([t.split("：")[0] for _, t in bot.telegram.sent], ["⚠️ 开盘前预挂模式没有启动成功"])
+        bot.stall_watch(NOW)
+        await bot.drain_deliveries()
+        self.assertEqual(len(bot.telegram.sent), 1, "still not running: nothing to say yet")
+        running = asyncio.Event()
+        bot.preopen_factory = lambda owner: types.SimpleNamespace(alive=True, settings=owner.config.preopen, winding="", pnl=lambda now=None: 0.0, run=running.wait)
+        await bot.preopen_apply()
+        self.addCleanup(bot.preopen_task.cancel)
+        self.assertEqual(bot.preopen_down(), "")
+        bot.stall_preopen = lambda now_ms: []  # (its parts are test_stall_watch's; the stand-in has none)
+        bot.preopen_began -= 3600.0  # (an hour on)
+        bot.stall_watch(NOW)
+        await bot.drain_deliveries()
+        self.assertEqual([t.split("，")[0] for _, t in bot.telegram.sent[1:]], ["✅ 开盘前预挂已自动重新启动"])
+        bot.preopen = None
 
     async def test_under_a_daily_loss_line_the_notice_says_what_else_waits(self):
         """The day's pre-open P&L is in that file: with a loss line set (the owner's choice, 1.155.10) the original strategy and the rule
@@ -595,8 +759,12 @@ class LedgerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_after_a_hand_over_the_orders_are_withdrawn_so_nothing_says_they_rest(self):
         bot = bot_of(m.Config.from_env({**ENV, "RULE_TAKER": "off"}))
-        bot.preopen_start_why, bot.preopen_handed = "disk I/O error", object()
-        self.assertEqual(bot.preopen_down(), "disk I/O error（会自动再试）")
+        bot.preopen_retry, withdrawn = lambda seconds, why: None, []
+
+        async def withdraw(until): withdrawn.append(until)
+        bot.preopen_handed, bot.preopen_left_said = types.SimpleNamespace(remove_unrecorded=withdraw, stop_unknown=withdraw), lambda handed: "挂单已全部撤掉"
+        await bot.preopen_start_failed(sqlite3.OperationalError("disk I/O error"))
+        self.assertEqual((len(withdrawn), bot.preopen_down()), (2, "disk I/O error（会自动再试）"))
         bot.preopen_handed = None
         self.assertIn("没人管", bot.preopen_down())
 

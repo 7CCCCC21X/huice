@@ -179,6 +179,118 @@ class Apart(unittest.IsolatedAsyncioTestCase):
         asks = self.asks(0)
         self.assertLess(asks[1] - asks[0], 450, f"not a turn, nor two seconds, later: {asks}")
 
+    async def test_a_rate_limit_told_late_is_taken_up_when_it_comes(self):
+        """A 429 that comes after the loop has gone on (half a second and more): the removal goes out again there and then — the loop's
+        sleep ends with the first of its withdrawals to end; another window's, never answered, does not keep it asleep."""
+        ctl, api = await self.book(2, [50, 90])
+        never, told = asyncio.Event(), []
+
+        async def how(nth, ids):
+            if ids & self.ids(0):
+                await never.wait()
+            if not told:
+                await asyncio.sleep(0.56)
+                told.append(ctl.now())
+                raise m.RemoteError("HTTP 429: Too Many Requests", 1)
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: self.ids(1) <= set(api.removed), 4.0))
+        again = [at for at, ids in self.sent if ids & self.ids(1)][1]
+        self.assertLess(again - told[0], 250, "at once: the turn it slept to was 440 ms off")
+
+    async def test_a_late_failure_is_asked_again_once(self):
+        """A 503 after the loop has gone on: each order asked for once more, by the pair's own reconcile, as ever — the loop does not send
+        the same removals beside it."""
+        ctl, api = await self.book(1, [50])
+
+        async def how(nth, ids):
+            await asyncio.sleep(0.56 if nth == 1 else 0.05)
+            if nth == 1:
+                raise m.RemoteError("HTTP 503: upstream unavailable")
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: self.ids(0) <= set(api.removed), 4.0))
+        await asyncio.sleep(0.1)
+        self.assertEqual([len(ids) for _, ids in self.sent], [2, 1, 1])
+        self.assertLess(self.asks(0)[1], 900)
+
+    async def test_a_withdrawal_that_ends_during_another_ones_wait(self):
+        """A card's hold withdraws a window whose own requests are still out (due passes such a pair by: its placement withdraws it); they
+        are answered, and the withdrawal — a 429 — with them, while the loop waits for another window's answer: taken up in that very
+        turn, not lost till the pair's next try, fifteen seconds on."""
+        ctl, api = await self.book(2, [1_800_000, 700])
+        held = self.pairs[0]
+        held.update(key="SKHYNIX-15M", start_ms=ctl.now() + 1_830_000)
+        ctl.ledger.save(held)
+        ctl.card_hold = lambda rolling: "停牌" if rolling.key == "SKHYNIX-15M" else ""
+        ctl.placing.add(held["slug"])
+        second = asyncio.Event()
+
+        async def how(nth, ids):
+            if ids & self.ids(1):
+                second.set()
+                await asyncio.sleep(0.15)
+            elif nth == 1:
+                await second.wait()
+                await asyncio.sleep(0.05)
+                ctl.placing.discard(held["slug"])
+                raise m.RemoteError("HTTP 429: Too Many Requests", 1)
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: self.ids(0) | self.ids(1) <= set(api.removed), 4.0), self.sent)
+        self.assertEqual([ids & self.ids(0) != set() for _, ids in self.sent], [True, False, True])
+
+    async def test_the_last_stretchs_second_request_holds_up_nobody(self):
+        """The removal asked for again in the last stretch (a 503 at once) is not answered either: the next window's cancel time is kept."""
+        ctl, api = await self.book(2, [50, 500])
+        never = asyncio.Event()
+
+        async def how(nth, ids):
+            if ids & self.ids(0):
+                if nth > 1:
+                    await never.wait()
+                raise m.RemoteError("HTTP 503: upstream unavailable")
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: self.ids(1) <= set(api.removed), 4.0), "held up by the first window's second request")
+        self.assertLess(self.asks(1)[0], 400)
+
+    async def test_a_pair_is_taken_on_once(self):
+        """An operator's pause met by a 429 within the turn: what it left goes in one batch, each pair in it once (withdrawn and ended in
+        one turn, a pair is among the turn's due and among the ended withdrawal's)."""
+        ctl, api = await self.book(3)
+        ctl.manual_pause = True
+        batches, plain = [], ctl.remove_pairs
+
+        async def remove_pairs(pairs, **kw):
+            batches.append([q["slug"] for q in pairs])
+            return await plain(pairs, **kw)
+        ctl.remove_pairs = remove_pairs
+
+        async def how(nth, ids):
+            if nth == 1:
+                raise m.RemoteError("HTTP 429: Too Many Requests", 1)
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: not on_book(api), 6.0), on_book(api))
+        self.assertEqual([sorted(b) for b in batches], [sorted(q["slug"] for q in self.pairs)] * 2)
+
+    async def test_the_housekeeping_comes_after_the_cancels(self):
+        """The hour's move into the archive (a disk's work, in the event loop) falls into the very turn of a cancel time: the removal is out
+        before it."""
+        ctl, api = await self.book(1, [60])
+        seen: list = []
+        ctl.archive = lambda now: (seen.append((now, len(self.sent))), setattr(ctl, "archived_ms", now))
+        ctl.archived_ms = self.pairs[0]["cancel_ms"] - p.ARCHIVE_EVERY_MS
+
+        async def how(nth, ids):
+            await asyncio.sleep(0.05)
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: seen, 3.0))
+        self.assertGreaterEqual(seen[0][0], self.pairs[0]["cancel_ms"])
+        self.assertEqual(seen[0][1], 1)
+
     async def test_a_cards_hold_waits_for_nobody(self):
         """A stock card's hold withdraws its next hour's windows (check_cards) — that request unanswered, another card's window is still
         withdrawn at its cancel time."""

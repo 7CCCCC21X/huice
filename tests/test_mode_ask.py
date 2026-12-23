@@ -155,6 +155,19 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bot.control_payload()["restored"], {"LIVE": "on"})
             self.assertEqual(len(calls), 1, "the page asks every five seconds")
 
+    async def test_another_environment_is_read_afresh(self):
+        bot = bot_of({"LIVE": "pause"}, LIVE="on")
+        self.assertEqual(bot.control_env_values()["LIVE"], "on")
+        bot.config = m.Config.from_env({**BASE, "LIVE": "off"})
+        self.assertEqual(bot.control_env_values()["LIVE"], "off")
+
+    async def test_a_saved_record_that_is_none_stops_no_page(self):
+        bot = bot_of(LIVE="on")
+        for damaged in ("x", 7, ["LIVE"], None):
+            bot.store.put("control:env", damaged)
+            data = bot.control_payload()
+            self.assertEqual((data["restored"], data["saved_unseen"]), ({}, 0), damaged)
+
     async def test_a_bot_with_no_real_trading_asks_nothing(self):
         env = {k: v for k, v in BASE.items() if k != "PREDICT_PRIVATE_KEY"}
         store = m.Store(":memory:")
@@ -269,6 +282,8 @@ async def in_the_browser() -> None:
                 assert "触发买入的净优势（¢/份）：12¢ → 10¢" in text and "开盘前预挂（15 分钟市场）：on → off" in text and "SIM_" not in text, text
                 assert "每张卡的当日止损线（$）：$150 → $0（不设）" in text and "黄金 15 分钟：当日止损线（$）：$250 → $0（跟所有卡一样）" in text, text
                 assert "BTC 5 分钟：当日止损线（$）：off（不停这张卡） → $0（跟所有卡一样）" in text and "没点亮的卡存过的 2 项单独设置也会一起清掉。" in text and "PREOPEN_" not in text, text
+                label = await page.evaluate("settingOf('LIVE').label")
+                assert label and f"\n{label}：" not in text, ("the mode is said once, above the list", text)
                 if shots:
                     await page.screenshot(path=os.path.join(shots, "reset.png"))
                 await page.set_viewport_size({"width": 390, "height": 480})  # (a small phone, or its keyboard up)

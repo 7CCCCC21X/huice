@@ -11,6 +11,7 @@ Offline. Run: python tests/test_cancel_account.py
 """
 import asyncio
 import copy
+import dataclasses
 import pathlib
 import sys
 import types
@@ -190,6 +191,12 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.quoted(), [])
         self.assertTrue(bot.live_cancel_failed(text))
 
+    async def test_not_signed_in_with_no_order_of_its_own(self):
+        bot = await self.bot(order=False)
+        bot.live.ready_error = "Predict 登录失败：HTTP 401"
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(text, "❌ 本地记录里没有原策略的挂单；没登录上 Predict（Predict 登录失败：HTTP 401）：" + NOT_LOOKED + "，登录上后再发一次 /live cancel account")
+
     async def test_signed_in_alone_is_enough(self):
         """The on-chain check of the account not done (a BNB node that times out): no new orders — the open list and the removals go
         through Predict's API, and are not refused for it."""
@@ -216,6 +223,22 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bot.live_cancel_failed(text))
             await self.asyncTearDown()
             self.ctl = None
+
+    async def test_an_error_in_the_model_traders_part_with_no_pre_open_mode_running(self):
+        """The mode switched on but not running (its start failed) and the mode off: the reply names the error the same way."""
+        said = "❌ 原策略的撤单中途出错（boom），可能没撤完：/live 看还有没有挂着的，再发一次"
+
+        async def broken(words, now_ms):
+            raise RuntimeError("boom")
+        for enabled in (True, False):
+            bot = await self.bot(order=False)
+            self.assertIsNone(getattr(bot, "preopen", None))
+            bot.config = dataclasses.replace(bot.config, preopen=dataclasses.replace(bot.config.preopen, enabled=enabled))
+            bot._live_cancel_command = broken
+            with self.assertLogs(L.LOG, "ERROR"):
+                text = await bot.live_cancel_command(["account"], NOW + 1_000)
+            self.assertEqual(text, said + ("\n开盘前预挂现在没在跑（还没启动成功）：已记下暂停，启动后先不挂单" if enabled else ""), enabled)
+            self.assertTrue(bot.live_cancel_failed(text))
 
     async def test_an_error_in_the_pre_open_part_is_said_beside_what_was_done(self):
         bot = await self.bot(preopen=True)
@@ -273,27 +296,43 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔；账户上无记录的挂单 1 张：Predict 确认撤掉 1 张\n恒生指数 挂涨")
         self.assertFalse(bot.live_cancel_failed(text))
 
+    async def test_a_stray_predict_says_nothing_of_is_no_success(self):
+        bot = await self.bot()
+        self.api.open["778"] = stray("778")
+        remove = self.api.remove_orders
+
+        async def silent(ids):  # (its answer names the bot's own order alone)
+            return await remove(ids) if "778" not in ids else {"removed": [], "noop": []}
+        self.api.remove_orders = silent
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(sorted(self.api.open), ["778"])
+        self.assertEqual(text, "❌ 策略挂单 1 笔：Predict 确认撤掉 1 笔；账户上无记录的挂单 1 张：Predict 确认撤掉 0 张，1 张没撤成（Predict 的应答里没有它们），"
+                               "再发一次 /live cancel account\n恒生指数 挂涨", "said once")
+        self.assertTrue(bot.live_cancel_failed(text))
+
     async def test_nothing_on_the_account(self):
         bot = await self.bot(order=False)
         self.assertEqual(await bot.live_cancel_command(["account"], NOW + 1_000), "没有真实挂单可撤。")
 
     async def test_a_list_that_lags_names_no_stray(self):
-        """The list still shows the order this command has just withdrawn, one the rule taker withdrew beside it, and the pre-open
-        mode's: all of them somebody's here — not sent again, not said to be orders without a record."""
+        """The list still shows the order this command has just withdrawn, one the rule taker withdrew beside it, one that taker has
+        placed since, and the pre-open mode's: all of them somebody's here — not sent again, not said to be orders without a record."""
         bot = await self.bot(preopen=True)
-        shown = [copy.deepcopy(self.api.open[self.oid]), stray("9200", "0xrule"), stray("0u", "0x0000up"), stray("778")]
+        shown = [copy.deepcopy(self.api.open[self.oid]), stray("9200", "0xrule"), stray("9300", "0xlater"), stray("0u", "0x0000up"), stray("778")]
         self.api.open["778"] = stray("778")
+        rule = {"state": "open", "id": "9200", "hash": "0xrule", "shares": 10, "limit": 0.5}
+        recs = {"w|on": {"mode": "on", "slug": "w", "orders": [rule]}}
 
         async def lagging(status="OPEN", **params):
+            rule.update(removed=NOW, state="cancelling")  # (the taker's own removal confirmed while the list is read, its next order out)
+            recs["x|on"] = {"mode": "on", "slug": "x", "orders": [{"state": "open", "id": "9300", "hash": "0xlater", "shares": 10, "limit": 0.5}]}
             self.api.orders_complete = True
             return copy.deepcopy(shown)
         self.api.orders = lagging
-        rule = {"state": "open", "id": "9200", "hash": "0xrule", "shares": 10, "limit": 0.5}
 
         async def withdraw_all(why):
-            rule["state"] = "removed"  # (the taker's own removal confirmed while the command goes on)
             return "规则吃单：撤掉 1 张。"
-        bot.rules = types.SimpleNamespace(withdraw_all=withdraw_all, running=False, recs={"w|on": {"mode": "on", "slug": "w", "orders": [rule]}})
+        bot.rules = types.SimpleNamespace(withdraw_all=withdraw_all, running=False, recs=recs)
         log = wire(self.api)
         text = await bot.live_cancel_command(["account"], NOW + 1_000)
         self.assertEqual(log, [f"remove {self.oid}", "orders", "remove 778"])
@@ -318,6 +357,25 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(self.api.open), ["900"], state)
             self.assertIs(bot.sim_trades()[SLOT], fresh)
             self.assertEqual(text, "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n恒生指数 挂涨", "its own one, not the fresh order at its key")
+
+    async def test_its_own_order_without_an_id_goes_by_the_one_the_list_gives(self):
+        """A record whose order's answer was lost (unknown, its hash alone known) and that no read by the hash finds yet: the account's
+        list, read after those, names it — withdrawn by that id, as before, not passed over as an order somebody has a record of."""
+        bot = await self.bot()
+        row = self.api.open[self.oid]
+        self.rec["live"].update(state="unknown", order_id=None, hash=row["order"]["hash"])
+        bot.sim_save([(SLOT, self.rec)])
+
+        async def orders(status="OPEN", **params):
+            self.api.orders_complete = True
+            return [] if params else [dict(r) for r in self.api.open.values()]  # (the bounded read, a moment before: Predict's lags)
+
+        async def order(oid, hash_=""):
+            return None
+        self.api.orders, self.api.order = orders, order
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(self.api.open, {})
+        self.assertIn("；账户上无记录的挂单 1 张：Predict 确认撤掉 1 张", text)
 
     async def test_an_ended_records_order_still_listed_is_a_stray_as_before(self):
         bot = await self.bot()

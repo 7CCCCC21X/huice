@@ -2428,8 +2428,7 @@ class Config:
 SECP256K1_ORDER = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFE_BAAEDCE6_AF48A03B_BFD25E8C_D0364141  # a private key is a number from 1 to one less than this
 SAFE_ENV = "HUICE_SAFE_MODE"  # the mark in the settings safe_config makes ("NAME：why", a line each: Config.safe) — carried by Config.env through every rebuild
 SAFE_IDENTITY = ("PREDICT_PRIVATE_KEY", "PREDICT_ACCOUNT", "PREDICT_CHAIN_ID")  # whose orders they are: one of them wrong, no account is opened at all
-SAFE_FIRST = (*SAFE_IDENTITY, "LIVE", "PREOPEN_15M", "RULE_TAKER")  # what the others are judged with: put in before them, blamed after them
-SAFE_SWITCH = frozenset({"on", "off", "1", "0", "true", "false", "yes", "no", ""})  # a plain switch's values: one left out may only silence what is wrong
+SAFE_FIRST = (*SAFE_IDENTITY, "LIVE", "PREOPEN_15M", "RULE_TAKER")  # what the others are judged with (no other switch has them judged): put in before them
 TELEGRAM_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # what BotFather hands out
 
 
@@ -2445,15 +2444,13 @@ def safe_why(name: str, error: BaseException | str) -> str:
 
 def safe_config(env: Mapping[str, str], error: BaseException) -> Config:
     """The settings of the safe mode: ``env`` less what keeps it from reading (``error``: Config.from_env's on it), the account
-    shut for new orders, Config.safe naming each variable and why. Found by trial, as control_prune finds a saved value — some
-    checks name no variable, others a dozen in one message. One wrong: the variable without which the rest reads — those the
-    message names first; not a switch it does not name (PREOPEN_15M left out silences whatever is wrong among PREOPEN_*), and
-    LIVE and the like last (a LIVE=on that asks for SIM=on is not what is wrong with SIM=off, and the withdrawals need the mode).
-    Several: everything put in one at a time from nothing, SAFE_FIRST and the switches before the values, as often as it takes
-    (one may need another: LIVE=on its key); what never goes in is wrong — two that say the same but for the figures (a pair that
-    goes against each other, each against the other's default) in one line, with their own. A read is half a millisecond. One of
-    SAFE_IDENTITY wrong: no account is opened (another key's or address's would be somebody else's: its lists hold none of the
-    bot's orders), LIVE off with it. Raises ``error`` when not even an empty environment reads."""
+    shut for new orders, Config.safe naming each variable and why. Found by trial — some checks name no variable, others a dozen
+    in one message: everything put in one at a time from nothing, a read (half a millisecond) each, SAFE_FIRST before the rest (a
+    switch left out silences whatever is wrong with what it switches on; a LIVE=on that asks for SIM=on is not what is wrong with
+    SIM=off), as often as it takes (one may need another's value). What never goes in is wrong — two that
+    say the same but for the figures (a pair that goes against each other, each against the other's default) in one line, with
+    their own. One of SAFE_IDENTITY wrong: no account is opened (another key's or address's would be somebody else's: its lists
+    hold none of the bot's orders), LIVE off with it. Raises ``error`` when not even an empty environment reads."""
     e = {k: v for k, v in env.items() if k != SAFE_ENV and isinstance(k, str) and isinstance(v, str)}
 
     def read(left: Mapping[str, str], said: str = "?") -> Config | BaseException:
@@ -2461,26 +2458,19 @@ def safe_config(env: Mapping[str, str], error: BaseException) -> Config:
             return Config.from_env({**left, SAFE_ENV: said})
         except Exception as refused:
             return refused
-    named = [k for k in dict.fromkeys(re.findall(r"[A-Z][A-Z0-9_]+", str(error))) if k in e]
-    switch = lambda k: k in SAFE_FIRST or e[k].strip().lower() in SAFE_SWITCH
-    alone = next((k for k in sorted([*named, *(k for k in e if k not in named and not switch(k))], key=lambda k: k in SAFE_FIRST)
-                  if isinstance(read({x: v for x, v in e.items() if x != k}), Config)), None)
     kept: dict[str, str] = {}
     out: dict[str, BaseException] = {}
-    if alone is not None:
-        out[alone] = error
-    else:
-        waiting = sorted(e, key=lambda k: SAFE_FIRST.index(k) if k in SAFE_FIRST else len(SAFE_FIRST) + (not switch(k)))
-        grown = True
-        while grown:
-            grown = False
-            for key in list(waiting):
-                if isinstance(got := read({**kept, key: e[key]}), Config):
-                    kept[key], grown = e[key], True
-                    waiting.remove(key)
-                else:
-                    out[key] = got
-        out = {k: out[k] for k in waiting}
+    waiting = sorted(e, key=lambda k: SAFE_FIRST.index(k) if k in SAFE_FIRST else len(SAFE_FIRST))
+    grown = True
+    while grown:
+        grown = False
+        for key in list(waiting):
+            if isinstance(got := read({**kept, key: e[key]}), Config):
+                kept[key], grown = e[key], True
+                waiting.remove(key)
+            else:
+                out[key] = got
+    out = {k: out[k] for k in waiting}
     gone = set(out)
     if gone & set(SAFE_IDENTITY):
         gone |= {*SAFE_IDENTITY, "LIVE"}

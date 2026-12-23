@@ -6016,16 +6016,15 @@ class Controller:
                 return now_ms - seg_open >= 5 * 60_000 and local.time() < core.closing_auction_start(rolling.exchange, local.date())
         return False
 
-    async def check_cards(self, now_ms: int) -> tuple[list, set] | None:
+    async def check_cards(self, now_ms: int) -> None:
         """The stock cards' holds (card_hold), every CARD_CHECK_MS: a card held has its resting pairs withdrawn (quoted again
-        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile. 1.155.18 (the sixth
-        outside audit, P2-05): (the pairs withdrawn, the ids a rate limit left unsent) — the cancellation loop sends those as it
-        sends what its own withdrawal left (pressed: in batches, at once); they waited their pair's retry, 15 s on and more."""
-        withdrawn: list = []
-        left: set = set()
+        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile. 1.155.44: each card's
+        withdrawal is the cancellation loop's own (beside), and what a rate limit left of it the loop takes on as it does any
+        other's (asides_done, pressed: in batches, at once; 1.155.18, the sixth outside audit, P2-05: those had waited their
+        pair's retry, 15 s on and more)."""
         jobs: list[asyncio.Task] = []
         if now_ms - self.card_checked_ms < CARD_CHECK_MS:
-            return withdrawn, left
+            return
         self.card_checked_ms = now_ms
         for rolling in core.preopen_cards():
             # Audit PRE-ZHIPU-HALT: a card is passed over only when it has no exchange (the round-the-clock cards: nothing to
@@ -6043,14 +6042,9 @@ class Controller:
                 if active:
                     # (1.155.14, A2: inside the loop's turn — one try each, as there; 1.155.44: beside it, as there)
                     jobs.append(self.beside(self.cancel_many(active, why, free=True, patient=False), active))
-                    withdrawn += active
             else:
                 self.card_holds.pop(rolling.key, None)
         await self.answers(*jobs)
-        for job in jobs:
-            if job.done() and not job.cancelled() and job.exception() is None:  # (an error: asides_done raises it, for the loop)
-                left |= set((job.result() or {}).get("left") or ())
-        return withdrawn, left
 
     def before_send(self, body: dict) -> str:
         # 1.154.85 (an outside audit, 11-28): the first key's cooldown refuses an order only while none of the mode's further keys is
@@ -9309,8 +9303,7 @@ class Controller:
                 self.rate_samples.append((now, calls))
             self.note_speed(now)
             self.fast_watch()
-            carded = await self.check_cards(now)
-            card_pairs, card_left = carded if carded else ([], set())
+            await self.check_cards(now)
             self.note_cooldown()
             yielding = self.yielding() > 0  # 1.154.23: the housekeeping after the rule taker's seconds (the cancels at their time go on)
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
@@ -9322,13 +9315,11 @@ class Controller:
 
             def also(pairs: list[dict]) -> list[dict]:
                 have = {p["slug"] for p in due}
-                return [p for p in pairs if p["phase"] != "active" and p["slug"] not in have and p["slug"] not in self.cancelling]
-            # 1.155.44: the loop's withdrawals that have ended since the last turn (asides_done): what they left is this turn's to take on
+                return [p for p in pairs if p["slug"] not in have and p["slug"] not in self.cancelling]
+            # 1.155.44: the loop's withdrawals that have ended since the last turn, a card's hold's just now included (asides_done): what
+            # they left is this turn's to take on
             ended, left = self.asides_done()  # (left, 1.155.14: the ids a withdrawal could not send — a rate limit)
-            left |= card_left
             due += also(ended)
-            if card_left:  # (1.155.18, P2-05: a halt's withdrawal a rate limit left in part — taken on below, as this turn's own)
-                due += also(card_pairs)
             if due:
                 active = [p for p in due if p["phase"] == "active"]
                 if active:
@@ -9342,7 +9333,7 @@ class Controller:
                     await self.answers(self.beside(self.cancel_many(active, "到时撤单或真实交易暂停", free=True, patient=False), active))
                     ended, unsent = self.asides_done()
                     left |= unsent
-                    due += also(ended)
+                    due += also(ended)  # (theirs are in due already — but for a pair still being placed as the turn began: see due)
                 # 1.141.1: a window in its last stretch (past its cancel time, before its signed expiry) with an order still out is
                 # removed from here, one try every SPRINT_MS — never queued behind the final reads a big withdrawal left
                 # (1.155.18, the sixth outside audit, P2-05: a batch's hold included — a window past its cancel time in a batch that waits out
