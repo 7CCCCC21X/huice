@@ -2999,6 +2999,7 @@ class ReviewWarm:
 
 class LiveBot(core.Bot):
     """The paper trader, with every decision sent to Predict for real (see the module docstring)."""
+    REAL_TRADING = True  # 1.155.46: what the control page turns on here starts real orders — asked about first (core.Bot.control_unasked)
     # open live orders are read back from Predict on every paper step (SIM_SECONDS)
     LIVE_BALANCE_SECONDS = 60   # the USDT / BNB balances are re-read this often while trading
     LIVE_APPROVALS_SECONDS = 600
@@ -9283,8 +9284,8 @@ class LiveBot(core.Bot):
             self.live_notify(("🧪 真实交易模式 {b} → pause：登录 Predict，可自检和挂单测试，不开新仓。" if after == "pause"
                               else "💰 真实交易模式 {b} → on：模拟交易的每个决定都会真实下单。").format(b=before))
 
-    async def live_set_mode(self, value: str) -> str:
-        """/live mode off|pause|on (also the control page): saved like a control setting, in force at once."""
+    async def live_set_mode(self, value: str, page: dict | None = None) -> str:
+        """/live mode off|pause|on (also the control page: ``page``, its request): saved like a control setting, in force at once."""
         value = value.strip().lower()
         if value not in {"off", "pause", "on"}:
             return "用法：/live mode off｜pause｜on（off 只记账；pause 登录 Predict、可自检和挂单测试、不开新仓；on 真实下单）"
@@ -9297,7 +9298,7 @@ class LiveBot(core.Bot):
             return f"真实交易模式已经是 {value}。"
         if value == "on" and not self.config.live_allowed:
             return "❌ 部署变量 LIVE_TRADING_ALLOWED=off 禁止真实下单（硬开关，数据库里的设置改不了它）：在 Railway 把它改成 on 并重新部署后才能切到 on。"
-        result = self.control_set({"LIVE": value})
+        result = self.control_set({"LIVE": value}, page=page)
         if not result["ok"]:
             return "❌ " + result["message"]
         unkept = await self.control_durable()  # 1.154.26: "已保存，重启后仍有效" only once the database has it
@@ -10037,7 +10038,7 @@ class LiveBot(core.Bot):
             self.live_test_failed = False
             text = await self.live_action("test", [str(a) for a in (data.get("args") or []) if str(a).strip()], now_ms)
         elif action == "mode":
-            text = await self.live_set_mode(str(data.get("value") or ""))
+            text = await self.live_set_mode(str(data.get("value") or ""), page=data)
             if text.startswith("❌") or text.startswith("用法"):
                 return {"ok": False, "message": text.removeprefix("❌ ")}
         elif action == "release":

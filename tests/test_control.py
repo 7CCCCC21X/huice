@@ -428,7 +428,9 @@ async def run():
     st, j = await post(port3, {"key": KEY, "action": "mode", "value": "pause"})
     assert st == 200 and "on → pause" in j["message"] and lbot.config.live_mode == "pause" and (await get_json(port3, "control.json"))["live"]["mode"] == "pause"
     st, j = await post(port3, {"key": KEY, "action": "mode", "value": "nope"}); assert st == 400 and "用法" in j["message"]
-    st, j = await post(port3, {"key": KEY, "action": "mode", "value": "on"}); assert st == 200 and lbot.config.live_mode == "on"
+    st, j = await post(port3, {"key": KEY, "action": "mode", "value": "on"}); assert st == 400 and "要先在页面上确认过才执行" in j["message"] and lbot.config.live_mode == "pause"  # 1.155.46
+    asked = {"LIVE": ["pause", "on"], "PREOPEN_15M": ["off", "off"], "RULE_TAKER": ["off", "off"]}
+    st, j = await post(port3, {"key": KEY, "action": "mode", "value": "on", "asked": asked}); assert st == 200 and lbot.config.live_mode == "on"
     assert {x["key"]: x["value"] for x in (await get_json(port3, "control.json"))["settings"]}["LIVE"] == "on"
     st, j = await post(port3, {"key": KEY, "action": "test"}); assert st == 200 and "没有可用的市场" in j["message"]  # no fresh two-sided book here
     assert (await get_json(port3, "control.json"))["live"]["last_test"] == ""

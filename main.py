@@ -22722,8 +22722,12 @@ function renderPositions(L){const box=$("positions");box.replaceChildren();
 function renderAlerts(){const box=$("exlist");$("exbox").classList.toggle("alert",!!box.querySelector(".ex"));$("exbox").classList.toggle("alert-bad",!!box.querySelector(".ex.bad"))}
 // 1.155.44 (the read-only audit's P2-003): real orders are turned on or off with one question wherever it is done — the mode buttons, 恢复环境变量
 // on the LIVE card (one click, nothing asked) and on the two strategies' own switches, 清除全部 (asked, the mode that follows not named):
-// what holds now, what will after, and what that does to each strategy's orders. The mode the question named goes with the request
-// (live_after): the server carries out no other (control_mode_unasked)
+// what holds now, what will after, and what that does to each strategy's orders.
+// 1.155.46 (the tenth outside review, P1-002 and P2-002): both, for all three settings that start real orders, go with the request as the
+// question had them (askedOf, taken as it is asked): the server turns none on that was not asked about, nor once any of them is another —
+// switched on another device, or by Telegram, while the question stood (control_unasked)
+const REAL=["LIVE","PREOPEN_15M","RULE_TAKER"];
+function askedOf(after){const o={};REAL.forEach(k=>{const v=settingOf(k).value;o[k]=[v,k in after?after[k]:v]});return o}
 const MODE_DOES={on:"会在 Predict 真实下单：原策略的每个决定都真实下单；开盘前预挂、规则吃单开着的话也开始下单。",
   pause:"登录 Predict，可以自检和挂单测试，不开新仓：开盘前预挂会撤掉挂着的单，规则吃单不再下单，原策略已有的挂单保留（按规则该撤还会撤）。",
   off:"只记账，不下单：撤掉还没成交的真实挂单（原策略的和预挂的都撤，以 Predict 的确认为准），已有持仓继续跟踪到结算；下次重新部署后不登录 Predict，也不自动领取。"};
@@ -22744,7 +22748,7 @@ function modeNo(v){return !data||!data.live?"":data.safe?"安全模式里不能�
   :v==="on"&&data.live.allowed===false?"部署变量 LIVE_TRADING_ALLOWED=off：在 Railway 改成 on 并重新部署后才能切到 on":""}  // why the server would refuse it: asked nothing then
 async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
   const no=modeNo(v);if(no)return toast(no,false);
-  askAct({action:"mode",value:v},modeAsk(v)+"\n\n继续？",{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
+  askAct({action:"mode",value:v,asked:askedOf({LIVE:v})},modeAsk(v)+"\n\n继续？",{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
 const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
 // 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): each card picked to have settings of its own (单独设置哪几张卡) a group of its own
@@ -22769,13 +22773,13 @@ function pick(s,v){
   // 1.155.45: 开盘前预挂's and 规则吃单's 开 started real orders at one tap: asked first. Off (and paper) at once, as before — nothing stands
   // before a stop; no question either where it starts nothing: no real trading here, or the safe mode (the server refuses, and says why)
   if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){const name="开启“"+s.label.split("（")[0]+"”";
-    return askAct(body,switchAsk(s,v)+"\n\n继续？",{...o,label:name,ok:"开启",danger:true,title:name})}
+    body.asked=askedOf({[s.key]:v});return askAct(body,switchAsk(s,v)+"\n\n继续？",{...o,label:name,ok:"开启",danger:true,title:name})}
   act(body,false,o)}
 function backAct(key){const n=(drafts[key]||{}).n;  // 恢复环境变量 — and the draft with it (1.155.29: it stood with its 未保存 beside the value restored)
   const body={action:"set",values:{[key]:null}},o={onOk:()=>{const d=drafts[key];if(d&&d.n===n)delete drafts[key]}};
   const s=settingOf(key),to=backTo(s),live=key==="LIVE"&&data&&data.live,does=live?MODE_DOES:SWITCH_DOES[key];
   if(!does||to===s.value)return act(body,false,o);
-  if(live)body.live_after=to;
+  body.asked=askedOf({[key]:to});
   askAct(body,(live?modeAsk(to):switchAsk(s,to))
     +"\n\n“恢复环境变量”= 不再用网页上保存的值，改用"+(s.env?" Railway 里填的值（"+key+"="+s.env+"）":"默认值（Railway 里没有填 "+key+"）")+"。继续？",
     {...o,label:"恢复环境变量（"+s.label+"）",ok:"改成 "+to,danger:to!=="pause"&&to!=="paper",title:live?"切换真实交易模式":"恢复环境变量"})}
@@ -23304,7 +23308,8 @@ function barStop(){const L=data&&data.live;if(L&&L.mode!=="off"&&data.enabled)$(
 function resetAsk(){const L=data&&data.live,to=backTo(settingOf("LIVE")),R=(data&&data.restored)||{};
   const rows=((data&&data.settings)||[]).filter(s=>s.key!=="LIVE"&&s.key in R).map(s=>s.label+"："+askValue(s,s.value)+" → "+askValue(s,R[s.key]));
   const mode=!L?"":to===L.mode?"真实交易模式不变（LIVE="+to+"）。\n\n":modeAsk(to)+"\n\n";
-  askAct({action:"reset",...(L?{live_after:to}:{})},"清除网页上保存的全部设置，改用 Railway 里填的值（没有填的用默认值）。\n\n"+mode
+  const after={};REAL.forEach(k=>{after[k]=backTo(settingOf(k))});
+  askAct({action:"reset",asked:askedOf(after),rev:data&&data.rev},"清除网页上保存的全部设置，改用 Railway 里填的值（没有填的用默认值）。\n\n"+mode
     +(rows.length?(L?"另外会改 ":"会改 ")+rows.length+" 项（现在 → 之后）：\n"+rows.join("\n")+"\n\n挂着的单按改后的设置重新判断。":"其他设置不变。")
     +(data&&data.saved_unseen?"\n\n没点亮的卡存过的 "+data.saved_unseen+" 项单独设置也会一起清掉。":"")+"\n\n继续？",{ok:"清除全部",danger:true,title:"清除全部设置"})}
 $("reset").addEventListener("click",resetAsk);
@@ -35913,19 +35918,50 @@ class Bot:
             held = self.__dict__["control_env_held"] = (env, values)
         return held[1]
 
-    def control_mode_unasked(self, data: dict) -> str:
-        """1.155.44 (the read-only audit's P2-003): why a request that gives LIVE back to the environment — 恢复环境变量 on its card,
-        清除全部 — is not carried out ("" when it may be): the trading mode would change, and the request does not name the one that
-        follows (``live_after``, from the question the page asked). A page loaded before this version asks nothing on the first and does
-        not name the mode on the second; one whose data are old named another."""
+    REAL_TRADING = False  # (LiveBot's: True) this bot can place real orders: what turns them on is asked about first (control_unasked)
+    CONTROL_REAL = {"LIVE": "真实交易模式", "PREOPEN_15M": "开盘前预挂", "RULE_TAKER": "规则吃单"}  # 1.155.46: the settings that start real orders
+
+    def control_real(self, config: Config | None = None) -> dict[str, str]:
+        """Those three as the page has them (control_values), under ``config`` or the one in force."""
+        c = config or self.config
+        return {"LIVE": c.live_mode, "PREOPEN_15M": "on" if c.preopen.enabled else "off", "RULE_TAKER": c.rules.mode}
+
+    def control_rev(self) -> str:
+        """1.155.46: a mark of every setting saved on the page, another once any is: what 清除全部 was asked about with (``rev``)."""
+        return hashlib.sha256(json.dumps(self.store.get("control:env"), sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    def control_unasked(self, data: dict, after: Config) -> str:
+        """Why the page's request is not carried out ("" when it may be), the settings as it would leave them in ``after``. 1.155.46
+        (the tenth outside review, P1-002 and P2-002): whatever starts real orders — LIVE, the pre-open mode or the rule taker turned
+        on: by its button, 恢复环境变量 or 清除全部 — has been confirmed first, and by a question that said what holds at this moment
+        and what will after: the request brings both for all three (``asked``: {key: [now, after]}, the page's askedOf). Only the mode
+        a restore led to was named (1.155.44: live_after), and nothing at all for the two strategies: 清除全部 asked while LIVE was on
+        ("真实交易模式不变"), Telegram's /live mode pause, then the old question confirmed — real orders on again. A restore that changes
+        LIVE in any way is asked about too, as since 1.155.44. Never in the way of a stop: a button that turns one of them off (or to
+        pause, or paper) names nothing. A page loaded before this version names nothing either: it is told to load again."""
+        if not self.REAL_TRADING:
+            return ""
+        now, then = self.control_real(), self.control_real(after)
         values = data.get("values") if isinstance(data.get("values"), dict) else {}
-        if not (data.get("action") == "reset" or "LIVE" in values and (values["LIVE"] is None or not str(values["LIVE"]).strip())):
+        back = {k for k in self.CONTROL_REAL if data.get("action") == "reset" or k in values and (values[k] is None or not str(values[k]).strip())}
+        if not any(then[k] == "on" != now[k] for k in now) and not ("LIVE" in back and then["LIVE"] != now["LIVE"]):
             return ""
-        now, then = self.config.live_mode, self.control_env_values().get("LIVE", self.config.live_mode)
-        if then == now or str(data.get("live_after") or "") == then:
+        asked = data.get("asked")
+        if asked == {k: [now[k], then[k]] for k in now}:
             return ""
-        return (f"没有执行：这一步会把真实交易模式从 LIVE={now} 变成 LIVE={then}（环境变量的值），要先在页面上确认过才执行。"
-                "请刷新控制台页面，再点一次。")
+        word = lambda k, v: ("LIVE=" if k == "LIVE" else "") + (v if v in ("on", "off", "pause", "paper") else "？")
+        if not isinstance(asked, dict):
+            moves = "、".join(f"{name}从 {word(k, now[k])} 变成 {word(k, then[k])}" + ("（环境变量的值）" if k in back else "")
+                             for k, name in self.CONTROL_REAL.items() if now[k] != then[k])
+            return f"没有执行：这一步会把{moves}，要先在页面上确认过才执行。请刷新控制台页面，再点一次。"
+
+        def said(k: str, pair: Any) -> str:
+            a, b = pair if isinstance(pair, list) and len(pair) == 2 else ("", "")
+            return f"{word(k, a)} → {word(k, b)}" if a != b else f"{word(k, a)}（不变）"
+
+        moved = "；".join(f"{name}：确认框里写的是 {said(k, asked.get(k))}，现在是 {said(k, [now[k], then[k]])}"
+                         for k, name in self.CONTROL_REAL.items() if asked.get(k) != [now[k], then[k]])
+        return f"没有执行：你确认之前设置已经变了{'。' + moved if moved else ''}。请看清现在的设置，再点一次。"
 
     CONTROL_CHANGES_SHOWN = 1000  # characters of 清除全部's answer given to what changed; the rest counted
 
@@ -35997,6 +36033,7 @@ class Bot:
         # 1.155.44 (the read-only audit's P2-003): each setting whose value the environment alone would make another — that value: what
         # 恢复环境变量 and 清除全部 are asked about with (backAct, resetAsk); how many saved values are of cards not shown goes with it
         restored = {key: value for key, value in self.control_env_values().items() if value != values.get(key, "") and key not in hidden}
+        # (1.155.46: "rev" — the settings saved as they stand here: 清除全部 is carried out only while they do, control_rev)
         own_groups = [[group, f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）", tally_name(card) if (card := tally_card(key)) else name]
                       for key, _, name, group in preopen_own_table() if key in picked]
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
@@ -36007,7 +36044,7 @@ class Bot:
                               **CONTROL_FORMS.get(key, {"kind": "number", "group": "高级", "presets": [], "unit": ""}),
                               **({"inforce": in_force[key]} if key in in_force else {})}
                              for key, label, hint in CONTROL_KEYS if key not in hidden],
-                "own_groups": own_groups, "restored": restored, "saved_unseen": len(hidden & set(saved)) if isinstance(saved, dict) else 0,
+                "own_groups": own_groups, "restored": restored, "rev": self.control_rev(), "saved_unseen": len(hidden & set(saved)) if isinstance(saved, dict) else 0,
                 "card_lines": preopen_card_line_rows(self.config),  # 1.155.25: every card's own daily loss line, a row each (cardLines)
                 "scope": sim_scope(self.config), "checks": self.sim_checks(now_ms), "catalog": self.sim_catalog(now_ms),
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
@@ -36024,21 +36061,23 @@ class Bot:
         action = str(data.get("action") or "")
         if self.config.safe and action in {"set", "reset", "preset"}:
             return {"ok": False, "message": SAFE_NO_SAVE}  # 1.155.44
-        if action in {"set", "reset"} and (why := self.control_mode_unasked(data)):
-            return {"ok": False, "message": why}  # 1.155.44
         if action == "set":
-            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}))
+            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
         if action == "reset":
-            before = self.control_values()
+            before, after = self.control_values(), Config.from_env(self.config.env)
+            if why := self.control_unasked(data, after):
+                return {"ok": False, "message": why}
+            if "rev" in data and data["rev"] != self.control_rev():  # 1.155.46 (P1-002): one saved since the question listed what goes — a loss line, say
+                return {"ok": False, "message": "没有执行：你打开确认框之后，网页设置又改过，和确认框里列的不一样。请看清现在的设置，再点一次。"}
             self.store.delete_keys(["control:env"])
             mark = self.store.mark() if callable(getattr(self.store, "mark", None)) else None
-            self.apply_config(Config.from_env(self.config.env))
+            self.apply_config(after)
             return await self.control_kept({"ok": True, "message": "已清除网页上保存的设置，全部按环境变量运行。" + self.control_changes(before)}, mark)
         if action == "preset":  # 一键搭配: one of CONTROL_PRESETS, saved like any set
             preset = next((p for p in CONTROL_PRESETS if p[0] == str(data.get("name") or "")), None)
             if preset is None:
                 return {"ok": False, "message": "没有这个搭配"}
-            result = self.control_set(dict(preset[3]))
+            result = self.control_set(dict(preset[3]), page=data)
             if result.get("ok"):
                 result["message"] = f"已套用「{preset[1]}」。" + result["message"]
             return await self.control_kept(result)
@@ -36089,7 +36128,7 @@ class Bot:
             return {"ok": False, "message": result["message"] + "\n" + self.control_unkept(why)}
         return result
 
-    def control_set(self, values: dict) -> dict:
+    def control_set(self, values: dict, page: dict | None = None) -> dict:
         """Save the settings given, validated together like the environment. None clears a saved value (the environment's
         applies again); so does "" — except for a CONTROL_CLEARABLE setting the environment gives a value: there "" is
         saved, the empty choice (every market, nothing left out, every source on) standing over the environment's.
@@ -36097,7 +36136,9 @@ class Bot:
         saved value the user did not send is never dropped to let it through (PREOPEN_PRICE_CENTS=45 under saved levels
         48x20,47x40 answered 已保存并生效 while the levels and PREOPEN_AHEAD_MINUTES were deleted). Only a saved value that
         had stopped validating before this request (the saved values pruned alone, as at start-up) is dropped on the way,
-        and the answer names it: a stale value never blocks a save, /live mode off included."""
+        and the answer names it: a stale value never blocks a save, /live mode off included.
+        ``page``: the control page's request it came with (1.155.46): what starts real orders is carried out only as it was asked about
+        (control_unasked). None: a Telegram command, which names what it turns on itself."""
         if self.config.safe:
             # 1.155.44: what is shown and checked against now is not the environment as it will be once it is put right (safe_config)
             return {"ok": False, "message": SAFE_NO_SAVE}
@@ -36162,6 +36203,8 @@ class Bot:
                 else:
                     return {"ok": False, "message": clean_error(error)}
         config = dataclasses.replace(config, env=self.config.env)
+        if page is not None and (why := self.control_unasked(page, config)):
+            return {"ok": False, "message": why}
         before = self.control_values()  # (1.155.17: once — every value was worked out afresh for each key)
         was_picked = self.config.preopen.own_picked
         self.store.put("control:env", saved)

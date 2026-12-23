@@ -753,7 +753,8 @@ async def ctrl_config_runtime():
     bot.preopen_factory = Mode
     sk, zh = bot.updowns["SKHYNIX-15M"], bot.updowns["ZHIPU-15M"]
     assert sorted(bot.stocks.config.tickers) == ["CXMTUSDT"] and (sk.lead_code, sk.lead_mode, zh.lead_code, zh.lead_mode) == ("", "off", "", "off")
-    r = await bot.control_action({"action": "set", "values": {"PREOPEN_15M": "on", "PREOPEN_MARKETS": "skhynix,zhipu"}})  # the page's save
+    asked = {"LIVE": ["on", "on"], "PREOPEN_15M": ["off", "on"], "RULE_TAKER": ["off", "off"]}  # (1.155.46: what the page's question said)
+    r = await bot.control_action({"action": "set", "values": {"PREOPEN_15M": "on", "PREOPEN_MARKETS": "skhynix,zhipu"}, "asked": asked})  # the page's save
     assert r["ok"] and "PREOPEN_15M=on" in r["message"], r
     for _ in range(200):  # LiveBot.apply_config starts the mode on the change (preopen_apply)
         await asyncio.sleep(0.01)
