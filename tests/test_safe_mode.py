@@ -85,11 +85,16 @@ class Market(m.Binance):
 
 
 def every_key() -> list[str]:
-    """Every setting the bot reads: the template's, the control page's, those the code asks the environment for."""
-    source = (ROOT / "main.py").read_text(encoding="utf-8")
-    return sorted({*re.findall(r"(?m)^#?\s*([A-Z][A-Z0-9_]{2,})=", (ROOT / ".env.example").read_text(encoding="utf-8")), *m.CONTROL_KEY_SET,
-                   *re.findall(r'\b(?:e|env)\.get\(\s*"([A-Z][A-Z0-9_]+)"', source),
-                   *re.findall(r'(?:bounded_int|parse_bounded|parse_float|parse_choice)\((?:e|env),\s*"([A-Z][A-Z0-9_]+)"', source)} - {m.SAFE_ENV})
+    """Every setting the bot reads, out of the code itself: the control page's, those asked of the environment by name, and every quoted
+    name with an underscore (a few more than there are — what nothing reads, nothing refuses). Not out of .env.example: the Docker
+    image, which runs this before every deploy, holds the code and tests/ alone. Where the template is, its names are all among them."""
+    code = "\n".join((ROOT / f"{name}.py").read_text(encoding="utf-8") for name in ("main", "live", "preopen", "rules"))
+    keys = {*m.CONTROL_KEY_SET, *re.findall(r'"([A-Z][A-Z0-9]*_[A-Z0-9_]+)"', code), *re.findall(r'\b(?:e|env)\.get\(\s*"([A-Z][A-Z0-9_]+)"', code),
+            *re.findall(r'(?:bounded_int|parse_bounded|parse_float|parse_choice)\((?:e|env),\s*"([A-Z][A-Z0-9_]+)"', code)} - {m.SAFE_ENV}
+    if (template := ROOT / ".env.example").exists():
+        missed = set(re.findall(r"(?m)^#?\s*([A-Z][A-Z0-9_]{2,})=", template.read_text(encoding="utf-8"))) - keys
+        assert not missed, f"in .env.example, but not found in the code: {sorted(missed)}"
+    return sorted(keys)
 
 
 def safe_of(env: dict) -> m.Config:

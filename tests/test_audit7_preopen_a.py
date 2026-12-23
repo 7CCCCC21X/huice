@@ -211,8 +211,8 @@ class Audit7PreopenATests(unittest.IsolatedAsyncioTestCase):
         ctl.manual_pause = True  # (/preopen pause: withdrawing — every resting pair due)
         loop = asyncio.create_task(ctl.cancellation_loop())
         try:
-            self.assertTrue(await until(lambda: len(big) >= 2, 3.0))
-            limited = time.monotonic()
+            self.assertTrue(await until(lambda: len(big) >= 2 and ctl.bulk_last, 3.0))  # (its end too: the second batch is refused a
+            limited = time.monotonic()                                                  # few turns of the loop before the figures below)
             first = set(api.removed)
             self.assertTrue(0 < len(first) < len(ids), f"one try: a part removed, the rest left by the cooldown ({len(first)} of {len(ids)})")
             last = ctl.bulk_last  # (the status's batch line says it, as it did when it went patient)
