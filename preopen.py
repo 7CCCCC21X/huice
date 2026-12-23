@@ -106,8 +106,8 @@ FIRST_SNAPSHOT_GRACE_MS = 300_000  # 1.154.8: after a start, the status re-reads
 ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, the market's tokens could not be told) this long
 WRITE_PROBE_KEY = "write_probe"  # 1.155.43: the ledger's own value written to see whether the file takes a write again (Ledger.writable)
 WRITE_RETRY_MS, WRITE_RETRY_MAX_MS = 500, 10_000  # 1.155.43: a ledger that could not be written is tried again this long on (the loop's next turn), doubling to the cap (Controller.write_again)
-WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another program's lock from the first one refused until one gets through (sqlite's own 5 seconds each stood the whole bot still, its withdrawals with it: 10 and 15 seconds on end measured)
-LOCK_WAIT_MS = 5_000  # ...sqlite3's own wait otherwise (connect's timeout)
+WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another program's lock on the file before it is refused (sqlite3's own 5 seconds each stood the whole bot still, its withdrawals with it: 10 and 15 seconds on end measured). 1.155.46 (the tenth outside review, P1-005): the first one too — it still waited those 5 seconds, and a withdrawal at its cancel time went out behind it, 5.0 s late
+LOCK_WAIT_MS = 5_000  # ...and how long such a lock goes on before it is told (Controller.wrote): what that one write waited out in silence before
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
 STALE_HOLD = "（行情超过 1 分钟没更新，先不恢复）"  # 1.155.30: a hold kept while the stock's feed is quiet in session (card_hold)
 CARD_CHECK_MS = 5_000     # the stock cards' limit / halt check (card_hold) this often
@@ -334,6 +334,7 @@ class Ledger:
                 self.conn.executemany("UPDATE pairs SET body=? WHERE slug=?", [(stored(row), row["slug"]) for row in signed])
         self.purged_count = purged_rows(self.conn)  # 1.155.10: archived records deleted, their counts kept (purge_archive)
         self.archived_count = self.archive_count() + self.purged_count  # (the status says how many: those kept as counts alone too)
+        self.patience(WRITE_BUSY_MS)  # 1.155.46 (P1-005): from here on every write is the event loop's, a withdrawal waiting behind it
 
     def index(self, slug: str, row: dict) -> None:
         """A record's order hashes noted in by_hash (holder). A hash two records hold at once — a cloned record; never this
@@ -698,6 +699,38 @@ class Ledger:
             return error
         return None
 
+    def note(self, rows: dict | list[dict]) -> None:
+        """keep without asking the file (1.155.46, P1-005: Controller.asks — it is locked, and was asked a moment ago): in memory and in
+        every index as a write that failed leaves them, their keys owed."""
+        rows = [rows] if isinstance(rows, dict) else rows
+        for row in rows:
+            stored(row)  # (a record that cannot be written because of itself is raised here, as its write raises it: never owed)
+        for row in rows:
+            slug = str(row["slug"])
+            self.rows[slug] = row
+            self.index(slug, row)
+            self.unsaved[slug] = None
+
+    def left(self) -> dict[str, str | None]:
+        """1.155.46 (the tenth outside review, P1-001): the records whose copy in the file is not what memory holds (unsaved), for the
+        next controller on this file (inherit): key -> the record as it would be written, None for one gone from here (deleted,
+        renamed, archived). The settings rows went over since 1.155.43 (owed), the records did not: the next controller read the
+        file's older copies — a loss learned while it refused its writes gone from the day's P&L, the loss lines judged without it."""
+        return {slug: stored(self.rows[slug]) if slug in self.rows else None for slug in self.unsaved}
+
+    def inherit(self, left: dict[str, str | None]) -> None:
+        """left()'s records over the ones just read off the file, before anything is judged by them (Controller's constructor) — and
+        still owed: written with the first write that gets through. All of them in ``rows`` before any is indexed: a record that
+        took another's key is told from it by its hashes, whichever comes first (index)."""
+        rows = {slug: json.loads(body) for slug, body in left.items() if body is not None}
+        for slug in left:
+            if slug not in rows and (gone := self.rows.pop(slug, None)) is not None:
+                self.unindex(slug, gone)
+        self.rows.update(rows)
+        for slug, row in rows.items():
+            self.index(slug, row)
+        self.unsaved.update(dict.fromkeys(left))
+
     @property
     def owes(self) -> bool:
         """Whether memory holds something the file does not yet: a record whose write failed, a pause, a loss line's trip (put)."""
@@ -721,31 +754,38 @@ class Ledger:
         self.unsaved.clear()
         self.owed.clear()
 
-    def drop(self, slug: str) -> Exception | None:
-        """delete, whatever the file does (keep, 1.155.43): the record leaves memory, its row in the file with the next write that can."""
-        try:
-            self.delete(slug)
-        except (sqlite3.Error, OSError) as error:
-            row = self.rows.pop(slug, None)
-            if row is not None:
-                self.unindex(slug, row)
-            self.unsaved[slug] = None
-            return error
-        return None
+    def drop(self, slug: str, ask: bool = True) -> Exception | None:
+        """delete, whatever the file does (keep, 1.155.43): the record leaves memory, its row in the file with the next write that can.
+        ``ask`` False (1.155.46): the file not asked (note)."""
+        error = None
+        if ask:
+            try:
+                self.delete(slug)
+                return None
+            except (sqlite3.Error, OSError) as refused:
+                error = refused
+        row = self.rows.pop(slug, None)
+        if row is not None:
+            self.unindex(slug, row)
+        self.unsaved[slug] = None
+        return error
 
-    def move(self, moves: list[tuple[str, str]]) -> Exception | None:
+    def move(self, moves: list[tuple[str, str]], ask: bool = True) -> Exception | None:
         """rename_many, whatever the file does (keep, 1.155.43): the records take their new keys in memory, the file with the next
-        write that can."""
-        try:
-            self.rename_many(moves)
-        except (sqlite3.Error, OSError) as error:
-            self.unsaved.update(dict.fromkeys(slug for move in moves for slug in move))
-            self.rekey([(slug, new_slug, self.rows[slug]) for slug, new_slug in moves])
-            return error
-        return None
+        write that can. ``ask`` False (1.155.46): the file not asked (note)."""
+        error = None
+        if ask:
+            try:
+                self.rename_many(moves)
+                return None
+            except (sqlite3.Error, OSError) as refused:
+                error = refused
+        self.unsaved.update(dict.fromkeys(slug for move in moves for slug in move))
+        self.rekey([(slug, new_slug, self.rows[slug]) for slug, new_slug in moves])
+        return error
 
     def patience(self, ms: int) -> None:
-        """How long a write waits for another program's lock on the file before it is refused (1.155.43: WRITE_BUSY_MS, LOCK_WAIT_MS)."""
+        """How long a write waits for another program's lock on the file before it is refused (1.155.43: WRITE_BUSY_MS)."""
         self.conn.execute(f"PRAGMA busy_timeout={int(ms)}")
 
     def writable(self, now_ms: int) -> Exception | None:
@@ -2832,6 +2872,18 @@ def read_rows(path: str) -> list[dict]:
         conn.close()
 
 
+def with_left(rows: list[dict], left: dict[str, str | None]) -> list[dict]:
+    """read_rows' records with what their last controller could not write over them (Ledger.left; 1.155.46, P1-001): the file's day
+    P&L, fills and resting orders as that controller knew them, until the next one has them (LiveBot.preopen_file_rows)."""
+    by_slug = {str(row.get("slug") or ""): row for row in rows}
+    for slug, body in left.items():
+        if body is None:
+            by_slug.pop(slug, None)
+        else:
+            by_slug[slug] = json.loads(body)
+    return list(by_slug.values())
+
+
 def read_archive(path: str) -> Iterator[dict]:
     """The ledger file's archived records (Ledger.archive_old) while the mode is off, one at a time and never kept: the
     review page counts them so (LiveBot.preopen_review) when it cannot go by their kept counts (ArchiveShare). None in a
@@ -4506,6 +4558,8 @@ class Controller:
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
         self.ledger = Ledger(self.settings.db)
+        if left := getattr(owner, "preopen_unsaved", None):
+            self.ledger.inherit(left)  # 1.155.46 (P1-001): what the last controller's file did not take, before anything is read off the records
         self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)  # (ms, text): the last problems (the error setter)
         self._error = ""
@@ -4772,40 +4826,66 @@ class Controller:
                 return bool(send(text, key=key))
         return False
 
-    def keep(self, rows: dict | list[dict] = ()) -> bool:
+    def asks(self) -> bool:
+        """Whether a write is put to the file now. 1.155.46 (the tenth outside review, P1-005): not while another program holds its lock
+        and its next try (write_again_ms) is still ahead — each write asks for WRITE_BUSY_MS of the event loop, and a withdrawal of
+        many windows, a ladder moved, a batch's answers make dozens in one turn. Any other refusal answers at once: asked every time."""
+        return not (self.unwritten_ms and "locked" in self.unwritten_why and self.now() < self.write_again_ms)
+
+    def keep(self, rows: dict | list[dict] = (), force: bool = False) -> bool:
         """What has happened to these records already, written down (Ledger.keep) — whether it is. 1.155.43 (a whole-project audit,
-        P2-010): every write of this mode but a pair's first goes through here (place_pair: no order without its record)."""
+        P2-010): every write of this mode but a pair's first goes through here (place_pair: no order without its record).
+        ``force``: the file asked whatever it said last (the last try before it is closed)."""
         real = bool(rows) or self.ledger.owes  # (an empty write is none: it says nothing about the file)
+        if real and not force and not self.asks():
+            self.ledger.note(rows)
+            return False
         error = self.ledger.keep(rows)
         if real:
             self.wrote(error)
         return error is None
 
+    def drop(self, slug: str) -> None:
+        """A record of which nothing was ever sent, gone (Ledger.drop)."""
+        ask = self.asks()
+        error = self.ledger.drop(slug, ask)
+        if ask:
+            self.wrote(error)
+
+    def move(self, moves: list[tuple[str, str]]) -> None:
+        """Records under new keys (Ledger.move); none to move says nothing about the file (keep)."""
+        ask = self.asks()
+        error = self.ledger.move(moves, ask)
+        if ask and moves:
+            self.wrote(error)
+
     def wrote(self, error: Exception | None, said: str = "") -> None:
         """What the ledger answered to a write: its error (``said``: in the writer's own words), or None. While it cannot be written
-        the orders rest and are withdrawn at their time as ever, nothing new goes out (hold), and the write is tried again (write_again)."""
+        the orders rest and are withdrawn at their time as ever, nothing new goes out (hold), and the write is tried again (write_again).
+        1.155.46 (P1-005): another program's lock is told once it has lasted LOCK_WAIT_MS — a write no longer waits a short one out,
+        so a lock of a tenth of a second is refused as well, and written half a second on."""
         if error is None:
             if self.unwritten_ms and not self.ledger.owes:
                 LOG.warning("开盘前预挂：记录又写得进数据库了（断了 %.0f 秒），欠下的改动已补记", (self.now() - self.unwritten_ms) / 1000)
                 self.unwritten_ms, self.unwritten_why = 0, ""
-                self.ledger.patience(LOCK_WAIT_MS)
             return
         why, now = core.clean_error(error) or type(error).__name__, self.now()
         if not self.unwritten_ms:
             self.unwritten_ms, self.write_wait_ms = now, WRITE_RETRY_MS
-            self.ledger.patience(WRITE_BUSY_MS)
             LOG.warning("开盘前预挂：记录写不进数据库（%s）：挂着的单留着、撤单照常，先不挂新的，写得进去时补记", why)
         self.unwritten_why, self.write_again_ms = why, now + self.write_wait_ms
+        if "locked" in why and now - self.unwritten_ms < LOCK_WAIT_MS:
+            return
         self.error = said or f"记录写不进数据库（{why}）：挂着的单留着、撤单照常，先不挂新的，写得进去时自动补记"
 
     def take_over(self, owed: dict[str, Any], since_ms: int = 0, why: str = "") -> None:
         """1.155.43, what the last controller leaves to this one (LiveBot.preopen_start). ``since_ms``, ``why``: its file refused its
         writes and is not taken to accept this one's — nothing new until one has gone through, asked for at the first turn. ``owed``:
         the settings rows that file never took (Ledger.owed), or a pause given while the mode had no controller
-        (LiveBot.preopen_pause_now): in force here from the start — what this one read off the file is older — and written."""
+        (LiveBot.preopen_pause_now): in force here from the start — what this one read off the file is older — and written.
+        1.155.46: with the records it never took, this ledger's since its constructor (Ledger.inherit)."""
         if since_ms:
             self.unwritten_ms, self.unwritten_why = since_ms, why
-            self.ledger.patience(WRITE_BUSY_MS)
         if "paused" in owed:
             self.manual_pause = bool(owed["paused"])
         if LOSS_STOP_KEY in owed:
@@ -4862,6 +4942,11 @@ class Controller:
         except Exception as error:
             why = core.clean_error(error) or type(error).__name__
             LOG.warning("开盘前预挂旧记录归档失败：%s", why)
+            if "locked" in why:
+                # 1.155.46 (P1-005): another program's lock is not waited out any more (WRITE_BUSY_MS): once more a minute on, nothing said —
+                # one that lasts is told by the records' own writes (wrote)
+                self.archived_ms = now_ms - ARCHIVE_EVERY_MS + 60_000
+                return
             self.error = f"旧记录归档失败：{why}（记录原样保留，不影响挂单和撤单，{ARCHIVE_EVERY_MS // 60_000} 分钟后再试）"
             return
         if moved:
@@ -6630,7 +6715,7 @@ class Controller:
         for pair, key, at in [*ups, *downs]:
             renames.append((str(pair["slug"]), key))
             pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
-        self.wrote(self.ledger.move([*aside, *renames]))
+        self.move([*aside, *renames])
         self.relevelled += len(renames)
         LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
 
@@ -7044,9 +7129,7 @@ class Controller:
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
-        moved = self.ledger.move(aside)
-        if aside:
-            self.wrote(moved)
+        self.move(aside)
         self.requoted += len(aside)
         for key, level, price, shares in wanted:
             self.queued.add(key)
@@ -7354,7 +7437,7 @@ class Controller:
             # window quoted again under a new attempt (supersedable; a free withdrawal is no strike)
             self.error = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")
             why = self.error  # (1.155.43: a delete the file refuses says its own)
-            self.wrote(self.ledger.drop(pair["slug"]))
+            self.drop(pair["slug"])
             LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], why)
             return ""
         # 1.155.27 (the seventh outside audit, A6): its card's own loss line tripped during the two POSTs (check_card_stops) — withdrawn
@@ -8625,6 +8708,11 @@ class Controller:
         cut = [f"{name}从每分钟 {full:g} 次降到 {now:g} 次" for name, full, now in ((self.trade_words(), whole[0], self.trade_pace), ("其他请求", whole[1], self.read_pace)) if now < full]
         return ("⚠️ 被 Predict 拒绝过（429），已自动降速：" + "、".join(cut) + "——填的限额可能不是这把 Key 所在 App 的，或档位变了；核对后改那两项，或重启后恢复；") if cut else ""
 
+    def file_wait(self, ms: int) -> int:
+        """How long a candidate held back waits on the side (``ms`` otherwise): while the ledger cannot be written, to just past the
+        file's next try — 0.6 s after a first refusal, further apart as the tries are (write_again)."""
+        return min(ms, max(0, self.write_again_ms - self.now()) + 100) if self.unwritten_ms else ms
+
     async def placement_worker(self) -> None:
         while not self.stopped():
             _, _, c = await self.queue.get()
@@ -8638,13 +8726,19 @@ class Controller:
                     # (held for the rule taker's seconds: parked for all of them and placed as they end — not tried again every
                     # HOLD_RETRY_MS meanwhile, the whole backlog through the workers each time)
                     left = self.yielding()
-                    wait = int(left * 1000) + 100 if left > 0 else HOLD_RETRY_MS
+                    wait = self.file_wait(int(left * 1000) + 100 if left > 0 else HOLD_RETRY_MS)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                self.error = core.clean_error(error) or type(error).__name__
-                LOG.warning("开盘前挂单失败 %s：%s", c["slug"], self.error)
-                wait = ERROR_RETRY_MS
+                if isinstance(error, sqlite3.Error) and self.unwritten_ms:
+                    # 1.155.46 (P1-005): its first save refused (place_pair: nothing sent, wrote has told what there is to tell) — a lock
+                    # that a write waited out before is refused now: not half a minute behind for it
+                    LOG.warning("开盘前挂单 %s：记录写不进数据库，先不发", c["slug"])
+                    wait = self.file_wait(ERROR_RETRY_MS)
+                else:
+                    self.error = core.clean_error(error) or type(error).__name__
+                    LOG.warning("开盘前挂单失败 %s：%s", c["slug"], self.error)
+                    wait = ERROR_RETRY_MS
             finally:
                 self.placing.discard(c["slug"])
                 if wait and not self.stopped():  # still queued: placed again later (unpark), the window not read again meanwhile
@@ -9389,8 +9483,9 @@ class Controller:
                     self.wound_told = True
                     unread = sum(1 for p in self.ledger.rows.values() if not p.get("accounted") and any(not order_verified(o) for o in p["orders"].values()))
                     self.notify(f"✅ 开盘前预挂已关闭：本模式的挂单已全部撤完" + (f"（{unread} 场的成交还没核对完，下次开启时接着核对）" if unread else "")
-                                + (f"；还有 {waiting} 场有成交、等结果：出结果后照常结算入账，都结算完本模式才停" if waiting else ""), key="preopen:wound")
-                if not waiting:
+                                + (f"；还有 {waiting} 场有成交、等结果：出结果后照常结算入账，都结算完本模式才停" if waiting else "")
+                                + (f"；{owed}还没写进数据库，写进去后本模式才停" if (owed := self.ledger.owed_text()) else ""), key="preopen:wound")
+                if not waiting and not self.ledger.owes:  # 1.155.46 (P1-001): what the file has not taken is in this memory alone
                     LOG.info("开盘前预挂收尾完成：%s", self.winding)
                     self.stop.set()
                     return
@@ -9472,8 +9567,9 @@ class Controller:
                 for task in self.settling.values():
                     task.cancel()
                 await asyncio.gather(*self.settling.values(), return_exceptions=True)
-                if self.ledger.owes and not self.keep():  # 1.155.43: the last try before the ledger is closed
-                    LOG.error("开盘前预挂停止：%s没写进数据库（%s）；下次启动时按 Predict 核对", self.ledger.owed_text(), self.unwritten_why)
+                if self.ledger.owes and not self.keep(force=True):  # 1.155.43: the last try before the ledger is closed
+                    LOG.error("开盘前预挂停止：%s没写进数据库（%s）；预挂再启动时接着补记，整个机器人重启的话按 Predict 核对",
+                              self.ledger.owed_text(), self.unwritten_why)  # (1.155.46: LiveBot.preopen_unsaved)
         finally:
             self.alive = False  # the model trader opens orders again (LiveBot.preopen_active)
 

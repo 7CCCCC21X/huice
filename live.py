@@ -10120,9 +10120,12 @@ class LiveBot(core.Bot):
 
     # 1.155.43, what the pre-open mode's next controller takes over (preopen_stop, preopen_start): the settings rows not on file yet — an
     # operator's pause or resume, a loss line's trip (Ledger.owed; replaced, never changed) — and since when its file refuses writes,
-    # with what words (Controller.unwritten_ms, unwritten_why)
+    # with what words (Controller.unwritten_ms, unwritten_why). 1.155.46 (the tenth outside review, P1-001): and the records whose copy on
+    # file is not the last one (Ledger.left) — they stayed behind: a loss learned while the file refused was gone from the next
+    # controller's day, its loss lines and the bot's own judged without it
     preopen_owed: dict[str, Any] = {}
     preopen_unwritten: tuple[int, str] = (0, "")
+    preopen_unsaved: dict[str, str | None] = {}
 
     def preopen_pause_now(self, preopen: Any, value: bool = True) -> str:
         """The pre-open mode paused (or resumed) by an operator: in memory at once, then written. 1.154.76 (an outside audit, P0-3): a
@@ -10773,23 +10776,23 @@ class LiveBot(core.Bot):
         journal.json — took twice as long as the review had with every record in memory, and longer with every day of
         history. Record by record off the file, as before that, only when the counts cannot stand for the records (one in
         the archive that is no plain withdrawn quote) or could not be had; never kept in memory either way."""
-        from preopen import archive_share, read_archive, read_rows, review
+        from preopen import archive_share, read_archive, review
         # 1.154.26: asked twice a build of the review page (the daily summary, then the analysis) — a walk of every record
         # each, seconds of the event loop with 39,000 of them: within one build (review_scope) the second is the first's
         kept = self.review_held()
         if kept is not None and "preopen" in kept:
             return kept["preopen"]
-        out = self.preopen_review_build(archive_share, read_archive, read_rows, review)
+        out = self.preopen_review_build(archive_share, read_archive, review)
         if kept is not None:
             kept["preopen"] = out
         return out
 
-    def preopen_review_build(self, archive_share: Any, read_archive: Any, read_rows: Any, review: Any) -> dict | None:
+    def preopen_review_build(self, archive_share: Any, read_archive: Any, review: Any) -> dict | None:
         try:
             if self.preopen is not None:
                 rows, old = list(self.preopen.ledger.rows.values()), self.preopen.ledger.archived()
             else:
-                rows, old = read_rows(self.config.preopen.db), read_archive(self.config.preopen.db)
+                rows, old = self.preopen_file_rows(), read_archive(self.config.preopen.db)
         except Exception as error:
             LOG.warning("预挂复盘读取失败：%s", core.clean_error(error) or type(error).__name__)
             return None
@@ -11127,6 +11130,11 @@ class LiveBot(core.Bot):
                         elif unsettled:  # 1.154.26: ...or windows with fills whose result nobody has booked (preopen.awaiting_result)
                             self.preopen_start(wind_down="预挂模式关着，但还有已成交的场次没结算")
                             self.preopen.wound_told = True  # (nothing of it rests: no "挂单已全部撤完" notice again at every start)
+                        elif self.preopen_unsaved and left is not None:
+                            # 1.155.46 (P1-001): ...or records its last controller could not write: in this process's memory alone, and
+                            # nothing else writes that file while the mode is off. This one ends once they are on it (cancellation_turns)
+                            self.preopen_start(wind_down="预挂模式关着，但还有记录没写进数据库")
+                            self.preopen.wound_told = True
                         elif left is not None:
                             # 1.155.44: the file reads and nothing of it rests: a start that failed before the mode was switched off is
                             # over — every stop said until the next restart that the ledger does not open (preopen_unseen)
@@ -11145,6 +11153,8 @@ class LiveBot(core.Bot):
         path = self.config.preopen.db
         if path == ":memory:" or time.monotonic() - getattr(self, "preopen_tidied", -1e9) < ARCHIVE_EVERY_MS / 1000:
             return
+        if self.preopen_unsaved:
+            return  # (1.155.46: the file's copies are not the last ones: the controller that writes those moves the old records itself)
         self.preopen_tidied = time.monotonic()
         try:
             moved = archive_file(path, self.market.now_ms())
@@ -11168,9 +11178,9 @@ class LiveBot(core.Bot):
         1.154.26 — preopen.awaiting_result). Either starts a controller that only winds down (preopen_apply). None when the
         file does not read (1.155.10, A R02: it was (0, 0) — nothing to wind down, and nothing looked again until the next
         settings save or restart, while the orders it holds rested until their signed expiry)."""
-        from preopen import archive_rows, awaiting_finals, awaiting_result, read_rows, resting_orders
+        from preopen import archive_rows, awaiting_finals, awaiting_result, resting_orders
         try:
-            rows = read_rows(self.config.preopen.db)
+            rows = self.preopen_file_rows()
             held = bool(rows) or archive_rows(self.config.preopen.db) > 0  # (1.155.44: all of them archived: the same file still)
         except Exception as error:
             self.preopen_left_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_unseen
@@ -11193,10 +11203,10 @@ class LiveBot(core.Bot):
         self.preopen_blind_note(bool(getattr(ledger, "rows", None) or getattr(ledger, "archived_count", 0)))
         self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
-        owed, refused = self.preopen_owed, self.preopen_unwritten
-        self.preopen_owed, self.preopen_unwritten = {}, (0, "")
-        if owed or refused[0]:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
-            preopen.take_over(owed, *refused)
+        owed, refused, unsaved = self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved
+        self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved = {}, (0, ""), {}
+        if owed or refused[0] or unsaved:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
+            preopen.take_over(owed, *refused)  # (1.155.46: its records are this one's since it was made: Controller's constructor)
         if wind_down:  # nothing new goes out: the orders still resting are withdrawn, then it stops itself
             preopen.wind_down(wind_down)
         task = self.preopen_task = asyncio.create_task(preopen.run(), name="preopen")
@@ -11379,8 +11389,14 @@ class LiveBot(core.Bot):
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            if preopen.ledger.owes:
+                preopen.ledger.keep()  # 1.155.46 (P1-001): once more, whatever the last word was (its run() did, unless it was cut short above)
         self.preopen_owed = dict(getattr(preopen.ledger, "owed", None) or {})  # 1.155.43: what its file never took: the next controller's (preopen_start)
         self.preopen_unwritten = (int(getattr(preopen, "unwritten_ms", 0) or 0), str(getattr(preopen, "unwritten_why", "") or ""))
+        self.preopen_unsaved = {}
+        with contextlib.suppress(Exception):
+            self.preopen_unsaved = preopen.ledger.left()  # 1.155.46: ...and its records
         with contextlib.suppress(Exception):
             preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
@@ -11497,14 +11513,13 @@ class LiveBot(core.Bot):
         if the mode had lost nothing; preopen_pnl holds new orders on it) — and is tried again a minute on, not at every
         check; so, since 1.154.82, is a file that is not there (a mode that never ran has none: 0, nothing lost)."""
         from pathlib import Path
-        from preopen import read_rows
         path, day, now = self.config.preopen.db, core.beijing_day(self.market.now_ms() / 1000), time.monotonic()
         kept = getattr(self, "preopen_day_read", None)
         if kept is not None and kept[:2] == (path, day) and now < kept[3]:
             return kept[2]
         try:
             from preopen import file_day_pnl  # (1.154.76, P1-2: the changes learned on a later day too, as the running ledger counts them)
-            value = file_day_pnl(read_rows(path), day)
+            value = file_day_pnl(self.preopen_file_rows(), day)
             # 1.154.82 (an outside audit, 11-28): a file not there reads as no records (read_rows), and that 0 was kept for the rest of
             # the day: the ledger moved away for a moment at the first read, and the day's pre-open loss (−$35 against a $30 cap) was
             # out of the stop until midnight, the file back or not. Tried again a minute on, as an unreadable one is (a mode that never
@@ -11554,11 +11569,18 @@ class LiveBot(core.Bot):
         self.preopen_file_named = (mtime, now, ids, tokens)
         return ids, tokens
 
+    def preopen_file_rows(self) -> list[dict]:
+        """The pre-open mode's records off its file, no controller holding it (preopen.read_rows; its error is raised) — 1.155.46 (P1-001):
+        with what the last one could not write over the file's copies (preopen_unsaved), as the next one will have them: a loss it
+        had booked counts in the day until then as well (preopen_file_day), its fills are nobody else's (preopen_filled)."""
+        from preopen import read_rows, with_left
+        rows = read_rows(self.config.preopen.db)
+        return with_left(rows, self.preopen_unsaved) if self.preopen_unsaved else rows
+
     def preopen_rows(self) -> list[dict]:
         """The pre-open mode's ledger records: the controller's (running or stopped), else the file; [] when neither reads."""
-        from preopen import read_rows
         try:
-            return list(self.preopen.ledger.rows.values()) if self.preopen is not None else read_rows(self.config.preopen.db)
+            return list(self.preopen.ledger.rows.values()) if self.preopen is not None else self.preopen_file_rows()
         except Exception:
             return []
 
@@ -11717,7 +11739,7 @@ class LiveBot(core.Bot):
         (preopen_cards, preopen_levels): the controller's ledger, or the file while the mode is off; the share is
         preopen_review's ArchiveShare brought up to date, None when it cannot stand for the archive (then only the records
         and windows of the older days come out short, never a fill or a P&L). (None, None) when the records cannot be read."""
-        from preopen import archive_share, read_rows
+        from preopen import archive_share
         # 1.155.25: once a build — its tables all read the same records and the same share (a build in one piece always did:
         # nothing changed under it; a stepped one must be told). The running controller's alone: what is read off a file for
         # one table is let go with it, as it was
@@ -11725,7 +11747,7 @@ class LiveBot(core.Bot):
         if kept is not None and "range" in kept:
             return kept["range"]
         try:
-            rows = list(self.preopen.ledger.rows.values()) if self.preopen is not None else read_rows(self.config.preopen.db)
+            rows = list(self.preopen.ledger.rows.values()) if self.preopen is not None else self.preopen_file_rows()
         except Exception as error:
             LOG.warning("预挂%s读取失败：%s", what, core.clean_error(error) or type(error).__name__)
             return None, None
@@ -11819,12 +11841,12 @@ class LiveBot(core.Bot):
         the controller's ledger, or the file while the mode is off or stopped (1.131.2: whatever the mode's state, its fill
         is never a position for the model trader to book onto one of its own orders). The windows of the last ``days``
         days (1.131.3: 30, was 3 — an older fill still held, unredeemed or lost, read as a position nobody recorded)."""
-        from preopen import fills_by_outcome, read_rows
+        from preopen import fills_by_outcome
         self.preopen_fills_why = ""
         if self.preopen is not None:
             return dict(self.preopen.filled_by_outcome(days))  # its ledger, running or stopped
         try:
-            return fills_by_outcome(read_rows(self.config.preopen.db), self.market.now_ms(), days)
+            return fills_by_outcome(self.preopen_file_rows(), self.market.now_ms(), days)
         except Exception as error:
             self.preopen_fills_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_fills_unknown
             LOG.warning("预挂成交读取失败：%s", self.preopen_fills_why)

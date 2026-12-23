@@ -90,7 +90,7 @@ class Api:
         raise m.RemoteError(f"HTTP 404: no category {slug}")
 
 
-def controller(markets=None, **env):
+def controller(markets=None, unsaved=None, **env):
     cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_15M": "on", "STATE_DB": ":memory:",
                              "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64, "LIVE_MAX_OPEN_USD": "7000", "PREOPEN_OPEN_QUIET_MINUTES": "0",
                              "PREOPEN_MARKETS": "btc,skhynix,unitree", "PREOPEN_SHARES": "50", "PREOPEN_AHEAD_MINUTES": "60", **env})  # the tests' figures: three cards, 50 a side, an hour ahead
@@ -100,7 +100,7 @@ def controller(markets=None, **env):
     owner = types.SimpleNamespace(config=cfg, market=types.SimpleNamespace(now_ms=lambda: clock.ms), stopping=asyncio.Event(),
                                   live=types.SimpleNamespace(wallet=wallet, chain=Chain(), ready=True, api=types.SimpleNamespace(blocked_until=0.0)),
                                   live_paused=lambda: "", live_killed=lambda: "", live_exposure=lambda trades: 0.,
-                                  sim_trades=lambda: {}, live_daily_pnl=lambda trades, now: 0.)
+                                  sim_trades=lambda: {}, live_daily_pnl=lambda trades, now: 0., preopen_unsaved=unsaved or {})
     ctl = p.Controller(owner)
     api = Api(ctl, markets or [market()])
     ctl.api = ctl.cancel_api = api

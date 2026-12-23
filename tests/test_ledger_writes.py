@@ -13,17 +13,27 @@ setting. Now:
   (Ledger.owed, LiveBot.preopen_owed): a mode started again by itself does not quote past it. A loss line's trip the same;
 - a file another program holds locked stands the bot still once, not at every write (Ledger.patience).
 
+1.155.46 (the tenth outside review):
+- P1-001: the records the file did not take stayed behind with the controller a saved setting replaced: the next one read the file's
+  older copies — a loss of $9.80 stood at −$4.90 for good, and with the day's line raised it quoted on. They go over now, deletes and
+  new keys with them (Ledger.left, inherit; LiveBot.preopen_unsaved), count while no controller can be made (preopen_file_rows), and a
+  mode switched off ends once they are written;
+- P1-005: the first write refused for a lock waited sqlite3's 5 seconds out, a withdrawal at its cancel time behind it. 50 ms now, one
+  write asked for between the file's tries (Controller.asks), a lock told once it has lasted those 5 seconds.
+
 The file here refuses writes as a real one does (PRAGMA query_only: SQLite's own error at the statement, the reads go on).
 
 Run: python tests/test_ledger_writes.py
 """
 import asyncio
+import copy
 import inspect
 import json
 import pathlib
 import re
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -106,9 +116,11 @@ def bot_with(ctl, factory=None) -> L.LiveBot:
     return bot
 
 
-def again(ctl, api, clock, **env):
-    """The next controller on the same file, the same Predict (a restart)."""
-    new, _, _ = tp.controller(list(api.markets.values()), **{**ENV, "PREOPEN_DB": ctl.owner.config.preopen.db, **env})
+def again(ctl, api, clock, bot=None, **env):
+    """The next controller on the same file, the same Predict: with ``bot``, in the same process, which has what the last one's file did
+    not take (LiveBot.preopen_unsaved); without, after a restart of the whole bot."""
+    new, _, _ = tp.controller(list(api.markets.values()), unsaved=bot.preopen_unsaved if bot else None,
+                              **{**ENV, "PREOPEN_DB": ctl.owner.config.preopen.db, **env})
     new.api = new.cancel_api = api
     api.ctl = new
     new.owner.market.now_ms = lambda: clock.ms
@@ -449,10 +461,12 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                     await bot.preopen_stop("设置改变", keep=True)
                 self.assertEqual((ctl.alive, resting(api), bot.notes), (False, 6, []), "left resting for the next one")
                 self.assertEqual([call.args[0] % call.args[1:] for call in said.call_args_list],
-                                 [] if back else [f"开盘前预挂停止：1 条记录的改动没写进数据库（{WHY}）；下次启动时按 Predict 核对"])
-                new = again(ctl, api, clock)
-                self.assertEqual(new.ledger.rows[pairs[1]["slug"]].get("reason"), "最后的改动" if back else None)
-                await finish(new)
+                                 [] if back else [f"开盘前预挂停止：1 条记录的改动没写进数据库（{WHY}）；预挂再启动时接着补记，整个机器人重启的话按 Predict 核对"])
+                self.assertEqual(list(bot.preopen_unsaved), [] if back else [pairs[1]["slug"]])
+                for owner, has in ((bot, "最后的改动"), (None, "最后的改动" if back else None)):  # the same process; the whole bot restarted
+                    new = again(ctl, api, clock, owner)
+                    self.assertEqual(new.ledger.rows[pairs[1]["slug"]].get("reason"), has)
+                    await finish(new)
 
     def test_every_write_of_the_mode_but_a_pairs_first_is_kept(self):
         """A write put in later that raises on would end the mode again: the controller writes its records through keep / drop / move,
@@ -580,7 +594,7 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                 made = []
 
                 def factory(owner):
-                    made.append(ctl if not made else again(ctl, api, clock, **lines))
+                    made.append(ctl if not made else again(ctl, api, clock, owner, **lines))
                     if len(made) > 1 and not taken:
                         refuse(made[-1])
                     return made[-1]
@@ -617,7 +631,7 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((new.loss_rec, new.card_stops, bot.preopen_owed), (ctl.loss_rec, ctl.card_stops, {}))
                 self.assertIsNot(new.card_stops, ctl.card_stops)
                 self.assertTrue(new.card_stopped("BTC-15M", clock.ms) and new.cards_stopped() == ["BTC 15 分钟"])
-                self.assertEqual(new.daily_pnl(), -2.0 if taken else 0.0, "(the settlements' records themselves: Predict's word again, once read)")
+                self.assertEqual((new.daily_pnl(), bot.preopen_unsaved), (-2.0, {}), "(1.155.46: the settlements' records with them; it was 0.00 where the file still refused)")
                 self.assertTrue(new.withdrawing().startswith("预挂止损：今天"), new.withdrawing())
                 new.account_at, sent = clock.ms, len(api.sent)
                 await new.place_pair(fourth)
@@ -626,6 +640,7 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                 clock.ms += P.WRITE_RETRY_MAX_MS
                 await until(lambda: not new.unwritten_ms)
                 self.assertEqual((new.ledger.kept(P.LOSS_STOP_KEY)["line"], list(new.ledger.kept(P.CARD_STOP_KEY)), new.ledger.owed), (5.0, ["BTC-15M"], {}))
+                self.assertEqual(sorted(row["pnl"] for row in on_file(new).values() if row.get("accounted")), [-6.0, 4.0])
                 await bot.preopen_stop("end", keep=True)
 
     async def test_a_trips_write_that_fails_alone_is_tried_again(self):
@@ -646,15 +661,14 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             await finish(ctl)
 
     async def test_a_locked_file_stands_the_bot_still_once(self):
-        """Another program holds the file's write lock: the first write waits for it as long as ever (sqlite3's 5 seconds, a tenth of one
-        here), every one after it 50 ms — each used to stand the bot still, its withdrawals with it — until one has gone through."""
+        """Another program holds the file's write lock: a write waits 50 ms for it — each used to stand the bot still for sqlite3's 5
+        seconds, its withdrawals with it; since 1.155.46 the first one too."""
         with tempfile.TemporaryDirectory() as folder:
             ctl, api, clock, pairs, _ = await book(folder)
 
             def waits(c=ctl) -> int:
                 return c.ledger.conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            self.assertEqual((waits(), P.LOCK_WAIT_MS, P.WRITE_BUSY_MS), (5_000, 5_000, 50))
-            ctl.ledger.patience(100)
+            self.assertEqual((waits(), P.LOCK_WAIT_MS, P.WRITE_BUSY_MS), (50, 5_000, 50), "from the start")
             other = P.sqlite3.connect(ctl.owner.config.preopen.db, isolation_level=None)
             other.execute("BEGIN IMMEDIATE")
             self.assertFalse(ctl.keep([pairs[0]]))
@@ -667,8 +681,436 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             other.execute("COMMIT")
             other.close()
             ctl.write_again(ctl.write_again_ms)
-            self.assertEqual((ctl.unwritten_ms, waits(), ctl.ledger.owes), (0, 5_000, False))
+            self.assertEqual((ctl.unwritten_ms, waits(), ctl.ledger.owes), (0, 50, False))
             await finish(new)
+            await finish(ctl)
+
+    # --- 1.155.46: what the file never took goes to the next controller (P1-001) ------------------------------------------------------
+    async def test_a_loss_the_file_never_took_counts_with_the_next_controller(self):
+        """The review's own case: ten shares settled lost (−$4.90) and written; the other ten read later (−$9.80) while the file refuses; a
+        setting saved. The day's line at $6, and raised to $8: the day stands over either with the next controller, nothing goes out."""
+        for line in ("6", "8"):
+            for refuses in (False, True):  # the file takes writes again with the next controller, or only later
+                with self.subTest(line=line, refuses=refuses), tempfile.TemporaryDirectory() as folder:
+                    env = {"PREOPEN_MAX_DAILY_LOSS_USD": "6", "PREOPEN_SHARES": "20", "PREOPEN_RECONCILE": "off", "PREOPEN_PRICE": "49"}
+                    ctl, api, clock, pairs, fourth = await book(folder, **env)
+                    made = []
+
+                    def factory(owner):
+                        made.append(ctl if not made else again(ctl, api, clock, owner, **{**env, "PREOPEN_MAX_DAILY_LOSS_USD": line}))
+                        if len(made) > 1 and refuses:
+                            refuse(made[-1])
+                        return made[-1]
+                    bot = bot_with(ctl, factory)
+                    bot.preopen_start()
+                    await asyncio.sleep(0.1)
+                    first, up = pairs[0], pairs[0]["orders"]["up"]
+                    up.update(state="final", filled=10.0)
+                    first["orders"]["down"].update(state="final", filled=0.0)
+                    first.update(phase="closed", accounted=True, accounted_day=ctl.beijing_day(), pnl=-4.9, result="down")
+                    self.assertTrue(ctl.keep(first))
+                    self.assertEqual((ctl.daily_pnl(), ctl.loss_stop()), (-4.9, ""))
+                    refuse(ctl)
+                    up["filled"] = 20.0
+                    ctl.late_fill(first, up)
+                    self.assertFalse(ctl.keep(first))
+                    self.assertAlmostEqual(ctl.daily_pnl(), -9.8)
+                    self.assertTrue(ctl.loss_stop().startswith("预挂止损："), ctl.loss_stop())
+                    await bot.preopen_stop("设置改变", keep=True)
+                    self.assertEqual(list(bot.preopen_unsaved), [first["slug"]])
+                    self.assertEqual(json.loads(bot.preopen_unsaved[first["slug"]])["pnl"], first["pnl"])
+                    bot.preopen_start()
+                    new = made[1]
+                    self.assertEqual((bot.preopen_unsaved, bot.preopen_owed), ({}, {}), "handed over")
+                    self.assertAlmostEqual(new.daily_pnl(), -9.8, msg="it stood at −4.90, for good")
+                    self.assertEqual(gist(new.ledger.rows)[first["slug"]], gist(ctl.ledger.rows)[first["slug"]])
+                    self.assertEqual((new.ledger.in_step(), new.ledger.by_hash[up["hash"]]), (True, first["slug"]))
+                    self.assertEqual((bool(new.unwritten_ms), list(new.ledger.unsaved)), (refuses, [first["slug"]] if refuses else []))
+                    self.assertTrue(new.loss_stop().startswith("预挂止损："), "its line judged on the whole loss")
+                    await asyncio.sleep(0.05)
+                    new.account_at, sent = clock.ms, len(api.sent)
+                    self.assertEqual((await new.place_pair(fourth), len(api.sent)), ("held", sent))
+                    refuse(new, False)
+                    clock.ms += P.WRITE_RETRY_MAX_MS
+                    await until(lambda: not new.unwritten_ms)
+                    new.account_at = clock.ms
+                    self.assertAlmostEqual(on_file(new)[first["slug"]]["pnl"], -9.8, msg="on file in the end")
+                    self.assertTrue(new.withdrawing().startswith("预挂止损："), "the file whole again: the loss stands, and the stop with it")
+                    self.assertEqual((await new.place_pair(fourth), len(api.sent)), ("held", sent))
+                    await bot.preopen_stop("end", keep=True)
+
+    async def test_deletes_and_new_keys_go_over_with_the_records(self):
+        """A record gone, one under a new key, two that changed places, one changed — all while the file refuses: the next controller has
+        them so, every index with them, and the file follows."""
+        def indexes(ledger) -> dict:
+            return {name: copy.deepcopy(getattr(ledger, name)) for name in ("by_hash", "tries", "tries_key", "ids", "hashes", "windows", "markets", "tokens",
+                                                                              "market_name", "token_name", "scored_day")} | {
+                name: set(getattr(ledger, name)) for name in ("working", "struck", "unsure", "filled")}
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder, 6)
+            bot, slugs = bot_with(ctl), [pair["slug"] for pair in pairs]
+            bot.preopen = ctl
+            refuse(ctl)
+            ctl.drop(slugs[0])
+            ctl.move([(slugs[1], slugs[1] + "@0")])
+            ctl.move([(slugs[2], slugs[2] + "@x")])  # (2 and 3 change places)
+            ctl.move([(slugs[3], slugs[2])])
+            ctl.move([(slugs[2] + "@x", slugs[3])])
+            pairs[4]["reason"] = "改过的"
+            pairs[4]["orders"]["up"]["filled"] = 3.0
+            self.assertFalse(ctl.keep(pairs[4]))
+            want = [slugs[2], slugs[3], slugs[4], slugs[5], slugs[1] + "@0"]
+            self.assertEqual(sorted(ctl.ledger.rows), sorted(want))
+            await bot.preopen_stop("设置改变", keep=True)
+            left = bot.preopen_unsaved
+            self.assertEqual({k: v is None for k, v in left.items()}, {slugs[0]: True, slugs[1]: True, slugs[1] + "@0": False, slugs[2]: False,
+                                                                      slugs[2] + "@x": True, slugs[3]: False, slugs[4]: False})
+            self.assertEqual(gist({row["slug"]: row for row in P.with_left(P.read_rows(ctl.settings.db), left)}), gist(ctl.ledger.rows),
+                             "read meanwhile, no controller made yet: the same")
+            for order in (list(left), list(reversed(left))):  # (whichever key comes first)
+                bot.preopen_unsaved = {k: left[k] for k in order}
+                new = again(ctl, api, clock, bot)
+                self.assertEqual(gist(new.ledger.rows), gist(ctl.ledger.rows))
+                self.assertEqual((new.ledger.in_step(), indexes(new.ledger)), (True, indexes(ctl.ledger)))
+                self.assertEqual({new.ledger.holder(o["hash"])["slug"] for pair in pairs[1:] for o in pair["orders"].values()}, set(want))
+                self.assertIsNone(new.ledger.holder(pairs[0]["orders"]["up"]["hash"]))
+                self.assertEqual(set(new.ledger.unsaved), set(left), "owed still")
+                if order == list(left):
+                    await finish(new)
+            self.assertTrue(new.keep())
+            self.assertEqual((gist(on_file(new)), new.ledger.unsaved), (gist(new.ledger.rows), {}))
+            fresh = P.Ledger(ctl.settings.db)
+            self.assertEqual(indexes(fresh), indexes(new.ledger), "as a start reads it")
+            fresh.close()
+            await finish(new)
+
+    async def test_a_start_that_fails_leaves_them_for_the_next_and_counts_them_meanwhile(self):
+        """No controller can be made for a while (preopen_start_failed): the day's P&L the loss line of all three strategies is judged by,
+        and the fills nobody else has, are those the last one knew — not the file's older ones."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            made = []
+
+            def factory(owner):
+                made.append(1)
+                if len(made) == 1:
+                    return ctl
+                if len(made) == 2:
+                    raise P.sqlite3.OperationalError("unable to open database file")
+                return again(ctl, api, clock, owner)
+            bot = bot_with(ctl, factory)
+            bot.preopen_start()
+            await asyncio.sleep(0.1)
+            refuse(ctl)
+            first, gone = pairs[0], pairs[2]
+            first["orders"]["up"].update(state="final", filled=10.0)
+            first["orders"]["down"].update(state="final", filled=0.0)
+            first.update(phase="closed", accounted=True, accounted_day=ctl.beijing_day(), pnl=-4.9, result="down")
+            self.assertFalse(ctl.keep(first))
+            ctl.drop(gone["slug"])
+            await bot.preopen_stop("设置改变", keep=True)
+            with self.assertRaises(P.sqlite3.OperationalError):
+                bot.preopen_start()
+            key = (str(first["market_id"]), int(first["orders"]["up"]["index_set"]))
+            self.assertIsNone(bot.preopen)
+            self.assertEqual((bot.preopen_file_day(), bot.preopen_filled().get(key)), (-4.9, 10.0))
+            self.assertEqual({row["slug"] for row in bot.preopen_rows()}, {pair["slug"] for pair in pairs[:2]})
+            self.assertEqual(sum(row.get("pnl") or 0 for row in P.read_rows(ctl.settings.db)), 0, "(the file itself: neither)")
+            bot.preopen_start()
+            self.assertEqual((bot.preopen.daily_pnl(), bot.preopen_unsaved, sorted(bot.preopen.ledger.rows)), (-4.9, {}, sorted(pair["slug"] for pair in pairs[:2])))
+            await until(lambda: on_file(bot.preopen).get(first["slug"], {}).get("accounted"))
+            self.assertNotIn(gone["slug"], on_file(bot.preopen))
+            await bot.preopen_stop("end", keep=True)
+
+    async def test_switched_off_the_mode_ends_once_its_records_are_written(self):
+        """Every order withdrawn and nothing waited for: it stopped there, and what the file had not taken went with it."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            bot = bot_with(ctl)
+            ctl.owner.live_notify = lambda text, key="": bot.notes.append((key, text)) or True
+            bot.preopen_start()
+            await asyncio.sleep(0.1)
+            refuse(ctl)
+            ctl.wind_down("预挂模式已关闭")
+            await until(lambda: resting(api) == 0)
+            for _ in range(200):
+                clock.ms += 5 * MIN
+                await asyncio.sleep(0.02)
+                if ctl.wound_told:
+                    break
+            told = [text for key, text in bot.notes if key == "preopen:wound"]
+            self.assertEqual(len(told), 1)
+            self.assertRegex(told[0], r"^✅ 开盘前预挂已关闭：本模式的挂单已全部撤完.*；3 条记录的改动还没写进数据库，写进去后本模式才停$")
+            await asyncio.sleep(1.2)
+            self.assertFalse(bot.preopen_task.done(), "nothing rests, and it stays: it was over here")
+            bot.config = types.SimpleNamespace(preopen=types.SimpleNamespace(enabled=False, db=ctl.owner.config.preopen.db))
+            refuse(ctl, False)
+            clock.ms += P.WRITE_RETRY_MAX_MS
+            await until(lambda: bot.preopen is None)
+            self.assertEqual({(row["phase"], row.get("accounted")) for row in P.read_rows(bot.config.preopen.db)}, {("closed", True)})
+            self.assertEqual((bot.preopen_unsaved, [text for key, text in bot.notes if key == "preopen:wound"]), ({}, told))
+
+    async def test_off_with_records_owed_a_controller_is_started_to_write_them(self):
+        """The mode off, its last controller ended by itself with nothing on the book and something unwritten: started once more for that
+        alone, without a word, and over once it is written. Nothing owed: none is started."""
+        for owed in (True, False):
+            with self.subTest(owed=owed), tempfile.TemporaryDirectory() as folder:
+                ctl, api, clock, pairs, _ = await book(folder)
+                await ctl.cancel_many(pairs, "预挂模式已关闭", free=True)
+                await asyncio.gather(*ctl.settling.values(), return_exceptions=True)
+                for pair in pairs:
+                    for o in pair["orders"].values():
+                        o.update(state="final", filled=0.0, verified_ms=clock.ms)
+                    pair.update(phase="closed", accounted=True)
+                self.assertTrue(ctl.keep(pairs))
+                refuse(ctl)
+                if owed:
+                    pairs[1]["reason"] = "最后的改动"
+                    self.assertFalse(ctl.keep(pairs[1]))
+                made = []
+
+                def factory(owner):
+                    made.append(again(ctl, api, clock, owner))
+                    if len(made) == 1:
+                        refuse(made[0])
+                    return made[-1]
+                bot = bot_with(ctl, factory)
+                bot.config = types.SimpleNamespace(preopen=types.SimpleNamespace(enabled=False, db=ctl.owner.config.preopen.db))
+                bot.preopen, bot.preopen_task, ctl.alive = ctl, None, False
+                await bot.preopen_apply()
+                self.assertEqual(len(made), 1 if owed else 0)
+                if owed:
+                    self.assertEqual((made[0].winding, made[0].wound_told, made[0].ledger.rows[pairs[1]["slug"]]["reason"]),
+                                     ("预挂模式关着，但还有记录没写进数据库", True, "最后的改动"))
+                    await asyncio.sleep(0.8)
+                    clock.ms += 5 * MIN
+                    await asyncio.sleep(0.8)
+                    self.assertIs(bot.preopen, made[0], "not over before it is written")
+                    refuse(made[0], False)
+                    clock.ms += P.WRITE_RETRY_MAX_MS
+                    await until(lambda: bot.preopen is None)
+                self.assertEqual({row["slug"]: row.get("reason") for row in P.read_rows(bot.config.preopen.db)}[pairs[1]["slug"]],
+                                 "最后的改动" if owed else "预挂模式已关闭")
+                self.assertEqual((bot.preopen_unsaved, len(made), bot.notes), ({}, 1 if owed else 0, []))
+
+    async def test_the_old_records_stay_in_the_file_while_some_are_owed(self):
+        """The mode off and its start failing: the hour's move of the old records out of the file (preopen_tidy) would archive the older copy
+        of one that is owed."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            await finish(ctl)
+            bot, moved = bot_with(ctl), []
+            with patch.object(P, "archive_file", lambda path, now: moved.append(path) or 0):
+                bot.preopen_unsaved = {pairs[0]["slug"]: None}
+                bot.preopen_tidy()
+                self.assertEqual(moved, [])
+                bot.preopen_unsaved = {}
+                bot.preopen_tidy()
+                self.assertEqual(moved, [ctl.owner.config.preopen.db], "(looked at again at once: the hour is not noted for a pass not made)")
+
+    async def test_a_stop_cut_short_still_writes_and_hands_over(self):
+        """The mode's way out over its time (preopen_stop's timeout): the last write its run() makes is not reached."""
+        for back in (True, False):
+            with self.subTest(back=back), tempfile.TemporaryDirectory() as folder:
+                ctl, api, clock, pairs, _ = await book(folder)
+                bot = bot_with(ctl)
+
+                async def run():
+                    await asyncio.Event().wait()
+                ctl.run = run
+                bot.preopen_start()
+                refuse(ctl)
+                pairs[1]["reason"] = "最后的改动"
+                self.assertFalse(ctl.keep(pairs[1]))
+                if back:
+                    refuse(ctl, False)
+                await bot.preopen_stop("设置改变", keep=True, timeout=0.05)
+                self.assertEqual(list(bot.preopen_unsaved), [] if back else [pairs[1]["slug"]])
+                rows = {row["slug"]: row for row in P.read_rows(ctl.settings.db)}
+                self.assertEqual(rows[pairs[1]["slug"]].get("reason"), "最后的改动" if back else None)
+
+    # --- 1.155.46: a lock on the file (P1-005) -----------------------------------------------------------------------------------------
+    @staticmethod
+    def locked(ctl):
+        """Another program with the file's write lock."""
+        other = P.sqlite3.connect(ctl.owner.config.preopen.db, isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")
+        return other
+
+    async def test_the_first_withdrawal_does_not_wait_for_a_lock(self):
+        """The review's own measurement: the removal went out 5.0 s after its cancel time, the 5 seconds sqlite3 waits by itself."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            plain, went = api.remove_orders, []
+
+            async def remove(ids):
+                went.append(time.perf_counter())
+                return await plain(ids)
+            api.remove_orders = remove
+            other = self.locked(ctl)
+            clock.ms = pairs[0]["cancel_ms"]
+            took = []
+            for pair in pairs[:2]:
+                at = time.perf_counter()
+                await ctl.cancel_many([pair], "到时撤单或真实交易暂停", free=True)
+                took.append(went[-1] - at)
+            self.assertLess(took[0], 0.5, "(50 ms and what the machine adds)")
+            self.assertLess(took[1], 0.5)
+            self.assertEqual((resting(api), sorted(ctl.ledger.unsaved)), (2, sorted(pair["slug"] for pair in pairs[:2])))
+            self.assertEqual(ctl.hold(), "记录写不进数据库（database is locked），写得进去就继续", "nothing new meanwhile")
+            other.execute("COMMIT")
+            other.close()
+            clock.ms += P.WRITE_RETRY_MS
+            ctl.write_again(clock.ms)
+            self.assertEqual((ctl.unwritten_ms, gist(on_file(ctl))), (0, gist(ctl.ledger.rows)))
+            await finish(ctl)
+
+    async def test_a_locked_file_is_asked_once_between_its_tries(self):
+        """Dozens of writes in one turn (a big withdrawal, a ladder moved): 50 ms each. One is put to the file, the rest noted — saves, a
+        delete, a new key alike — until its next try; an error of another kind answers at once and is asked every time."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder, 8)
+            asked = []
+            for name in ("save", "save_many", "delete", "rename_many", "catch_up"):
+                def wrapped(*args, name=name, plain=getattr(ctl.ledger, name)):
+                    asked.append(name)
+                    return plain(*args)
+                setattr(ctl.ledger, name, wrapped)
+            other = self.locked(ctl)
+            for pair in pairs[:4]:
+                pair["reason"] = "改过的"
+                self.assertFalse(ctl.keep(pair))
+                self.assertFalse(ctl.keep([pair]))
+            slugs, digest = [pair["slug"] for pair in pairs], pairs[4]["orders"]["up"]["hash"]
+            ctl.drop(slugs[4])
+            ctl.move([(slugs[5], slugs[5] + "@0")])
+            self.assertEqual(asked, ["save"])
+            self.assertEqual((ctl.ledger.holder(digest), ctl.ledger.rows[slugs[5] + "@0"], ctl.ledger.in_step()), (None, pairs[5], True))
+            self.assertEqual(set(ctl.ledger.unsaved), {*slugs[:6], slugs[5] + "@0"})
+            self.assertTrue(ctl.keep([]) is False and ctl.keep() is False, "what is owed is still owed")
+            clock.ms += P.WRITE_RETRY_MS
+            self.assertFalse(ctl.keep(pairs[6]))
+            self.assertEqual((asked, ctl.write_again_ms), (["save", "save"], clock.ms + P.WRITE_RETRY_MS), "asked again when its time has come")
+            self.assertEqual(ctl.error, "", "half a second: not told")
+            other.execute("COMMIT")
+            other.close()
+            clock.ms += P.WRITE_RETRY_MS
+            self.assertTrue(ctl.keep(pairs[7]))
+            self.assertEqual((ctl.unwritten_ms, gist(on_file(ctl)), ctl.ledger.unsaved), (0, gist(ctl.ledger.rows), {}))
+            self.assertEqual({on_file(ctl)[slug].get("reason") for slug in slugs[:4]}, {"改过的"})
+            del asked[:]
+            refuse(ctl)
+            for pair in pairs[:3]:
+                self.assertFalse(ctl.keep(pair))
+            self.assertEqual(asked, ["save"] * 3, "read-only: it answers at once, each write is asked for")
+            with self.assertRaises(TypeError):  # (a record that cannot be written because of itself: never noted as owed)
+                ctl.ledger.note({**pairs[0], "bad": object()})
+            refuse(ctl, False)
+            await finish(ctl)
+
+    async def test_a_short_lock_is_not_told_a_long_one_once(self):
+        """What a write waited out in silence is a refusal now: the operator hears of it once it has lasted those 5 seconds."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            told = []
+            ctl.owner.live_notify = lambda text, key="": told.append(text) or True
+            other = self.locked(ctl)
+            self.assertFalse(ctl.keep(pairs[0]))
+            ctl.keep_loss({"day": "2026-11-06", "line": 5.0, "pnl": -6.0, "at": 1})
+            self.assertEqual((told, ctl.error, ctl.hold()), ([], "", "记录写不进数据库（database is locked），写得进去就继续"))
+            self.assertIn("记录写不进数据库：已 0 秒（database is locked）", ctl.unwritten_text(clock.ms))
+            began = clock.ms
+            while not told and clock.ms - began < 60_000:
+                clock.ms += 500
+                ctl.write_again(clock.ms)
+            self.assertEqual((clock.ms - began, told), (7_500, ["⚠️ 开盘前预挂：记录写不进数据库（database is locked）：挂着的单留着、撤单照常，先不挂新的，写得进去时自动补记"]))
+            clock.ms += 20_000
+            ctl.write_again(clock.ms)
+            self.assertEqual(len(told), 1)
+            other.execute("COMMIT")
+            other.close()
+            clock.ms += P.WRITE_RETRY_MAX_MS
+            ctl.write_again(clock.ms)
+            self.assertEqual((ctl.unwritten_ms, ctl.ledger.kept(P.LOSS_STOP_KEY)["line"]), (0, 5.0))
+            await finish(ctl)
+
+    async def test_the_last_try_before_the_close_is_made_whatever_was_said_before(self):
+        """A lock refused a write a moment ago and is gone: the mode's way out asks once more (the next try's time is not waited for)."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            bot = bot_with(ctl)
+            bot.preopen_start()
+            await asyncio.sleep(0.2)
+            other = self.locked(ctl)
+            pairs[1]["reason"] = "最后的改动"
+            self.assertFalse(ctl.keep(pairs[1]))
+            other.execute("COMMIT")
+            other.close()
+            self.assertFalse(ctl.asks(), "(its next try is still ahead: the clock stands)")
+            ctl.ledger.keep, plain = (lambda rows=(), plain=ctl.ledger.keep: (asked.append(1), plain(rows))[1]), ctl.ledger.keep
+            asked = []
+            await bot.preopen_stop("设置改变", keep=True)
+            self.assertEqual((asked, bot.preopen_unsaved), ([1], {}), "once: by its run()")
+            self.assertEqual({row["slug"]: row.get("reason") for row in P.read_rows(ctl.settings.db)}[pairs[1]["slug"]], "最后的改动")
+
+    async def test_a_window_held_back_by_the_file_goes_right_after_its_next_try(self):
+        """A lock of a tenth of a second as a new window's record is written: refused where it was waited out before. The window waits for the
+        file's next try and a moment, not the half minute of an error (or the 5 seconds of a hold) — it would be the last in the queue."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, fourth = await book(folder)
+            other, sent = self.locked(ctl), len(api.sent)
+
+            async def turn() -> int:
+                """One turn of a placement worker: how long the candidate is put aside for."""
+                ctl.queued.add(fourth["slug"])
+                ctl.queue.put_nowait((P.queue_rank(fourth), fourth["slug"], fourth))
+                task = asyncio.create_task(ctl.placement_worker())
+                await until(lambda: fourth["slug"] in ctl.parked or len(api.sent) > sent)
+                await asyncio.sleep(0.05)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                return ctl.parked.pop(fourth["slug"], (clock.ms, None))[0] - clock.ms
+            self.assertEqual(await turn(), P.WRITE_RETRY_MS + 100, "its own first save refused")
+            self.assertEqual((ctl.error, len(api.sent), fourth["slug"] in ctl.ledger.rows), ("", sent, False), "nothing sent, and nothing told")
+            clock.ms += 200
+            self.assertEqual(await turn(), P.WRITE_RETRY_MS - 200 + 100, "held: the same moment")
+            clock.ms += 300
+            ctl.write_again(clock.ms)
+            self.assertEqual(await turn(), 2 * P.WRITE_RETRY_MS + 100, "refused again: with the file's own tries")
+            ctl.write_again_ms = clock.ms + 60_000
+            self.assertEqual(await turn(), P.HOLD_RETRY_MS, "never longer than any other hold")
+            other.execute("COMMIT")
+            other.close()
+            ctl.write_again_ms = clock.ms
+            ctl.write_again(clock.ms)
+            self.assertEqual((await turn(), len(api.sent)), (0, sent + 2))
+            # any other error of a placement: as before
+            ctl.place_pair = None
+            self.assertEqual(await turn() if not ctl.queued.clear() and api.sent.clear() is None else 0, P.ERROR_RETRY_MS)
+            self.assertIn("NoneType", ctl.error)
+            await finish(ctl)
+
+    async def test_the_hours_archive_on_a_locked_file(self):
+        """Nothing said, once more a minute on; a file that takes no write at all (a full disk) is said as before, an hour on."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            for pair in pairs:
+                for o in pair["orders"].values():
+                    o.update(state="final", filled=0.0)
+                pair.update(phase="closed", accounted=True)
+            self.assertTrue(ctl.keep(pairs))
+            clock.ms += 5 * m.DAY_MS
+            other = self.locked(ctl)
+            ctl.archive(clock.ms)
+            self.assertEqual((ctl.error, clock.ms - ctl.archived_ms, len(ctl.ledger.rows)), ("", P.ARCHIVE_EVERY_MS - 60_000, 3))
+            other.execute("COMMIT")
+            other.close()
+            refuse(ctl)
+            ctl.archive(clock.ms)
+            self.assertEqual((ctl.error, ctl.archived_ms), (f"旧记录归档失败：{WHY}（记录原样保留，不影响挂单和撤单，60 分钟后再试）", clock.ms))
+            refuse(ctl, False)
+            ctl.archive(clock.ms)
+            self.assertEqual((len(ctl.ledger.rows), ctl.ledger.archive_count()), (1, 2), "(a card's latest window stays)")
             await finish(ctl)
 
     async def test_a_file_that_refused_the_last_controller_holds_the_next(self):
