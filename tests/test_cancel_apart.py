@@ -6,7 +6,10 @@
   the loop now; the loop waits for them no longer than it would sleep.
 - A removal in its window's last stretch waits 4 s for its answer, not 12 — and is asked for again after 2 s without one.
 - A batch Predict refuses whole (one id it will not take) is split at once, the other orders of it off the book in the
-  same withdrawal; it used to be given up and the same batch sent again two seconds on.
+  same withdrawal; it used to be given up and the same batch sent again two seconds on. Both halves refused ends the splitting,
+  never the other batches' one try.
+- What the loop no longer waits for must not pile up: a stopped card's windows go one portion at a time, the next once the last is
+  answered — queued all together at the key's pace they held another card's cancel time up by six seconds.
 
 Run: python tests/test_cancel_apart.py
 """
@@ -198,21 +201,27 @@ class Apart(unittest.IsolatedAsyncioTestCase):
         again = [at for at, ids in self.sent if ids & self.ids(1)][1]
         self.assertLess(again - told[0], 250, "at once: the turn it slept to was 440 ms off")
 
-    async def test_a_late_failure_is_asked_again_once(self):
-        """A 503 after the loop has gone on: each order asked for once more, by the pair's own reconcile, as ever — the loop does not send
-        the same removals beside it."""
+    async def test_a_late_failure_is_asked_again_at_once(self):
+        """A 503 after the loop has gone on (half a second and more): the removal goes out again there and then, both orders in it, as when
+        the loop waited for it — not left to the pair's own reconcile, which asks for one order after the other: the first one's
+        request without an answer, the second stood to its signed expiry. Once: the next try is the last stretch's own, 2 s on."""
         ctl, api = await self.book(1, [50])
+        never = asyncio.Event()
 
         async def how(nth, ids):
+            if len(ids) == 1:
+                await never.wait()  # the reconcile's: one order at a time
             await asyncio.sleep(0.56 if nth == 1 else 0.05)
-            if nth == 1:
+            if nth <= 3:
                 raise m.RemoteError("HTTP 503: upstream unavailable")
         self.answer(how)
         self.turn()
-        self.assertTrue(await self.until(lambda: self.ids(0) <= set(api.removed), 4.0))
-        await asyncio.sleep(0.1)
-        self.assertEqual([len(ids) for _, ids in self.sent], [2, 1, 1])
-        self.assertLess(self.asks(0)[1], 900)
+        self.assertTrue(await self.until(lambda: len([1 for _, ids in self.sent if len(ids) == 2]) == 2, 3.0), self.sent)
+        pairs = [at - self.pairs[0]["cancel_ms"] for at, ids in self.sent if len(ids) == 2]
+        self.assertLess(pairs[1], 900)
+        await asyncio.sleep(0.6)
+        self.assertEqual(sorted(len(ids) for _, ids in self.sent), [1, 2, 2], "not at every turn")
+        self.assertTrue(await self.until(lambda: self.ids(0) <= set(api.removed), 4.0), self.sent)
 
     async def test_a_withdrawal_that_ends_during_another_ones_wait(self):
         """A card's hold withdraws a window whose own requests are still out (due passes such a pair by: its placement withdraws it); they
@@ -312,6 +321,40 @@ class Apart(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.until(lambda: self.ids(1) <= set(api.removed), 4.0), "the card's hold held the other card's window up")
         self.assertLess(self.asks(1)[0], 400)
         self.assertEqual((held["phase"], held["reason"], len([1 for _, ids in self.sent if ids & self.ids(0)])), ("closing", "SK 海力士 停牌", 1))
+
+    async def test_a_stopped_cards_windows_go_a_portion_at_a_time(self):
+        """A card its own loss line stopped (due: a portion of its windows a turn): the next portion goes once the last one is answered, as when
+        the loop waited for it — handed out at every turn they queued at the key's pace, and the windows of the other cards
+        reaching their cancel time behind them. One that does is withdrawn on time meanwhile, in a request of its own."""
+        ctl, api = await self.book(9, [1_800_000 + 60_000 * k for k in range(8)] + [700], PREOPEN_CARD_MAX_DAILY_LOSS_USD="50")
+        limit = ctl.remove_limit()
+        limit.ok, limit.cap, limit.at = 1, 2, NOW  # one id a request: a portion is two pairs (card_stop_batch)
+        self.assertEqual(ctl.card_stop_batch(), 2)
+        for k, pair in enumerate(self.pairs):
+            pair.update(key="BTC-15M" if k < 8 else "SKHYNIX-15M", start_ms=pair["cancel_ms"] + 20_000)
+        ctl.ledger.save_many(self.pairs)
+        ctl.card_stops = {"BTC-15M": {"day": ctl.beijing_day(), "line": 50.0, "pnl": -60.0, "at": ctl.now()}}
+        ctl.mark_card_stops()
+        ctl.card_checked_ms = ctl.now() + 10 ** 9  # (the stock cards' holds are not this test's)
+        go = asyncio.Event()
+
+        async def how(nth, ids):
+            if not ids & self.ids(8):
+                await go.wait()
+        self.answer(how)
+        self.turn()
+        self.assertTrue(await self.until(lambda: self.ids(8) <= set(api.removed), 4.0), "held up by the stopped card's")
+        self.assertLess(self.asks(8)[0], 400)
+        await asyncio.sleep(0.6)
+        asked = set().union(*(ids for _, ids in self.sent)) - self.ids(8)
+        self.assertEqual(asked, self.ids(0) | self.ids(1), "the soonest two windows: the first portion alone, two turns on")
+        self.assertTrue(all(ids <= self.ids(8) or not ids & self.ids(8) for _, ids in self.sent))
+        at = ctl.now()
+        go.set()
+        self.assertTrue(await self.until(lambda: not on_book(api), 6.0), on_book(api))
+        self.assertLess(ctl.now() - at, 3000, "each portion on the heels of the last one's answer")
+        firsts = {k: min(t for t, ids in self.sent if ids & self.ids(k)) for k in range(8)}
+        self.assertEqual(sorted(firsts, key=lambda k: (firsts[k], k)), list(range(8)), "the soonest window first")
 
     async def test_what_a_rate_limit_left_is_taken_on_when_its_answer_comes(self):
         """An operator's pause; the withdrawal's answer — a 429 — comes after the loop has gone on (700 ms): what it left goes in batches
@@ -504,14 +547,38 @@ class Apart(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(api.calls), 13, "down to the one id: two requests a halving")
         self.assertEqual((limit.cap, limit.soft), (0, 0), "one id's refusal says nothing of the size")
         self.assertIn("HTTP 400", r["errors"][-1])
-        # both halves refused: the request itself — given up as before, three requests, nothing "left" (the caller's per-order path has them)
+        # both halves refused: the request itself — given up as before, nothing "left" (the caller's per-order path has them)
         api = TP.BulkApi(refuse_all="HTTP 400: maintenance")
         r = await L.remove_in_batches(api, ids, L.RemoveLimit(ok=40, at=NOW), workers=4, patient=False)
-        self.assertEqual((sorted(r["failed"], key=int), r["left"], r["removed"], len(api.calls), r["halted"]), (ids, [], [], 3, "refused"))
+        self.assertEqual((sorted(r["failed"], key=int), r["left"], r["removed"], len(api.calls), r["halted"]), (ids, [], [], 5, ""))
         # too many ids at once: both halves go through — the size, noted for the next withdrawal
         api, limit = TP.BulkApi(cap=30), L.RemoveLimit(ok=40, at=NOW)
         r = await L.remove_in_batches(api, ids, limit, workers=4, patient=False)
         self.assertEqual((len(r["removed"]), [len(c) for c in api.calls], limit.soft), (40, [40, 20, 20], 40))
+
+    async def test_one_windows_refused_orders_hold_no_other_batch_back(self):
+        """A pause: every resting order in one withdrawal, both orders of one window refused by Predict, each in another half of its batch.
+        The others' batches all get their one try — both halves refused used to leave every batch not sent yet for later, one
+        pair's reconcile after the other, a minute and more on a big book — and only the refused batch's own are given up."""
+        await self.book(1)
+        ids = [str(i) for i in range(400)]
+        for workers in (1, 4, 8):
+            api = TP.BulkApi(bad={"49", "50"}, slow=0.002)
+            r = await L.remove_in_batches(api, ids, L.RemoveLimit(ok=20, cap=21, at=NOW), workers=workers, patient=False)
+            self.assertEqual((r["left"], r["halted"], r["unanswered"]), ([], "", []), workers)
+            self.assertLessEqual({"49", "50"}, set(r["failed"]))
+            self.assertLessEqual(set(r["failed"]), {str(i) for i in range(40, 60)}, "of that batch alone")
+            self.assertEqual(len(r["removed"]) + len(r["failed"]), 400)
+            self.assertLessEqual(len(api.calls), 20 + 4, "twenty batches, and what splitting the one took")
+        # every request refused: no splitting of every batch of a big book down to its orders
+        api = TP.BulkApi(refuse_all="HTTP 400: maintenance", slow=0.002)
+        r = await L.remove_in_batches(api, ids, L.RemoveLimit(ok=20, cap=21, at=NOW), workers=4, patient=False)
+        self.assertEqual((len(r["failed"]), r["left"], r["halted"]), (400, [], ""))
+        self.assertLessEqual(len(api.calls), 20 + 2 * 4 + 2)
+        # patient (a settings change, the mode switched off: in batches beside the loop, tried again): it stops there, as ever
+        api = TP.BulkApi(refuse_all="HTTP 400: maintenance", slow=0.002)
+        r = await L.remove_in_batches(api, ids, L.RemoveLimit(ok=20, cap=21, at=NOW), workers=1, patient=True)
+        self.assertEqual((r["halted"], len(api.calls), len(r["left"]), r["failed"]), ("refused", 3, 400, []))
 
     async def test_what_is_not_a_refusal_has_its_one_try(self):
         await self.book(1)

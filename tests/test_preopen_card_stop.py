@@ -476,8 +476,9 @@ async def a_day_in_rounds() -> None:
     ctl.cancel_many = cancel_many
     await loop_until(ctl, lambda: len(api.removed) >= 10)
     ctl.cancel_many = real
-    # ...the loop's passes: the four of the first, then (half a second on) the card's last window — ETH's later ones looked at in between
-    assert passes == [sorted([btc[0], eth[0], btc[1], btc[2]]), [btc[3]]], passes
+    # ...the loop's passes: the two at their cancel time, the card's next two beside them in a withdrawal of their own (1.155.44: theirs
+    # has not a request of the card's to wait for), then the card's last window — ETH's later ones looked at in between
+    assert passes == [sorted([btc[0], eth[0]]), sorted([btc[1], btc[2]]), [btc[3]]], passes
     ids = lambda names: sorted(o["id"] for s in names for o in rows[s]["orders"].values())
     assert sorted(api.removed) == ids(btc + eth[:1]) and len(api.removed) == 10, api.removed
     assert all(rows[s]["phase"] != "active" and rows[s]["reason"] == "到时撤单或真实交易暂停" and rows[s].get("free") for s in btc)

@@ -6,6 +6,8 @@
   the orders nobody here has a record of.
 - A part that fails (that list, the pre-open mode's withdrawal, the model trader's) is said in the reply beside what the others did.
 - An order somebody here withdrew a moment ago, or placed since, is no stray for a list that still shows it.
+- Requests that hang (Predict's sign-in: twelve seconds a try, each order's removal trying for itself) hold the pre-open mode's
+  withdrawal back five seconds at the most; it used to be asked for after them, never once the command was cut off at ninety.
 
 Offline. Run: python tests/test_cancel_account.py
 """
@@ -450,6 +452,87 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertIn("；新协议（/v2）的挂单列表没读到（HTTP 500: v2）", text)
 
     # --- the other forms are as they were -------------------------------------------------------------------------------------
+    # --- requests that hang -----------------------------------------------------------------------------------------------------
+    async def test_the_pre_open_mode_does_not_wait_for_requests_that_hang(self):
+        """/live cancel account, /live cancel all, the emergency stop: the model trader's part is given its time, then the pre-open mode's
+        orders go beside it; the reply waits for both and reads as ever."""
+        for words in (["account"], ["all"]):
+            with self.subTest(words[0]):
+                bot = await self.bot(preopen=True)
+                gate, remove = asyncio.Event(), self.api.remove_orders
+
+                async def hangs(ids):
+                    await gate.wait()
+                    return await remove(ids)
+                self.api.remove_orders = hangs
+                bot.LIVE_CANCEL_OWN_S = 0.3
+                began = asyncio.get_running_loop().time()
+                task = asyncio.create_task(bot.live_cancel_command(words, NOW + 1_000))
+                for _ in range(400):
+                    if not self.quoted() or task.done():
+                        break
+                    await asyncio.sleep(0.005)
+                took = asyncio.get_running_loop().time() - began
+                self.assertEqual((self.quoted(), task.done(), sorted(self.api.open)), ([], False, [self.oid]))
+                self.assertGreater(took, 0.25, "the model trader's few first, as ever")
+                gate.set()
+                text = await task
+                self.assertEqual(sorted(self.api.open), [])
+                self.assertEqual(text.split("\n")[:3], ["✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔", "恒生指数 挂涨", "已请求撤销预挂单，预挂模式已暂停。"])
+                await self.asyncTearDown()
+                self.ctl = None
+
+    async def test_a_command_cut_off_leaves_no_part_of_it_running(self):
+        bot = await self.bot(preopen=True)
+        ended = []
+
+        async def hangs(ids):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(ids)
+        self.api.remove_orders = hangs
+        bot.LIVE_CANCEL_OWN_S = 0.05
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(bot.live_cancel_command(["account"], NOW + 1_000), 0.5)
+        await asyncio.sleep(0.02)
+        self.assertEqual((ended, self.quoted()), ([[self.oid]], []))
+        self.assertFalse([t for t in asyncio.all_tasks() if t.get_name() == "live-cancel-own"])
+
+    async def test_one_command_signs_in_for_ten_seconds_at_the_most(self):
+        """Every request of the command signed in for itself, one after the other. Past its time none asks again, each failing with the
+        last try's words; a try under way is finished, and nobody else's requests are held to it."""
+        api = L.PredictApi("https://api.predict.fun/v1", "k", types.SimpleNamespace(maker="0x" + "11" * 20))
+        clock, tries = [1000.0], []
+
+        async def sign_in():
+            tries.append(clock[0])
+            clock[0] += took
+            raise m.RemoteError(f"timed out {len(tries)}")
+        api._sign_in = sign_in
+        real, L.time = L.time, types.SimpleNamespace(**{**vars(L.time), "monotonic": lambda: clock[0]})
+        self.addCleanup(setattr, L, "time", real)
+
+        async def request():
+            try:
+                await api.ensure_auth()
+            except m.RemoteError as error:
+                return str(error)
+        seen = {}
+
+        async def command(words, now_ms):
+            seen["mark"] = dict(L.SIGN_IN_TRIES.get())
+            return "|".join(await asyncio.gather(*(request() for _ in range(4))))
+        bot = await self.bot(order=False)
+        bot._live_cancel_command = command
+        took = 12.0
+        self.assertEqual(await bot.live_cancel_own(["account"], NOW), "|".join(["timed out 1"] * 4))
+        self.assertEqual((tries, seen["mark"]), ([1000.0], {"until": 1010.0, "error": None}))
+        took = 4.0  # (failing sooner: asked again as before, until the time is up)
+        self.assertEqual(await bot.live_cancel_own(["account"], NOW), "timed out 2|timed out 3|timed out 4|timed out 4")
+        self.assertIsNone(L.SIGN_IN_TRIES.get(), "the command's own")
+        self.assertEqual([await request(), await request()], ["timed out 5", "timed out 6"], "nobody else's")
+
     async def test_cancel_all_reads_its_orders_first_as_before(self):
         bot = await self.bot()
         self.api.open["778"] = stray("778")
@@ -464,4 +547,7 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=False, argv=[sys.argv[0]]).result
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print("CANCEL_ACCOUNT_OK")

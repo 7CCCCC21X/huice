@@ -942,7 +942,8 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
 
     1.155.44 (the read-only audit, P3-034): but a batch Predict refuses whole is split when impatient too, its halves sent at once:
     one order it would not take (or a batch too big by then) kept every other of the batch on the book till the caller's
-    next try, which sent the same batch again. Both halves refused: the request itself, given up (failed, as before).
+    next try, which sent the same batch again. Both halves refused — a window's orders, or every request: this withdrawal splits
+    no more, what is refused from then on given up whole (failed, as before), every other batch still getting its one try.
     ``answer_s(ids)``: how many seconds a batch's request waits for its answer (REMOVE_WAIT) — None: API_TIMEOUT, as ever.
 
     1.141.1: a refusal of the request itself — SYSTEMIC_STATUSES, or both halves of a split refused whole (neither one id
@@ -965,7 +966,7 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
     front: collections.deque = collections.deque()  # batches that go before new ones: a retry, a split's halves, a tail left out
     out: dict[str, Any] = {"removed": [], "noop": [], "unanswered": [], "failed": [], "left": [], "requests": 0, "limited": 0,
                            "seconds": 0.0, "biggest": 0, "errors": [], "halted": ""}
-    state = {"allowed": max(1, int(workers)), "cooled": 0.0, "halted": False, "busy": 0}
+    state = {"allowed": max(1, int(workers)), "cooled": 0.0, "halted": False, "busy": 0, "split": True}
     started = time.monotonic()
     if progress is not None:
         progress.clear()
@@ -1072,9 +1073,11 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
         if kind == "refused" and fam is not None:
             fam["refused"] = fam.get("refused", 0) + 1
             if fam["refused"] >= 2:  # both halves refused whole: neither one id nor the size — the request itself
-                stop_here(batch, why, "refused")
-                return
-        if len(batch["ids"]) > 1 and (kind == "refused" or (patient and len(batch["ids"]) > REMOVE_START)):
+                if patient:
+                    stop_here(batch, why, "refused")
+                    return
+                state["split"] = False  # (1.155.44: impatient, never a reason to keep the others' one try from going out)
+        if len(batch["ids"]) > 1 and (kind == "refused" and state["split"] or (patient and len(batch["ids"]) > REMOVE_START)):
             family_done(batch["fam"], False)  # the halves are a family of their own: this batch is not whole
             half, fam = len(batch["ids"]) // 2, {"n": len(batch["ids"]), "left": 2, "whole": True}
             # queued behind the halves already waiting (breadth first, 1.141.1): a split's two halves go out side by side, so a
@@ -1134,8 +1137,6 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
     out["left"] = [i for batch in front for i in batch["ids"]] + list(pending)
-    if not patient and out["halted"] == "refused":  # refused, not kept back: the caller's per-order path takes them on, as when each batch had its one try
-        out["failed"], out["left"] = out["failed"] + out["left"], []
     out["seconds"] = time.monotonic() - started
     note()
     return out
@@ -1177,6 +1178,10 @@ LIVE_UNREAD: contextvars.ContextVar = contextvars.ContextVar("live_unread", defa
 # (LiveBot.live_cancel_lines). One dict on the bot, a second stop or cancel beside the first (the page's, Telegram's) emptied it
 # while the first waited for its pause to be written: the first's pre-open "没撤成" gone, its reply a green ok
 LIVE_CANCEL_LINES: contextvars.ContextVar = contextvars.ContextVar("live_cancel_lines", default=None)
+# 1.155.44: how long one cancel command of the model trader's goes on signing in: {"until": monotonic, "error": the last failure} —
+# PredictApi.ensure_auth, LiveBot.live_cancel_own. Each of its requests signed in for itself, one after the other (auth_lock): with
+# Predict's sign-in hanging, four orders' removals waited their twelve seconds each, and the command was cut off at ninety
+SIGN_IN_TRIES: contextvars.ContextVar[dict | None] = contextvars.ContextVar("sign_in_tries", default=None)
 
 
 class SendRefused(core.RemoteError):
@@ -1377,7 +1382,15 @@ class PredictApi:
         async with self.auth_lock:
             if self.fresh():  # 1.150.0: signed in by the caller ahead in the queue — its token serves this one too
                 return
-            await self._sign_in()
+            tries = SIGN_IN_TRIES.get()
+            if tries is not None and tries["error"] is not None and time.monotonic() >= tries["until"]:
+                raise tries["error"]  # (1.155.44: this command has had its time for it — its other requests do not ask again)
+            try:
+                await self._sign_in()
+            except core.RemoteError as error:
+                if tries is not None:
+                    tries["error"] = error
+                raise
 
     async def authenticate(self) -> str:
         """A sign-in now (the background renewal, /control): single-flight with ensure_auth's — it waits for one already
@@ -10106,6 +10119,9 @@ class LiveBot(core.Bot):
                     + ("会恢复挂单" if value else "仍是暂停"))
         return ""
 
+    LIVE_CANCEL_OWN_S = 5.0       # 1.155.44: a cancel command's model-trader part has this long before the pre-open mode's starts beside it
+    LIVE_CANCEL_SIGN_IN_S = 10.0  # ...and goes on signing in for this long, a try under way finished
+
     async def live_cancel_others(self, words: list[str], now_ms: int) -> str:
         preopen = getattr(self, "preopen", None)
         if preopen is not None and words:
@@ -10116,13 +10132,20 @@ class LiveBot(core.Bot):
                 if matches and words[0] not in {"all", "account"}:
                     await preopen.cancel_many(matches, "管理员撤单")
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
-                result = await self.live_cancel_own(words, now_ms)  # 1.141.1: the model trader's own few first
+                # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
+                # that hang (a sign-in: twelve seconds a try) held its withdrawal back until the command was cut off, never asked for
+                own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
                 try:
-                    line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
-                except Exception as error:  # 1.155.44 (P2-007): said beside what was done, not in its place
-                    LOG.exception("撤单命令：预挂这一部分出错")
-                    line = (f"预挂单没撤成（{core.clean_error(error) or type(error).__name__}）："
-                            + ("本模式的撤单循环接着撤" if getattr(preopen, "alive", False) else "再发一次"))
+                    await asyncio.wait({own}, timeout=self.LIVE_CANCEL_OWN_S)
+                    try:
+                        line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
+                    except Exception as error:  # 1.155.44 (P2-007): said beside what was done, not in its place
+                        LOG.exception("撤单命令：预挂这一部分出错")
+                        line = (f"预挂单没撤成（{core.clean_error(error) or type(error).__name__}）："
+                                + ("本模式的撤单循环接着撤" if getattr(preopen, "alive", False) else "再发一次"))
+                    result = await own
+                finally:
+                    own.cancel()  # (the command cut off: its part with it, as when it was awaited here; nothing once it is done)
                 self.live_cancel_lines["preopen"] = line  # (1.154.76: the stop's and the page's verdict read it — live_cancel_failed)
                 try:
                     status = preopen.status()
@@ -10140,12 +10163,15 @@ class LiveBot(core.Bot):
         """The model trader's part of a cancel command (_live_cancel_command), an error of its own said in its line of the reply.
         1.155.44 (the read-only audit's P2-007): raised through live_cancel_others, it was the whole reply — the pre-open mode paused
         and nothing saying so, its withdrawal (withdraw_all) never asked for."""
+        signing = SIGN_IN_TRIES.set({"until": time.monotonic() + self.LIVE_CANCEL_SIGN_IN_S, "error": None})
         try:
             return await self._live_cancel_command(words, now_ms)
         except Exception as error:
             LOG.exception("撤单命令：原策略这一部分出错")
             return (f"❌ 原策略的撤单中途出错（{core.clean_error(error) or type(error).__name__}），可能没撤完："
                     "/live 看还有没有挂着的，再发一次")
+        finally:
+            SIGN_IN_TRIES.reset(signing)
 
     def live_cancel_failed(self, text: str) -> bool:
         """Whether a /live cancel all|account (or the emergency stop's) left something it could not withdraw (1.154.76, an outside audit,

@@ -4730,6 +4730,8 @@ class Controller:
         # pairs a one-try withdrawal has asked for and not heard of yet (asked_lately): slug -> (when it was sent, whose mark)
         self.asides: dict[asyncio.Task, list[dict]] = {}
         self.asking: dict[str, tuple[int, object]] = {}
+        self.portion: set[str] = set()  # ...the pairs of a stopped card due() handed out this turn, not at their cancel time yet
+        self.portion_task: asyncio.Task | None = None  # ...and the withdrawal of the last such portion
         self.singles = asyncio.Semaphore(CANCEL_SINGLES)
         self.bulk_progress: dict = {}  # the batch withdrawal under way (live.remove_in_batches), for the status
         self.bulk_last: dict = {}  # ...and the last one's figures
@@ -8342,6 +8344,7 @@ class Controller:
         blocked = bool(self.withdrawing())  # an operator's stop withdraws the active pairs; not the stop itself (on_stop decides), not an account not verified yet
         stops = self.card_stop_until  # 1.155.24: a card its own loss line stopped — its windows that start before the day's end (card_stopped), the others left resting
         out, stopped = [], []
+        self.portion = set()
         soonest = float("inf")  # 1.155.41: the soonest cancel time still ahead (next_cancel_ms: the loop wakes for it, cancel_nap)
         for p in self.ledger.pending():  # (1.154.20: the records not accounted — this runs twice a second)
             if p.get("accounted"):
@@ -8363,14 +8366,18 @@ class Controller:
                 if stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0):
                     stopped.append(p)
         self.next_cancel_ms = soonest
-        if stopped:
+        # (1.155.44: the next portion once the last one has been answered, as when the loop waited for it: handed out every turn they
+        # queued at the key's pace, and a window at its cancel time behind them — six seconds, past its orders' signed expiry)
+        if stopped and (self.portion_task is None or self.portion_task.done()):
             # 1.155.24: one round of the batch withdrawal's requests a pass, the soonest window first; the rest at the next
             # passes, half a second apart. A card's whole day taken in one pass (BTC 5-minute stopped at ten in the morning: some
             # 2,000 pairs — 44 requests of 99 ids, four at a time) held this loop for its eleven rounds: seconds in which no other
             # card's window reaching its cancel time was looked at, its orders left to their signed expiry. (The stock cards'
             # hold withdraws the next hour's alone: check_cards.) A far window off the book a few seconds later loses nothing
             stopped.sort(key=lambda p: p["cancel_ms"])
-            out += stopped[:self.card_stop_batch()]
+            stopped = stopped[:self.card_stop_batch()]
+            self.portion = {p["slug"] for p in stopped}
+            out += stopped
         return sorted(out, key=lambda p: p["cancel_ms"])
 
     def beside(self, work: Any, pairs: list[dict]) -> asyncio.Task:
@@ -9314,8 +9321,10 @@ class Controller:
             due = self.due(now)
 
             def also(pairs: list[dict]) -> list[dict]:
+                # (one whose reconcile runs already too: in its last stretch the loop asks for the removal again itself, below — a
+                # reconcile asks for one order after the other, and the second stands until the first is answered)
                 have = {p["slug"] for p in due}
-                return [p for p in pairs if p["slug"] not in have and p["slug"] not in self.cancelling]
+                return [p for p in pairs if p["slug"] not in have]
             # 1.155.44: the loop's withdrawals that have ended since the last turn, a card's hold's just now included (asides_done): what
             # they left is this turn's to take on
             ended, left = self.asides_done()  # (left, 1.155.14: the ids a withdrawal could not send — a rate limit)
@@ -9329,8 +9338,15 @@ class Controller:
                     # What one try leaves, the loop takes on as it always took on a closing pair's, from this turn on: a window in
                     # its last stretch every SPRINT_MS (sprint, below), the rest in batches beside this loop (bulk_task) or each
                     # by its own reconcile (remove_pairs, book_due)
-                    # 1.155.44: ...and it no longer waits for Predict's answers past its own sleep (answers)
-                    await self.answers(self.beside(self.cancel_many(active, "到时撤单或真实交易暂停", free=True, patient=False), active))
+                    # 1.155.44: ...and it no longer waits for Predict's answers past its own sleep (answers). A stopped card's portion is
+                    # a withdrawal of its own, behind the windows at their cancel time (theirs ends with their own answers)
+                    jobs = []
+                    for part in ([p for p in active if p["slug"] not in self.portion], [p for p in active if p["slug"] in self.portion]):
+                        if part:
+                            jobs.append(self.beside(self.cancel_many(part, "到时撤单或真实交易暂停", free=True, patient=False), part))
+                            if part[0]["slug"] in self.portion:
+                                self.portion_task = jobs[-1]
+                    await self.answers(*jobs)
                     ended, unsent = self.asides_done()
                     left |= unsent
                     due += also(ended)  # (theirs are in due already — but for a pair still being placed as the turn began: see due)
