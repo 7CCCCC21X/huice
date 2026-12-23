@@ -617,10 +617,12 @@ class Ledger:
         return out
 
     def day_rebate(self, day: str) -> float:
-        """1.155.20: the maker rebate (pair_rebate) on the fills of the records day_pnl sums — those accounted on a Beijing day."""
+        """1.155.20: the maker rebate (pair_rebate) on the fills of the records accounted on a Beijing day. 1.155.46 (the tenth outside
+        review, P3-001): over the records with a fill, not the ones day_pnl sums — those with a P&L: 24 and 26 shares filled at 48¢ and
+        the 24's side won is $24.00 paid and $24.00 back, a P&L of nothing, and its rebate was left out (the review page had it)."""
         if not self.in_step():
             self.reindex()
-        return sum(pair_rebate(p) for p in (self.scored.get(day) or {}).values() if p.get("accounted_day") == day)
+        return sum(pair_rebate(p) for p in self.filled.values() if p.get("accounted_day") == day)
 
     def holder(self, digest: str) -> dict | None:
         """The record one of whose orders has this hash (Controller.before_send). By the index: the walk it replaces went
@@ -6040,8 +6042,8 @@ class Controller:
         pair_usd = self.settings.pair_usd if pair_usd is None else pair_usd
         side_usd = self.settings.side_usd if side_usd is None else side_usd
         limit = self.settings.max_open_usd  # 0: none (1.132.3) — the balance (one pair's worth) and the per-order cap still hold
-        if limit and self.risk() + pair_usd > limit + 1e-9:
-            return f"预挂资金上限不足：已预留 {self.risk():.2f}U，再挂一场双边要 {pair_usd:g}U，限额 {limit:g}U（PREOPEN_MAX_OPEN_USD）"
+        if limit and (reserved := self.risk()) + pair_usd > limit + 1e-9:  # (1.155.46, OPT-002: a walk of every record not accounted — one, not another for the words)
+            return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:g}U，限额 {limit:g}U（PREOPEN_MAX_OPEN_USD）"
         if (usable := self.usable_balance()) < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
             return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:g}U）"
         if side_usd > self.owner.config.live_max_order_usd:

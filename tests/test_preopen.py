@@ -889,6 +889,15 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         c2 = p.candidate(market("btc", at=NOW + 30 * 60_000, mid=9), NOW, ctl.owner.config, ctl.settings)
         self.assertEqual((await ctl.place_pair(c2), len(api.sent)), ("held", 2))
         self.assertIn("已预留 49.00U，再挂一场双边要 49U，限额 50U", ctl.error)
+        # 1.155.46 (the tenth outside review, OPT-002): the reservation is a walk of every record not accounted — one for the answer,
+        # over the limit too (it was walked again for the words), none with no limit set
+        walks, risk = [], ctl.risk
+        ctl.risk = lambda: walks.append(1) or risk()
+        said = "预挂资金上限不足：已预留 49.00U，再挂一场双边要 49U，限额 50U（PREOPEN_MAX_OPEN_USD）"
+        for limit, words, n in ((50, said, 1), (98, "", 1), (0, "", 0)):
+            ctl.settings = dataclasses.replace(ctl.settings, max_open_usd=limit)
+            walks.clear()
+            self.assertEqual((ctl.budget_problem(), len(walks)), (words, n), limit)
         await self.finish(ctl)
 
     async def test_discovery_reads_a_few_windows_a_pass_and_a_failed_read_strands_nothing(self):

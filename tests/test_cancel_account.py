@@ -11,7 +11,8 @@
 - 1.155.46, the tenth outside review. P1-003: whatever the command — all (the emergency stop's), account, one order's id — every order
   whose id is known is asked to be withdrawn before any list, one of unknown state with it: that one waited for the list under every
   form, "all" for every order. P1-004: each protocol's list is whole, or the reply says it is not; the pre-open mode's snapshot fills
-  in the new protocol's only when that mode read it.
+  in the new protocol's only when that mode read it. OPT-001: the ids an answer names are gone through once, not again for every order
+  on the account. OPT-003: "all" and "account" are no order's id — the pre-open mode's records are not looked through for one.
 
 Offline. Run: python tests/test_cancel_account.py
 """
@@ -62,10 +63,42 @@ def wire(api) -> list[str]:
     return log
 
 
+class Walked(list):
+    """A list that counts how often it is gone through."""
+    walks = 0
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
+
+
+class CountedId(str):
+    """An order's id, counting how often one is looked up in (or put into) a set or a dict."""
+    hashes = 0
+
+    def __hash__(self):
+        CountedId.hashes += 1
+        return super().__hash__()
+
+
+class Rows(dict):
+    """The pre-open mode's records, noting which function goes through all of them."""
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.by: list[str] = []
+
+    def values(self):
+        self.by.append(sys._getframe(1).f_code.co_name)
+        return super().values()
+
+
 class CancelAccount(unittest.IsolatedAsyncioTestCase):
     ctl = None
 
     async def asyncTearDown(self):
+        await self.close()
+
+    async def close(self):
         if self.ctl is not None:
             for task in self.ctl.settling.values():
                 task.cancel()
@@ -763,6 +796,91 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n恒生指数 挂涨")
         self.assertEqual(await bot.live_cancel_command(["all"], NOW + 2_000), "没有真实挂单可撤。")
         self.assertEqual(await bot.live_cancel_command([self.oid], NOW + 2_000), f"没有订单号为 {self.oid} 的真实挂单（/live 查看）")
+
+    # --- what is looked through, and how often (OPT-001, OPT-003) ---------------------------------------------------------------
+    @staticmethod
+    def counted(bot) -> list:
+        """The withdrawal of orders without a record, its answers' "removed" counting how often each is gone through."""
+        real, answers = bot.live_remove_unrecorded, []
+
+        async def spy(ids, v2, **how):
+            result = await real(ids, v2, **how)
+            result["removed"] = Walked(result["removed"])
+            answers.append(result["removed"])
+            return result
+        bot.live_remove_unrecorded = spy
+        return answers
+
+    async def test_the_accounts_other_orders_are_dropped_by_one_pass_over_the_answer(self):
+        """A set of the whole answer was made for every order still listed: three thousand held the bot 0.1–0.3 s."""
+        walks = []
+        for n in (4, 60):
+            bot = await self.bot(order=False)
+            rows = [stray(str(9_000 + k), f"0x{9_000 + k:x}") for k in range(n)]
+            self.api.open.update({r["id"]: r for r in rows})
+            bot.live_note_unknown(rows, NOW)
+            self.assertEqual(len(bot.live_unknown_open), n)
+            remove = self.api.remove_orders
+
+            async def one_stays(ids, remove=remove):
+                got = await remove([i for i in ids if i != "9000"])
+                return {"removed": got["removed"], "noop": [*got.get("noop", []), *(i for i in ids if i == "9000")]}
+            self.api.remove_orders = one_stays
+            answers = self.counted(bot)
+            text = await bot.live_cancel_command(["account"], NOW + 1_000)
+            self.assertIn(f"账户上无记录的挂单 {n} 张：Predict 确认撤掉 {n - 1} 张，1 张称无需撤", text)
+            self.assertEqual([u["id"] for u in bot.live_unknown_open], ["9000"], "those withdrawn off the list, the other kept")
+            walks.append(answers[0].walks)
+        self.assertEqual(walks[0], walks[1], "as often for sixty orders as for four")
+
+    async def test_the_sweep_goes_through_its_answer_and_its_ids_once(self):
+        walks, looked = [], []
+        for n in (5, 40):
+            bot = await self.bot(order=False)
+            row = lambda k, mid: {"id": str(k), "status": "OPEN", "amount": "1", "market": {"id": mid}, "order": {"tokenId": "1011", "hash": f"0x{k:x}"}}
+            rows = [row(7_000 + k, "101") for k in range(n)] + [row(8_000 + k, "555") for k in range(n)]  # (the second half: another market's, a manual order's)
+            bot.live_known_markets = lambda: ({"101": "恒生指数"}, {})
+            notes = []
+            bot.live_notify = lambda text, key="", notes=notes: notes.append(text)
+            bot.live_note_unknown(rows, NOW - 200_000)
+            bot.live_unknown_first = {CountedId(i): at for i, at in bot.live_unknown_first.items()}
+            gone = {str(7_000 + k) for k in range(0, n, 5)}
+
+            async def remove(ids, gone=gone):
+                return {"removed": [i for i in ids if i in gone], "noop": [i for i in ids if i not in gone]}
+            self.api.remove_orders = remove
+            answers, CountedId.hashes = self.counted(bot), 0
+            await bot.live_orphan_sweep(NOW)
+            looked.append(CountedId.hashes / n)
+            walks.append(answers[0].walks)
+            left = [str(8_000 + k) for k in range(n)]
+            self.assertEqual(([u["id"] for u in bot.live_unknown_open], [str(i) for i in bot.live_unknown_first]), (left, left), "answered either way: off both lists")
+            self.assertEqual([o["id"] for o in bot.live_orphans], sorted(gone))
+            self.assertIn(f"撤掉 {len(gone)} 张", notes[-1])
+            self.assertIn(f"Predict 称 {n - len(gone)} 张无需撤", notes[-1])
+        self.assertEqual(walks[0], walks[1], "the answer: as often for forty orders as for five")
+        self.assertLess(looked[1], 1.5 * looked[0], "each id: as often for forty orders as for five")
+
+    async def test_all_and_account_are_no_orders_id(self):
+        """Each looked through every record of the pre-open mode (tens of thousands) for an order called "all"; an order's id still
+        finds its window, and withdraws that window's two."""
+        for word in ("all", "account"):
+            bot = await self.bot(order=False, preopen=True)
+            self.ctl.ledger.rows = asked = Rows(self.ctl.ledger.rows)
+            text = await bot.live_cancel_command([word], NOW + 1_000)
+            self.assertNotIn("live_cancel_both", asked.by, word)
+            self.assertIn("已请求撤销预挂单，预挂模式已暂停。", text)
+            self.assertEqual((self.quoted(), self.ctl.manual_pause), ([], True), word)
+            await self.close()
+        bot = await self.bot(order=False, preopen=True)
+        self.ctl.ledger.rows = asked = Rows(self.ctl.ledger.rows)
+        mine = sorted(str(o["id"]) for o in self.pairs[1]["orders"].values())
+        others = sorted(str(o["id"]) for o in self.pairs[0]["orders"].values())
+        self.assertEqual(self.quoted(), sorted(mine + others))
+        text = await bot.live_cancel_command([mine[0]], NOW + 1_000)
+        self.assertEqual(asked.by.count("live_cancel_both"), 1)
+        self.assertTrue(text.startswith("已请求撤销该场双边预挂单，预挂模式已暂停。\n"), text)
+        self.assertEqual((self.quoted(), self.ctl.manual_pause), (others, True), "that window's two, and no other's")
 
 
 if __name__ == "__main__":

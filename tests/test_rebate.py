@@ -118,6 +118,39 @@ def the_archive() -> None:
     print("THE_ARCHIVE_OK")
 
 
+def a_pnl_of_nothing() -> None:
+    """1.155.46 (the tenth outside review, P3-001): two sides filled to a P&L of exactly nothing — 24 and 26 at 48¢, the 24's side won:
+    $24.00 paid, $24.00 back — still earn their rebate. The day's figure left it out (it walked the records with a P&L), the review
+    page had it. The loss stop's sums are what they were."""
+    even = {**rec("BTC-5M", BJ(12, 8, 9), 24, 26, "up", 0.48, 200)}
+    assert even["pnl"] == 0.0 and near(P.pair_rebate(even), 50 * 0.25 * 0.02 * 0.48)  # $0.12
+    gone, unsettled = rec("BTC-5M", BJ(12, 8, 9, 5), 0, 0, ""), rec("BTC-5M", BJ(12, 8, 9, 10), 24, 26, "", 0.48, 200, False)
+    other = {**rec("NVDA-15M", BJ(12, 8, 9, 15), 24, 26, "up", 0.48, 200), "accounted_day": "2026-12-07"}
+    with tempfile.TemporaryDirectory() as folder:
+        led = P.Ledger(str(pathlib.Path(folder) / "x.preopen.sqlite3"))
+        for row in (even, gone, unsettled, other):
+            led.save(row)
+        assert near(led.day_rebate(DAY), 0.12) and near(led.day_rebate("2026-12-07"), 0.12) and led.day_rebate("2026-12-06") == 0.0
+        assert near(P.review([even, gone, unsettled], NOW)["total"]["rebate"], 0.12), "the review page's figure"
+        assert led.day_pnl(DAY) == 0 and led.day_pnl_by_card(DAY) == {} and not led.scored, "the stop's sums: no record of the day has a P&L"
+        for row in ROWS:
+            led.save(row)
+        assert near(led.day_rebate(DAY), SETTLED + 0.12) and near(led.day_pnl(DAY), sum(float(r["pnl"]) for r in ROWS if r["accounted"]))
+        # a fill written onto a record already settled counts from the moment it is known, its record saved or not (note_filled)
+        led.save(late := rec("BTC-5M", BJ(12, 8, 9, 20), 0, 0, "up", 0.48, 200))
+        before = led.day_rebate(DAY)
+        late["orders"]["up"]["filled"] = 100.0
+        led.note_filled(late)
+        assert near(led.day_rebate(DAY) - before, 100 * 0.25 * 0.02 * 0.48)
+        led.close()
+        again = P.Ledger(str(pathlib.Path(folder) / "x.preopen.sqlite3"))  # a restart: the index is made from the file
+        assert near(again.day_rebate(DAY), before)
+        again.rows["by-hand"] = {**even, "slug": "by-hand"}  # (put in past the class: the indexes are made again)
+        assert near(again.day_rebate(DAY), before + 0.12)
+        again.close()
+    print("A_PNL_OF_NOTHING_OK")
+
+
 def the_day_line() -> None:
     """/preopen's stop line: today's settled P&L, the rebate on the same records beside it (the stop is the trades' own loss)."""
     with tempfile.TemporaryDirectory() as folder:
@@ -225,6 +258,7 @@ async def run() -> None:
     the_rule()
     the_lines()
     the_archive()
+    a_pnl_of_nothing()
     the_day_line()
     await the_page()
 

@@ -5941,11 +5941,12 @@ class LiveBot(core.Bot):
                                                      f"Predict 的应答里没有 #{'、#'.join(silent[:5])}，下一轮再撤" if silent else "接口限流冷却中，下一轮再撤"))
             return
         ids = [i for i in ids if i not in unsent]
-        removed = [i for i in ids if i in set(result["removed"])]
-        noop = [i for i in ids if i not in removed]
+        gone, asked = set(result["removed"]), set(ids)  # 1.155.46 (the tenth outside review, OPT-001): once, not again for every order looked at
+        removed = [i for i in ids if i in gone]
+        noop = [i for i in ids if i not in gone]
         for i in ids:  # answered either way: not asked for again now (a noop is gone, or seen again on the next list and timed afresh)
             self.live_unknown_first.pop(i, None)
-        self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in set(ids)]
+        self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in asked]
         briefs = {i: order_brief(self.live_unrecorded_rows.get(i) or {"id": i}) + (f" {due[i]}" if due[i] not in order_brief(self.live_unrecorded_rows.get(i) or {"id": i}) else "")
                   for i in removed}
         self.live_orphans = [*self.live_orphans[-49:], *({"at": now_ms, "id": i, "brief": briefs[i]} for i in removed)]
@@ -10168,11 +10169,12 @@ class LiveBot(core.Bot):
     async def live_cancel_both(self, words: list[str], now_ms: int) -> str:
         preopen = getattr(self, "preopen", None)
         if preopen is not None and words:
-            matches = [p for p in preopen.ledger.rows.values() if any(str(o.get("id") or "") == words[0] for o in p["orders"].values())]
-            if words[0] in {"all", "account"} or matches:
+            whole = words[0] in {"all", "account"}  # 1.155.46 (the tenth outside review, OPT-003): no order is called that — every record was looked through for one
+            matches = [] if whole else [p for p in preopen.ledger.rows.values() if any(str(o.get("id") or "") == words[0] for o in p["orders"].values())]
+            if whole or matches:
                 unsaved = self.preopen_pause_now(preopen)
                 self.live_cancel_lines["pause"] = unsaved
-                if matches and words[0] not in {"all", "account"}:
+                if matches:
                     await preopen.cancel_many(matches, "管理员撤单")
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
                 # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
@@ -10565,7 +10567,9 @@ class LiveBot(core.Bot):
             return out
         # (1.155.41: those of the new protocol under /v2 — live_remove_unrecorded)
         result = await self.live_remove_unrecorded(extra, extra_v2, workers=3, patient=True, deadline=time.monotonic() + 60)  # 1.141.0: was one request for them all
-        self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in set(result["removed"])]
+        # 1.155.46 (the tenth outside review, OPT-001): the set made once — made again for every order looked at, three thousand of them held the loop 0.1–0.3 s
+        withdrawn = set(result["removed"])
+        self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in withdrawn]
         # 1.154.26 (the audit of 11-18, 2): an id Predict left out of every answer — neither removed nor "nothing to remove",
         # three tries — was counted with those it said needed no removal ("称无需撤") under a ✅: it may well still rest.
         # Counted with what was not withdrawn, the reply a ❌ asking for the command again
