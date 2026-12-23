@@ -306,7 +306,7 @@ async def journal_checks(browser, base_url, bot, X, Y):
         const E = [[BJ(11,1,8),0,0],[BJ(11,15,8),6000,-4000],[BJ(12,2,11),13643.9,-9876.5]].map(([t, ev, pnl]) => ({t, ev, pnl, sigma: 800}));
         return {A: draw(A, 343), C: draw([{t: BJ(12,2,10), ev: -99.6, pnl: -100, sigma: 0.0001}], 343), D280: draw(Dd, 280), D298: draw(Dd, 298), E280: draw(E, 280), D343: draw(Dd, 343)} }""")
     overlap = lambda a, b: a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
-    axis = lambda c: [t for t in c["texts"] if not t["cls"] and t["y"] > c["H"] - 20]
+    axis = lambda c: [t for t in c["texts"] if t["cls"] == "when"]  # (1.155.46, UI-001: by their class — by where the font puts their tops, one at 199 px of 220 was none)
     ends = lambda c: [t for t in c["texts"] if t["cls"].startswith("end")]
     assert r["A"]["circles"] == 4, r["A"]["circles"]  # the lone 11-05 point's two dots, and the last point's two
     c = r["C"]

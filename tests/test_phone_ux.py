@@ -66,13 +66,14 @@ touch = board[board.rindex("@media (pointer:coarse)"):]
 assert board.count("@media (pointer:coarse)") == 1 and "@media" not in touch[1:], "the touch screen's rules are one block, the style sheet's last"
 for rule in (".hr .tog{padding:7px 12px 7px 10px}", ".opp{padding:7px 12px}", "h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}", "h2 .secsort select{min-height:34px}",
              "summary{padding:8px 0;margin:-6px 0}", ".whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}", ".pg .pcell{padding:8px 0}",
-             ".fbar .tog,.quote a.open{position:relative}", '.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}',
+             ".fbar .tog,.quote a.open{position:relative}", '.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}', ".fbar,.fchips{row-gap:7px}",
              ".star,.grip{position:relative;z-index:1}", '.quote a.open:after{content:"";position:absolute;inset:-6px}'):
     assert rule in touch, rule
 # (the grown areas are layout-neutral: what a rule adds as padding it takes back as margin — the cards' height is the mouse's)
 phone_bar = re.search(r"@media\(max-width:560px\)\{\.fbar\{([^}]*)\}", board).group(1)
 assert "padding:6px 16px" in phone_bar and "--tap:-7px" in phone_bar, phone_bar  # the padding and the chip's border: the whole bar, never past it
 assert len(re.findall(r"--tap\s*:", board)) == 1 and board.count("var(--tap") == 1, "one place sets it, one reads it"
+assert ".fchips,.famt,#amts{align-self:stretch}#amts{display:flex}}" in board, "...and the chips as high as the rail's content, or --tap is short of its edges with another font (1.155.46)"
 
 # the review page: tiles' parts, the amounts, the market chips' row, the header, the way back up
 for rule in (".tile .s .sg{display:inline-block}", ".day .sg{display:inline-block}", "b.ok,b.bad{white-space:nowrap}", ".filters .cardchips{display:contents}",
@@ -268,6 +269,9 @@ const { chromium } = require('playwright');
 
   // --- the board ------------------------------------------------------------------------------------------------------------------
   const boardRead = () => {
+    const BAR_FONTS = [['as it is', ''], ['serif', 'body,body *{font-family:serif!important}'], ['monospace', 'body,body *{font-family:monospace!important}'], ['DejaVu', 'body,body *{font-family:"DejaVu Sans"!important}'],
+      ['lists taller', '.fbar select,.fbar input{line-height:26px!important;height:auto!important}'], ['much taller', '.fbar select,.fbar input{line-height:38px!important}'],
+      ['chips taller', '.fbar .tog{line-height:34px!important}'], ['chips lower', '.fbar .tog{line-height:12px!important}']];
     const H = e => Math.round(e.getBoundingClientRect().height * 10) / 10, vis = s => [...document.querySelectorAll(s)].filter(e => e.offsetParent);
     // where a tap lands: a point given from an element's own box (fx across it; dy from its top, its bottom or its middle)
     const hit = (e, fx, dy, edge) => { e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(), x = r.left + r.width * fx, y = (edge === 'top' ? r.top : edge === 'bottom' ? r.bottom : (r.top + r.bottom) / 2) + dy;
@@ -291,6 +295,15 @@ const { chromium } = require('playwright');
       r.lad = [Math.round((b.top - a.bottom) * 10) / 10, Math.round(a.height * 10) / 10]; c.remove(); }
     const bar = document.getElementById('fbar'), br = bar.getBoundingClientRect(), c = bar.querySelector('.tog'), cr = c.getBoundingClientRect(), x = (cr.left + cr.right) / 2, on = y => document.elementFromPoint(x, y) === c;
     r.bar = { h: Math.round(br.height * 10) / 10, y: [bar.scrollHeight, bar.clientHeight], top: on(br.top + 2), bottom: on(br.bottom - 3), gap: document.elementFromPoint(cr.left - 2.5, (cr.top + cr.bottom) / 2) === c, tap: getComputedStyle(bar).getPropertyValue('--tap').trim() };
+    // 1.155.46 (the tenth outside review, UI-002): ...and every chip of the bar — the amounts' too — whatever the font: the bar as high as its
+    // tallest thing, which with another font is the sort list or the amount box and not a chip (47 px there, 44 here)
+    r.fonts = BAR_FONTS.map(([name, css]) => { const st = document.createElement('style'); st.textContent = css; document.head.append(st);
+      const b = bar.getBoundingClientRect(), chips = [...bar.querySelectorAll('.tog')], bad = [];
+      for (const e of chips) { e.scrollIntoView({ block: 'nearest', inline: 'center' }); const k = e.getBoundingClientRect(), mid = (k.left + k.right) / 2, at = (x, y) => document.elementFromPoint(x, y);
+        for (const [what, y] of [['top', b.top + 0.75], ['bottom', b.bottom - 1.75], ['middle', (k.top + k.bottom) / 2]]) if (at(mid, y) !== e) bad.push(e.textContent + ' ' + what);
+        for (const x of [k.left + 2.5, k.right - 2.5]) for (const y of [b.top + 0.75, b.bottom - 1.75]) if (at(x, y) !== e) bad.push(e.textContent + ' corner');
+        for (const x of [k.left - 1.5, k.right + 1.5]) { const h = at(x, b.top + 1.5); if (h === e) bad.push(e.textContent + ' beside') } }
+      const out = { name, h: Math.round(b.height * 10) / 10, n: chips.length, tall: [...new Set(chips.map(H))], y: [bar.scrollHeight, bar.clientHeight], bad }; st.remove(); bar.scrollLeft = 0; return out });
     // no two tap areas over each other: each control's own box and what its ::before / ::after adds, by where a tap lands
     const taps = vis('button, a, summary, select, label.tog'), lost = [];
     for (const e of taps) { e.scrollIntoView({ block: 'center' }); const b = e.getBoundingClientRect(); if (b.top < 60 || b.bottom > innerHeight - 60) continue;  // (under the bar that sticks, or the ↑)
@@ -319,6 +332,15 @@ const { chromium } = require('playwright');
   { const { ctx, page, errors } = await open('', '#g-index .card .whyh', { viewport: { width: 900, height: 900 }, hasTouch: true, isMobile: true });  // a tablet: the bar wraps into rows
     out.boardTablet = { errors, ...(await page.evaluate(() => { const bar = document.getElementById('fbar'), c = bar.querySelector('.tog'), cr = c.getBoundingClientRect(), x = (cr.left + cr.right) / 2, on = y => document.elementFromPoint(x, y) === c;
       return { coarse: matchMedia('(pointer:coarse)').matches, wrap: getComputedStyle(bar).flexWrap, tap: getComputedStyle(bar).getPropertyValue('--tap').trim(), above: [on(cr.top - 2), on(cr.top - 4.5)], below: [on(cr.bottom + 2), on(cr.bottom + 4.5)] } })) };
+    await ctx.close(); }
+  { const { ctx, page, errors } = await open('', '#g-index .card .whyh', { viewport: { width: 580, height: 900 }, hasTouch: true, isMobile: true });
+    out.boardRows = { errors, ...(await page.evaluate(() => { const fc = document.getElementById('fchips'); fc.style.maxWidth = '260px'; const chips = [...fc.querySelectorAll('.tog')], bad = []; let pairs = 0;
+      const box = e => e.getBoundingClientRect(), rows = [...new Set(chips.map(e => Math.round(box(e).top)))];
+      for (const a of chips) for (const b of chips) { const p = box(a), q = box(b), x = (Math.max(p.left, q.left) + Math.min(p.right, q.right)) / 2, gap = q.top - p.bottom;
+        if (gap <= 0 || gap > 12 || Math.min(p.right, q.right) - Math.max(p.left, q.left) < 6) continue; pairs++;
+        for (let d = 0.25; d < gap; d += 0.25) { const h = document.elementFromPoint(x, p.bottom + d), nearer = Math.abs(d - gap / 2) < 0.75 ? null : d < gap / 2 ? a : b;  // (a tap is told to the pixel: the middle one is either's)
+          if (nearer && (h === a || h === b) && h !== nearer) bad.push([a.textContent, b.textContent, d, gap]) } }
+      return { coarse: matchMedia('(pointer:coarse)').matches, rows: rows.length, pairs, bad: bad.slice(0, 6) } })) };
     await ctx.close(); }
   console.log(JSON.stringify(out));
   await browser.close();
@@ -431,10 +453,10 @@ async def browser_check() -> None:
     t, mo = result["boardTouch"], result["boardMouse"]
     assert t["coarse"] and not mo["coarse"]
     near = lambda a, b, tol=0.6: abs(a - b) <= tol
-    # drawn taller: the header's buttons, the 机会 chips; a filter chip by the 2 px the bar has to spare
+    # drawn taller: the header's buttons, the 机会 chips; a filter chip by the 2 px the bar has to spare (1.155.46: and as high as the bar's content)
     assert len(t["hdr"]) == 5 and all(x >= 33 for x in t["hdr"]) and near(t["hdr"][0] - mo["hdr"][0], 6), (t["hdr"], mo["hdr"])
     assert t["opp"] and min(t["opp"]) >= 32 and near(t["opp"][0] - mo["opp"][0], 8), (t["opp"], mo["opp"])
-    assert near(t["chip"][0] - mo["chip"][0], 2) and near(t["bar"]["h"], 44.2) and t["bar"]["y"][0] == t["bar"]["y"][1], (t["chip"], t["bar"])  # (and the rail does not scroll up and down)
+    assert 2 <= t["chip"][0] - mo["chip"][0] <= 5 and near(t["bar"]["h"] - t["chip"][0], 13) and t["bar"]["y"][0] == t["bar"]["y"][1], (t["chip"], t["bar"])  # (and the rail does not scroll up and down)
     # the area that takes the tap: grown, the lines around it where they were
     assert t["sum"][0] >= 34 and near(t["sum"][0] - mo["sum"][0], 12) and near(t["sum"][1], mo["sum"][1], 0.2), (t["sum"], mo["sum"])
     assert t["fold"][0] >= 36 and near(t["fold"][0] - mo["fold"][0], 10) and near(t["fold"][1], mo["fold"][1], 0.2), (t["fold"], mo["fold"])
@@ -449,7 +471,15 @@ async def browser_check() -> None:
     assert t["star"] == [31, "1"] and t["tapsRead"] >= 40 and t["lost"] == [] and mo["lost"] == [], (t["star"], t["tapsRead"], t["lost"], mo["lost"])  # no area over another
     assert (t["whyOpen"], t["whyShut"], t["sumOpen"]) == ("true", "false", True), (t["whyOpen"], t["whyShut"], t["sumOpen"])  # taps at the line's far end, at the line's top edge
     assert t["over"] <= 0 and mo["over"] <= 0
-    tb = result["boardTablet"]  # the bar in rows: 3 px past a chip's edge, so two rows' chips (6 px apart) never take each other's taps
+    # 1.155.46 (UI-002): whatever the font — every chip, the amounts' too: from the bar's top edge to the line under it, its own width, nothing beside
+    # it; the bar never scrolls up and down; and the fonts tried do make the bar higher than a chip was (47 px: the reviewer's)
+    for f in t["fonts"]:
+        assert f["n"] == 8 and f["bad"] == [] and f["y"][0] == f["y"][1] and len(f["tall"]) == 1 and near(f["h"] - f["tall"][0], 13), f
+    high = {f["name"]: f["h"] for f in t["fonts"]}
+    assert near(high["lists taller"], 47) and high["much taller"] > 55 and high["chips taller"] > 55 and high["chips lower"] < 46, high
+    rows = result["boardRows"]
+    assert rows["coarse"] and rows["rows"] >= 2 and rows["pairs"] >= 3 and rows["bad"] == [], rows
+    tb = result["boardTablet"]  # the bar in rows: 3 px past a chip's edge, so two rows' chips (7 px apart) never take each other's taps
     assert tb["coarse"] and tb["wrap"] == "wrap" and tb["tap"] == "" and tb["above"] == [True, False] and tb["below"] == [True, False], tb
     print("browser ok")
 

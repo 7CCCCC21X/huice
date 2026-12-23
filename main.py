@@ -19521,7 +19521,8 @@ button.tog{font-family:inherit}.fsort select{font:inherit;font-size:12.5px;borde
 .famt input:focus,.fsort select:focus,.hotset input:focus,.panel input[type=number]:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring)}
 /* a phone: the bar is one rail that scrolls sideways (chips, sort, size), so it does not stack three rows on top of every screen */
 @media(max-width:560px){.fbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;margin:0 -16px 4px;padding:6px 16px;--tap:-7px;mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
-.fbar::-webkit-scrollbar{display:none}.fbar>*{flex:none}.fchips{flex-wrap:nowrap}.fbar .famt:after{content:"";display:block;width:12px;flex:none}}
+.fbar::-webkit-scrollbar{display:none}.fbar>*{flex:none}.fchips{flex-wrap:nowrap}.fbar .famt:after{content:"";display:block;width:12px;flex:none}
+.fchips,.famt,#amts{align-self:stretch}#amts{display:flex}}
 #stale{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--warn-bg);border:1px solid var(--warn);color:var(--text);border-radius:12px;padding:8px 12px;margin:6px 0;font-size:13px}
 body.olddata .card.hot{border:1px solid var(--line);box-shadow:var(--shadow);padding:12px 14px 10px}
 body.olddata .edge.best,body.olddata .edge.hot{border-color:transparent;background:var(--chip)}
@@ -19629,11 +19630,14 @@ input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!impo
    chips, a section's own sort list and a price ladder's rows are drawn taller; the others keep their look and the cards their
    height, and the area that takes the tap grows into the space around them: a card's 昨收 line, a section's title, "Predict ↗",
    the filter chips (the whole bar's height on a phone's one-row rail: --tap, its padding and the chip's border; 3 px a side where
-   the bar wraps into rows, so that two rows' chips never take each other's taps). "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
+   the bar wraps into rows, so that two rows' chips never take each other's taps). 1.155.46 (the tenth outside review, UI-002): on the rail a
+   chip is drawn as high as the rail's content (align-self: the rules above) — with a font whose list or box is the taller of them the chip
+   stood in the middle of it, --tap short of both edges; and the rows are 7 px apart: at 5 each took the tap nearest the other's chip.
+   "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
    areas lie over each other: where a card's first line under its name is the 昨收 line, the star and the grip keep theirs */
 .hr .tog{padding:7px 12px 7px 10px}.opp{padding:7px 12px}h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}h2 .secsort select{min-height:34px}
 summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
-.fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}
+.fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}.fbar,.fchips{row-gap:7px}
 .star,.grip{position:relative;z-index:1}.quote a.open:after{content:"";position:absolute;inset:-6px}}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1>收盘涨跌概率</h1><div class="meta" id="meta">加载中…</div></div><div class="hr"><label class="tog"><input type="checkbox" id="showbook" checked>显示 Predict 盘口</label><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button><button type="button" class="tog" id="edit" title="调整卡片和栏目顺序、隐藏卡片或栏目、改高亮门槛">✎ 自定义</button><a class="tog" id="ctl" href="#" title="交易控制台：真实交易、订单、参数">⚙ 控制台</a><a class="tog" id="jrn" href="#" title="模拟交易复盘：每笔证据、导出">📒 复盘</a></div></header>
@@ -21467,7 +21471,7 @@ function evCurve(pts,width){  // 1.155.0 (the owner's screenshot of another revi
   // written shorter (the days alone; the times alone within one day), the first left out where even that does not fit
   if(marks.length===2&&evTextW(txt[0])+evTextW(txt[1])+20>pw){txt=marks.map(m=>one?evWhen(m).slice(6):evWhen(m).slice(0,5));
     if(evTextW(txt[0])+evTextW(txt[1])+20>pw){marks=[last.t];txt=[txt[1]]}}
-  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,"text-anchor":span===0?"middle":k===0&&marks.length>1?"start":k===marks.length-1?"end":"middle"});t.textContent=txt[k];svg.append(t)});
+  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,class:"when","text-anchor":span===0?"middle":k===0&&marks.length>1?"start":k===marks.length-1?"end":"middle"});t.textContent=txt[k];svg.append(t)});
   evHover(svg,pts,x,W,L,pw,T,H,B);
   return svg}
 // 1.155.29 (an outside UX audit, 12-17): a point of the curve read where it is — the pointer over it, or a finger on it: the moment (Beijing), the
