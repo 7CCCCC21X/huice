@@ -25493,6 +25493,7 @@ class Bot:
         # settling adds its own (sigma_note) — no pass over the samples of sixty days at every quarter hour and 5-minute mark
         self.sigma_moves: dict[str, dict[str, float]] | None = None
         self.sim_taker_seen: dict[str, int] = {}  # taker slot -> when (ms) its side was first buyable in the run of looks that still finds it so (SIM_TAKER_HOLD_SECONDS)
+        self.sim_taker_cards: dict[str, str] = {}  # ...market -> its card's key, for the markets such a run was seen on (sim_taker_unpriced, 1.155.46)
         # market -> {"end": its end (ms), "up" / "down": {price level in that side's terms: [shares the paper takers bought there and
         # the earlier resting orders were credited, shares the order resting on that side now was credited]}}: what the paper fills have
         # already taken of the asks the book still shows (sim_paper_book)
@@ -25701,6 +25702,12 @@ class Bot:
         """One card's (one record's) turn in a round over all of them: ``with self.card_guard("概率", key, name) as look:`` — an
         error inside is that card's alone and the round goes on (CardGuard, 1.155.43)."""
         return CardGuard(self, part, key, name)
+
+    def card_failed(self, part: str, key: str, since: float) -> bool:
+        """Whether this card's turn in ``part`` has raised since that moment (monotonic) — for one who asked for the card and was handed
+        nothing: an error, or nothing to price (1.155.46)."""
+        row = (self.__dict__.get("card_fault_rows") or {}).get((part, key))
+        return row is not None and row["last"] >= since
 
     def card_faults(self) -> list[dict]:
         """The cards that failed within CARD_FAULT_KEEP_S, the longest first: in what (``part``), the name, from when to when (monotonic),
@@ -32679,14 +32686,17 @@ class Bot:
         ways, kinds = self.config.sim_ways, self.config.sim_markets
         changed: list[tuple[str, dict]] = []  # written once, in one transaction
         for mk in markets.values():
-            with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): one market's error leaves the others' decisions standing
+            with self.card_guard("决策", self.card_level(mk), mk.item) as look:  # 1.155.43 (CardGuard): one market's error leaves the others' decisions standing
                 if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
                     self.sim_taker_unseen(mk)  # a look that cannot judge the market breaks its takers' runs (SIM_TAKER_HOLD_SECONDS)
                     continue  # positions filled in other kinds (SIM_MARKETS narrowed) still settle below; resting ones are withdrawn
                 self.sim_paper_seen(mk)  # the asks paper fills took that this book no longer shows are forgotten (1.150.0)
                 self.sim_quote(mk, trades, now_ms, changed)
                 self.sim_take(mk, trades, now_ms, changed)
+            if look.why:
+                self.sim_taker_unseen(mk)  # 1.155.46 (the tenth outside review, P2-001): nor does a look an error cut short judge it
         self.sim_taker_seen = {tid: at for tid, at in self.sim_taker_seen.items() if tid.rsplit("|", 2)[0] in markets}  # gone markets forgotten
+        self.sim_taker_cards = {market: key for market, key in self.sim_taker_cards.items() if market in markets}
         t2 = time.monotonic()
         opened, rekeys, unpriced = {tid for tid, _ in changed}, [], set()
         freed: dict[str, dict] = {}  # market -> a record withdrawn below by a rule: its slot is quoted again in this look (sim_requote_freed)
@@ -32977,6 +32987,8 @@ class Bot:
         or starts its run of such looks (sim_taker_seen); a side not buyable ends its run. SIM_TAKER_HOLD_SECONDS
         buys only from a run that long: a price wick that lifts the fair price for a second and falls back (Binance's
         trades are pushed as they print; Predict's book lags them) makes a side buyable for one look, not for a run."""
+        if buyable:
+            self.sim_taker_cards[mk.market] = mk.key
         for side in ("up", "down"):
             tid = f"{mk.market}|{side}|吃"
             if side in buyable:
@@ -32985,10 +32997,19 @@ class Bot:
                 self.sim_taker_seen.pop(tid, None)
 
     def sim_taker_unseen(self, mk: SimMarket) -> None:
-        """A look that cannot judge this market (the card holds, a stale or crossed book, out of scope) ends both sides'
-        runs: the edge was not seen to hold through it."""
+        """A look that cannot judge this market (the card holds, a stale or crossed book, out of scope, 1.155.46: an error on the
+        way) ends both sides' runs: the edge was not seen to hold through it."""
         for side in ("up", "down"):
             self.sim_taker_seen.pop(f"{mk.market}|{side}|吃", None)
+
+    def sim_taker_unpriced(self, key: str) -> None:
+        """1.155.46: ...and so does a look this card could not even be priced for (an error: sim_markets leaves its markets out), for
+        every market of the card. The step forgets them by themselves — they are not among its markets — the express lane, which has
+        this one card to look at and was handed nothing, did not: the run went on over it."""
+        for market in [market for market, card in self.sim_taker_cards.items() if card == key]:
+            del self.sim_taker_cards[market]
+            for side in ("up", "down"):
+                self.sim_taker_seen.pop(f"{market}|{side}|吃", None)
 
     def sim_taker_hold(self, mk: SimMarket) -> float:
         """How long a side of this market has to stay buyable before a taker buys it: SIM_TAKER_HOLD_RANGE_SECONDS on
@@ -33199,8 +33220,12 @@ class Bot:
             # hold it meanwhile, and live_requote_freed reads one clock for several keys' looks, each behind the last one's placements
             now_ms = max(now_ms, self.market.now_ms())
             trades: Any = None  # 1.154.22: the records taken only once a market is judged (a copy of the whole map: not for a key with none to judge)
-            for mk in self.sim_markets_for(key, now_ms):  # this key's markets alone: the other cards and ladders are not priced for it
-                with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): as the step's
+            began = time.monotonic()
+            markets = self.sim_markets_for(key, now_ms)  # this key's markets alone: the other cards and ladders are not priced for it
+            if not markets and self.card_failed("定价", key, began):
+                self.sim_taker_unpriced(key)  # 1.155.46
+            for mk in markets:
+                with self.card_guard("决策", self.card_level(mk), mk.item) as look:  # 1.155.43 (CardGuard): as the step's
                     if trades is None and (mk.decided or not (mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book))):
                         trades = self.sim_trades()
                     if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
@@ -33217,6 +33242,8 @@ class Bot:
                     if self.config.sim_ways != "taker":
                         self.sim_quote(mk, trades, now_ms, changed, express=True)
                     self.sim_take(mk, trades, now_ms, changed)
+                if look.why:
+                    self.sim_taker_unseen(mk)  # 1.155.46 (P2-001): as the step's
             if changed:
                 self.sim_save(changed)
                 self.sim_express_count += 1

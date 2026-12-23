@@ -9,7 +9,9 @@ stale account asked for a *failed* read, which a read never made is not. Now:
 - a record that raises is skipped, what had changed before the error is saved, the other records settle;
 - the real trader reads its orders back even in a step that raised, and the step still ends as failed;
 - 150 seconds without a sync that got through hold every new order, whatever kept it from getting through;
-- a cancellation (the job's time limit, the bot stopping) is held back by none of this.
+- a cancellation (the job's time limit, the bot stopping) is held back by none of this;
+- 1.155.46 (the tenth outside review, P2-001): a look that raised breaks its taker's run of buyable looks (SIM_TAKER_HOLD_SECONDS) as
+  one that cannot judge the market does — the run went on over it, and the taker bought on "ten seconds in a row" with one unseen.
 
 Run: python tests/test_card_faults.py
 """
@@ -265,6 +267,90 @@ async def decisions_apart() -> None:
     other.sim_index_check.assert_called()
     assert list(other.sim_trades()) == ["slug-A|up|挂"] and list(faults(other)) == ["sim_index"]
     print("DECISIONS_APART_OK")
+
+
+async def runs_broken() -> None:
+    """1.155.46 (the tenth outside review, P2-001): SIM_TAKER_HOLD_SECONDS buys a side found buyable at every look for that long. Card A
+    raises at the look five seconds in, card B is looked at as ever: B is bought at ten seconds, A only ten seconds after it was
+    first judged again — by the step or by the express lane, whether its decision raised or its price could not be worked out."""
+    slot = lambda name: f"slug-{name}|up|吃"
+    bought = lambda bot: sorted(t["key"] for t in bot.sim_trades().values() if not t.get("maker"))
+    since = lambda bot: {tid.partition("|")[0][5:]: (at - NOW) // 1000 for tid, at in bot.sim_taker_seen.items()}
+
+    def fresh():
+        bot = paper(SIM_WAYS="taker", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0")
+        bot.card_names = lambda: {name: f"{name} 卡" for name in ("A", "B")}
+        bot.sim_markets_round = lambda now_ms, only=None: [market(name, now_ms) for name in ("A", "B") if only in (None, name)]
+        return bot
+
+    async def look(bot, second, how="step"):
+        bot.market.now = NOW + second * 1000
+        if how == "step":
+            await decide(bot, bot.market.now)
+        else:
+            for name in ("A", "B"):
+                await bot.sim_express_look(name, bot.market.now)
+
+    def broken(bot, part):
+        """A's look raises in ``part``; what undoes it."""
+        kept = bot.__dict__.get(part)
+        real = getattr(bot, part)
+
+        def raising(*a, **kw):
+            of = (a[1] if len(a) > 1 else kw.get("only")) if part == "sim_markets_round" else a[0].key
+            if of == "A" or of is None:  # (every card priced in one go: A's error is the round's)
+                raise ZeroDivisionError("float division by zero")
+            return real(*a, **kw)
+        setattr(bot, part, raising)
+        return lambda: bot.__dict__.pop(part) if kept is None else setattr(bot, part, kept)
+
+    whole = fresh()  # nothing raising: both at ten seconds
+    for second in (0, 5, 10):
+        await look(whole, second)
+    assert bought(whole) == ["A", "B"], bought(whole)
+    for how in ("step", "express"):
+        for part in ("sim_take", "sim_markets_round"):
+            bot = fresh()
+            await look(bot, 0)
+            assert since(bot) == {"A": 0, "B": 0} and bought(bot) == [], (how, part, since(bot))
+            mend = broken(bot, part)
+            await look(bot, 5, how)
+            assert since(bot) == {"B": 0}, (how, part, since(bot), "A was not judged: its run is over, B's goes on")
+            assert [(r["part"], r["n"]) for r in bot.card_faults()] == [("决策" if part == "sim_take" else "定价", 1)], bot.card_faults()
+            mend()
+            await look(bot, 10)
+            assert bought(bot) == ["B"] and since(bot)["A"] == 10, (how, part, bought(bot), since(bot), "ten seconds in a row: not for A")
+            await look(bot, 19)
+            assert bought(bot) == ["B"], (how, part)
+            await look(bot, 20)
+            assert bought(bot) == ["A", "B"], (how, part, bought(bot))
+    # the makers' half of a look raising cuts it short before the taker's: not judged either
+    for how in ("step", "express"):
+        bot = paper(SIM_WAYS="both", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0", SIM_MAKER_MIN_BID="1000")
+        bot.sim_markets = lambda now_ms, only=None: [market(name, now_ms) for name in ("A", "B") if only in (None, name)]
+        await look(bot, 0)
+        mend = broken(bot, "sim_quote")
+        await look(bot, 5, how)
+        mend()
+        await look(bot, 10)
+        assert bought(bot) == ["B"], (how, bought(bot))
+    # a card with nothing to price (its odds paused, no error) is not said to have failed, an error of a minute ago is no error of now
+    bot = fresh()
+    mend = broken(bot, "sim_markets_round")
+    began = time.monotonic()
+    bot.sim_markets(NOW, "A")
+    assert bot.card_failed("定价", "A", began) and not bot.card_failed("定价", "B", began) and not bot.card_failed("决策", "A", began)
+    mend()
+    assert not bot.card_failed("定价", "A", time.monotonic() + 0.001)
+    await look(bot, 0)
+    bot.sim_markets_round = lambda now_ms, only=None: []
+    await look(bot, 5, "express")
+    assert since(bot) == {"A": 0, "B": 0}, "the express lane handed nothing without an error: as before"
+    assert bot.sim_taker_cards == {"slug-A": "A", "slug-B": "B"}
+    await look(bot, 6)
+    assert since(bot) == {} and bot.sim_taker_cards == {}, "the step: markets gone are forgotten, their cards with them"
+    assert slot("A") not in bot.sim_trades()
+    print("RUNS_BROKEN_OK")
 
 
 async def records_apart() -> None:
@@ -593,6 +679,7 @@ async def run() -> None:
     odds_apart()
     markets_apart()
     await decisions_apart()
+    await runs_broken()
     await records_apart()
     await requotes_apart()
     closes_apart()
