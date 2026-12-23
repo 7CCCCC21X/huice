@@ -81,7 +81,7 @@ async def stray_bot(legacy=True, v2=True, snapshot=True, following=(set(), set()
     fake.predict_orders, fake.predict_orders_complete = predict_orders, True
     rows = ([P.v2_row(dict(STATE))] if v2 else []) + ([dict(LEGACY)] if legacy else [])
     ledger = types.SimpleNamespace(rows={"btc-15m": {"market_id": MARKET, "name": "BTC 15 分钟", "orders": {}}})
-    bot.preopen = types.SimpleNamespace(account_rows=rows if snapshot else [], account_at=NOW if snapshot else 0, unmanaged_rows=lambda r: r,
+    bot.preopen = types.SimpleNamespace(account_rows=rows if snapshot else [], account_at=NOW if snapshot else 0, account_v2=v2, unmanaged_rows=lambda r: r,
                                         ledger=ledger, following=lambda: following)
     return bot, fake, log
 
@@ -179,7 +179,7 @@ class ReviewLive(unittest.IsolatedAsyncioTestCase):
         bot, fake, log = await stray_bot(legacy=False, snapshot=False)
         fake.predict_orders = cut
         text = await bot._live_cancel_command(["account"], NOW)
-        self.assertTrue(text.startswith("❌") and "账户挂单太多" in text, text)
+        self.assertTrue(text.startswith("❌ 读到的挂单里没有要撤的，但新协议（/v2）的挂单列表没读完整"), text)  # (1.155.46: named — it was /v1's word, 账户挂单太多)
         self.assertEqual(removals(log), [])
 
     async def test_cancel_account_leaves_an_order_its_owner_withdraws(self):

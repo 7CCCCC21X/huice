@@ -10270,7 +10270,10 @@ class LiveBot(core.Bot):
         """The model trader's orders of a cancel command — "all", "account", one order's id — and, "account", those on the account this
         bot has no record of. 1.155.44 (the read-only audit's P2-007): the records first for the whole account too, their removals
         sent by their ids with no list waited for, and the account's list read after them, for the rest (live_cancel_strays). That list
-        came first: one that could not be read, or a sign-in not there yet, left every order of the model trader resting."""
+        came first: one that could not be read, or a sign-in not there yet, left every order of the model trader resting.
+        1.155.46 (the tenth outside review, P1-003): so for "all" (the emergency stop's) and one order's id too — their list was still
+        waited for — and with an order of unknown state whose id is known among them (live_cancel_lost): it waited for that list
+        under every form of the command, resting, while the list did not answer."""
         trades = self.sim_trades()
         withdrawable = lambda t: (isinstance(t.get("live"), dict) and t["status"] == "resting"
                                   and t["live"].get("state") in {"open", "placing", "pending", "unknown"})
@@ -10297,8 +10300,11 @@ class LiveBot(core.Bot):
             self.sim_withdraw(t, "管理员撤单", now_ms)
             self.sim_save([(tid, t)])
         was_unknown = {tid for tid, t in again.items() if t["live"].get("state") == "unknown"}
+        by_id = {tid for tid in was_unknown if self.live_cancel_lost(tid, again[tid], now_ms)}  # 1.155.46: withdrawn by their ids with the rest, below
         for tid, t in again.items():
             st = t["live"]
+            if tid in was_unknown:
+                continue
             if st.get("state") == "open":  # (1.154.76: an ended record's order still open — withdrawn by this pass, below)
                 st.update(state="cancelling", cancel_why=st.get("cancel_why") or "管理员撤单", cancel_sent=0)
                 st["events"].append({"at": now_ms, "what": "管理员撤单：这笔记录已结束，订单仍挂着，现在撤掉"})
@@ -10316,7 +10322,7 @@ class LiveBot(core.Bot):
         if account:
             with contextlib.suppress(Exception):  # (before the first wait; asked again by live_cancel_strays: an error is that part's, no withdrawal's)
                 held = self.live_cancel_held()
-            await self.live_cancel_blind(acting, now_ms)  # 1.155.44: by their ids, now — a list that hangs holds none of them
+        await self.live_cancel_blind(acting, now_ms)  # 1.155.44: by their ids, now — a list that hangs holds none of them (1.155.46: whatever the command)
         list_error = ""
         try:
             if left := {tid: t for tid, t in acting.items() if t["live"].get("state") != "done"}:
@@ -10335,12 +10341,8 @@ class LiveBot(core.Bot):
         # 1.155.18 (the sixth outside audit, P2-08): ...and one still unknown with an order id — not found by this pass, or not read at all
         # (the open list unreadable: live_sync_orders raised before any record was looked at) — has its removal sent by that id too, as a
         # withdrawal sends one (sim_withdraw, D4): the stop sent nothing for it, though Predict gave it an id and it may rest
-        lost = {tid: t for tid, t in again.items() if tid in was_unknown and t["live"].get("state") == "unknown" and t["live"].get("order_id")
-                and str(t["live"]["order_id"]) not in self.live_cancels}
-        for tid, t in lost.items():
-            t["live"].update(state="cancelling", cancel_why=t["live"].get("cancel_why") or "管理员撤单", cancel_sent=0, cancel_confirmed=False)
-            t["live"]["events"].append({"at": now_ms, "what": "管理员撤单：状态未知、有订单号的订单，按订单号直接撤"})
-            self.live_save(tid, t)
+        # (1.155.46: the first pass sent it already, as a rule — here one left out of it, another request of its own out just then)
+        lost = {tid: t for tid, t in again.items() if tid in was_unknown - by_id and self.live_cancel_lost(tid, t, now_ms)}
         if lost:
             await self.live_cancel_blind(lost, now_ms)
         stray = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
@@ -10407,6 +10409,19 @@ class LiveBot(core.Bot):
         head = "❌ " if problems or failed or unknown else ("⏳ " if pending else "✅ ")
         return head + "；".join(parts) + ("" if not acting else "\n" + "、".join(f"{t['item']} {t['label']}" for t in acting.values()))
 
+    def live_cancel_lost(self, tid: str, trade: dict, now_ms: int) -> bool:
+        """An order of unknown state that Predict gave an id: asked to be withdrawn by that id, like any other (its removal is
+        live_cancel_blind's to send). Not — False, left as it is — one with no id, with a removal out already (live_cancels), or whose
+        placement is still on its way (live_placing)."""
+        st = trade["live"]
+        oid = str(st.get("order_id") or "")
+        if st.get("state") != "unknown" or not oid or oid in self.live_cancels or tid in self.live_placing:
+            return False
+        st.update(state="cancelling", cancel_why=st.get("cancel_why") or "管理员撤单", cancel_sent=0, cancel_confirmed=False)
+        st["events"].append({"at": now_ms, "what": "管理员撤单：状态未知、有订单号的订单，按订单号直接撤"})
+        self.live_save(tid, trade)
+        return True
+
     def live_cancel_held(self) -> tuple[set[str], set[str], set[str], set[str]]:
         """The ids and the hashes of the orders the pre-open mode withdraws itself (1.141.1: in its own batches, from its loop), then
         the rule taker's (rules_withdraw, beside the command): left to them by /live cancel account, never sent twice."""
@@ -10424,7 +10439,7 @@ class LiveBot(core.Bot):
         looked at ("" when all was), "read": whether the account's list — either protocol's — was}. Not a list that cannot be read, nor a
         sign-in not there yet, raises: what was withdrawn by the records stands, and the reply says so (1.155.44)."""
         preopen = getattr(self, "preopen", None)
-        cut = ""  # 1.154.26: why the account's list is not known whole ("" when it is)
+        cut: list[str] = []  # 1.154.26: why the account's list is not known whole (1.155.46: either protocol's; none when both are)
         older: set[str] = set()  # ...the ids the pre-open mode's snapshot alone names (not this command's own read: they may be gone by now)
         snapshot_age = 0         # ...and how old that snapshot is, seconds
         out = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
@@ -10434,29 +10449,28 @@ class LiveBot(core.Bot):
                                                      f"这次没撤，登录上后{again}"}
         rows, unread = [], ""
         try:
-            rows = await self.live.api.orders("OPEN")
+            rows = list(await self.live.api.orders("OPEN"))
             whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
         except Exception as error:
             # 1.155.44: raised out of the command, with nothing withdrawn; now what can be known without this list is still done —
             # /v2's own, the pre-open mode's snapshot of the account — and the reply says what was not looked at
             whole, unread, out["read"] = False, core.clean_error(error) or type(error).__name__, False
-        v2_cut = ""
+        new, v2_whole, v2_unread = [], True, ""
         if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
             # 1.155.41: ...and the new protocol's open orders (GET /v2/orders: /v1's list holds none of them), each in /v1's shape
             # and marked (preopen.v2_row). With /v1's list whole this command never looked there: a stray order of the new
-            # protocol stayed, the reply "没有真实挂单可撤。". Not read whole: the snapshot fills it in as it does /v1's; not
-            # read at all: the reply says so and is not a success
+            # protocol stayed, the reply "没有真实挂单可撤。". Not read whole, or not at all: said, and not a success — unless the
+            # snapshot has that protocol's orders too (1.155.46, below)
             from preopen import v2_row
             try:
                 listed = await read_v2("OPEN")
-                whole = whole and getattr(self.live.api, "predict_orders_complete", True)
-                rows = rows + [v2_row(r) for r in listed if isinstance(r, dict)]
+                v2_whole = getattr(self.live.api, "predict_orders_complete", True)
+                new = [v2_row(r) for r in listed if isinstance(r, dict)]
                 out["read"] = True
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                v2_cut = (f"新协议（/v2）的挂单列表没读到（{core.clean_error(error) or type(error).__name__}）："
-                          "那边没有记录的挂单这次没撤，再发一次 /live cancel account")
+                v2_whole, v2_unread = False, core.clean_error(error) or type(error).__name__
         # 1.154.26 (the audit of 11-18, 2): this read stops at ORDERS_PAGES_MAX pages (1,000 orders at 50 a page) and says so
         # (orders_complete — read here with nothing run since the read returned: this read's own word) — and with the pre-open
         # mode's thousands on the book it always stops there. Nobody looked: an order beyond the cut (a manual one, one whose
@@ -10465,20 +10479,45 @@ class LiveBot(core.Bot):
         # or two and taken while under LIVE_SNAPSHOT_MAX_AGE_MS old — an order placed since and listed past the cut is
         # the one thing it cannot know; the reply says how old it is); with none young enough the reply says the list
         # was cut and where, and is not a success
-        if not whole:
+        # 1.155.46 (the tenth outside review, P1-004): each protocol's list by itself. /v2's, cut short, was taken for filled in by a
+        # snapshot that holds /v1's orders alone — it has the new protocol's only while that mode reads them (Controller.account_v2:
+        # its switch on, or a record of one) — and the reply was "✅ … 确认撤掉 1 张" with another one resting past the cut
+        if not (whole and v2_whole):
             now_ms = clock_ms + int(time.monotonic() * 1000)  # (by now: a snapshot read since the command began is the best there is)
-            if self.live_snapshot_fresh(now_ms):
-                seen = {str(r.get("id")) for r in rows}
-                added = [r for r in self.preopen.account_rows if str(r.get("id")) not in seen]
-                older, snapshot_age = {str(r.get("id")) for r in added}, max(0, now_ms - int(self.preopen.account_at)) // 1000
-                rows = rows + added
-                if unread:
-                    cut = f"账户挂单列表没读到（{unread}）：没有本地记录的挂单只按预挂 {snapshot_age} 秒前的账户快照找，之后挂上的可能没撤到，{again}"
-            elif unread:
-                cut = f"账户挂单列表没读到（{unread}）：没有本地记录的挂单（手动单、旧版本留下的）这次没撤，{again}"
-            else:
-                cut = (f"账户挂单太多，这次只读到前 {len(rows)} 张：排在后面的挂单（手动单）没有撤到——"
-                       "过一两分钟再发一次 /live cancel account（预挂的账户快照读完整后会补上）")
+            snapshot = list(self.preopen.account_rows) if self.live_snapshot_fresh(now_ms) else None
+            if snapshot is not None:
+                snapshot_age = max(0, now_ms - int(self.preopen.account_at)) // 1000
+            seen = {str(r.get("id")) for r in rows + new}
+
+            def filled_in(listed: list[dict], v2: bool) -> bool:
+                """The rows of one protocol that the snapshot names and its list did not, added to it. False: the snapshot cannot say."""
+                if snapshot is None or v2 and not getattr(self.preopen, "account_v2", False):
+                    return False
+                added = [r for r in snapshot if (r.get("protocol") == core.PREDICT_PROTOCOL) == v2 and str(r.get("id")) not in seen]
+                older.update(str(r.get("id")) for r in added)
+                listed.extend(added)
+                return True
+
+            if not whole:
+                n = len(rows)
+                if filled_in(rows, False):
+                    if unread:
+                        cut.append(f"账户挂单列表没读到（{unread}）：没有本地记录的挂单只按预挂 {snapshot_age} 秒前的账户快照找，之后挂上的可能没撤到，{again}")
+                elif unread:
+                    cut.append(f"账户挂单列表没读到（{unread}）：没有本地记录的挂单（手动单、旧版本留下的）这次没撤，{again}")
+                else:
+                    cut.append(f"账户挂单太多，这次只读到前 {n} 张：排在后面的挂单（手动单）没有撤到——"
+                               "过一两分钟再发一次 /live cancel account（预挂的账户快照读完整后会补上）")
+            if not v2_whole:
+                n = len(new)
+                if filled_in(new, True):
+                    if v2_unread:
+                        cut.append(f"新协议（/v2）的挂单列表没读到（{v2_unread}）：那边没有记录的挂单只按预挂 {snapshot_age} 秒前的账户快照找，之后挂上的可能没撤到，{again}")
+                elif v2_unread:
+                    cut.append(f"新协议（/v2）的挂单列表没读到（{v2_unread}）：那边没有记录的挂单这次没撤，{again}")
+                else:
+                    cut.append(f"新协议（/v2）的挂单列表没读完整，这次只读到前 {n} 张：排在后面的没有撤到，{again}")
+        rows = rows + new
         # 1.154.85 (an outside audit, 11-28, N01): ...but not an order of theirs this list names by an id they hold none of — its
         # answer lost, or still on its way: known to them by its hash alone (live_held_by_hash). Left to them, it went to a read
         # by its hash, and one that did not know the order yet (Predict's reads lag a new order) found nothing to remove: no
@@ -10521,7 +10560,7 @@ class LiveBot(core.Bot):
                     preopen.keep(pair)  # (1.155.43: a write that fails holds back no withdrawal)
             extra.append(rid)
         extra_v2 = {str(r.get("id")) for r in rows if r.get("protocol") == core.PREDICT_PROTOCOL} & set(extra)
-        out["problem"] = "；".join(part for part in (cut, v2_cut) if part)
+        out["problem"] = "；".join(cut)
         if not extra:
             return out
         # (1.155.41: those of the new protocol under /v2 — live_remove_unrecorded)

@@ -4628,6 +4628,7 @@ class Controller:
         self.snapshots_done = 0  # snapshots read whole since the start (1.154.8: first_snapshot_pending)
         self.started_ms = self.now()  # the controller's start (FIRST_SNAPSHOT_GRACE_MS)
         self.account_rows: list[dict] = []  # the last complete snapshot's rows: the owner's whole-account view when its own read is cut (LiveBot.live_full_list, 1.136.2)
+        self.account_v2 = False  # 1.155.46: ...and whether the new protocol's orders are among them (v2_reads, as it was read)
         self.account_read_s = 0.0  # how long the last complete snapshot read took: the staleness allows for it (1.136.1)
         self.account_failed = ""  # why the last snapshot read failed, until one succeeds (the hold names it: 1.136.1)
         self.probe_turn = 0  # which card of a group whose next windows start together is the pass's sentinel (the rest read once it is seen listed)
@@ -6367,7 +6368,7 @@ class Controller:
             if not client.orders_complete:
                 raise core.RemoteError(f"账户挂单分页未读取完整（读了 {len(rows)} 条、{pages_read} 页仍没到底，上限 {getattr(client, 'ORDERS_PAGES_MAX', '?')} 页），暂停新增订单")
             self.account_pages = max(1, pages_read)
-            if self.v2_reads():
+            if v2 := self.v2_reads():
                 # 1.155.38: Predict's new protocol lists its open orders apart (GET /v2/orders; /v1's list has none of them) — read on the
                 # mode's own key, whole or not at all, each in /v1's shape (v2_row): its bids among the money reserved, its rows matched
                 # to the records by hash, its fills applied, as the legacy rows are
@@ -6417,7 +6418,7 @@ class Controller:
             self.unmanaged, self.open_reserved, self.balance, self.unmanaged_detail = unmanaged, reserved, balance, detail
             self.balance_wall = balance_wall
             self.listed_ids = {str(r.get("id")) for r in rows}
-            self.account_rows = rows
+            self.account_rows, self.account_v2 = rows, v2
             by_hash = {digest: r for r in rows if (digest := live.order_hash_of(r))}
             filled: list[dict] = []  # 1.154.42: the pairs a fill (1.154.85: or an order's id) was read for, saved in one transaction below — a commit each before (a disk wait each, under the lock, on the event loop)
             try:

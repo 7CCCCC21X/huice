@@ -2082,7 +2082,8 @@ async def stop_chain():
     t2 = bot2.sim_trades()[tid]
     assert t2["live"]["state"] == "cancelling" and t2["live"]["hash"] and any("下单请求结果未知" in e["what"] for e in t2["live"]["events"]), t2["live"]
     assert not any(k.startswith(f"{tid}#") for k in bot2.sim_trades()) and bot2.live_reserved(t2) > 0, sorted(bot2.sim_trades())
-    # the open list unreadable: the stop still sends the cancels by order id, and says so
+    # the open list unreadable: the stop sends the cancels by order id all the same (1.155.46: first, with no list asked for — confirmed,
+    # there is nothing left to look for on it, and nothing of it to say)
     bot3 = make_bot(SIM_WAYS="maker")
     await bot3.live_prepare(); fake3 = bot3.live.api
     await bot3.live_prefetch(NOW)
@@ -2092,7 +2093,17 @@ async def stop_chain():
     result = await bot3.live_control("stop", {})
     t3 = bot3.sim_trades()[tid]
     assert ("remove", [oid3]) in fake3.calls and oid3 in fake3.closed and t3["live"]["state"] == "done" and bot3.live_reserved(t3) == 0, (result, t3["live"])
-    assert result["ok"] and "账户挂单列表读取失败" in result["message"] and "Predict 确认撤掉 1 笔" in result["message"], result
+    assert result["ok"] and "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n" in result["message"] and "读取失败" not in result["message"], result
+    # ...one Predict has "nothing to remove" of, its own record still open: that list would tell — it is said not to have been read
+    bot4 = make_bot(SIM_WAYS="maker")
+    await bot4.live_prepare(); fake4 = bot4.live.api
+    await bot4.live_prefetch(NOW)
+    await step(bot4, NOW, hsi(0.70, [("0.55", "300")], [("0.58", "400")], NOW))
+    fake4.fail_open = "HTTP 503"
+    async def nothing(ids): return {"removed": [], "noop": list(ids)}
+    fake4.remove_orders = nothing
+    result = await bot4.live_control("stop", {})
+    assert "1 笔撤单请求已发送、待确认" in result["message"] and "账户挂单列表读取失败（HTTP 503）：撤单改按订单号直接发送\n" in result["message"], result
     print("STOP_CHAIN_OK")
 
 

@@ -379,26 +379,39 @@ async def double_cancel():
     assert stored(bot, tid) == [f"sim:{tid}", f"sim:{tid}#1"] and saved(bot, t).get("events") == t["live"]["events"], stored(bot, tid)  # saved where it lives
     assert ((bot.store.get(f"sim:{tid}") or {}).get("live") or {}).get("order_id") == fresh["live"]["order_id"], bot.store.get(f"sim:{tid}")
 
-    # (5) /live cancel all (the emergency stop) while a pass has the same cancel on its way: one removal, and the reply counts that
-    # request as sent and awaiting Predict's word — not "尚未发出"
-    bot, tid, t, oid, n = await resting("maker")
-    ls = Held(bot.live.api, "orders", n=1)
+    # (5) /live cancel all (the emergency stop) beside a pass with the same cancel: one removal, whichever path asked first. The pass did:
+    # the command leaves that request alone, and its reply counts it as sent and awaiting Predict's word — not "尚未发出"
+    bot, tid, t, oid, n = await resting("maker", SIM_MAKER_EXIT_CENTS="5")
     rm = Held(bot.live.api, "remove_orders", lambda ids: list(ids) == [oid])
     T1 = NOW + 5_000
-    bot.market.now = T1
-    asking = asyncio.create_task(bot.live_cancel_command(["all"], T1))  # withdraws the order, then reads the open list
-    await asyncio.wait_for(ls.came[0].wait(), WAIT)
-    lane = asyncio.create_task(a50_pass(bot, T1 + 100))
+    lane = asyncio.create_task(hsi_pass(bot, T1, 0.40))
     await asyncio.wait_for(rm.came[0].wait(), WAIT)
-    ls.go[0].set()
+    asking = asyncio.create_task(bot.live_cancel_command(["all"], T1 + 100))
     await until(asking, rm.came[1])
-    rm.go[0].set(); await lane
-    rm.go[1].set()
+    assert not rm.came[1].is_set(), "a second removal of the same order"
     reply = await asking
+    rm.go[0].set(); await lane
     await bot.live_fills_wait()
     assert "1 笔撤单请求已发送、待确认" in reply and "尚未发出" not in reply and reply.startswith("⏳"), reply
     ended_once(bot, t, oid, n, T1 + 100)
     assert abs(bot.live_reserved(t)) < 1e-9, bot.live_reserved(t)  # its fills read (nothing filled): nothing reserved
+    # ...the command did (1.155.46, the tenth outside review, P1-003: by the order's id, at once — it read the open list first, and the
+    # pass sent the removal meanwhile): the pass sends none beside it, and the reply has Predict's word
+    bot, tid, t, oid, n = await resting("maker")
+    rm = Held(bot.live.api, "remove_orders", lambda ids: list(ids) == [oid])
+    bot.market.now = T1
+    asking = asyncio.create_task(bot.live_cancel_command(["all"], T1))
+    await asyncio.wait_for(rm.came[0].wait(), WAIT)
+    lane = asyncio.create_task(a50_pass(bot, T1 + 100))
+    await until(lane, rm.came[1])
+    assert not rm.came[1].is_set(), "a second removal of the same order"
+    await lane
+    rm.go[0].set()
+    reply = await asking
+    await bot.live_fills_wait()
+    assert reply.startswith("✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔"), reply
+    ended_once(bot, t, oid, n, T1 + 100)
+    assert abs(bot.live_reserved(t)) < 1e-9, bot.live_reserved(t)
 
     # (6) an order Predict's reads lost (the open list and the single-order read) though it still rests: the third look asks for its
     # removal all the same (live_track) — on its way when the lane withdraws the record: that removal is the one, and its "removed"

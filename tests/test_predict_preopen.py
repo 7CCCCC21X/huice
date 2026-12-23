@@ -222,8 +222,10 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         reserved, their ids among those listed, a fill one states applied to its record by hash. The switch off with no record of the new
         protocol: /v2 not read; with one still in the ledger: read."""
         ctl, api, _, (pair,) = await self.placed()
+        self.assertIs(ctl.account_v2, False, "no snapshot yet: it says nothing of the new protocol")
         await ctl.account()
         self.assertEqual(api.v2_lists, 1)
+        self.assertIs(ctl.account_v2, True, "(1.155.46) the snapshot holds the new protocol's orders: /live cancel account fills a cut /v2 list in from it")
         price, shares = float(ctl.settings.price), float(ctl.settings.shares)
         self.assertAlmostEqual(ctl.open_reserved, 2 * price * shares, places=6)
         ids = {o["id"] for o in pair["orders"].values()}
@@ -242,6 +244,11 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         legacy, lapi, _ = controller([TP.market()])
         await legacy.account()
         self.assertEqual(lapi.v2_lists, 0, "off, no record of the new protocol: /v2 not read")
+        self.assertIs(legacy.account_v2, False, "...and the snapshot is known for /v1's alone")
+        legacy.settings = dataclasses.replace(legacy.settings, predict_protocol=True)
+        self.assertIs(legacy.account_v2, False, "the switch turned on since: the rows are the ones read before")
+        await legacy.account()
+        self.assertIs(legacy.account_v2, True)
         legacy.ledger.close()
         fresh, fapi, _ = controller([TP.market()], PREOPEN_PREDICT_PROTOCOL="on")
         await fresh.account()
@@ -252,6 +259,7 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         ctl2.__dict__.pop("_v2_seen", None)
         await ctl2.account()
         self.assertEqual(api2.v2_lists, 1, "off, a record of it in the ledger: still read")
+        self.assertIs(ctl2.account_v2, True)
         ctl2.ledger.close()
 
     async def test_withdrawals_by_protocol(self):
