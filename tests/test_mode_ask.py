@@ -7,6 +7,8 @@
 - The mode the question named goes with the request (live_after). The server carries out no restore that would change the mode to
   another, or without one: a page loaded before this version, or one whose data are old (control_mode_unasked).
 - 清除全部's answer (the page's, the change log's, the private notice's) says what changed: the mode first, then every setting.
+- 1.155.45 (the owner: "加上确认框"): 开盘前预挂's and 规则吃单's own 开 ask as well, in those same words — what is, what will be, and what
+  would hold the orders back all the same (LIVE not on, a pause, the day's stop). Off and paper go at once, as before.
 
 Run: python tests/test_mode_ask.py — the browser part needs Python Playwright and Chromium (CHROMIUM_PATH), skipped without.
 """
@@ -189,18 +191,18 @@ class Ask(unittest.IsolatedAsyncioTestCase):
 
 
 # --- the page ---------------------------------------------------------------------------------------------------------------------------
-async def in_the_browser() -> None:
+async def in_the_browser() -> bool:
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         if os.environ.get("REQUIRE_BROWSER"):
             raise
         print("MODE_ASK_PAGE skipped (no Playwright)")
-        return
+        return False
     chrome = A6.chrome_path()
     if not (chrome or os.environ.get("PLAYWRIGHT_BROWSERS_PATH")) and not os.environ.get("REQUIRE_BROWSER"):
         print("MODE_ASK_PAGE skipped (no Chromium)")
-        return
+        return False
     shots = os.environ.get("MODE_ASK_SHOTS", "")
     saved = {"LIVE": "pause", "PREOPEN_15M": "on", "RULE_TAKER": "paper", "SIM_EDGE_CENTS": "12", "SIM_SHARES": "77", "PREOPEN_AHEAD_MINUTES": "1440",
              "PREOPEN_SHARES": "40", "PREOPEN_PRICE_CENTS": "47", "PREOPEN_LEVELS": "46x40,45x40,44x40", "SIM_WAYS": "taker", "SIM_QUIET_MINUTES": "7",
@@ -268,7 +270,7 @@ async def in_the_browser() -> None:
                 assert text.startswith("开盘前预挂（15 分钟市场）\n现在：on\n之后：off\n\n开盘前预挂会停下，并撤掉挂着的单。") and "默认值（Railway 里没有填 PREOPEN_15M）" in text, text
                 await answer("取消", done=False)
                 text = await press(back("RULE_TAKER"))
-                assert text.startswith("规则吃单\n现在：paper\n之后：on\n\n规则吃单会真实下单。") and "RULE_TAKER=on" in text, text
+                assert text.startswith("规则吃单\n现在：paper\n之后：on\n\n规则吃单会真实下单。\n\n真实交易模式现在是 LIVE=off：开启后先不下单，切到 LIVE=on 以后才开始。\n\n“恢复") and "RULE_TAKER=on" in text, text
                 await answer("改成 on")
                 assert sent[-1] == {"action": "set", "values": {"RULE_TAKER": None}} and bot.config.rules.mode == "on", sent[-1]
                 # any other setting's: at once, as before
@@ -320,11 +322,125 @@ async def in_the_browser() -> None:
             await web.stop()
             bot.store.close()
     print("MODE_ASK_PAGE_OK")
+    return True
+
+
+async def the_strategies_own_switches() -> None:
+    """1.155.45: 开盘前预挂's and 规则吃单's 开 — one tap started real orders, nothing asked."""
+    from playwright.async_api import async_playwright
+    chrome, shots = A6.chrome_path(), os.environ.get("MODE_ASK_SHOTS", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        bot = bot_of(now=int(time.time() * 1000), LIVE="on", PREOPEN_DB=str(pathlib.Path(tmp, "p.db")))
+        bot.preopen_apply = lambda *a, **k: asyncio.sleep(0)  # (the mode itself is not this test's)
+        web = m.WebServer(bot, 0, TOKEN)
+        bot.web, bot.key_notice = web, lambda *a, **k: None
+        port = await web.start()
+        sent: list = []
+        try:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
+                ctx = await browser.new_context(bypass_csp=True, viewport={"width": 390, "height": 844}, device_scale_factor=2 if shots else 1)
+                page = await ctx.new_page()
+                errors: list = []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("request", lambda r: sent.append({k: v for k, v in json.loads(r.post_data).items() if k != "key"}) if r.method == "POST" and r.url.endswith("/control") else None)
+                await page.add_init_script(f"sessionStorage.setItem('ctlkey','{KEY}');localStorage.setItem('ctlsettab','全部')")
+                await page.goto(f"http://127.0.0.1:{port}/p/{TOKEN}/control")
+                await page.wait_for_selector('#cards .set[data-key="PREOPEN_15M"]', timeout=20000)
+                state = lambda: (bot.config.preopen.enabled, bot.config.rules.mode)
+                assert state() == (False, "off") and bot.config.live_mode == "on"
+
+                async def tap(key: str, value: str) -> None:
+                    await page.click(f'#cards .set[data-key="{key}"] .opts button[data-v="{value}"]')
+
+                async def asked(key: str, value: str) -> str:
+                    await tap(key, value)
+                    await page.wait_for_selector(".dlg #dlgtext")
+                    return await page.text_content(".dlg #dlgtext")
+
+                async def at_once(key: str, value: str) -> None:  # no question: the request goes with the tap
+                    n = len(sent)
+                    await tap(key, value)
+                    await page.wait_for_function(f"!busy && !loading && settingOf('{key}').value === '{value}'")
+                    assert sent[n:] == [{"action": "set", "values": {key: value}}] and not await page.query_selector(".dlg"), (key, value, sent[n:])
+
+                async def answer(word: str) -> None:
+                    await page.click(f'.dlg button:text-is("{word}")')
+                    await page.wait_for_selector(".dlg", state="detached")
+                    await page.wait_for_function("!busy && !loading")
+                # 开: asked, 取消 at hand; nothing goes out before the answer, nor on 取消 or Esc
+                text = await asked("PREOPEN_15M", "on")
+                assert text == "开盘前预挂（15 分钟市场）\n现在：off\n之后：on\n\n开盘前预挂会开始真实挂单。\n\n继续？", text
+                box = await page.evaluate("""() => { const b = document.querySelector('.dbox'), yes = b.querySelectorAll('button')[1];
+                    return [b.querySelector('h3').textContent, document.activeElement.textContent, yes.textContent, yes.className] }""")
+                assert box == ["开启“开盘前预挂”", "取消", "开启", "danger"], box
+                if shots:
+                    await page.screenshot(path=os.path.join(shots, "preopen-on.png"))
+                await answer("取消")
+                await asked("PREOPEN_15M", "on")
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector(".dlg", state="detached")
+                await asyncio.sleep(0.2)
+                assert sent == [] and state() == (False, "off"), sent
+                # ...confirmed: the save as before; on already: a tap does nothing; 关: at once
+                await asked("PREOPEN_15M", "on")
+                await answer("开启")
+                assert sent == [{"action": "set", "values": {"PREOPEN_15M": "on"}}] and state() == (True, "off"), (sent, state())
+                await page.wait_for_function("settingOf('PREOPEN_15M').value === 'on'")
+                await tap("PREOPEN_15M", "on")
+                await asyncio.sleep(0.2)
+                assert len(sent) == 1 and not await page.query_selector(".dlg"), sent
+                await at_once("PREOPEN_15M", "off")
+                assert state() == (False, "off")
+                # the rule taker: paper records alone — at once, up from off and down from on; on asked
+                await at_once("RULE_TAKER", "paper")
+                text = await asked("RULE_TAKER", "on")
+                assert text == "规则吃单\n现在：paper\n之后：on\n\n规则吃单会真实下单。\n\n继续？", text
+                assert await page.text_content(".dbox h3") == "开启“规则吃单”"
+                await answer("开启")
+                assert sent[-1] == {"action": "set", "values": {"RULE_TAKER": "on"}} and state() == (False, "on"), sent[-1]
+                await page.wait_for_function("settingOf('RULE_TAKER').value === 'on'")
+                await at_once("RULE_TAKER", "paper")
+                await at_once("RULE_TAKER", "off")
+                # any other switch: at once, as before
+                assert await page.evaluate("settingOf('SIM_MAKER_DEEP_ONLY').value") == "off"
+                await at_once("SIM_MAKER_DEEP_ONLY", "on")
+                # what would hold the orders back all the same, said: the mode not on, a pause, the day's stop — with on alone, not with off
+                await bot.live_set_mode("pause")
+                await page.evaluate("load(true)")
+                await page.wait_for_function("data.live.mode === 'pause' && !loading")
+                text = await asked("PREOPEN_15M", "on")
+                assert text.endswith("\n\n开盘前预挂会开始真实挂单。\n\n真实交易模式现在是 LIVE=pause：开启后先不下单，切到 LIVE=on 以后才开始。\n\n继续？"), text
+                if shots:
+                    await page.screenshot(path=os.path.join(shots, "preopen-on-paused.png"))
+                await answer("取消")
+                on, off, live = await page.evaluate("""() => { const was = data.live; data.live = {...was, mode: 'on', paused: '午休', killed: '亏到线了'};
+                    const out = [switchAsk(settingOf('RULE_TAKER'), 'on'), switchAsk(settingOf('RULE_TAKER'), 'paper'), modeAsk('on')]; data.live = was; return out }""")
+                held = ("\n\n现在还在“暂停开新仓”（午休）：{0}后要再点“恢复”才会下单。\n\n今日亏损停机正在生效（亏到线了）：{0}后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。")
+                assert on == "规则吃单\n现在：off\n之后：on\n\n规则吃单会真实下单。" + held.format("开启"), on
+                assert off == "规则吃单\n现在：off\n之后：paper\n\n规则吃单只记录，不下单。", off
+                assert live.endswith("开盘前预挂、规则吃单开着的话也开始下单。" + held.format("切过去")), live
+                # where it starts nothing, nothing asked: the safe mode (the server refuses every save, and says why), no real trading here
+                n = len(sent)
+                await page.evaluate("data.safe = '安全模式'; void pick(settingOf('PREOPEN_15M'), 'on')")  # (void: a question left open is not waited for)
+                await page.wait_for_function("!busy && !loading && settingOf('PREOPEN_15M').value === 'on'")
+                await page.evaluate("data.live = null; void pick(settingOf('RULE_TAKER'), 'on')")
+                await page.wait_for_function("!busy && !loading && settingOf('RULE_TAKER').value === 'on'")
+                assert sent[n:] == [{"action": "set", "values": {"PREOPEN_15M": "on"}}, {"action": "set", "values": {"RULE_TAKER": "on"}}], sent[n:]
+                assert await page.evaluate("data.live = null, switchAsk({key: 'RULE_TAKER', label: '规则吃单', value: 'off', kind: 'choice'}, 'on')") \
+                    == "规则吃单\n现在：off\n之后：on\n\n规则吃单会真实下单。", "no mode to speak of"
+                assert not errors, errors
+                await browser.close()
+        finally:
+            await web.stop()
+            bot.store.close()
+    print("STRATEGY_SWITCHES_OK")
 
 
 if __name__ == "__main__":
     result = unittest.main(exit=False, argv=[sys.argv[0]]).result
     if not result.wasSuccessful():
         raise SystemExit(1)
-    asyncio.run(in_the_browser())
+    if asyncio.run(in_the_browser()):
+        asyncio.run(the_strategies_own_switches())
     print("MODE_ASK_OK")

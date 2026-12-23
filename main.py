@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.44"
+VERSION = "1.155.45"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -22727,14 +22727,19 @@ function renderAlerts(){const box=$("exlist");$("exbox").classList.toggle("alert
 const MODE_DOES={on:"会在 Predict 真实下单：原策略的每个决定都真实下单；开盘前预挂、规则吃单开着的话也开始下单。",
   pause:"登录 Predict，可以自检和挂单测试，不开新仓：开盘前预挂会撤掉挂着的单，规则吃单不再下单，原策略已有的挂单保留（按规则该撤还会撤）。",
   off:"只记账，不下单：撤掉还没成交的真实挂单（原策略的和预挂的都撤，以 Predict 的确认为准），已有持仓继续跟踪到结算；下次重新部署后不登录 Predict，也不自动领取。"};
-const SWITCH_DOES={PREOPEN_15M:{on:"开盘前预挂会开始挂单。",off:"开盘前预挂会停下，并撤掉挂着的单。"},
+const SWITCH_DOES={PREOPEN_15M:{on:"开盘前预挂会开始真实挂单。",off:"开盘前预挂会停下，并撤掉挂着的单。"},
   RULE_TAKER:{on:"规则吃单会真实下单。",paper:"规则吃单只记录，不下单。",off:"规则吃单停下，不再下单。"}};
 function settingOf(key){return ((data&&data.settings)||[]).find(x=>x.key===key)||{key,label:key,value:""}}
 function backTo(s){const r=(data&&data.restored)||{};return s.key in r?r[s.key]:s.value}  // its value once the environment's applies again (the server's own reading of it)
+function heldSay(done){const L=(data&&data.live)||{};  // what holds every strategy's orders back all the same once on (done: 切过去, 开启)
+  return (L.paused?"\n\n现在还在“暂停开新仓”（"+L.paused+"）："+done+"后要再点“恢复”才会下单。":"")
+    +(L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）："+done+"后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
 function modeAsk(to){const L=(data&&data.live)||{};
-  return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")
-    +(to==="on"&&L.paused?"\n\n现在还在“暂停开新仓”（"+L.paused+"）：切过去后要再点“恢复”才会下单。":"")
-    +(to==="on"&&L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）：切过去后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
+  return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")+(to==="on"?heldSay("切过去"):"")}
+// 1.155.45 (the owner: "加上确认框"): a strategy's own switch, the same words wherever it is turned — its 开 (pick) and 恢复环境变量 (backAct)
+function switchAsk(s,to){const L=(data&&data.live)||{};
+  return s.label+"\n现在："+askValue(s,s.value)+"\n之后："+askValue(s,to)+"\n\n"+(SWITCH_DOES[s.key][to]||"")
+    +(to!=="on"||!L.mode?"":(L.mode!=="on"?"\n\n真实交易模式现在是 LIVE="+L.mode+"：开启后先不下单，切到 LIVE=on 以后才开始。":"")+heldSay("开启"))}
 function modeNo(v){return !data||!data.live?"":data.safe?"安全模式里不能切换：先在 Railway 把填错的变量改对"
   :v==="on"&&data.live.allowed===false?"部署变量 LIVE_TRADING_ALLOWED=off：在 Railway 改成 on 并重新部署后才能切到 on":""}  // why the server would refuse it: asked nothing then
 async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
@@ -22760,13 +22765,18 @@ function pick(s,v){
   const n=(drafts[s.key]||{}).n;
   // (1.155.29, an outside UX audit: the preset in force picked over a draft — nothing to save, and the draft stood with its 未保存: dropped)
   if(v===s.value){if(drafts[s.key]){delete drafts[s.key];renderSettings(true)}return}
-  act({action:"set",values:{[s.key]:v}},false,{onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}})}
+  const body={action:"set",values:{[s.key]:v}},o={onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
+  // 1.155.45: 开盘前预挂's and 规则吃单's 开 started real orders at one tap: asked first. Off (and paper) at once, as before — nothing stands
+  // before a stop; no question either where it starts nothing: no real trading here, or the safe mode (the server refuses, and says why)
+  if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){const name="开启“"+s.label.split("（")[0]+"”";
+    return askAct(body,switchAsk(s,v)+"\n\n继续？",{...o,label:name,ok:"开启",danger:true,title:name})}
+  act(body,false,o)}
 function backAct(key){const n=(drafts[key]||{}).n;  // 恢复环境变量 — and the draft with it (1.155.29: it stood with its 未保存 beside the value restored)
   const body={action:"set",values:{[key]:null}},o={onOk:()=>{const d=drafts[key];if(d&&d.n===n)delete drafts[key]}};
   const s=settingOf(key),to=backTo(s),live=key==="LIVE"&&data&&data.live,does=live?MODE_DOES:SWITCH_DOES[key];
   if(!does||to===s.value)return act(body,false,o);
   if(live)body.live_after=to;
-  askAct(body,(live?modeAsk(to):s.label+"\n现在："+askValue(s,s.value)+"\n之后："+askValue(s,to)+"\n\n"+(does[to]||""))
+  askAct(body,(live?modeAsk(to):switchAsk(s,to))
     +"\n\n“恢复环境变量”= 不再用网页上保存的值，改用"+(s.env?" Railway 里填的值（"+key+"="+s.env+"）":"默认值（Railway 里没有填 "+key+"）")+"。继续？",
     {...o,label:"恢复环境变量（"+s.label+"）",ok:"改成 "+to,danger:to!=="pause"&&to!=="paper",title:live?"切换真实交易模式":"恢复环境变量"})}
 function setChanged(s){return !!(s.saved||s.overridden)||s.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD"&&clOwnSet()}  // (1.155.25: a card's own line saved, in cardLines)
