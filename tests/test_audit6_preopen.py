@@ -352,15 +352,19 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.3)
             self.assertEqual(made.count("raised"), 2, "started: no more tries")
             await bot.preopen_stop("end")
-            # a first start (no hand-over) that fails raises as before
+            # 1.155.44: a first start (no hand-over) that fails is said and tried again too — it raised, and ended the bot (test_safe_mode)
             bot2 = bot_for({**LIVE_ENV, **db}, clock)
 
             def refuse(owner):
                 raise sqlite3.OperationalError("disk I/O error")
             bot2.preopen_factory = refuse
-            with self.assertRaises(sqlite3.OperationalError):
-                await bot2.preopen_apply()
-            self.assertIsNone(getattr(bot2, "preopen_retry_task", None))
+            await bot2.preopen_apply()
+            self.assertIsNone(bot2.preopen)
+            self.assertEqual([n[:2] for n in bot2.notes], [("error", ""), ("notify", "preopen:start")])
+            self.assertTrue(bot2.notes[1][2].startswith("⚠️ 开盘前预挂模式没有启动成功：disk I/O error（45 秒后自动再试"), bot2.notes[1][2])
+            self.assertFalse(bot2.preopen_retry_task.done())
+            bot2.preopen_retry_task.cancel()
+            bot2.preopen_retry_task = None
             # the retry is skipped once the bot is stopping
             bot2.stopping.set()
             bot2.preopen_retry(0.01, "停止中")

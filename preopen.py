@@ -5308,7 +5308,7 @@ class Controller:
         if self.manual_pause:
             return "本模式已手动暂停（/preopen resume 恢复）"
         if c.live_mode != "on" or not c.live_allowed:
-            return "真实交易未开启"
+            return getattr(c, "safe_head", "") or "真实交易未开启"  # (1.155.44: the safe mode names itself)
         if reason := self.owner.live_paused() or self.owner.live_killed():
             return reason
         cap, line = c.live_max_daily_loss_usd, self.loss_line()

@@ -1383,6 +1383,8 @@ class RuleTaker:
         owner, c = self.owner, self.owner.config
         if self.settings.mode != "on":
             return f"规则吃单是“{MODES.get(self.settings.mode, self.settings.mode)}”，不下单"
+        if safe := getattr(c, "safe_head", ""):
+            return safe  # 1.155.44: the safe mode, before the mode it caps
         if c.live_mode != "on":
             return f"LIVE={c.live_mode}，规则吃单不下单"
         if not getattr(c, "live_allowed", True):

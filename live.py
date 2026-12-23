@@ -1141,6 +1141,18 @@ async def remove_predict_batch(api: Any, ids: list) -> dict:
 # the order again; PredictApi.send runs it inside the slot, right before the request is handed to the transport, as the pre-open
 # mode's safe_api does with its before_send. Unset (every other caller) nothing changes.
 ORDER_SEND_CHECK: contextvars.ContextVar[Any] = contextvars.ContextVar("order_send_check", default=None)
+# 1.155.44 (a whole-project audit, P1-003): why no order may leave this process — the safe mode (core.Config.safe), "" otherwise. Read in
+# PredictApi.send, the one place every order passes, whatever made it: the model trader's, the pre-open mode's, the rule taker's, the
+# order tests', on either protocol. The gates above (live_allowed, the mode capped at pause) keep an order from being made at all;
+# this is for the one a gate missed. Set from the bot's settings (LiveBot.__init__, apply_config).
+ORDERS_SHUT = ""
+
+
+def orders_shut(why: str) -> None:
+    global ORDERS_SHUT
+    ORDERS_SHUT = why
+
+
 # 1.155.18 (the sixth outside audit, P2-02): the records a pass over the orders (live_sync_orders) did not get to read — LiveBot.live_unread_now,
 # that pass's own set: one set on the bot, it was emptied by a second pass beside it (/live cancel beside the step) and grown for good by
 # the express lane's blind cancels, which no pass emptied
@@ -1285,8 +1297,11 @@ class PredictApi:
         # here too: nothing goes out into it — refused by the client (status 0, retry_after), so an order is deferred, not failed
         if (left := self.cooling(method, path)) > 0:
             raise core.RemoteError(f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）", int(left) + 1)
-        if method == "POST" and core.predict_tail(path) == "/orders" and (check := ORDER_SEND_CHECK.get()) is not None and (why := check()):
-            raise SendRefused(why)  # 1.150.0: judged again inside the slot (see ORDER_SEND_CHECK) — never sent
+        if method == "POST" and core.predict_tail(path) == "/orders":
+            if ORDERS_SHUT:
+                raise SendRefused(ORDERS_SHUT)  # 1.155.44: the safe mode
+            if (check := ORDER_SEND_CHECK.get()) is not None and (why := check()):
+                raise SendRefused(why)  # 1.150.0: judged again inside the slot (see ORDER_SEND_CHECK) — never sent
         try:
             if (pool := getattr(self, "pool", None)) is not None:  # 1.154.23: threads of this client's own (the rule taker's: core.first_pool)
                 return await core.predict_blocking(core._http_get, self.url(path), payload, timeout, self.headers(), pool=pool)
@@ -2770,7 +2785,9 @@ class LiveTrader:
         lines.append(f"风控：单笔 ≤${c.live_max_order_usd:g}｜持仓+挂单 ≤${c.live_max_open_usd:g}｜日亏损 ≤${c.live_max_daily_loss_usd:g}"
                      f"｜吃单 封顶限价单，{c.live_taker_wait} 秒未成交撤单"
                      f"｜自动领取 {'开' if c.live_auto_redeem else '关'}")
-        if not c.live_allowed:
+        if c.safe:
+            lines.append(c.safe_head)  # 1.155.44
+        elif not c.live_allowed:
             lines.append("硬开关：部署变量 LIVE_TRADING_ALLOWED=off，不会自动真实下单（最多 pause；只有手动的挂单测试能发一张不超过 $2、只挂不吃的单）；数据库里保存的模式改不了它")
         return lines
 
@@ -2808,7 +2825,7 @@ class LiveTrader:
         rows.append({"k": "风控", "v": f"单笔 ≤${c.live_max_order_usd:g}，持仓+挂单 ≤${c.live_max_open_usd:g}，日亏损 "
                      + (f"≤${c.live_max_daily_loss_usd:g}" if c.live_max_daily_loss_usd else "不限")
                      + f"，吃单封顶限价单 {c.live_taker_wait} 秒未成交撤单，自动领取{'开' if c.live_auto_redeem else '关'}", "tone": ""})
-        if not c.live_allowed:
+        if not c.live_allowed and not c.safe:  # (1.155.44: the safe mode is told on top of the page)
             rows.append({"k": "硬开关", "v": "部署变量 LIVE_TRADING_ALLOWED=off，不会自动真实下单（最多 pause；只有手动的挂单测试能发一张不超过 $2、只挂不吃的单）；数据库里保存的模式改不了它", "tone": "warn"})
         return rows
 
@@ -3005,6 +3022,7 @@ class LiveBot(core.Bot):
 
     def __init__(self, config: core.Config, store: core.Store, market: Any, telegram: Any):
         super().__init__(config, store, market, telegram)
+        orders_shut(self.config.safe_head)  # 1.155.44
         self.live = LiveTrader(self.config)  # self.config: with the control page's saved changes applied
         self.handlers["/live"] = self.cmd_live
         self.live_backoff: dict[tuple[str, str], tuple[float, str]] = {}  # (market, side) -> (monotonic until, why)
@@ -3317,6 +3335,8 @@ class LiveBot(core.Bot):
         if c.live_mode == "off":
             return ""  # paper trading, as the base class does it
         slug = getattr(mk.book, "slug", "") or str(mk.market).split("#", 1)[0]
+        if c.safe:
+            return c.safe_head  # 1.155.44: before LIVE=pause's own words (改成 LIVE=on 才会下单)
         if why := core.protocol_refusal(slug):
             # 1.155.36: a round on Predict's new protocol — this bot signs legacy orders only; the paper trade stands (paper only)
             if text := core.protocol_skip(slug, "原策略"):
@@ -3719,7 +3739,13 @@ class LiveBot(core.Bot):
             return  # a real order's fills come from Predict (live_sync), never presumed from the book
         super().sim_fill(trade, mk, now_ms)
 
+    SAFE_WITHDRAW = "安全模式（有变量填错）：挂着的单全部撤掉"
+
     def sim_withdraw_reason(self, trade: dict, mk: core.SimMarket | None, now_ms: int | None = None) -> str:
+        if self.config.safe and isinstance(trade.get("live"), dict):
+            # 1.155.44: some of the settings it was placed under are not known now, and nothing re-quotes it — off the book, at the step
+            # (which asks again each time until Predict confirms); the pre-open mode (withdrawing) and the rule taker (halted) take theirs
+            return self.SAFE_WITHDRAW
         if isinstance(trade.get("live"), dict) and not trade.get("maker"):
             # a taker order in flight rests only until LIVE_TAKER_WAIT_SECONDS: SIM_WAYS / SIM_MARKETS do not withdraw it —
             # a market at its end does (a bid left on a finished market is a free option for whoever holds the losing side)
@@ -4358,6 +4384,8 @@ class LiveBot(core.Bot):
         c, st = self.config, trade["live"]
         if self.preopen_exclusive():
             return "开盘前固定双边预挂模式：不发送普通模型策略的旧决定"
+        if c.safe:
+            return c.safe_head  # 1.155.44
         if c.live_mode != "on":
             return f"LIVE={c.live_mode}，不下单"
         if not c.live_allowed:
@@ -9156,6 +9184,7 @@ class LiveBot(core.Bot):
     def apply_config(self, config: core.Config) -> None:
         before = self.config.live_mode
         super().apply_config(config)
+        orders_shut(config.safe_head)  # 1.155.44: first — whatever is on its way out meets it
         self.live.config = config
         if before != config.live_mode:
             self.live_mode_changed(before, config.live_mode)
@@ -9201,6 +9230,8 @@ class LiveBot(core.Bot):
         before = self.config.live_mode
         if before == value:
             return f"真实交易模式已经是 {value}。"
+        if self.config.safe:
+            return "❌ " + core.SAFE_NO_SAVE  # 1.155.44
         if value == "on" and not self.config.live_allowed:
             return "❌ 部署变量 LIVE_TRADING_ALLOWED=off 禁止真实下单（硬开关，数据库里的设置改不了它）：在 Railway 把它改成 on 并重新部署后才能切到 on。"
         result = self.control_set({"LIVE": value})
@@ -9298,6 +9329,7 @@ class LiveBot(core.Bot):
                 "sync_age_s": (now_ms - self.live_synced_at) // 1000 if self.live_synced_at else None, "hold": self.live_send_hold(now_ms),
                 "unknown": self.live_unknown_rows(tally["unknown"], now_ms), "oldest_cancel_s": tally["oldest_cancel_s"],
                 "unknown_open": [dict(u) for u in self.live_unknown_open], "orphans": [dict(o) for o in self.live_orphans[-20:]], "allowed": c.live_allowed,
+                "preopen_down": self.preopen_down(),  # 1.155.44: the pre-open mode on, and its start failing: why
                 "orders_complete": bool(getattr(self.live.api, "orders_complete", True)), "positions_complete": bool(getattr(self.live.api, "positions_complete", True)),
                 # 1.154.4: the step's own read stops at this bot's pages on purpose (1.137.1) while the pre-open mode's snapshot shows the
                 # whole account — so a cut read alone is no exception; the page warns when no whole view is younger than whole_max_s
@@ -9412,6 +9444,8 @@ class LiveBot(core.Bot):
                 return f"读取授权失败：{core.clean_error(error) or type(error).__name__}"
             return ("🔎 授权（链上现读，没有发送任何交易）\n" + "\n".join(f"{'✓' if ok else '✗'} {label}{tag}" for label, ok, tag in rows)
                     + ("" if all(ok for _, ok, _ in rows) else "\n/live approve 发送缺的授权交易（每笔一点 BNB 作 gas）"))
+        if self.config.safe:
+            return f"❌ {self.config.safe_head}：授权等恢复后再发（/live approve check 只读，可以用）"  # 1.155.44: nothing on-chain with settings half read
         if getattr(self, "live_approving", False):
             return "❌ 上一次授权还在发送、等上链：等它的结果出来"
         self.live_approving = True
@@ -9449,6 +9483,8 @@ class LiveBot(core.Bot):
         # 1.155.14 (an outside audit, 12-07: D3): a second test while one runs — Telegram beside the page, two tabs, the page asking
         # again after its own timeout — is refused: run side by side, the two shared "live:test", the verdict (live_test_failed)
         # and LIVE_TEST_OPEN's read-modify-write, so one test's record, its result or an unresolved order's hash was lost
+        if self.config.safe:
+            return f"❌ {self.config.safe_head}：挂单测试也不发单"  # 1.155.44
         if getattr(self, "live_test_busy", False):
             return "❌ 上一次挂单测试还没做完（下单、核对、撤单要几秒到一分多钟）：等它的结果出来再测"
         self.live_test_busy = True
@@ -10871,11 +10907,13 @@ class LiveBot(core.Bot):
                     # 1.155.10 (outside audits, 12-04: A R10): the controller a hand-over stopped with its orders left resting
                     # (keep) stays known until a new one is made (preopen_start): a failure to make it — its constructor, the
                     # ledger file opened and read — withdraws them, says so and tries again (preopen_start_failed)
+                    # 1.155.44 (a whole-project audit, P1-003): and one with no hand-over too — the process's start, a first switch on.
+                    # It was raised: at the start, a ledger file that does not open (damaged, a disk error) ended the whole bot, and
+                    # Railway started it into the same file again — the original strategy, the withdrawals, Telegram and the pages
+                    # with it
                     try:
                         self.preopen_start()
                     except Exception as error:
-                        if getattr(self, "preopen_handed", None) is None:
-                            raise  # no hand-over: as before (the process's start, a first switch on)
                         await self.preopen_start_failed(error)
                 else:
                     self.preopen_tidy()  # off: no controller will ever move the old records out of the file the check below and the positions check read whole
@@ -10890,11 +10928,14 @@ class LiveBot(core.Bot):
                         self.preopen_retry(min(first * 2 ** min(misses - 1, 16), most), "预挂记录读不出来：再读一次，看有没有上次没撤完的挂单")
                     else:
                         self.__dict__.pop("preopen_left_misses", None)
-                    if resting:  # off, yet its records hold orders that may rest: withdrawn all the same
-                        self.preopen_start(wind_down="预挂模式关着，但上次还有挂单没撤完")
-                    elif unsettled:  # 1.154.26: ...or windows with fills whose result nobody has booked (preopen.awaiting_result)
-                        self.preopen_start(wind_down="预挂模式关着，但还有已成交的场次没结算")
-                        self.preopen.wound_told = True  # (nothing of it rests: no "挂单已全部撤完" notice again at every start)
+                    try:
+                        if resting:  # off, yet its records hold orders that may rest: withdrawn all the same
+                            self.preopen_start(wind_down="预挂模式关着，但上次还有挂单没撤完")
+                        elif unsettled:  # 1.154.26: ...or windows with fills whose result nobody has booked (preopen.awaiting_result)
+                            self.preopen_start(wind_down="预挂模式关着，但还有已成交的场次没结算")
+                            self.preopen.wound_told = True  # (nothing of it rests: no "挂单已全部撤完" notice again at every start)
+                    except Exception as error:
+                        await self.preopen_start_failed(error)  # 1.155.44: as a start with the mode on
 
     def preopen_tidy(self) -> None:
         """The mode off and no controller on its ledger file: the old finished quotes that filled nothing still leave the
@@ -10945,6 +10986,7 @@ class LiveBot(core.Bot):
         from preopen import Controller
         self.preopen_day_read = None  # a controller holds the ledger from here: its own records count (preopen_pnl), not a figure read off the file
         preopen = self.preopen = (self.preopen_factory or Controller)(self)
+        self.preopen_start_why = ""  # (1.155.44)
         self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
         owed, refused = self.preopen_owed, self.preopen_unwritten
@@ -11026,11 +11068,18 @@ class LiveBot(core.Bot):
         await), nothing tried again before the next save or restart. Now what the stopped controller's records in memory
         (preopen_handed) say may rest is withdrawn without a ledger (remove_unrecorded, as on a crash on a ledger it cannot
         write: STOP_CANCEL_S at most), the operator told how many may still rest and until when, and the start tried again
-        in PREOPEN_RETRY_S (preopen_retry) — again after each failure, those records kept until a controller is made."""
+        in PREOPEN_RETRY_S (preopen_retry) — again after each failure, those records kept until a controller is made.
+
+        1.155.44 (a whole-project audit, P1-003): a start with no controller before it as well (preopen_first_failed) — the
+        process's own start, a first switch on, the wind-down of a mode that is off."""
         from preopen import STOP_CANCEL_S
-        handed = self.preopen_handed
+        handed = getattr(self, "preopen_handed", None)
         text = core.clean_error(error) or type(error).__name__
         tries = self.preopen_start_tries = getattr(self, "preopen_start_tries", 0) + 1
+        if handed is None:
+            self.preopen_first_failed(text, tries)
+            return
+        self.preopen_start_why = text
         LOG.error("开盘前预挂模式重新启动失败（第 %d 次）：%s", tries, text)
         if tries == 1:  # (the page's list of errors keeps ten: not one a try)
             self.live_note_error(f"开盘前预挂模式重新启动失败：{text}")
@@ -11047,6 +11096,37 @@ class LiveBot(core.Bot):
         if self.live_notify(f"⚠️ 开盘前预挂模式重新启动失败：{text}（{gone}，{self.PREOPEN_RETRY_S:.0f} 秒后自动再试）", key="preopen:start"):
             self.stall_mode_down("preopen:start")
         self.preopen_retry(self.PREOPEN_RETRY_S, f"重新启动失败：{text}")
+
+    def preopen_first_failed(self, text: str, tries: int) -> None:
+        """1.155.44 (P1-003): the pre-open mode's start failed with no controller before it: that mode stands still, the rest of the
+        bot runs. No record is in hand, so what an earlier run left on the book cannot be told from a manual order: said, with
+        what withdraws it now. Tried again by itself — PREOPEN_RETRY_S on, twice as long after each failure up to
+        PREOPEN_CRASH_RETRY_S (a damaged file does not mend by itself: a new PREOPEN_DB does it, said too)."""
+        self.preopen_start_why = text
+        what = "开盘前预挂模式没有启动成功" if self.config.preopen.enabled else "开盘前预挂的收尾（模式关着，上次还有单没了结）没有启动成功"
+        LOG.error("%s（第 %d 次）：%s", what, tries, text)
+        if tries == 1:
+            self.live_note_error(f"{what}：{text}")
+        wait = min(self.PREOPEN_RETRY_S * 2 ** min(tries - 1, 10), self.PREOPEN_CRASH_RETRY_S)
+        if self.live_notify(f"⚠️ {what}：{text}（{wait:.0f} 秒后自动再试，之后越试越慢，最慢 {self.PREOPEN_CRASH_RETRY_S / 60:.0f} 分钟一次）。"
+                            f"机器人的其他部分照常运行。{self.preopen_file_hint()}", key="preopen:start"):
+            self.stall_mode_down("preopen:start")
+        self.preopen_retry(wait, f"没有启动成功：{text}")
+
+    def preopen_file_hint(self) -> str:
+        """What to do about a pre-open ledger file that does not open (preopen_first_failed)."""
+        path = core.Path(self.config.preopen.db)
+        return (f"要是一直这样，多半是预挂的账本文件坏了：在 Railway 的 Variables 里把 PREOPEN_DB 设成一个新文件名（比如 {path.with_name(f'{path.stem}-new{path.suffix}')}），"
+                "旧文件先留着别删，重新部署后就能起来（预挂的记录和当天盈亏从头算）。上次还挂着的预挂单现在没人管：到各自的签名时间会自动失效，想马上撤就发 /live cancel account")
+
+    def preopen_down(self) -> str:
+        """1.155.44: the pre-open mode on and its start failing: why, and what to do — for /preopen and the control page. "" while it
+        runs, or is off."""
+        why = getattr(self, "preopen_start_why", "")
+        if not why or self.preopen is not None or not self.config.preopen.enabled:
+            return ""
+        handed = getattr(self, "preopen_handed", None) is not None  # (after a hand-over its orders were withdrawn: preopen_start_failed)
+        return f"{why}（会自动再试）" + ("" if handed else f"。{self.preopen_file_hint()}")
 
     def preopen_retry(self, seconds: float, why: str) -> None:
         """preopen_apply once more in ``seconds`` (1.155.10, outside audits 12-04: A R10 — preopen_start_failed). At most one
@@ -11569,7 +11649,9 @@ class LiveBot(core.Bot):
         if self.preopen is None and self.config.preopen.enabled:  # 1.155.43: on, but its start failed and is tried again (preopen_start_failed)
             if action in {"pause", "resume"}:
                 return self.preopen_pause_now(None, action == "pause")
-            return "开盘前预挂模式开着，但现在没在跑（还没启动成功）。原因看 /live 的“最近错误”；/preopen pause 可以先记下暂停"
+            down = self.preopen_down()  # 1.155.44: the reason itself, and what to do
+            return ("开盘前预挂模式开着，但现在没在跑（还没启动成功）。" + (f"原因：{down}" if down else "原因看 /live 的“最近错误”")
+                    + "；/preopen pause 可以先记下暂停")
         if self.preopen is None:
             return "开盘前预挂模式未启用（PREOPEN_15M=off）；/preopen probe 只读探测市场列表的字段和现在会挂的场次，/preopen on 开启（也可在控制台改）"
         if action == "check":  # what is wrong now, in one message (1.130.1)
@@ -11811,7 +11893,11 @@ class LiveBot(core.Bot):
             self.live_redeem_loop_start()
             return await super().run()
         lines = await self.live_prepare()
-        if self.config.live_mode == "pause":
+        if self.config.safe:  # 1.155.44: its own notice says what is wrong (Bot.safe_notice); this one whether the withdrawals can be made
+            LOG.warning("安全模式：登录 Predict 只为撤单和查账，不下单。%s", "｜".join(lines))
+            start = "🔒 安全模式：已登录 Predict 撤单、查账，不下单\n" + "\n".join(lines) if self.live.signed_in else (
+                "❌ 安全模式：Predict 没登录上，挂着的单暂时撤不了（每分钟自动重试；着急就到 predict.fun 自己撤）\n" + "\n".join(lines))
+        elif self.config.live_mode == "pause":
             LOG.warning("LIVE=pause：已登录 Predict，可自检、挂单测试、撤单；不开新仓。%s", "｜".join(lines))
             start = "🧪 真实交易处于 LIVE=pause：不开新仓，可自检和挂单测试；确认无误后把 LIVE 改成 on。\n" + "\n".join(lines)
         else:
