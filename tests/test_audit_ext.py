@@ -144,6 +144,11 @@ async def preopen_first_save_fails(folder: str) -> None:
     assert c["slug"] not in ctl.ledger.rows and not ctl.ledger.working and not ctl.ledger.by_hash, "out of the records again"
     assert ctl.risk() == 0.0, ctl.risk()  # was $49: the budget spoken for by an order never sent
     assert real.__self__.conn.execute("SELECT COUNT(*) FROM pairs").fetchone()[0] == 0
+    # nothing new goes out until the file takes a write again (1.155.43: hold; the cancellation loop asks it, half a second on)
+    assert "记录写不进数据库（disk I/O error）" in ctl.hold() and await ctl.place_pair(c) == "held" and api.sent == [], ctl.hold()
+    clock.ms += 1_000
+    ctl.write_again(clock.ms)
+    assert ctl.hold() == "", ctl.hold()
     # the worker's retry: placed afresh, both sides sent
     assert await ctl.place_pair(c) == ""
     pair = ctl.ledger.rows[c["slug"]]

@@ -718,6 +718,7 @@ async def maker_expiry():
         """One look at the HSI card at ``at`` (SIM_WAYS=both): the bot, and the expiry each order it sent was signed with, by way (挂 / 吃)."""
         bot = make_bot()
         await bot.live_prepare(); await bot.live_prefetch(at)
+        bot.live_synced_at = at  # (it has run until then, its account read a moment ago: 1.155.43, live_send_hold)
         await step(bot, at, card(at))
         signed = {d["order"]["hash"].lower(): int(d["order"]["expiration"]) for d in created(bot)}  # what went to Predict, by the order's hash
         trades = bot.sim_trades()

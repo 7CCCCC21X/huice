@@ -1100,6 +1100,7 @@ async def run():
     assert bot.sim_quiet(SETTLE_HSI, CLOSE - 1) == "" and bot.sim_quiet(SETTLE_HSI, CLOSE) == "已到结束时间，等结果出来：不开新单，挂单撤掉" and bot.sim_quiet({}, CLOSE + 1) == ""
     early = CLOSE - 60 * 60_000
     await qbot.live_prefetch(early)
+    qbot.live_synced_at = early  # (the bot has run until then, its account read a moment ago: 1.155.43, live_send_hold)
     await step(qbot, early, hsi(0.70, [("0.55", "300")], [("0.58", "400")], early))
     assert sorted(qbot.sim_trades()) == [f"{HSI_SLUG}|up|吃", f"{HSI_SLUG}|up|挂"]  # an hour before the close: trades as usual
     late = CLOSE - 14 * 60_000
@@ -1839,6 +1840,7 @@ async def review_fixes():
     tbot = make_bot(SIM_WAYS="taker", LIVE_TAKER_WAIT_SECONDS="3600")
     await tbot.live_prepare(); tfake = tbot.live.api
     await tbot.live_prefetch(CLOSE - 30_000)
+    tbot.live_synced_at = CLOSE - 35_000  # (the bot has run until then, its account read a moment ago: 1.155.43, live_send_hold)
     await step(tbot, CLOSE - 30_000, hsi(0.70, [("0.55", "300")], [("0.58", "400")], CLOSE - 30_000))
     assert tbot.sim_trades()[f"{HSI_SLUG}|up|吃"]["live"]["state"] == "open"
     await step(tbot, CLOSE + 5_000, hsi(0.70, [("0.55", "300")], [("0.58", "400")], CLOSE + 5_000))

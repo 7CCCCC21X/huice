@@ -407,6 +407,8 @@ asyncio.run(_operator_stops_are_free())
 # "本模式的挂单已撤" and /preopen said "0 条挂着". adopt() ran outside the guard that calls on_stop, so a failure there
 # withdrew nothing either. Now a failed withdrawal falls back to removals that write nothing, adopt() is inside the guard,
 # and the notice and the status count what may still rest. The ledger here refuses every write from a moment on.
+# 1.155.43: such a ledger ends the mode no more (tests/test_ledger_writes.py) — here the mode ends by something else, on a
+# ledger that takes no write either: everything it had on the book withdrawn all the same
 import sqlite3
 
 
@@ -421,6 +423,7 @@ async def _crash(ctl, then=None):
     notes = []
     bot.preopen, bot.preopen_factory, bot.stopping = None, (lambda owner: ctl), ctl.owner.stopping
     bot.live_note_error, bot.live_notify = (lambda text: None), (lambda text, key="": notes.append(text))
+    bot.config = ctl.owner.config
     bot.preopen_start()
     if then is not None:
         await asyncio.sleep(0.2)
@@ -428,10 +431,15 @@ async def _crash(ctl, then=None):
         then()
     await asyncio.wait([bot.preopen_task], timeout=10)
     await asyncio.sleep(0)
-    assert bot.preopen_task.done() and isinstance(bot.preopen_task.exception(), sqlite3.OperationalError), bot.preopen_task
+    assert bot.preopen_task.done() and str(bot.preopen_task.exception()) == "a loop failed", bot.preopen_task
     crash = [n for n in notes if n.startswith("⚠️ 开盘前预挂模式异常停止")]
-    assert len(crash) == 1 and not ctl.alive, notes
+    assert len(crash) == 1 and not ctl.alive and "45 秒后自动重新启动" in crash[0], notes  # (1.155.43)
+    assert bot.preopen_retry_task.get_name() == "preopen-retry" and bot.preopen_retry_task.cancel()
     return crash[0]
+
+
+def _fails(*args, **kwargs):
+    raise RuntimeError("a loop failed")
 
 
 def _resting(ctl, api):
@@ -450,25 +458,33 @@ async def _crash_withdraws():
         assert len(_resting(ctl, api)) == 6
         return ctl, api, clock
 
-    # the ledger stops taking writes, then the soonest window reaches its cancel time: the cancellation loop crashes on
-    # its first save (the path a full disk takes), and the crash withdraws all six orders
+    # the ledger stops taking writes, then a loop fails: the crash withdraws all six orders
     ctl, api, clock = await three()
 
     def fail():
         ctl.ledger.save = ctl.ledger.save_many = _ledger_full
-        clock.ms = min(x["cancel_ms"] for x in ctl.ledger.rows.values())
+        ctl.check_loss_stop = _fails
     note = await _crash(ctl, fail)
     assert _resting(ctl, api) == [], f"a crash on a ledger it cannot write left {_resting(ctl, api)} resting (removals {api.removed})"
     assert "本模式的挂单已撤" in note, note
-    assert any("改为不写记录直接撤" in e for _, e in ctl.errors), "the failed withdrawal must be recorded, not swallowed"
+    assert any("记录写不进数据库（database or disk is full）" in e for _, e in ctl.errors), "the failed write must be recorded, not swallowed"
     assert "还可能挂着 0 张" in ctl.status()
+    # the withdrawal itself failing (not on the file: a record that cannot be told): the removals that write nothing go out
+    ctl, api, clock = await three()
+
+    def fail():
+        ctl.ledger.save = ctl.ledger.save_many = _ledger_full
+        ctl.check_loss_stop = ctl.remove_pairs = _fails
+    note = await _crash(ctl, fail)
+    assert _resting(ctl, api) == [] and "本模式的挂单已撤" in note, (note, _resting(ctl, api))
+    assert any("改为不写记录直接撤" in e for _, e in ctl.errors), "the failed withdrawal must be recorded, not swallowed"
     # a book bigger than one round of batches (200 orders): all of it, not just the first answers' worth
     ctl, api, clock = _T.controller()
     pairs = await _T.PreopenTests.book_of(None, ctl, api, 100)
 
     def fail():
         ctl.ledger.save = ctl.ledger.save_many = _ledger_full
-        clock.ms = pairs[0]["cancel_ms"]
+        ctl.check_loss_stop = _fails
     await _crash(ctl, fail)
     assert _resting(ctl, api) == [], f"{len(_resting(ctl, api))} of 200 orders left resting"
     # every removal refused as well (401): the notice and the status say what may still rest, never "已撤"
@@ -480,15 +496,15 @@ async def _crash_withdraws():
     def fail():
         ctl.ledger.save = ctl.ledger.save_many = _ledger_full
         api.remove_orders = refused
-        clock.ms = min(x["cancel_ms"] for x in ctl.ledger.rows.values())
+        ctl.check_loss_stop = _fails
     note = await _crash(ctl, fail)
     assert len(_resting(ctl, api)) == 6 and "已撤" not in note and "还有 6 张预挂单可能还挂着" in note, note
     assert "还可能挂着 6 张" in ctl.status(), ctl.status()
-    # adopt() fails at a start (a window started during the restart: its record must change, the ledger cannot be
-    # written): the orders it took over are withdrawn on the way out like any crash's
+    # adopt() fails at a start (a record it cannot judge; the ledger cannot be written either): the orders it took over are
+    # withdrawn on the way out like any crash's
     ctl, api, clock = await three()
-    clock.ms = _T.NOW + 16 * 60_000  # past the first window's start, before the other two's cancel times
     ctl.ledger.save = ctl.ledger.save_many = _ledger_full
+    ctl.relevel = _fails
     note = await _crash(ctl)
     assert _resting(ctl, api) == [], f"an adopt() failure left {_resting(ctl, api)} resting"
     assert "本模式的挂单已撤" in note, note

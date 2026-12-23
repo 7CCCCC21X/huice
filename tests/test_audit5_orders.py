@@ -280,7 +280,7 @@ class Resume(unittest.IsolatedAsyncioTestCase):
         text = await bot.live_action("resume", [], NOW)  # (before: raised OSError — and the model trader was resumed all the same)
         self.assertTrue(text.startswith("▶️ 真实交易已恢复"), text)
         self.assertIn("同时解除了今日亏损停机", text)
-        self.assertIn("⚠️ 预挂的恢复没写进数据库（database or disk is full）：这次运行里已恢复，重启后仍是暂停", text)
+        self.assertIn("⚠️ 预挂的恢复没写进数据库（database or disk is full）：这次运行里已恢复，写得进去后自动补记；在那之前机器人重启的话，仍是暂停", text)
         self.assertEqual((bot.live_paused(), bot.preopen.manual_pause), ("", False))
         self.assertTrue(bot.store.get("live:killed").get("resumed"))
 

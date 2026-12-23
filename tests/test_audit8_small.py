@@ -328,7 +328,7 @@ async def the_watchdog_keeps_its_own_clock() -> None:
     async def wait(seconds):
         await asyncio.sleep(min(seconds, 0.01))
     try:
-        bot = types.SimpleNamespace(stopping=asyncio.Event(), wait=wait, WATCHDOG_TICK=0.01, disk_watch=lambda now: None,
+        bot = types.SimpleNamespace(stopping=asyncio.Event(), wait=wait, WATCHDOG_TICK=0.01, disk_watch=lambda now: None, stall_watch=lambda now: None,
                                     market=types.SimpleNamespace(now_ms=lambda: 0), started=time.time() - 3600, last_cycle=time.time() - 3600,
                                     started_mono=time.monotonic(), last_cycle_mono=time.monotonic())
         task = asyncio.create_task(m.Bot.watchdog(bot))

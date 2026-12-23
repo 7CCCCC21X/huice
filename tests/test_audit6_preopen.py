@@ -430,7 +430,7 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
                 await bot.preopen_apply()
                 await until(lambda: any(n[1] == "preopen:crash" for n in bot.notes), 5)
             text = next(n[2] for n in bot.notes if n[1] == "preopen:crash")
-            self.assertEqual(text, "⚠️ 开盘前预挂模式异常停止：a loop failed（还有 4 张预挂单可能还挂着，签名到期之前（最晚 10:59:55）仍可能成交，请到 Predict 核对，重启后恢复）")
+            self.assertEqual(text, "⚠️ 开盘前预挂模式异常停止：a loop failed（还有 4 张预挂单可能还挂着，签名到期之前（最晚 10:59:55）仍可能成交，请到 Predict 核对，45 秒后自动重新启动）")
             self.assertNotIn("30 秒", text)
             ctl.ledger.close()
         # a signed expiry on another day than now: with its date; nothing left: said so

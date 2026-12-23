@@ -1652,6 +1652,7 @@ async def stale_hold_hsi_unsent(strike: str | None = None):
         api.blocked_until = m.time.monotonic() + 3600
         await send(now_ms)
     bot.sim_after_decide = cooled
+    bot.live_synced_at = sh_at(21, 2, 25)  # (the bot has run until then, its account read a moment ago: 1.155.43, live_send_hold)
     mk, _ = await sh_look(bot, sh_at(21, 2, 30), SH_QUIET, strike=strike)
     bot.sim_after_decide = send
     waiting = {t["label"]: (t["live"]["state"], t["price"]) for t in bot.sim_trades().values()}

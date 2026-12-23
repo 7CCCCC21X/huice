@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.42"
+VERSION = "1.155.43"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -532,12 +532,30 @@ DEFAULT_HOLIDAYS = {
     "SG": "2026-01-01,2026-02-17,2026-02-18,2026-04-03,2026-05-01,2026-05-27,2026-06-01,2026-08-10,2026-11-09,2026-12-25,"
           "2027-01-01,2027-02-08,2027-03-10,2027-03-26,2027-05-17,2027-05-20,2027-08-09,2027-10-28,2028-01-01",  # (2027: Labour Day and Christmas on Saturdays)
 }
+# 1.155.43 (the read-only audit of 12-23, P1-002): KRX opens each year an hour late — its first trading day's regular session is
+# 10:00–15:30 KST, the close at the usual time (its notice for 2027: 01-04, after the closure of 12-31). The calendar knew the
+# exam day alone, which moves the whole session: on 01-04 the KOSPI card would have taken the last close, still standing, for a
+# live index from 09:02 KST (50¢ a side, whatever the after-hours contracts said), and the pre-open mode have left out SK Hynix's
+# 09:00 window — none that day — and quoted the 10:00 one, whose direction is out before it starts. "auto": worked out from
+# HOLIDAYS_KR (krx_first_day); further days may be listed beside it ("auto,2027-03-02"); none = never.
+DEFAULT_KR_LATE_OPEN_DAYS = "auto"
+
+
+def krx_first_day(year: int, holidays: frozenset) -> dt.date:
+    """Korea's first trading day of ``year`` (01-01 is a holiday, listed or not)."""
+    day = dt.date(year, 1, 2)
+    while day.weekday() >= 5 or day in holidays:
+        day += dt.timedelta(days=1)
+    return day
+
+
 # Days whose session differs from the usual one (verified notices; override with HK_HALF_DAYS / KR_LATE_DAYS):
 #   HKEX half days (the eves of Christmas, New Year and Lunar New Year): morning session only, closing auction
 #     12:00–12:10, HSI futures day session ends 12:30 and there is no after-hours session that evening.
 #   KRX CSAT day (the college entrance exam, third Thursday of November): everything one hour later, regular
 #     session 10:00–16:30 KST, close fixed at 16:30, Nextrade after-hours from 16:40. (2027's — the 2028학년도 수능 — is not
-#     announced yet: added once the ministry's plan names it, in the spring)
+#     announced yet: added once the ministry's plan names it, in the spring) The year's first trading day, which opens late and
+#     closes as usual, is not this table's: KR_LATE_OPEN_DAYS (above)
 #   SGX half days (the eves of Lunar New Year, Christmas and New Year): the A50 day session ends at noon
 #     (A50_HALF_DAY_END) and there is no T+1 session that evening.
 #   CME Globex holiday schedules (1.151.0; gold and oil, the pre-open mode's CME cards — override with CME_EARLY_DAYS /
@@ -867,17 +885,22 @@ def krx_year_end_exdiv(year: int, holidays: frozenset) -> dt.date:
     return ex
 
 
-def parse_kospi_exdiv(value: str) -> tuple[bool, frozenset]:
-    """KOSPI_EXDIV_DAYS -> (whether the year-end day is worked out — "auto" —, the days listed): "auto", dates, or both
-    ("auto,2027-02-25"); none / off: neither. Left empty: the default."""
-    words = [w for w in re.split(r"[\s,;]+", value.strip().lower() or DEFAULT_KOSPI_EXDIV_DAYS) if w]
+def parse_auto_days(value: str, label: str) -> tuple[bool, frozenset]:
+    """A table whose yearly day the bot works out itself -> (whether it does — "auto" —, the days listed): "auto", dates, or
+    both ("auto,2027-02-25"); none / off: neither. Left empty: auto."""
+    words = [w for w in re.split(r"[\s,;]+", value.strip().lower() or "auto") if w]
     if any(w in {"none", "off", "no", "false"} for w in words):
         if len(words) > 1:
-            raise ValueError("KOSPI_EXDIV_DAYS 写了 none 就不要再写别的日子")
+            raise ValueError(f"{label} 写了 none 就不要再写别的日子")
         return False, frozenset()
     auto = "auto" in words
     days = [w for w in words if w != "auto"]
-    return auto, parse_dates(",".join(days), "KOSPI_EXDIV_DAYS") if days else frozenset()
+    return auto, parse_dates(",".join(days), label) if days else frozenset()
+
+
+def parse_kospi_exdiv(value: str) -> tuple[bool, frozenset]:
+    """KOSPI_EXDIV_DAYS -> (whether the year-end day is worked out, the days listed): parse_auto_days."""
+    return parse_auto_days(value, "KOSPI_EXDIV_DAYS")
 
 
 def parse_kospi_hold(value: str) -> float:
@@ -1705,7 +1728,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("LIVE_TAKER_RETRY_SECONDS", "吃单没成交后回避（秒）", "1～3600：吃单一份没成交（到时撤掉、公平价变了撤掉）或发送前复核作废之后，同一市场同一边多久内不再吃单；机会还在就按这个短间隔再试"),
     ("LIVE_AUTO_REDEEM", "自动领取已结算持仓", "开 = 市场结算后自动在链上领取赢的一边：每 10 分钟查一次持仓，预挂或策略的单按 Predict 结果赢了约 20 秒内就领（签名钱包需有 BNB 付 gas）"),
     ("LIVE_REDEEM_MIN_USD", "小额赢单暂不领取（$）", "0～1000：已结算、赢了的持仓，价值（份数 × 每份赔付）低于这个数的先不领：自动领取和 /live redeem 都跳过，省下这笔领取交易的 gas；/live redeem check 里单列为“小额暂不领”（个数和合计金额）；不记成已领或输掉，调低或清零后（或这份持仓加到够数）下一轮就领；0 = 都领（默认）"),
-    ("LIVE_NOTIFY", "真实订单的 Telegram 通知", "开 = 真实下单、成交、撤单、失败都发 Telegram 通知；关了也照发 ⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了这几条（没有订阅时发到管理员私聊）"),
+    ("LIVE_NOTIFY", "真实订单的 Telegram 通知", "开 = 真实下单、成交、撤单、失败都发 Telegram 通知；关了也照发 ⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了这几条（没有订阅时发到管理员私聊），以及机器人哪一部分停住不动、预挂异常停止的提醒"),
     ("LIVE_ORPHAN_CANCEL", "自动撤掉无记录的挂单", "开 = 账户上本机器人没有记录、却挂在本机器人做过的市场上的挂单（丢失跟踪的单：重启、改设置或撤单没撤成留下的，成交了也没人记账），连续 2 分钟还在就自动撤掉并通知；没做过的市场上的挂单当作手动单，只报不撤。关 = 只报不撤，/live cancel account 手动撤"),
     ("PREOPEN_15M", "开盘前预挂（15 分钟市场）", "开 = 15 分钟场次一发布就在涨跌两边各挂一张 post-only 买单，开场前撤掉（PREOPEN.md）；需要 LIVE=on。改动即时生效：开就启动，关就撤单停下，改参数先撤单再按新参数重启。预挂的预留计入持仓+挂单上限，当日盈亏计入日亏损停机线"),
     ("PREOPEN_APP_AUTO", "按 Predict 报的限额自动定速", "开（默认，1.154.64）：上面两项“Predict 限额”都没填时，照 Predict 每个应答里报的这把 Key 的限额自动定速——"
@@ -2204,7 +2227,9 @@ class Config:
                            parse_dates(e.get("KR_LATE_DAYS", DEFAULT_SPECIAL_DAYS["KR_LATE"]), "KR_LATE_DAYS"),
                            holidays["sg"], parse_dates(e.get("SG_HALF_DAYS", DEFAULT_SPECIAL_DAYS["SG_HALF"]), "SG_HALF_DAYS"),
                            parse_dates(e.get("CME_EARLY_DAYS", DEFAULT_SPECIAL_DAYS["CME_EARLY"]), "CME_EARLY_DAYS"),
-                           parse_dates(e.get("CME_CLOSED_DAYS", DEFAULT_SPECIAL_DAYS["CME_CLOSED"]), "CME_CLOSED_DAYS"))
+                           parse_dates(e.get("CME_CLOSED_DAYS", DEFAULT_SPECIAL_DAYS["CME_CLOSED"]), "CME_CLOSED_DAYS"),
+                           kr_late_open=parse_auto_days(e.get("KR_LATE_OPEN_DAYS", DEFAULT_KR_LATE_OPEN_DAYS), "KR_LATE_OPEN_DAYS"),
+                           kr_holidays=holidays["kr"])
         preopen = PreopenSettings.from_env(e)
         rules = RuleSettings.from_env(e)
         if preopen.enabled:  # a stock card the pre-open mode quotes: its exchange ticker (the limit / halt guard's quote) even when the pair is not in SYMBOLS (1.134.0: 智谱)
@@ -4985,7 +5010,6 @@ class IndexFutures:
         self.dated_close: Any = lambda day: None         # dated daily closes, plugged in by the Bot
 
     SPOT_KEEP_SECONDS = 5 * 60
-    LUNCH = (dt.time(12, 0), dt.time(13, 0))  # cash and futures day sessions both pause 12:00–13:00
     CLOSE_RANDOM_MS = 2 * 60_000  # the closing auction fixes the close at a random moment of its last two minutes (16:08–16:10; 12:08–12:10 on a half day)
 
     @staticmethod
@@ -5032,6 +5056,15 @@ class IndexFutures:
         q = cls.parse_spot_quote(source, raw)
         return q.last, q.prev_close
 
+    @staticmethod
+    def lunch(at_ms: int) -> tuple[dt.time, dt.time] | None:
+        """The lunch break of the day ``at_ms`` falls on, which a quote's age leaves out: the cash and the futures day sessions
+        both pause 12:00–13:00 — but on a half day neither does (1.155.43, the read-only audit of 12-23, P2-018): the cash
+        index closes at 12:10 and the futures trade on to 12:30. Until then that half hour was taken for the break, so a futures
+        page that froze at 11:57 was not seen to be stale in it nor at the 12:30 end, and priced the after-hours card until the
+        next session's open — 12-24's until 12-28 09:15."""
+        return CALENDAR.lunch("hk", dt.datetime.fromtimestamp(at_ms / 1000, BEIJING).date())
+
     def cash_open(self, now_ms: int) -> bool:
         """The HSI cash session (09:30–16:10, closing auction included; to 12:10 on a half day) is running."""
         local = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
@@ -5048,7 +5081,7 @@ class IndexFutures:
         if not live:
             why = self.ended_problem(q, now_ms, LIVE_STALE_MS)
         else:
-            why = quote_problem(q.quoted_ms, now_ms, live, self.last_end(now_ms), self.LUNCH)
+            why = quote_problem(q.quoted_ms, now_ms, live, self.last_end(now_ms), self.lunch(now_ms))
         if (not why and not live and not self.cash_open(now_ms) and q.source == "etnet"
                 and q.spot is not None and q.spot_source == q.source):
             # 1.149.x (audit FEED-ETNET-CLOSED-BLOCK): etnet prints no time, and parse_etnet_futures dates the block
@@ -5075,7 +5108,7 @@ class IndexFutures:
         end = self.last_end(now_ms)
         if q.quoted_ms <= 0:
             return "报价时间未知"
-        if quiet_ms(q.quoted_ms, end, self.LUNCH) > stale_ms:
+        if quiet_ms(q.quoted_ms, end, self.lunch(end)) > stale_ms:
             return (f"报价停在 {stamp(q.quoted_ms, seconds=False)}，到 {stamp(end, seconds=False)} 收市时已超 "
                     f"{stale_ms // 60_000} 分钟未更新")
         return ""
@@ -5100,7 +5133,7 @@ class IndexFutures:
             if opening_print_pending(q.spot, q.spot_prev, now_ms, opened):
                 return "恒指现货开盘头两分钟仍等于昨收，视为尚未开出"
             limit = index_stale_ms("hk", now_ms)
-            if quiet_ms(when, now_ms, self.LUNCH) > limit:
+            if quiet_ms(when, now_ms, self.lunch(now_ms)) > limit:
                 return f"恒指现货停在 {stamp(when, seconds=False)}，已超 {limit // 60_000} 分钟未更新"
         else:
             day = hk_cash_close_date(now_ms, self.holidays)
@@ -5148,7 +5181,7 @@ class IndexFutures:
             return ""
         day = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()
         opened = int(dt.datetime.combine(day, dt.time(9, 30), BEIJING).timestamp() * 1000)
-        why = closure_problem(self.still, ("spot", q.spot_source), q.spot, now_ms, opened, self.LUNCH)
+        why = closure_problem(self.still, ("spot", q.spot_source), q.spot, now_ms, opened, self.lunch(now_ms))
         return f"恒指现货 {why}" if why else ""
 
     def observed(self, key: tuple, values: tuple, fetched_ms: int) -> int:
@@ -5233,7 +5266,7 @@ class IndexFutures:
         if hk_futures_session(now_ms, self.holidays) not in ("日市", "夜市"):
             why = self.ended_problem(q, now_ms, INDEX_STALE_MS)
         else:
-            why = quote_problem(q.quoted_ms, now_ms, True, 0, self.LUNCH, INDEX_STALE_MS)
+            why = quote_problem(q.quoted_ms, now_ms, True, 0, self.lunch(now_ms), INDEX_STALE_MS)
         return f"恒指期货{why}" if why else ""
 
     def cash_close_due(self, now_ms: int) -> bool:
@@ -6649,6 +6682,7 @@ HK_HALF_DAY_FUTURES_END = dt.time(12, 30)  # HSI futures day session on a half d
 # the day close 22,253) while the bot, still on 17:15, took it for last night's (dated 03:00) and turned it down
 HK_NIGHT_OPEN, HK_NIGHT_OPEN_BEFORE, HK_NIGHT_OPEN_FROM = dt.time(17, 0), dt.time(17, 15), dt.date(2026, 7, 20)
 KR_LATE_SHIFT = dt.timedelta(hours=1)   # the CSAT day runs one hour late
+KR_LATE_OPEN = dt.time(10, 0)           # ...and the year's first trading day opens then, its close as usual (1.155.43: KR_LATE_OPEN_DAYS)
 
 
 class SessionCalendar:
@@ -6659,13 +6693,16 @@ class SessionCalendar:
     def __init__(self) -> None:
         self.hk_half: frozenset = frozenset()
         self.kr_late: frozenset = frozenset()
+        self.kr_late_open: tuple[bool, frozenset] = (False, frozenset())  # KR_LATE_OPEN_DAYS: (the year's first day worked out, days listed)
+        self.kr_holidays: frozenset = frozenset()  # KRX's closures: what the year's first trading day is worked out from
         self.sg_holidays: frozenset = frozenset()  # SGX closures (the A50 futures trade neither session)
         self.sg_half: frozenset = frozenset()      # SGX half days (A50 morning only, no T+1 session)
         self.cme_early: frozenset = frozenset()    # CME Globex holiday schedules: an early halt (shut from noon New York time; 1.151.0)
         self.cme_closed: frozenset = frozenset()   # ...and the days without a session (cme_shuts)
 
     def configure(self, hk_half: frozenset, kr_late: frozenset, sg_holidays: frozenset = frozenset(),
-                  sg_half: frozenset = frozenset(), cme_early: frozenset | None = None, cme_closed: frozenset | None = None) -> None:
+                  sg_half: frozenset = frozenset(), cme_early: frozenset | None = None, cme_closed: frozenset | None = None,
+                  kr_late_open: tuple[bool, frozenset] | None = None, kr_holidays: frozenset | None = None) -> None:
         # (1.155.30: a table given as a frozenset is kept as it is — "none" stays a NoHolidays, which calendar_warning takes as meant;
         # the half-day tables and KR_LATE_DAYS are in the reminder since)
         keep = lambda days: days if isinstance(days, frozenset) else frozenset(days)
@@ -6676,12 +6713,24 @@ class SessionCalendar:
             self.cme_early = cme_early if isinstance(cme_early, frozenset) else frozenset(cme_early)
         if cme_closed is not None:
             self.cme_closed = cme_closed if isinstance(cme_closed, frozenset) else frozenset(cme_closed)
+        if kr_late_open is not None:
+            self.kr_late_open = (bool(kr_late_open[0]), keep(kr_late_open[1]))
+        if kr_holidays is not None:
+            self.kr_holidays = keep(kr_holidays)
 
     def half_day(self, market: str, day: dt.date) -> bool:
         return (market == "hk" and day in self.hk_half) or (market == "sg" and day in self.sg_half)
 
     def late_day(self, market: str, day: dt.date) -> bool:
         return market == "kr" and day in self.kr_late
+
+    def late_open(self, market: str, day: dt.date) -> bool:
+        """Whether ``market`` opens an hour late on ``day`` and closes as usual (1.155.43): Korea's first trading day of a year,
+        or a day listed (KR_LATE_OPEN_DAYS). Not the exam day, which runs late as a whole (late_day)."""
+        if market != "kr" or day in self.kr_late:
+            return False
+        auto, days = self.kr_late_open
+        return day in days or (auto and day.month == 1 and day == krx_first_day(day.year, self.kr_holidays))
 
     def kr_time(self, base: dt.time, day: dt.date) -> dt.time:
         """A KRX clock time on ``day`` (KRX_SETTLED, KRX_NXT_AFTER... are one hour later on a late day)."""
@@ -6707,7 +6756,15 @@ class SessionCalendar:
             return (SESSIONS["hk"][0],)
         if self.late_day(market, day):
             return tuple((self.kr_time(a, day), self.kr_time(b, day)) for a, b in SESSIONS["kr"])
+        if self.late_open(market, day):
+            return tuple((max(a, KR_LATE_OPEN), b) for a, b in SESSIONS["kr"])
         return SESSIONS[market]
+
+    def lunch(self, market: str, day: dt.date) -> tuple[dt.time, dt.time] | None:
+        """The break between ``day``'s two sessions (local time), which a quote's age leaves out (quiet_ms); None on a day with
+        one session alone: any in Korea, a half day in Hong Kong."""
+        sessions = self.sessions(market, day)
+        return (sessions[0][1], sessions[1][0]) if len(sessions) > 1 else None
 
     def hk_futures_day_end(self, day: dt.date) -> dt.time:
         return HK_HALF_DAY_FUTURES_END if self.half_day("hk", day) else dt.time(16, 30)
@@ -6717,18 +6774,21 @@ class SessionCalendar:
         return HK_NIGHT_OPEN if day >= HK_NIGHT_OPEN_FROM else HK_NIGHT_OPEN_BEFORE
 
     def note(self, market: str, day: dt.date) -> str:
-        """'半日市' / '高考日延后 1 小时' for labels, "" on an ordinary day."""
+        """'半日市' / '高考日延后 1 小时' / '晚 1 小时开盘，照常收盘' for labels, "" on an ordinary day."""
         if self.half_day(market, day):
             return "半日市"
         if self.late_day(market, day):
             return "高考日延后 1 小时"
+        if self.late_open(market, day):
+            return "晚 1 小时开盘，照常收盘"
         return ""
 
 
 CALENDAR = SessionCalendar()
 CALENDAR.configure(parse_dates(DEFAULT_SPECIAL_DAYS["HK_HALF"], "HK_HALF_DAYS"), parse_dates(DEFAULT_SPECIAL_DAYS["KR_LATE"], "KR_LATE_DAYS"),
                    parse_dates(DEFAULT_HOLIDAYS["SG"], "HOLIDAYS_SG"), parse_dates(DEFAULT_SPECIAL_DAYS["SG_HALF"], "SG_HALF_DAYS"),
-                   parse_dates(DEFAULT_SPECIAL_DAYS["CME_EARLY"], "CME_EARLY_DAYS"), parse_dates(DEFAULT_SPECIAL_DAYS["CME_CLOSED"], "CME_CLOSED_DAYS"))
+                   parse_dates(DEFAULT_SPECIAL_DAYS["CME_EARLY"], "CME_EARLY_DAYS"), parse_dates(DEFAULT_SPECIAL_DAYS["CME_CLOSED"], "CME_CLOSED_DAYS"),
+                   kr_late_open=parse_auto_days(DEFAULT_KR_LATE_OPEN_DAYS, "KR_LATE_OPEN_DAYS"), kr_holidays=parse_dates(DEFAULT_HOLIDAYS["KR"], "HOLIDAYS_KR"))
 PRIOR_VOL = {"sh": 0.035, "sz": 0.035, "hk": 0.03, "kr": 0.03, "HSI": 0.013, "KOSPI": 0.02, "SSE": 0.011}
 PRIOR_WEIGHT = 10  # pseudo-observations given to the prior when blending with estimated volatility
 
@@ -6762,9 +6822,12 @@ def session_remaining(market: str, now_ms: int, close_date: dt.date | None = Non
     info = STOCK_MARKETS[market]
     tz = dt.timezone(dt.timedelta(hours=info.utc_offset))
     local = dt.datetime.fromtimestamp(now_ms / 1000, tz)
-    total = sum((dt.datetime.combine(local.date(), b) - dt.datetime.combine(local.date(), a)).seconds
-                for a, b in SESSIONS[market]) / 60  # a full ordinary session is the unit of variance
     today = local.date()
+    # 1.155.43: a day that opens late and closes as usual (late_open) is a whole day's variance over its shorter session — what came
+    # in over the hour is in the first print; on the ordinary session's minutes its open would read as 15% of the day behind it
+    unit = CALENDAR.sessions(market, today) if CALENDAR.late_open(market, today) else SESSIONS[market]
+    total = sum((dt.datetime.combine(today, b) - dt.datetime.combine(today, a)).seconds
+                for a, b in unit) / 60  # a full ordinary session is the unit of variance
     trading_today = today.weekday() < 5 and today not in holidays
     finalised = local >= dt.datetime.combine(today, CALENDAR.close_time(market, today), tz) + dt.timedelta(minutes=15)
     if trading_today and not finalised and (close_date is None or close_date < today):
@@ -25039,6 +25102,40 @@ def parse_close_entries(raw: str, now_ms: int, command: str = "/setclose") -> li
     return result
 
 
+class CardGuard:
+    """One card's turn in a round that goes over all of them (Bot.card_guard): an error raised inside is that card's alone. It is
+    noted (Bot.card_faults: what failed, since when, how often), logged once a minute, and the round goes on with the next card. The
+    note goes once the card has not failed for CARD_FAULT_KEEP_S — not with the first turn that passes: a card whose quote is held for
+    a moment is not decided on at all then, and one that failed at every decision read as in order. ``why``: the error's words, ""
+    while the turn passed.
+    1.155.43 (the full review's P1-001): the trader's step, the odds and the refreshes each went over the cards in one bare loop.
+    One card raising — a feed's field come as None, a figure divided by come as 0 — ended the round for all of them: no decision,
+    no settlement, no withdrawal, and in real trading no reading back of the orders already out, for as long as that card kept
+    raising. Only an Exception is held back: a cancellation (the job's time limit, the bot stopping) goes through."""
+
+    __slots__ = ("bot", "part", "key", "name", "why")
+
+    def __init__(self, bot: "Bot", part: str, key: str, name: str = "") -> None:
+        self.bot, self.part, self.key, self.name, self.why = bot, part, key, name or key, ""
+
+    def __enter__(self) -> "CardGuard":
+        return self
+
+    def __exit__(self, kind: Any, error: BaseException | None, trace: Any) -> bool:
+        if not isinstance(error, Exception):
+            return False
+        text = clean_error(error)
+        self.why = brief_error(f"{type(error).__name__}：{text}" if text else type(error).__name__, 120)
+        rows = self.bot.__dict__.setdefault("card_fault_rows", {})
+        now = time.monotonic()
+        row = rows.get((self.part, self.key))
+        if row is None or now - row["last"] > self.bot.CARD_FAULT_KEEP_S:
+            row = rows[(self.part, self.key)] = {"part": self.part, "key": self.key, "since": now, "n": 0}
+        row.update(name=self.name, last=now, n=row["n"] + 1, why=self.why)
+        self.bot.log_limited(f"card-fault:{self.part}:{self.key}", f"{self.name}（{self.part}）出错，这一轮跳过它，别的照常：{self.why}")
+        return True
+
+
 class Bot:
     def __init__(self, config: Config, store: Store, market: Binance, telegram: Telegram):
         # the control page's saved changes, on top of the environment; what no longer validates is dropped (run() says so)
@@ -25354,6 +25451,46 @@ class Bot:
         if now - self.last_log.get(key, -1e9) >= every:
             LOG.warning("%s", clean_error(text))
             self.last_log[key] = now
+
+    CARD_FAULT_KEEP_S = 300.0  # a card that has not failed for this long is no longer said to (in order again, its market over, the card off)
+
+    def card_guard(self, part: str, key: str, name: str = "") -> CardGuard:
+        """One card's (one record's) turn in a round over all of them: ``with self.card_guard("概率", key, name) as look:`` — an
+        error inside is that card's alone and the round goes on (CardGuard, 1.155.43)."""
+        return CardGuard(self, part, key, name)
+
+    def card_faults(self) -> list[dict]:
+        """The cards that failed within CARD_FAULT_KEEP_S, the longest first: in what (``part``), the name, from when to when (monotonic),
+        how many turns, the last error's words. The others are dropped here."""
+        rows = self.__dict__.get("card_fault_rows") or {}
+        now = time.monotonic()
+        for at in [at for at, row in rows.items() if now - row["last"] > self.CARD_FAULT_KEEP_S]:
+            del rows[at]
+        return sorted(rows.values(), key=lambda row: row["since"])
+
+    @staticmethod
+    def card_faults_text(rows: list[dict], most: int = 5) -> str:
+        """Failing cards in words — 恒生指数（概率，6 分钟里 72 次，最近一次 2 分钟前：TypeError：…） — the first ``most``, the rest counted."""
+        def one(row: dict) -> str:
+            span, ago = int(row["last"] - row["since"]) // 60, int(time.monotonic() - row["last"]) // 60
+            return (f"{row['name']}（{row['part']}，{f'{span} 分钟里 ' if span else ''}{row['n']:,} 次{f'，最近一次 {ago} 分钟前' if ago else ''}："
+                    f"{row['why']}）")
+        return "；".join(one(row) for row in rows[:most]) + (f"；另有 {len(rows) - most} 处" if len(rows) > most else "")
+
+    @staticmethod
+    def spec_name(spec: Any) -> str:
+        """A market's card by name: its title, or a first-touch market by its two lines (BTC 先触 70k/90k)."""
+        if isinstance(spec, TouchSpec):
+            return f"{spec.symbol.removesuffix('USDT')} 先触 {spec.label(spec.low)}/{spec.label(spec.high)}"
+        return str(getattr(spec, "name", "") or getattr(spec, "key", ""))
+
+    def card_names(self) -> dict[str, str]:
+        """Every card sim_markets goes over, by the book key it can be asked for alone (``only``) -> its name."""
+        names = {key: title for key, title, _ in PREDICT_ITEMS} | {symbol: NAMES.get(symbol, symbol) for symbol in self.config.symbols}
+        for cards in (self.touches, self.updowns, self.flips, self.ranges, self.caps):
+            for card in cards.values():
+                names[card.spec.key] = self.spec_name(card.spec)
+        return names
 
     async def tell(self, chat: int, thread: int, text: str, reply_markup: dict | None = None,
                    html_mode: bool = False, fresh: Any = None, render: Any = None) -> bool:
@@ -29098,8 +29235,21 @@ class Bot:
             thunks.append((f"{NAMES.get(symbol, symbol)}｜{symbol}",
                            lambda symbol=symbol, quote=quote: (self.contract_odds(symbol, quote.price, now_ms, quote.timestamp_ms, quote.source)
                                                                if quote else "等待行情")))
-        items = [(title, thunk()) for title, thunk in thunks if only is None or self.predict_key(title) == only]
-        return [(title, self.settle_on_strike(title, odds)) for title, odds in items if odds is not None]
+        items: list[tuple[str, CloseOdds | str]] = []
+        for title, thunk in thunks:
+            key = self.predict_key(title)
+            if only is not None and key != only:
+                continue
+            odds: CloseOdds | str | None = None
+            with self.card_guard("概率", key, title.partition("｜")[0]) as look:  # 1.155.43 (CardGuard): its own error, the other cards' odds stand
+                odds = thunk()
+                if odds is not None:
+                    odds = self.settle_on_strike(title, odds)
+            if look.why:
+                odds = f"计算出错（{look.why}）"  # (a card with no odds: said on the page, nothing suggested or bought from it)
+            if odds is not None:
+                items.append((title, odds))
+        return items
 
     def settle_on_strike(self, title: str, odds: CloseOdds | str) -> CloseOdds | str:
         """Measure the odds against the Predict market's own target price (the close it settles against,
@@ -29954,7 +30104,21 @@ class Bot:
 
     def sim_markets(self, now_ms: int, only: str | None = None) -> list[SimMarket]:
         """Every Predict market a card prices right now, with the bar its suggestion must clear and why it holds back;
-        with ``only`` (a book key) just that key's, nothing else priced."""
+        with ``only`` (a book key) just that key's, nothing else priced. 1.155.43 (CardGuard): when going over them raises, they are
+        gone over once more one card at a time, and the card that raises is left out — its markets are priced by nobody then
+        (sim_unpriced_reason withdraws what rests there after its time), the other cards' as ever."""
+        try:
+            return self.sim_markets_round(now_ms, only)
+        except Exception:
+            out: list[SimMarket] = []
+            for key, name in self.card_names().items():
+                if only is None or key == only:
+                    with self.card_guard("定价", key, name):
+                        out.extend(self.sim_markets_round(now_ms, key))
+            return out
+
+    def sim_markets_round(self, now_ms: int, only: str | None = None) -> list[SimMarket]:
+        """sim_markets' one pass over the cards (all, or ``only`` one key's): an error in any of them ends it."""
         out: list[SimMarket] = []
         if self.config.probability:
             items = self.odds_items(now_ms) if only is None or "odds_items" in self.__dict__ else self.odds_items(now_ms, only)
@@ -30093,12 +30257,13 @@ class Bot:
     def sim_note_closes(self) -> None:
         """Each contract's exchange close, kept per day (its feed holds only the latest), to settle the daily market."""
         for symbol, base in self.stocks.closes.items():
-            ticker = self.config.tickers.get(symbol)
-            if ticker is None or not base.close_ms:
-                continue
-            offset = dt.timezone(dt.timedelta(hours=STOCK_MARKETS[ticker.market].utc_offset))
-            day = dt.datetime.fromtimestamp(base.close_ms / 1000, offset).date().isoformat()
-            self.note_outcome(symbol, day, base.value, base.source)
+            with self.card_guard("收盘价记录", symbol, NAMES.get(symbol, symbol)):  # 1.155.43 (CardGuard)
+                ticker = self.config.tickers.get(symbol)
+                if ticker is None or not base.close_ms:
+                    continue
+                offset = dt.timezone(dt.timedelta(hours=STOCK_MARKETS[ticker.market].utc_offset))
+                day = dt.datetime.fromtimestamp(base.close_ms / 1000, offset).date().isoformat()
+                self.note_outcome(symbol, day, base.value, base.source)
 
     def sim_paper(self) -> bool:
         """Whether the trader's buys are paper ones now: filled by the bot's own rules (a taker at once from the book it
@@ -32230,7 +32395,8 @@ class Bot:
         except Exception as error:  # a review figure never stops the trading step
             self.log_limited("sim_ev", f"EV 检查失败：{clean_error(error) or type(error).__name__}")
         self.sim_note_closes()
-        self.sim_index_check()  # 1.154.22: the records' index against the records, once a minute
+        with self.card_guard("记录索引自检", "sim_index", "成交记录"):  # (1.155.43: a check that fails is no reason not to trade)
+            self.sim_index_check()  # 1.154.22: the records' index against the records, once a minute
         async with self.sim_lock:  # never beside the express lane (sim_express): one set of decisions at a time
             # 1.150.0 (audit SIM-STALE-CLOCK): the look's clock is read here, where its decisions are made, not where the job began.
             # The real trader's prefetch (a market's details, a sign-in: seconds when Predict is slow) and the wait for this lock lie
@@ -32268,12 +32434,13 @@ class Bot:
         ways, kinds = self.config.sim_ways, self.config.sim_markets
         changed: list[tuple[str, dict]] = []  # written once, in one transaction
         for mk in markets.values():
-            if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
-                self.sim_taker_unseen(mk)  # a look that cannot judge the market breaks its takers' runs (SIM_TAKER_HOLD_SECONDS)
-                continue  # positions filled in other kinds (SIM_MARKETS narrowed) still settle below; resting ones are withdrawn
-            self.sim_paper_seen(mk)  # the asks paper fills took that this book no longer shows are forgotten (1.150.0)
-            self.sim_quote(mk, trades, now_ms, changed)
-            self.sim_take(mk, trades, now_ms, changed)
+            with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): one market's error leaves the others' decisions standing
+                if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
+                    self.sim_taker_unseen(mk)  # a look that cannot judge the market breaks its takers' runs (SIM_TAKER_HOLD_SECONDS)
+                    continue  # positions filled in other kinds (SIM_MARKETS narrowed) still settle below; resting ones are withdrawn
+                self.sim_paper_seen(mk)  # the asks paper fills took that this book no longer shows are forgotten (1.150.0)
+                self.sim_quote(mk, trades, now_ms, changed)
+                self.sim_take(mk, trades, now_ms, changed)
         self.sim_taker_seen = {tid: at for tid, at in self.sim_taker_seen.items() if tid.rsplit("|", 2)[0] in markets}  # gone markets forgotten
         t2 = time.monotonic()
         opened, rekeys, unpriced = {tid for tid, _ in changed}, [], set()
@@ -32284,42 +32451,43 @@ class Bot:
         for tid, trade in trades_open(trades):  # 1.154.22: the open records alone (every one the two tests below let through is open)
             if trade.get("final") or tid in opened:
                 continue  # settled and confirmed: nothing below applies (and no JSON round trip for it every step)
-            if trade["status"] in {"expired", "cancelled"} and float(trade.get("shares") or 0) <= 1e-9:
-                continue  # withdrawn or lapsed before anything filled: nothing to fill, mark out or settle (the journal keeps it)
             before = trade_mark(trade)
-            mk = markets.get(trade["market"])
-            fresh = mk is not None and not mk.book.stale(now_ms) and not book_crossed(mk.book)
-            if trade["status"] == "resting" and fresh:
-                # the sellers this snapshot shows at or through its price fill it first: a dump that swept the order also
-                # moved the 买1 (or the edge), which judged first would withdraw it as unfilled. A crossed snapshot opens
-                # nothing (above) and fills nothing either: its "sellers through the price" are a feed caught mid-update,
-                # and a presumed fill is never taken back
-                self.sim_fill(trade, mk, now_ms)
-            if trade["status"] == "resting":
-                why = (self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
-                       or self.sim_unpriced_reason(trade, mk, now_ms))
-                if why:
-                    self.sim_withdraw(trade, why, now_ms)
-                    trade["withdrawn"]["rule"] = True  # the strategy's own withdrawal: its slot is quoted again at once (an operator's is not)
-                    freed.setdefault(trade["market"], trade)
-                    if float(trade.get("shares") or 0) <= 1e-9:
-                        # nothing filled: the slot is free for a fresh order, the record keeps the attempt — whatever the
-                        # reason: withdrawn for a setting that is later flipped back (SIM_WAYS, SIM_MARKETS, SIM_SKIP), the
-                        # record would otherwise hold the slot for the market's life ("已有已撤单")
-                        rekeys.append(tid)
-                elif trade.get("maker") and (mk is None or mk.hold):
-                    unpriced.add(trade["market"])  # still resting on a market not priced now: its clock (sim_unpriced_reason) stays
-            if mk is not None and not mk.book.stale(now_ms) and not book_crossed(mk.book):
-                self.sim_markout(trade, mk, now_ms)
-            if not trade.get("final") and (trade["status"] in {"resting", "filled"} or trade.get("confirm") == "local"):
-                result = self.sim_result(trade, now_ms)
-                local = trade.get("local")
-                if result is not None and (local is None or abs(float(local["up"]) - result[0]) > 1e-9):
-                    # a first local result, or the local data corrected (e.g. the official close replacing a quote)
-                    up, note, proof = result
-                    trade["local"] = {"up": up, "note": note, "at": now_ms, "evidence": proof}
-                    self.sim_settle(trade, up, note, now_ms, "本地数据更正" if local else "本地预结算")
-                    trade["confirm"] = "local"
+            with self.card_guard("记录", tid, str(trade.get("item") or tid)):  # 1.155.43 (CardGuard): what changed before an error is saved below
+                if trade["status"] in {"expired", "cancelled"} and float(trade.get("shares") or 0) <= 1e-9:
+                    continue  # withdrawn or lapsed before anything filled: nothing to fill, mark out or settle (the journal keeps it)
+                mk = markets.get(trade["market"])
+                fresh = mk is not None and not mk.book.stale(now_ms) and not book_crossed(mk.book)
+                if trade["status"] == "resting" and fresh:
+                    # the sellers this snapshot shows at or through its price fill it first: a dump that swept the order also
+                    # moved the 买1 (or the edge), which judged first would withdraw it as unfilled. A crossed snapshot opens
+                    # nothing (above) and fills nothing either: its "sellers through the price" are a feed caught mid-update,
+                    # and a presumed fill is never taken back
+                    self.sim_fill(trade, mk, now_ms)
+                if trade["status"] == "resting":
+                    why = (self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
+                           or self.sim_unpriced_reason(trade, mk, now_ms))
+                    if why:
+                        self.sim_withdraw(trade, why, now_ms)
+                        trade["withdrawn"]["rule"] = True  # the strategy's own withdrawal: its slot is quoted again at once (an operator's is not)
+                        freed.setdefault(trade["market"], trade)
+                        if float(trade.get("shares") or 0) <= 1e-9:
+                            # nothing filled: the slot is free for a fresh order, the record keeps the attempt — whatever the
+                            # reason: withdrawn for a setting that is later flipped back (SIM_WAYS, SIM_MARKETS, SIM_SKIP), the
+                            # record would otherwise hold the slot for the market's life ("已有已撤单")
+                            rekeys.append(tid)
+                    elif trade.get("maker") and (mk is None or mk.hold):
+                        unpriced.add(trade["market"])  # still resting on a market not priced now: its clock (sim_unpriced_reason) stays
+                if mk is not None and not mk.book.stale(now_ms) and not book_crossed(mk.book):
+                    self.sim_markout(trade, mk, now_ms)
+                if not trade.get("final") and (trade["status"] in {"resting", "filled"} or trade.get("confirm") == "local"):
+                    result = self.sim_result(trade, now_ms)
+                    local = trade.get("local")
+                    if result is not None and (local is None or abs(float(local["up"]) - result[0]) > 1e-9):
+                        # a first local result, or the local data corrected (e.g. the official close replacing a quote)
+                        up, note, proof = result
+                        trade["local"] = {"up": up, "note": note, "at": now_ms, "evidence": proof}
+                        self.sim_settle(trade, up, note, now_ms, "本地数据更正" if local else "本地预结算")
+                        trade["confirm"] = "local"
             if trade_mark(trade) != before:
                 changed.append((tid, trade))
         if self.sim_paper_used:
@@ -32343,9 +32511,10 @@ class Bot:
         t3 = time.monotonic()
         self.sim_unpriced_since = {market: since for market, since in self.sim_unpriced_since.items() if market in unpriced}
         for tid in rekeys:
-            new_tid = self.sim_rekey(tid, trades[tid])
-            trades[new_tid] = trades.pop(tid)
-            changed = [(new_tid if k == tid else k, t) for k, t in changed]
+            with self.card_guard("记录", tid, str(trades[tid].get("item") or tid)):  # (1.155.43: not moved, it holds its slot until the next quote moves it — sim_spent)
+                new_tid = self.sim_rekey(tid, trades[tid])
+                trades[new_tid] = trades.pop(tid)
+                changed = [(new_tid if k == tid else k, t) for k, t in changed]
         if freed:
             self.sim_requote_freed(markets, freed, trades, now_ms, changed)
         if changed:
@@ -32354,6 +32523,12 @@ class Bot:
                             "保存": int((time.monotonic() - t3) * 1000)}
         self.sim_step_info = {"markets": len(markets), "records": len(trades), "open": len(index.open) if (index := self.__dict__.get("sim_index")) is not None else -1}
         return confirm
+
+    @staticmethod
+    def card_level(mk: SimMarket) -> str:
+        """A market as CardGuard counts its errors: its card, and of a ladder the level — not the window's slug, which a 5-minute
+        card changes before an error of five minutes could be told from one of a moment."""
+        return f"{mk.key}#{mk.market.partition('#')[2]}"
 
     def sim_requote_freed(self, markets: dict[str, SimMarket], freed: dict[str, dict], trades: dict[str, dict], now_ms: int,
                           changed: list) -> None:
@@ -32369,11 +32544,14 @@ class Bot:
             return
         for market in freed:
             mk = markets.get(market)
-            if mk is None or mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
+            if mk is None:
                 continue
-            before = len(changed)
-            self.sim_quote(mk, trades, now_ms, changed)
-            self.sim_requote_count += len(changed) - before
+            with self.card_guard("补挂", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard)
+                if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
+                    continue
+                before = len(changed)
+                self.sim_quote(mk, trades, now_ms, changed)
+                self.sim_requote_count += len(changed) - before
 
     SIM_EXPRESS_COOLDOWN_SECONDS = 3.0  # a slot the express lane withdrew is not quoted again by it at that price for this long (the step may)
 
@@ -32777,22 +32955,23 @@ class Bot:
             now_ms = max(now_ms, self.market.now_ms())
             trades: Any = None  # 1.154.22: the records taken only once a market is judged (a copy of the whole map: not for a key with none to judge)
             for mk in self.sim_markets_for(key, now_ms):  # this key's markets alone: the other cards and ladders are not priced for it
-                if trades is None and (mk.decided or not (mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book))):
-                    trades = self.sim_trades()
-                if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
-                    self.sim_taker_unseen(mk)
-                    if mk.decided and self.sim_in_scope(mk) and not (mk.book.stale(now_ms) or book_crossed(mk.book)):
-                        # 1.150.0 (audit SIM-TOUCH-DECIDED-HOLD, the review of its fix): a first-touch market held by its book alone
-                        # opens nothing, but its resting orders are still judged by this look (sim_requote_reason), as they were
-                        # before the trader was handed that hold: an edge gone is acted on at the push that shows it, not at the
-                        # step's next turn. So is a flip / market-cap level held by its dispute alone (XR-DISPUTE-HOLD-FREEZE)
-                        self.sim_express_rest(mk, trades, now_ms, changed)
-                    continue
-                self.sim_paper_seen(mk)  # as the step: the asks paper fills took that this book no longer shows are forgotten
-                self.sim_express_rest(mk, trades, now_ms, changed)
-                if self.config.sim_ways != "taker":
-                    self.sim_quote(mk, trades, now_ms, changed, express=True)
-                self.sim_take(mk, trades, now_ms, changed)
+                with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): as the step's
+                    if trades is None and (mk.decided or not (mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book))):
+                        trades = self.sim_trades()
+                    if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
+                        self.sim_taker_unseen(mk)
+                        if mk.decided and self.sim_in_scope(mk) and not (mk.book.stale(now_ms) or book_crossed(mk.book)):
+                            # 1.150.0 (audit SIM-TOUCH-DECIDED-HOLD, the review of its fix): a first-touch market held by its book alone
+                            # opens nothing, but its resting orders are still judged by this look (sim_requote_reason), as they were
+                            # before the trader was handed that hold: an edge gone is acted on at the push that shows it, not at the
+                            # step's next turn. So is a flip / market-cap level held by its dispute alone (XR-DISPUTE-HOLD-FREEZE)
+                            self.sim_express_rest(mk, trades, now_ms, changed)
+                        continue
+                    self.sim_paper_seen(mk)  # as the step: the asks paper fills took that this book no longer shows are forgotten
+                    self.sim_express_rest(mk, trades, now_ms, changed)
+                    if self.config.sim_ways != "taker":
+                        self.sim_quote(mk, trades, now_ms, changed, express=True)
+                    self.sim_take(mk, trades, now_ms, changed)
             if changed:
                 self.sim_save(changed)
                 self.sim_express_count += 1
@@ -36434,6 +36613,8 @@ class Bot:
         if plain := plain_ws_hosts(getattr(self.config, "binance_ws_url", ())):  # 1.155.34 (the ninth outside audit, S-16)
             lines.append(f"⚠️ 币安推送：{'、'.join(plain)} 用的是 ws://（明文）——行情和中继地址里的口令路上都看得见、改得了。"
                          "把 Railway 变量 BINANCE_WS_URL 改成 wss:// 的地址")
+        if faults := self.card_faults():  # 1.155.43 (CardGuard)
+            lines.append(f"⚠️ 近 5 分钟出错、被单独跳过的（别的卡照常）：{self.card_faults_text(faults)}")
         if self.reference_state:
             lines.append("🔄 后台刷新")
             for name, _ in self.reference_jobs():
@@ -37185,33 +37366,48 @@ class Bot:
         return refreshed(errors, (isinstance(result, Refreshed) and result.status != "failed") + (daily == ""))
 
     async def refresh_ranges(self, now_ms: int) -> Refreshed:
-        for rm in self.ranges.values():
-            rm.learn(self.predict.ladders.get(rm.spec.key) or [], self.predict.market_meta)  # a stock's window comes from Predict
-            await rm.refresh(now_ms)
-        failed = [f"{key}：{rm.error}" for key, rm in self.ranges.items() if rm.error]
+        why: dict[str, str] = {}  # 1.155.43 (CardGuard): a card whose refresh raised, beside the ones that say their own error
+        for key, rm in self.ranges.items():
+            with self.card_guard("刷新", key, self.spec_name(rm.spec)) as look:
+                rm.learn(self.predict.ladders.get(rm.spec.key) or [], self.predict.market_meta)  # a stock's window comes from Predict
+                await rm.refresh(now_ms)
+            why[key] = look.why
+        failed = [f"{key}：{rm.error or why.get(key)}" for key, rm in self.ranges.items() if rm.error or why.get(key)]
         return refreshed(failed, len(self.ranges) - len(failed))
 
     async def refresh_caps(self, now_ms: int) -> Refreshed:
-        for cap in self.caps.values():
-            await cap.refresh(now_ms)
-        failed = [f"{key}：{cap.error}" for key, cap in self.caps.items() if cap.error]
+        why: dict[str, str] = {}  # 1.155.43 (CardGuard)
+        for key, cap in self.caps.items():
+            with self.card_guard("刷新", key, self.spec_name(cap.spec)) as look:
+                await cap.refresh(now_ms)
+            why[key] = look.why
+        failed = [f"{key}：{cap.error or why.get(key)}" for key, cap in self.caps.items() if cap.error or why.get(key)]
         return refreshed(failed, len(self.caps) - len(failed))
 
     async def refresh_flip(self, now_ms: int) -> Refreshed:
-        for fm in self.flips.values():
-            if fm.spec.from_creation:  # the window opens at the market's creation, as Predict gives it (the touch markets' way)
-                created = int((self.predict.info.get(fm.spec.slug) or {}).get("created_ms") or 0)
-                if created and created != fm.spec.start_ms:
-                    fm.spec = dataclasses.replace(fm.spec, start_ms=created)
-                    fm.times["scan"] = -1e9  # check the path from the opening at once
-            await fm.refresh(now_ms)
-        failed = [f"{key}：{fm.error}" for key, fm in self.flips.items() if fm.error]
+        why: dict[str, str] = {}  # 1.155.43 (CardGuard)
+        for key, fm in self.flips.items():
+            with self.card_guard("刷新", key, self.spec_name(fm.spec)) as look:
+                if fm.spec.from_creation:  # the window opens at the market's creation, as Predict gives it (the touch markets' way)
+                    created = int((self.predict.info.get(fm.spec.slug) or {}).get("created_ms") or 0)
+                    if created and created != fm.spec.start_ms:
+                        fm.spec = dataclasses.replace(fm.spec, start_ms=created)
+                        fm.times["scan"] = -1e9  # check the path from the opening at once
+                await fm.refresh(now_ms)
+            why[key] = look.why
+        failed = [f"{key}：{fm.error or why.get(key)}" for key, fm in self.flips.items() if fm.error or why.get(key)]
         return refreshed(failed, len(self.flips) - len(failed))
 
     async def refresh_updown(self, now_ms: int) -> Refreshed:
         moved: list[str] = []
+        why: dict[str, str] = {}  # 1.155.43 (CardGuard): a card whose refresh raised, beside the ones that say their own error
 
         async def one(key: str, mkt: UpDownMarket) -> None:
+            with self.card_guard("刷新", key, self.spec_name(mkt.spec)) as look:
+                await read(key, mkt)
+            why[key] = look.why
+
+        async def read(key: str, mkt: UpDownMarket) -> None:
             index = isinstance(mkt, IndexUpDownMarket)
             if index:
                 await self.updown_strike(mkt, now_ms)  # Predict's start price: the line when it agrees (line_used); asked for eagerly after a start
@@ -37230,14 +37426,14 @@ class Bot:
         results = await asyncio.gather(*(one(key, mkt) for key, mkt in self.updowns.items()), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
-                raise result
+                raise result  # (a cancellation: a card's own error stays with it — card_guard)
         if moved:
             # an index read by REST that moved a 15-minute card (the futures stream mute: 1.104.2) wakes the express lane as
             # a push would, rather than waiting for the step: the taker on a book not yet repriced, the resting order
             # whose edge just went
             self.priced(moved)
         self.updown_roll(now_ms)  # a daily card whose day is over (its final close read just now) moves on to the next day
-        failed = [f"{key}：{mkt.error}" for key, mkt in self.updowns.items() if mkt.error]
+        failed = [f"{key}：{mkt.error or why.get(key)}" for key, mkt in self.updowns.items() if mkt.error or why.get(key)]
         return refreshed(failed, len(self.updowns) - len(failed))
 
     STRIKE_EAGER_MS = 180_000  # after a window's start, a missing start price is asked for every PREDICT_STRIKE_EAGER_SECONDS this long
@@ -37292,33 +37488,34 @@ class Bot:
         price and σ are the pair's, the candle closes are kept per slug — with the new day's slug, name and candles; the
         new day's first candle (the final one just read) is read at once, the new market's outcome names are asked for."""
         for key, daily in self.updown_rolling.items():
-            mkt = self.updowns.get(key)
-            if mkt is None:
-                continue
-            spec = daily.current(now_ms, self.updown_holidays(daily))  # a 15-minute card over a break: the next segment's first window
-            if spec.end_ms <= mkt.spec.end_ms:
-                continue
-            if now_ms < mkt.spec.end_ms + 60_000 + daily.ROLL_WAIT_MS and mkt.close_of("end") is None:
-                continue  # the day (the window) just over: its final close first
-            LOG.info("%s：%s 结束，换到 %s", key, mkt.spec.slug, spec.slug)
-            old, final = mkt.spec, mkt.close_of("end")
-            if final is not None:
-                self.window_resolve(mkt, old, final)  # the samples of the market just over get its result
-            mkt.spec = spec
-            mkt.times["candle"] = -1e9
-            if isinstance(mkt, IndexUpDownMarket):  # 1.122.0: the start price Predict showed was the old window's; within 0.1% of the new
-                mkt.strike, mkt.times["strike"] = None, -1e9  # candle it would have priced the new window on the old line until the next refresh
-            if final is not None and spec.start_ms == old.end_ms and mkt.close_of("start") is None:
-                # the new market's line is the very candle that just settled the old one: kept at once, not read again
-                self.store.put(f"updown:{spec.slug}:start", {"open": spec.start_ms, "close": str(final), "read_ms": now_ms, "from": old.slug})
-            # the market just over is never a target again (mkt.spec moved on, predict_targets reads only the current slug;
-            # its outcome info is pruned from predict.info already): its slug would otherwise stay in want_info for ever,
-            # one per roll — ~2,500 a day with every 15-minute card on. Dropped here, at the roll, not by pruning
-            # want_info to the targets: a 15-minute card's next slug is not a target until WINDOW_LEAD_MS before its window
-            self.predict.want_info.discard(old.slug)
-            self.predict.want_info.add(spec.slug)
-            if isinstance(daily, WindowUpDownSpec) and (pruned := self.updown_prune(daily, now_ms)):
-                LOG.info("%s：清掉 %d 条 %d 天前的窗口价格记录", key, pruned, self.UPDOWN_KEEP_MS // DAY_MS)
+            with self.card_guard("换场", key, self.spec_name(getattr(self.updowns.get(key), "spec", daily))):  # 1.155.43 (CardGuard): one card stuck on its window holds no other
+                mkt = self.updowns.get(key)
+                if mkt is None:
+                    continue
+                spec = daily.current(now_ms, self.updown_holidays(daily))  # a 15-minute card over a break: the next segment's first window
+                if spec.end_ms <= mkt.spec.end_ms:
+                    continue
+                if now_ms < mkt.spec.end_ms + 60_000 + daily.ROLL_WAIT_MS and mkt.close_of("end") is None:
+                    continue  # the day (the window) just over: its final close first
+                LOG.info("%s：%s 结束，换到 %s", key, mkt.spec.slug, spec.slug)
+                old, final = mkt.spec, mkt.close_of("end")
+                if final is not None:
+                    self.window_resolve(mkt, old, final)  # the samples of the market just over get its result
+                mkt.spec = spec
+                mkt.times["candle"] = -1e9
+                if isinstance(mkt, IndexUpDownMarket):  # 1.122.0: the start price Predict showed was the old window's; within 0.1% of the new
+                    mkt.strike, mkt.times["strike"] = None, -1e9  # candle it would have priced the new window on the old line until the next refresh
+                if final is not None and spec.start_ms == old.end_ms and mkt.close_of("start") is None:
+                    # the new market's line is the very candle that just settled the old one: kept at once, not read again
+                    self.store.put(f"updown:{spec.slug}:start", {"open": spec.start_ms, "close": str(final), "read_ms": now_ms, "from": old.slug})
+                # the market just over is never a target again (mkt.spec moved on, predict_targets reads only the current slug;
+                # its outcome info is pruned from predict.info already): its slug would otherwise stay in want_info for ever,
+                # one per roll — ~2,500 a day with every 15-minute card on. Dropped here, at the roll, not by pruning
+                # want_info to the targets: a 15-minute card's next slug is not a target until WINDOW_LEAD_MS before its window
+                self.predict.want_info.discard(old.slug)
+                self.predict.want_info.add(spec.slug)
+                if isinstance(daily, WindowUpDownSpec) and (pruned := self.updown_prune(daily, now_ms)):
+                    LOG.info("%s：清掉 %d 条 %d 天前的窗口价格记录", key, pruned, self.UPDOWN_KEEP_MS // DAY_MS)
 
     def updown_prune(self, spec: WindowUpDownSpec, now_ms: int) -> int:
         """The kept closes of a 15-minute card's past windows (updown:<slug>:start / :end — two rows a window, 192 a day,
@@ -37365,16 +37562,20 @@ class Bot:
     async def refresh_touch(self, now_ms: int) -> Refreshed:
         for pair, cards in self.index_markets.items():  # 1.147.0: the index as the 15-minute cards hold it (read every second without the push)
             for touch in self.stock_touches(pair):
-                fresh = max(cards, key=lambda c: c.index_ms)
-                touch.note_index(fresh.price, fresh.index_ms, now_ms)
-        for touch in self.touches.values():
-            created = touch.spec.created_ms if touch.spec.fixed_start else (
-                (self.predict.info.get(touch.spec.slug) or {}).get("created_ms") or touch.spec.created_ms)
-            if created and created != touch.start_ms:
-                touch.start_ms = created
-                touch.times["scan"] = -1e9  # check the path from the (new) opening time at once
-            await touch.refresh(now_ms)
-        failed = [f"{key}：{touch.error}" for key, touch in self.touches.items() if touch.error]
+                with self.card_guard("指数价", touch.spec.key, self.spec_name(touch.spec)):  # 1.155.43 (CardGuard)
+                    fresh = max(cards, key=lambda c: c.index_ms)
+                    touch.note_index(fresh.price, fresh.index_ms, now_ms)
+        why: dict[str, str] = {}
+        for key, touch in self.touches.items():
+            with self.card_guard("刷新", key, self.spec_name(touch.spec)) as look:
+                created = touch.spec.created_ms if touch.spec.fixed_start else (
+                    (self.predict.info.get(touch.spec.slug) or {}).get("created_ms") or touch.spec.created_ms)
+                if created and created != touch.start_ms:
+                    touch.start_ms = created
+                    touch.times["scan"] = -1e9  # check the path from the (new) opening time at once
+                await touch.refresh(now_ms)
+            why[key] = look.why
+        failed = [f"{key}：{touch.error or why.get(key)}" for key, touch in self.touches.items() if touch.error or why.get(key)]
         return refreshed(failed, len(self.touches) - len(failed))
 
     ON_THE_SECOND = frozenset({"股票实时", "恒指期货", "KOSPI", "上证/A50"})  # the jobs whose rounds begin REFERENCE_TICK apart (reference_loop)...
@@ -37491,10 +37692,18 @@ class Bot:
             await self.wait(self.WATCHDOG_TICK)
             with contextlib.suppress(Exception):  # (1.155.10, B P2-07: the data volume's room, every DISK_CHECK_SECONDS)
                 self.disk_watch(self.market.now_ms())
+            try:
+                self.stall_watch(self.market.now_ms())  # 1.155.43: a part that stands still is told
+            except Exception as error:
+                self.log_limited("stall-watch", f"停摆检查出错：{clean_error(error) or type(error).__name__}")
             idle = time.monotonic() - max(self.last_cycle_mono, self.started_mono)
             if not self.stopping.is_set() and idle > WATCHDOG_SECONDS:
                 LOG.error("监控循环已 %s 秒没有开始新一轮采样：退出，等待 Railway 重启", int(idle))
                 return
+
+    def stall_watch(self, now_ms: int) -> None:
+        """At every look of the watchdog: whether a part of the bot stands still while the process goes on. Nothing to say here:
+        the parts are the real trader's (LiveBot.stall_watch)."""
 
     def heartbeat(self) -> None:
         if time.monotonic() - self.last_log.get("heartbeat", -1e9) >= 60:

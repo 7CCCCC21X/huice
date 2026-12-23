@@ -104,6 +104,10 @@ FRESH_DEEP_WAIT_MS = 3_000
 FIRST_SNAPSHOT_GRACE_MS = 300_000  # 1.154.8: after a start, the status re-reads and the known windows' re-reads wait for the first account snapshot
 #                                    (every placement does) — this long at most, so a snapshot failing for good stops neither
 ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, the market's tokens could not be told) this long
+WRITE_PROBE_KEY = "write_probe"  # 1.155.43: the ledger's own value written to see whether the file takes a write again (Ledger.writable)
+WRITE_RETRY_MS, WRITE_RETRY_MAX_MS = 500, 10_000  # 1.155.43: a ledger that could not be written is tried again this long on (the loop's next turn), doubling to the cap (Controller.write_again)
+WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another program's lock from the first one refused until one gets through (sqlite's own 5 seconds each stood the whole bot still, its withdrawals with it: 10 and 15 seconds on end measured)
+LOCK_WAIT_MS = 5_000  # ...sqlite3's own wait otherwise (connect's timeout)
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
 STALE_HOLD = "（行情超过 1 分钟没更新，先不恢复）"  # 1.155.30: a hold kept while the stock's feed is quiet in session (card_hold)
 CARD_CHECK_MS = 5_000     # the stock cards' limit / halt check (card_hold) this often
@@ -300,6 +304,8 @@ class Ledger:
         self.unsure: dict[str, dict] = {}  # the records with an order sent whose fills were not known for certain when last saved
         self.filled: dict[str, dict] = {}  # the records an order of which had filled something when last saved, or has since (note_filled)
         self.unordered = False  # a record put back among the working ones out of its place (never by this code: a test's): sorted again at the next walk
+        self.unsaved: dict[str, None] = {}  # 1.155.43: the keys whose copy in the file is not what memory holds: a write of theirs failed (keep, drop, move)
+        self.owed: dict[str, Any] = {}  # ...and the settings rows the file did not take, by name: an operator's pause or resume, a loss line's trip (put)
         # 1.154.43: read PARSE_CHUNK records at a call of the decoder (core.parse_rows: their keys the same strings — 55 a record,
         # 45,000 records: a quarter of what they took in memory were copies of the same few words), with the collector off
         # while they are read and indexed (core.gc_held) and what was read set aside (long-lived, none of it garbage: out of
@@ -664,6 +670,88 @@ class Ledger:
                 self.rows[row["slug"]] = row
                 self.index(row["slug"], row)
 
+    def keep(self, rows: dict | list[dict] = ()) -> Exception | None:
+        """1.155.43 (a whole-project audit, P2-010): ``rows`` written as save (one record) or save_many (a list) writes them, for
+        what has happened already — an order answered, withdrawn, filled, settled. A file that cannot be written (a full disk, an
+        I/O error, a lock) takes none of that back, so its error is the answer here, not an exception; None: everything is
+        written. The records in memory are what their callers made them (save's own finally); their keys are noted (unsaved) and
+        go with the next write that can — this one's, or the cancellation loop's (Controller.write_again). The error went on to
+        the caller, and from the cancellation loop it ended the mode: one write that failed, once, withdrew every order on
+        the book, and the mode did not come back by itself. The one write that stays strict is a pair's first
+        (Controller.place_pair: save) — no order goes out without its record on disk. A ledger already closed (a stopped
+        controller's: LiveBot.preopen_start_failed) is no file that refuses: its error is raised, as it was."""
+        try:
+            if isinstance(rows, dict):
+                self.save(rows)
+            else:
+                self.save_many(rows)
+            if self.owes:
+                self.catch_up()
+        except sqlite3.ProgrammingError:
+            raise
+        except (sqlite3.Error, OSError) as error:
+            self.unsaved.update(dict.fromkeys(str(row["slug"]) for row in ([rows] if isinstance(rows, dict) else rows)))
+            return error
+        return None
+
+    @property
+    def owes(self) -> bool:
+        """Whether memory holds something the file does not yet: a record whose write failed, a pause, a loss line's trip (put)."""
+        return bool(self.unsaved or self.owed)
+
+    def owed_text(self) -> str:
+        """3 条记录的改动、手动暂停; "" with nothing owed."""
+        words = {"paused": f"手动{'暂停' if self.owed.get('paused') else '恢复'}", LOSS_STOP_KEY: "当日止损的状态", CARD_STOP_KEY: "单张卡止损的状态"}
+        return "、".join([*([f"{len(self.unsaved)} 条记录的改动"] if self.unsaved else []), *(words.get(name, name) for name in self.owed)])
+
+    def catch_up(self) -> None:
+        """What writes that failed left behind (owes), in one transaction: of each key what memory holds now — its record, or
+        none (deleted, renamed or archived meanwhile) — and the settings rows (put)."""
+        keys = list(self.unsaved)
+        with self.conn:
+            self.conn.executemany("DELETE FROM pairs WHERE slug=?", [(slug,) for slug in keys if slug not in self.rows])
+            self.conn.executemany("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
+                                  [(slug, stored(self.rows[slug])) for slug in keys if slug in self.rows])
+            self.conn.executemany("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+                                  [(name, json.dumps(value)) for name, value in self.owed.items()])
+        self.unsaved.clear()
+        self.owed.clear()
+
+    def drop(self, slug: str) -> Exception | None:
+        """delete, whatever the file does (keep, 1.155.43): the record leaves memory, its row in the file with the next write that can."""
+        try:
+            self.delete(slug)
+        except (sqlite3.Error, OSError) as error:
+            row = self.rows.pop(slug, None)
+            if row is not None:
+                self.unindex(slug, row)
+            self.unsaved[slug] = None
+            return error
+        return None
+
+    def move(self, moves: list[tuple[str, str]]) -> Exception | None:
+        """rename_many, whatever the file does (keep, 1.155.43): the records take their new keys in memory, the file with the next
+        write that can."""
+        try:
+            self.rename_many(moves)
+        except (sqlite3.Error, OSError) as error:
+            self.unsaved.update(dict.fromkeys(slug for move in moves for slug in move))
+            self.rekey([(slug, new_slug, self.rows[slug]) for slug, new_slug in moves])
+            return error
+        return None
+
+    def patience(self, ms: int) -> None:
+        """How long a write waits for another program's lock on the file before it is refused (1.155.43: WRITE_BUSY_MS, LOCK_WAIT_MS)."""
+        self.conn.execute(f"PRAGMA busy_timeout={int(ms)}")
+
+    def writable(self, now_ms: int) -> Exception | None:
+        """Whether the file takes a write, asked with a value of its own (1.155.43): None when it does, else its error."""
+        try:
+            self.kept(WRITE_PROBE_KEY, now_ms)
+        except (sqlite3.Error, OSError) as error:
+            return error
+        return None
+
     def delete(self, slug: str) -> None:
         """A pair none of whose orders was ever sent (the rate limiter refused the first request): no record, so a later
         poll places the window afresh — the same signed orders, their salt being deterministic."""
@@ -701,6 +789,10 @@ class Ledger:
             self.conn.executemany("DELETE FROM pairs WHERE slug=?", [(slug,) for slug, _, _ in moved])
             self.conn.executemany("INSERT INTO pairs VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
                                   [(new_slug, stored({**row, "slug": new_slug})) for _, new_slug, row in moved])
+        self.rekey(moved)
+
+    def rekey(self, moved: list[tuple[str, str, dict]]) -> None:
+        """rename_many's part in memory: every record out of its place, then each in under its new key."""
         for slug, _, row in moved:
             self.rows.pop(slug)
             self.unindex(slug, row)
@@ -885,10 +977,16 @@ class Ledger:
         row = self.conn.execute("SELECT body FROM settings WHERE key=?", (name,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def put(self, name: str, value: Any) -> None:
+        """kept's write of what the next start has to find (an operator's pause, a loss line's trip): owed until the file has taken it
+        (1.155.43) — by this write, whose error goes on to its caller, or with the records' owed ones (catch_up)."""
+        self.owed[name] = value
+        self.kept(name, value)
+        self.owed.pop(name, None)
+
     def pause(self, value: bool | None = None) -> bool:
         if value is not None:
-            with self.conn:
-                self.conn.execute("INSERT INTO settings VALUES ('paused',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body", (json.dumps(value),))
+            self.put("paused", value)
         row = self.conn.execute("SELECT body FROM settings WHERE key='paused'").fetchone()
         return bool(json.loads(row[0])) if row else False
 
@@ -4401,6 +4499,8 @@ class Controller:
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)  # (ms, text): the last problems (the error setter)
         self._error = ""
         self.error = ""
+        self.unwritten_ms, self.unwritten_why = 0, ""  # 1.155.43: since when the ledger cannot be written (0: it can), and what it says (wrote)
+        self.write_wait_ms, self.write_again_ms = WRITE_RETRY_MS, 0  # ...how long after the last try the next is, and when (write_again)
         self.alive = True
         self.limited_at: collections.deque = collections.deque(maxlen=50)  # when a cooldown began (a 429 on the shared client)
         self.in_cooldown = False
@@ -4441,6 +4541,7 @@ class Controller:
         self.scan_note = ""  # what the last discovery pass did (the status line): windows read, levels found, what waits, what stopped it
         self.scan_state: dict = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}  # ...its counts
         self.rescan_ms = 0  # when the known-listed windows were last re-read (reread_known: at the poll's pace, between listings)
+        self.scanned_ms = 0  # 1.155.43: when a listing's probe was last answered, or a pass had none to ask (LiveBot.stall_watch: a scan that gets no answer)
         self.listing_deltas: collections.deque = collections.deque(maxlen=20)  # ms: each new listing's time against the expected moment (the last listing a cycle on)
         self.category_full: bool | None = None  # whether the category answers carried everything an order needs (no details read) — None until a listing was read
         self.awaiting: dict[str, int] = {}  # card -> when its next window (beyond the known listing, not listed yet) entered the range: the sprint runs from then (1.133.1)
@@ -4651,6 +4752,67 @@ class Controller:
             with contextlib.suppress(Exception):
                 return bool(send(text, key=key))
         return False
+
+    def keep(self, rows: dict | list[dict] = ()) -> bool:
+        """What has happened to these records already, written down (Ledger.keep) — whether it is. 1.155.43 (a whole-project audit,
+        P2-010): every write of this mode but a pair's first goes through here (place_pair: no order without its record)."""
+        real = bool(rows) or self.ledger.owes  # (an empty write is none: it says nothing about the file)
+        error = self.ledger.keep(rows)
+        if real:
+            self.wrote(error)
+        return error is None
+
+    def wrote(self, error: Exception | None, said: str = "") -> None:
+        """What the ledger answered to a write: its error (``said``: in the writer's own words), or None. While it cannot be written
+        the orders rest and are withdrawn at their time as ever, nothing new goes out (hold), and the write is tried again (write_again)."""
+        if error is None:
+            if self.unwritten_ms and not self.ledger.owes:
+                LOG.warning("开盘前预挂：记录又写得进数据库了（断了 %.0f 秒），欠下的改动已补记", (self.now() - self.unwritten_ms) / 1000)
+                self.unwritten_ms, self.unwritten_why = 0, ""
+                self.ledger.patience(LOCK_WAIT_MS)
+            return
+        why, now = core.clean_error(error) or type(error).__name__, self.now()
+        if not self.unwritten_ms:
+            self.unwritten_ms, self.write_wait_ms = now, WRITE_RETRY_MS
+            self.ledger.patience(WRITE_BUSY_MS)
+            LOG.warning("开盘前预挂：记录写不进数据库（%s）：挂着的单留着、撤单照常，先不挂新的，写得进去时补记", why)
+        self.unwritten_why, self.write_again_ms = why, now + self.write_wait_ms
+        self.error = said or f"记录写不进数据库（{why}）：挂着的单留着、撤单照常，先不挂新的，写得进去时自动补记"
+
+    def take_over(self, owed: dict[str, Any], since_ms: int = 0, why: str = "") -> None:
+        """1.155.43, what the last controller leaves to this one (LiveBot.preopen_start). ``since_ms``, ``why``: its file refused its
+        writes and is not taken to accept this one's — nothing new until one has gone through, asked for at the first turn. ``owed``:
+        the settings rows that file never took (Ledger.owed), or a pause given while the mode had no controller
+        (LiveBot.preopen_pause_now): in force here from the start — what this one read off the file is older — and written."""
+        if since_ms:
+            self.unwritten_ms, self.unwritten_why = since_ms, why
+            self.ledger.patience(WRITE_BUSY_MS)
+        if "paused" in owed:
+            self.manual_pause = bool(owed["paused"])
+        if LOSS_STOP_KEY in owed:
+            self.loss_rec = dict(owed[LOSS_STOP_KEY])
+        if CARD_STOP_KEY in owed:
+            self.card_stops = {key: dict(rec) for key, rec in owed[CARD_STOP_KEY].items()}
+            self.mark_card_stops()
+        mine = {"paused": self.manual_pause, LOSS_STOP_KEY: self.loss_rec, CARD_STOP_KEY: self.card_stops}
+        self.ledger.owed.update({name: mine[name] for name in owed if name in mine})
+        self.keep()
+
+    def write_again(self, now: int) -> None:
+        """Every turn of the cancellation loop, after its withdrawals: a ledger that could not be written tried again when its time
+        has come — what is unwritten; with nothing waiting (a placement's record, taken back) a value of its own."""
+        if not self.unwritten_ms or now < self.write_again_ms:
+            return
+        self.write_wait_ms = min(self.write_wait_ms * 2, WRITE_RETRY_MAX_MS)
+        self.wrote(self.ledger.keep() if self.ledger.owes else self.ledger.writable(now))
+
+    def unwritten_text(self, now: int) -> str:
+        """/preopen's line while the ledger cannot be written, "" when it can."""
+        if not self.unwritten_ms:
+            return ""
+        waits = f"，{owed}等着补记" if (owed := self.ledger.owed_text()) else ""
+        return (f"⚠️ 记录写不进数据库：已 {max(0, now - self.unwritten_ms) // 1000} 秒（{self.unwritten_why}）{waits}。挂着的单留着、到点照撤，"
+                "先不挂新的（没有记录就不发单）；写得进去后自动补记、接着挂")
 
     def reconciling(self) -> bool:
         """1.155.21: whether the hourly reconcile runs (PREOPEN_RECONCILE, on unless set off)."""
@@ -4911,7 +5073,7 @@ class Controller:
                     for p in rows:
                         p["queue"] = {"at": asked, "ms": took, **(figures.get(p["slug"]) or {"error": error or QUEUE_UNSIDED})}
                         waiting.discard(str(p["slug"]))
-                    self.ledger.save_many(rows)
+                    self.keep(rows)
         finally:
             if not self.queue_wait.get(window):
                 self.queue_wait.pop(window, None)
@@ -4933,7 +5095,7 @@ class Controller:
         for p in rows:
             got = figures.get(p["slug"])
             p["queue_open"] = {"at": asked, "ms": took, **(queue_left(p, got) if got else {"error": error or QUEUE_UNSIDED})}
-        self.ledger.save_many(rows)
+        self.keep(rows)
 
     def sniffing(self) -> bool:
         """1.154.93: whether a card's next window is awaited — entered the range SNIFF_WINDOW_MS ago at the most, not listed yet (the
@@ -5231,12 +5393,13 @@ class Controller:
 
     def keep_loss(self, rec: dict) -> None:
         """The loss line's trip as it now stands ({} = none), in memory and in the ledger's settings (Ledger.kept): a restart
-        finds it. A write that fails (a full disk) is said; this run holds the stop by the copy in memory all the same."""
+        finds it. A write that fails (a full disk) is said; this run holds the stop by the copy in memory all the same, and it is
+        written once the file takes a write (1.155.43: Ledger.put — a mode started again by itself finds it as well)."""
         self.loss_rec = dict(rec)
         try:
-            self.ledger.kept(LOSS_STOP_KEY, self.loss_rec)
+            self.ledger.put(LOSS_STOP_KEY, self.loss_rec)
         except Exception as error:
-            self.error = f"预挂止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}"
+            self.wrote(error, f"预挂止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}")
 
     def loss_text(self) -> str:
         """/preopen's line of the day's loss stops (1.155.12): this mode's settled P&L today against its own line, and the day's
@@ -5336,9 +5499,9 @@ class Controller:
         memory all the same, as keep_loss the mode's."""
         self.mark_card_stops()
         try:
-            self.ledger.kept(CARD_STOP_KEY, self.card_stops)
+            self.ledger.put(CARD_STOP_KEY, self.card_stops)
         except Exception as error:
-            self.error = f"单张卡止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}"
+            self.wrote(error, f"单张卡止损的记录没写进记录文件（这次运行照样按它停）：{core.clean_error(error) or type(error).__name__}")
 
     def card_loss_text(self) -> str:
         """/preopen's line of the cards' own loss lines, "" with none set and no card stopped: the line each card has, the cards
@@ -5372,6 +5535,8 @@ class Controller:
         older version's) are not a hold since 1.126.0: they are shown, and their money is in the balance check."""
         if why := self.blocked():
             return why
+        if self.unwritten_ms:  # 1.155.43: no order without its record — and the listings are looked at all the same (blocked would stop that)
+            return f"记录写不进数据库（{self.unwritten_why}），写得进去就继续"
         if (left := self.yielding()) > 0:
             # 1.154.23, the rule taker first: no new pair in the seconds around a makers' moment — the windows listed at a quarter
             # hour are signed and sent in the very seconds the rule taker's offers show (two signatures and three saves a pair,
@@ -6041,7 +6206,7 @@ class Controller:
                 found += float(order["filled"]) - before
                 LOG.warning("开盘前预挂 %s：结束后再读订单记录，读到成交 %.2f 份（原策略核对持仓前）", pair.get("slug"), float(order["filled"]))
                 with contextlib.suppress(Exception):
-                    self.ledger.save(pair)
+                    self.keep(pair)
         return found
 
     def daily_pnl(self) -> float:
@@ -6171,7 +6336,7 @@ class Controller:
                     if changed:
                         filled.append(pair)
             finally:  # (a row that cannot be read stops the walk, as before: the fills applied before it are saved all the same)
-                self.ledger.save_many(filled)
+                self.keep(filled)
             self.account_at = fetched
 
     def snapshot_pairs(self, by_hash: dict[str, dict]) -> list[dict]:
@@ -6375,7 +6540,7 @@ class Controller:
         finally:  # (a record that cannot be judged stops the start, as before: what was changed before it is saved all the same)
             rows = list(changed.values())
             for at in range(0, len(rows), ADOPT_CHUNK):
-                self.ledger.save_many(rows[at:at + ADOPT_CHUNK])
+                self.keep(rows[at:at + ADOPT_CHUNK])
 
     def relevel(self) -> None:
         """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
@@ -6446,7 +6611,7 @@ class Controller:
         for pair, key, at in [*ups, *downs]:
             renames.append((str(pair["slug"]), key))
             pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
-        self.ledger.rename_many([*aside, *renames])
+        self.wrote(self.ledger.move([*aside, *renames]))
         self.relevelled += len(renames)
         LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
 
@@ -6553,7 +6718,7 @@ class Controller:
                 except Exception as error:  # (a look-up refused, a timeout, the bound: the next pair all the same)
                     LOG.warning("开盘前预挂停止时按哈希核对 %s 没成：%s", pair.get("slug"), core.clean_error(error) or type(error).__name__)
             try:  # (1.155.14, an independent re-check: what the look-ups found kept for the next start, when the ledger takes it)
-                self.ledger.save_many(pairs)
+                self.keep(pairs)
             except Exception as error:
                 LOG.warning("开盘前预挂停止时按哈希核对的结果没写进记录（%s）；下次启动时按 Predict 核对", core.clean_error(error) or type(error).__name__)
             if k := self.unknown_orders(self.now()):
@@ -6614,6 +6779,8 @@ class Controller:
         sprint = self.sprinting()  # judged as the pass begins: a pass that started for a listing stays with the listings (the next tick re-reads)
         try:
             await self.probe_listings(known_before, full, attempts, strikes, st)
+            if not st["asked"]:
+                self.scanned_ms = self.now()
             if (not probe_only and not st["stopped"] and not sprint and len(self.queued) <= self.reread_queue_max()  # 1.154.2: not while a long queue waits
                     and not self.first_snapshot_pending()):  # 1.154.8: nor before the first snapshot (it holds every placement: its pages first)
                 self.rescan_ms = self.now()
@@ -6706,6 +6873,7 @@ class Controller:
                     st["stopped"] = f"{slug.rsplit('-', 1)[-1]}：{core.clean_error(error) or type(error).__name__}"
                     self.error = f"扫描 {st['stopped']}"
                     return  # this card's pass ends here (a 429, the cooldown, a timeout): what was found is queued, the rest read next time
+                self.scanned_ms = self.now()
                 if market is None:
                     self.listing_miss.pop(slug, None)
                     self.listing_miss[slug] = asked_ms  # (the latest last: the oldest let go past LISTING_MISS_KEPT)
@@ -6857,7 +7025,9 @@ class Controller:
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
-        self.ledger.rename_many(aside)
+        moved = self.ledger.move(aside)
+        if aside:
+            self.wrote(moved)
         self.requoted += len(aside)
         for key, level, price, shares in wanted:
             self.queued.add(key)
@@ -7092,10 +7262,12 @@ class Controller:
         finally:
             try:
                 self.ledger.save(pair)  # both hashes durable before either POST (and whatever a gate that failed left: a record held is a record saved)
-            except BaseException:
+            except BaseException as error:
                 # 1.154.72 (an outside audit, P1-6): not written (a disk error) — and nothing sent: out of the records again, its
                 # money no longer reserved, and the worker's retry (ERROR_RETRY_MS) places the window afresh
                 self.ledger.unhold(pair["slug"])
+                if isinstance(error, (sqlite3.Error, OSError)):
+                    self.wrote(error)  # (1.155.43: the pairs after it wait until the file takes a write again: hold)
                 raise
 
         async def send(side: str) -> None:
@@ -7148,7 +7320,7 @@ class Controller:
                     self.note_placed(pair)  # 1.154.82: refusal_line's control
                     if pair.get("fresh"):
                         self.queue_soon(pair)  # 1.154.90: its book read once, what stood ahead of it kept on the record
-            self.ledger.save(pair)
+            self.keep(pair)
         if sides:
             await asyncio.gather(*(send(side) for side in sides))  # 1.131.0: side by side — the second side no longer waits a round trip
         if all(o["state"] in {"prepared", "not_sent"} or o.get("limited") for o in pair["orders"].values()) and not pair.get("reason"):
@@ -7162,8 +7334,9 @@ class Controller:
             # cancel time, their money not reserved. Kept, it is closed and released below (nothing of it went out) and the
             # window quoted again under a new attempt (supersedable; a free withdrawal is no strike)
             self.error = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")
-            self.ledger.delete(pair["slug"])
-            LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], self.error)
+            why = self.error  # (1.155.43: a delete the file refuses says its own)
+            self.wrote(self.ledger.drop(pair["slug"]))
+            LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], why)
             return ""
         # 1.155.27 (the seventh outside audit, A6): its card's own loss line tripped during the two POSTs (check_card_stops) — withdrawn
         # here as an operator's stop is, free; it waited for the cancellation loop's next pass, behind a long withdrawal's batches
@@ -7389,7 +7562,7 @@ class Controller:
         seen = [pair for pair in self.ledger.pending() if pair["phase"] == "active" and not pair.get("open_seen_ms") and window_of(pair) == slug]
         for pair in seen:
             pair["open_seen_ms"] = self.now()
-        self.ledger.save_many(seen)
+        self.keep(seen)
         if fresh := next((pair for pair in seen if pair.get("fresh") and pair.get("market_id")), None):  # 1.154.91: what is still ahead now
             self.look_once(self.open_looks, slug, lambda: self.look_open(slug, str(fresh["market_id"])))
 
@@ -7452,7 +7625,7 @@ class Controller:
             pair.pop("settle_wait", None)  # (1.154.82: booked — no wait on Predict is left to show: waiting_settle)
             self.released_at.append(self.now())
         if save:
-            self.ledger.save(pair)
+            self.keep(pair)
 
     async def read_final(self, order: dict, pair: dict, late: bool = False) -> None:
         """An order's own record, for its final fills: final → "final" once that record is its last word (ended: "removed",
@@ -7523,7 +7696,7 @@ class Controller:
         if pair["slug"] in self.cancelling:
             return
         self.cancelling.add(pair["slug"])
-        save = self.ledger.save if record else (lambda row: None)
+        save = self.keep if record else (lambda row: None)  # (1.155.43: a write that fails holds back no removal of the pass)
         try:
             if self.fast() and self.finals_only(pair):
                 await self.cooled()  # (...not into a cooldown: see there)
@@ -7694,7 +7867,7 @@ class Controller:
                 continue
             await self.read_final(order, pair)
             if order["state"] != "final" and order["state"] not in NEVER_PLACED:
-                self.ledger.save(pair)
+                self.keep(pair)
                 return  # a record that is not final yet keeps the full reservation (past the give-up it is final as known)
         price = pair_quote(pair)[0]  # the pair's own price (the settings may have changed since it was placed)
         pair.update(accounted=True, accounted_day=dt.datetime.fromtimestamp(self.now() / 1000, core.BEIJING).date().isoformat(),
@@ -7704,7 +7877,7 @@ class Controller:
             # 1.154.76 (an outside audit, P2-6): closed with its accounting — every order read final above. It stayed "closing": a
             # settled pair walked by every withdrawal's scan and the cancellation loop's looks, never archivable
             pair["phase"] = "closed"
-        self.ledger.save(pair)
+        self.keep(pair)
         self.loss_booked(float(pair["pnl"]))  # 1.155.14 (an outside audit, 12-07: A4): a loss, judged against the day's cap now
         if any(float(order.get("filled") or 0) > 0 and (up == 0.5 or (side == "up") == (up == 1.0)) for side, order in pair["orders"].items()):
             soon = getattr(self.owner, "live_redeem_soon", None)
@@ -7772,7 +7945,7 @@ class Controller:
             # stale value just makes the first look due at once). A look that every fresh account snapshot covered read
             # nothing and has nothing to make durable — before, it still cost one fsync'd commit (synchronous=FULL) on the
             # event loop per resting pair every MONITOR_MS, i.e. hundreds a second with a full book of pairs.
-            self.ledger.save(pair)
+            self.keep(pair)
         if rejected:
             await self.cancel_many([pair], "一边未成交即结束，撤掉另一边")
 
@@ -7873,7 +8046,7 @@ class Controller:
                     order["state"] = "not_sent"
                     drop_signature(order)  # (never to be sent: 1.154.33, R24)
         try:
-            self.ledger.save_many(pairs)
+            self.keep(pairs)
         except Exception as error:
             # 1.154.76 (an outside audit, P0-3): a disk that fails keeps no order on the book — the removals go out all the same; the
             # records stand as closing in memory, written with the next save that succeeds (an error here stopped every removal)
@@ -7967,7 +8140,7 @@ class Controller:
                     pair.setdefault("cancel_done_ms", self.now())
                     touched[pair["slug"]] = pair
             try:
-                self.ledger.save_many(list(touched.values()))
+                self.keep(list(touched.values()))
             except Exception as error:  # 1.154.76 (an outside audit, P0-3): the next batches go out all the same; the next save writes these
                 why = core.clean_error(error) or type(error).__name__
                 LOG.warning("开盘前预挂：撤单确认后保存 %d 条记录失败（%s），接着撤", len(touched), why)
@@ -8016,7 +8189,7 @@ class Controller:
                 pair["bulk_refused"] = int(pair.get("bulk_refused") or 0) + 1  # BULK_REFUSED_MAX of these: one order at a time from then on
             self.bookkeep(pair, save=False)  # closed once nothing is left to cancel; the next try RETRY_MS on, doubling (not every half second)
         try:
-            self.ledger.save_many(pairs)
+            self.keep(pairs)
         except Exception as error:
             # 1.154.76 (an outside audit, P0-3): the removals are out; a save that fails now ends neither the reads of their final
             # fills below nor the reply of the command that asked (it raised out of both: no reply, the fills read by nobody)
@@ -8130,7 +8303,7 @@ class Controller:
                 booked.append(pair)
                 self.launch_reconcile(pair)  # (a task: it runs after this pass's write)
         finally:
-            self.ledger.save_many(booked)
+            self.keep(booked)
 
     def due(self, now_ms: int) -> list[dict]:
         """The pairs the cancellation loop acts on now: active ones at their cancel time (or the mode blocked), and
@@ -9094,6 +9267,7 @@ class Controller:
                     held = {p["slug"] for p in heavy}  # the running batch's turn ends first: these wait for the next
                     stale = [p for p in stale if p["slug"] not in held]
                 self.book_due(stale)
+            self.write_again(now)  # 1.155.43: a ledger that could not be written, tried again
             # 1.155.10 (outside audits, 12-04: A §4 (c)): the hour's move into the archive (tens of milliseconds, a disk wait each
             # chunk) — and the archive's oldest deleted (purge) — after this turn's due cancels are out, not ahead of them
             if now - self.archived_ms >= ARCHIVE_EVERY_MS and not yielding:
@@ -9189,6 +9363,8 @@ class Controller:
                 for task in self.settling.values():
                     task.cancel()
                 await asyncio.gather(*self.settling.values(), return_exceptions=True)
+                if self.ledger.owes and not self.keep():  # 1.155.43: the last try before the ledger is closed
+                    LOG.error("开盘前预挂停止：%s没写进数据库（%s）；下次启动时按 Predict 核对", self.ledger.owed_text(), self.unwritten_why)
         finally:
             self.alive = False  # the model trader opens orders again (LiveBot.preopen_active)
 
@@ -9418,6 +9594,7 @@ class Controller:
                 + f"\n最近问题：{self.error or '无'}"
                 + self.protocol_line()
                 + (f"\n{self.allowance_note}" if self.allowance_note else "")
+                + (f"\n{unwritten}" if (unwritten := self.unwritten_text(self.now())) else "")
                 + (f"\n暂不新挂：{why}" if why and state == "运行" else "")
                 + self.weekend_now()
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
