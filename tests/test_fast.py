@@ -163,8 +163,8 @@ class Fast(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctl.reconcile_gate._value, 16)
         for client in (ctl.api_made, ctl.first_api):  # the mode's low client and the fresh listings': as many reads in flight, and two orders a pair beside them
             self.assertEqual((client.read_gate._value, client.gate._value), (29, 29 + 38), client)
-        # (1.155.41: CANCEL_PARALLEL in flight — a cancel time's batches side by side — whatever the paces: not their width)
-        self.assertEqual(ctl.cancel_made.gate._value, p.CANCEL_PARALLEL, "the cancels' client: its own width")
+        # (1.155.41: a width of its own — a cancel time's batches side by side — whatever the paces; 1.155.44: CANCEL_SLOTS)
+        self.assertEqual(ctl.cancel_made.gate._value, p.CANCEL_SLOTS, "the cancels' client: its own width")
         self.assertEqual((ctl.cancel_made.read_gate._value, ctl.bulk_api.gate._value), (L.PredictApi.READ_PARALLEL, L.PredictApi.PARALLEL), "its reads, and the batches' client, as they were")
         self.assertEqual(ctl.reread_batch(), int(3560 / 60 * 5 * 0.25))
         self.assertEqual((ctl.reread_batch(), ctl.reread_queue_max()), (74, 760))

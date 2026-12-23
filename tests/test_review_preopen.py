@@ -150,7 +150,7 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
         ctl, api, clock = TP.controller(PREOPEN_MARKETS="btc")
         # (the mode's own clients, before the tests' stand-in took their place: the cancels' gate, the batches' as it was)
         self.assertEqual((ctl.cancel_made.gate._value, ctl.bulk_api.gate._value, ctl.cancel_made.read_gate._value),
-                         (p.CANCEL_PARALLEL, L.PredictApi.PARALLEL, L.PredictApi.READ_PARALLEL))
+                         (p.CANCEL_SLOTS, L.PredictApi.PARALLEL, L.PredictApi.READ_PARALLEL))
         self.assertGreater(p.CANCEL_PARALLEL, p.BULK_WORKERS)
         pairs = await TP.PreopenTests.book_of(self, ctl, api, 40)
         ctl._remove_limit = L.RemoveLimit(ok=4, cap=5, at=NOW)  # four ids a request
@@ -192,7 +192,7 @@ class ReviewPreopen(unittest.IsolatedAsyncioTestCase):
     async def test_the_further_keys_cancel_clients_are_as_wide(self):
         ctl, api, clock = TP.controller(PREOPEN_MARKETS="btc", PREDICT_API_KEY="main-key", PREOPEN_API_KEY="pre-key", PREOPEN_API_KEYS="more-1,more-2")
         self.assertEqual(len(ctl.more_cancel), 2)
-        self.assertEqual({c.gate._value for c in ctl.more_cancel.values()}, {p.CANCEL_PARALLEL}, "cancel_now sends there while the first key cools down")
+        self.assertEqual({c.gate._value for c in ctl.more_cancel.values()}, {p.CANCEL_SLOTS}, "cancel_now sends there while the first key cools down")
         await self.finish(ctl)
 
     # --- the new protocol's own closing of an order ---------------------------------------------------------------------------------

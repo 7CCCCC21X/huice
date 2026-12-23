@@ -147,7 +147,7 @@ class Audit7PreopenATests(unittest.IsolatedAsyncioTestCase):
         fail (Predict's gateway under load), a pair's own one or two ids go through. Patient, those batches were tried again
         (1 s, then 2 s on) with the loop waiting on them, the last-stretch pair's removal behind them; one try each now — that
         pair is withdrawn at once (the sprint's batch failing too, by its own reconcile), and so is every pair of the big
-        withdrawal. (A request that hangs still holds the loop up to its timeout, as a window's few cancels always have.)"""
+        withdrawal. (A request that hangs held the loop up to its timeout until 1.155.44: tests/test_cancel_apart.py.)"""
         ctl, api, clock = tp.controller()
         pairs = await tp.PreopenTests.book_of(self, ctl, api, 26)
         sprinter, active = pairs[0], pairs[1:]

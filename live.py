@@ -787,6 +787,9 @@ REMOVE_CAP_DAYS = 1    # a measured ceiling lapses after this long: Predict may 
 REMOVE_SOFT_MS = 3_600_000  # a size that failed in one withdrawal is avoided this long in the process; a second withdrawal finding the same makes it the ceiling
 SYSTEMIC_STATUSES = {401, 403, 404, 405}  # a removal refused with these: the sign-in, the access or the endpoint — every batch would be; the withdrawal stops at once
 REMOVE_RUNS = [0]      # withdrawals so far in this process (remove_in_batches): a ceiling needs two of them to agree
+# 1.155.44 (the read-only audit, P2-004): how long the removal under way waits for its answer, in seconds — None: API_TIMEOUT, as ever. Set by
+# what has no time to lose (remove_in_batches' answer_s; preopen.remove_one): a cancel at its time has a few seconds before its orders' expiry
+REMOVE_WAIT: contextvars.ContextVar = contextvars.ContextVar("predict_remove_wait", default=None)
 
 
 class RemoveLimit:
@@ -903,6 +906,12 @@ def remove_failure(error: BaseException) -> str:
     return "transient"
 
 
+def remove_timeout(ids: int) -> int:
+    """How long a removal request of ``ids`` orders waits for its answer: REMOVE_WAIT's seconds, or API_TIMEOUT — and a second
+    more for every hundred ids past the first REMOVE_START (a batch of hundreds takes Predict longer than an order, 1.141.0)."""
+    return (REMOVE_WAIT.get() or API_TIMEOUT) + max(0, ids - REMOVE_START) // 100
+
+
 def cancel_cooling(api: Any) -> float:
     """Seconds a client's rate-limit cooldown still holds a cancel back (≤ 0: it goes) — its own word where it has one
     (PredictApi.cooling: not a cooldown only a General answer of its own began, C-01), else its blocked_until. 1.155.10
@@ -916,7 +925,7 @@ def cancel_cooling(api: Any) -> float:
 
 async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers: int = 4, patient: bool = True,
                             deadline: float | None = None, stop: Any = None, on_answer: Any = None,
-                            progress: dict | None = None, now_ms: Any = None, remover: Any = None) -> dict:
+                            progress: dict | None = None, now_ms: Any = None, remover: Any = None, answer_s: Any = None) -> dict:
     """``ids`` withdrawn (POST /orders/remove) in batches of ``limit.size()``, in the order given (the soonest first), at most
     ``workers`` requests at a time — the client's other slots stay free (an order, a window at its cancel time); each
     answer handed to ``on_answer(removed, noop)`` as it comes (1.141.0).
@@ -930,6 +939,11 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
     Impatient (a window's own few orders, the orphan sweep): one try each, whatever happens, and nothing sent into a
     cooldown — the caller's own retry takes the rest on, as before 1.141.0. The batch grows while answered whole
     (RemoveLimit). Nothing more is sent past ``deadline`` (time.monotonic) or once ``stop()`` says so.
+
+    1.155.44 (the read-only audit, P3-034): but a batch Predict refuses whole is split when impatient too, its halves sent at once:
+    one order it would not take (or a batch too big by then) kept every other of the batch on the book till the caller's
+    next try, which sent the same batch again. Both halves refused: the request itself, given up (failed, as before).
+    ``answer_s(ids)``: how many seconds a batch's request waits for its answer (REMOVE_WAIT) — None: API_TIMEOUT, as ever.
 
     1.141.1: a refusal of the request itself — SYSTEMIC_STATUSES, or both halves of a split refused whole (neither one id
     nor the size: the request) — stops the withdrawal at once, the rest left for the caller's next try; it used to split
@@ -1060,16 +1074,14 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
             if fam["refused"] >= 2:  # both halves refused whole: neither one id nor the size — the request itself
                 stop_here(batch, why, "refused")
                 return
-        if not patient:
-            give_up(batch, "failed", why)
-        elif len(batch["ids"]) > 1 and (kind == "refused" or len(batch["ids"]) > REMOVE_START):
+        if len(batch["ids"]) > 1 and (kind == "refused" or (patient and len(batch["ids"]) > REMOVE_START)):
             family_done(batch["fam"], False)  # the halves are a family of their own: this batch is not whole
             half, fam = len(batch["ids"]) // 2, {"n": len(batch["ids"]), "left": 2, "whole": True}
             # queued behind the halves already waiting (breadth first, 1.141.1): a split's two halves go out side by side, so a
             # refusal of every request shows as both refused within a round — not after a worker has drilled down to single ids
             front.append({"ids": batch["ids"][:half], "tries": 0, "fam": fam})
             front.append({"ids": batch["ids"][half:], "tries": 0, "fam": fam})
-        elif kind == "refused" or batch["tries"] + 1 >= REMOVE_TRIES:
+        elif not patient or kind == "refused" or batch["tries"] + 1 >= REMOVE_TRIES:
             give_up(batch, "failed", why)
         else:
             await wait(REMOVE_RETRY_S * 2 ** batch["tries"])
@@ -1096,6 +1108,8 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
                 return
             state["busy"] += 1
             out["requests"] += 1
+            if answer_s is not None:
+                REMOVE_WAIT.set(answer_s(batch["ids"]))  # (this worker's own context: a task each)
             try:
                 answer, error = await (api.remove_orders(batch["ids"]) if remover is None else remover(api, batch["ids"])), None
             except asyncio.CancelledError:
@@ -1120,6 +1134,8 @@ async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
     out["left"] = [i for batch in front for i in batch["ids"]] + list(pending)
+    if not patient and out["halted"] == "refused":  # refused, not kept back: the caller's per-order path takes them on, as when each batch had its one try
+        out["failed"], out["left"] = out["failed"] + out["left"], []
     out["seconds"] = time.monotonic() - started
     note()
     return out
@@ -1455,9 +1471,8 @@ class PredictApi:
 
     async def remove_orders(self, ids: list[str]) -> dict:
         """POST /v1/orders/remove -> {"removed": [...], "noop": [...]}. A batch of hundreds (remove_in_batches, 1.141.0) gets
-        more time than an order: a second per hundred ids beyond the first."""
-        timeout = API_TIMEOUT + max(0, len(ids) - REMOVE_START) // 100
-        answer = await self.authed("POST", "/orders/remove", {"data": {"ids": [str(i) for i in ids]}}, timeout=timeout, priority=True)
+        more time than an order: a second per hundred ids beyond the first (remove_timeout)."""
+        answer = await self.authed("POST", "/orders/remove", {"data": {"ids": [str(i) for i in ids]}}, timeout=remove_timeout(len(ids)), priority=True)
         data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else answer
         if not isinstance(answer, dict) or answer.get("success") is False:
             # (1.154.26: the reason was never there when Predict's answer carried none of its own — "+" binds before "or")
@@ -1489,7 +1504,7 @@ class PredictApi:
         removalLockedUntil not passed); pending — accepted, the book's confirmation still to come (until then it can match)."""
         if not 0 < len(ids) <= 100:
             raise ValueError("新协议一次最多撤 100 张单")
-        answer = await self.authed("POST", "/v2/orders/remove", {"ids": [str(i) for i in ids]}, timeout=API_TIMEOUT, priority=True)
+        answer = await self.authed("POST", "/v2/orders/remove", {"ids": [str(i) for i in ids]}, timeout=remove_timeout(len(ids)), priority=True)
         data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else answer
         if not isinstance(data, dict) or (isinstance(answer, dict) and answer.get("success") is False):
             raise core.RemoteError("撤单被拒绝：" + ((core.http_error_text(answer) if isinstance(answer, dict) else "")
