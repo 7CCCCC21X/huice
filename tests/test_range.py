@@ -637,9 +637,10 @@ async def browser_check(bot):
         # each entry is a link to the market on Predict (a new tab); the tap also brings the card into view here
         opp = page.locator("#opps .opp").nth(1)
         assert (await opp.get_attribute("href") or "").startswith("https://predict.fun/") and await opp.get_attribute("target") == "_blank"
+        await page.context.route("https://predict.fun/**", lambda route: route.fulfill(body="predict", content_type="text/html"))  # (never the real site)
         await opp.click(); await page.wait_for_timeout(300)
         assert await card.evaluate("c => c.classList.contains('flash') && c.style.scrollMarginTop !== ''")
-        for extra in page.context.pages[1:]:  # the new tab the link opened (no network here): closed again
+        for extra in page.context.pages[1:]:  # the new tab the link opened: closed again
             await extra.close()
         # 自定义: leaving makers out drops 甲 (its edges are maker ones); a section can be left out; takers can go too; hidden while customising
         await page.click("#edit"); assert await page.is_hidden("#opps")

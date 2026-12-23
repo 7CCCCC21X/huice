@@ -2478,7 +2478,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         ctl, api, _ = controller()
         await ctl.place_pair(p.candidate(market(), NOW, ctl.owner.config, ctl.settings))
         bot = L.LiveBot.__new__(L.LiveBot)
-        bot.preopen = ctl
+        bot.preopen, bot.config = ctl, ctl.owner.config
         async def normal_cancel(*args): return "normal orders: none"
         bot._live_cancel_command = normal_cancel
         message = await bot.live_cancel_command(["all"], NOW)

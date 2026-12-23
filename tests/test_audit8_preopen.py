@@ -476,7 +476,7 @@ class PlacingAndStopping(unittest.IsolatedAsyncioTestCase):
         bot = types.SimpleNamespace(preopen_handed=ctl, preopen_start_tries=0, PREOPEN_RETRY_S=45.0,
                                     live_note_error=lambda text: notes.append(("error", text)),
                                     live_notify=lambda text, key=None: notes.append(("notify", text)),
-                                    preopen_left_said=L.LiveBot.preopen_left_said,
+                                    preopen_left_said=L.LiveBot.preopen_left_said, preopen_blind_note=lambda held: None,
                                     preopen_retry=lambda seconds, why: notes.append(("retry", why)))
         with self.assertLogs(L.LOG, level="ERROR"):
             await L.LiveBot.preopen_start_failed(bot, RuntimeError("disk I/O error"))

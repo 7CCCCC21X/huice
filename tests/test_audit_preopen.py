@@ -279,7 +279,7 @@ async def _read_finals(ctl, clock, pairs=None):
 def _operator(ctl, clock):
     """A LiveBot with the real command handlers over the controller; the model trader has nothing resting."""
     bot = _L.LiveBot.__new__(_L.LiveBot)
-    bot.preopen, bot.store, bot.market = ctl, _m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: clock.ms)
+    bot.preopen, bot.config, bot.store, bot.market = ctl, ctl.owner.config, _m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: clock.ms)
 
     async def model_cancel(words, now_ms):
         return "没有真实挂单可撤。"

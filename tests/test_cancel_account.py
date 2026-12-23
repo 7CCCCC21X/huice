@@ -483,21 +483,26 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
                 self.ctl = None
 
     async def test_a_command_cut_off_leaves_no_part_of_it_running(self):
-        bot = await self.bot(preopen=True)
-        ended = []
+        self.assertEqual((L.LiveBot.LIVE_CANCEL_OWN_S, L.LiveBot.LIVE_CANCEL_SIGN_IN_S), (5.0, 10.0))
+        for own_s in (0.05, 30.0):  # (cut off with the pre-open mode's orders gone too, and while the model trader's part is still given its time)
+            with self.subTest(own_s):
+                bot = await self.bot(preopen=True)
+                ended, quoted = [], self.quoted()
 
-        async def hangs(ids):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                ended.append(ids)
-        self.api.remove_orders = hangs
-        bot.LIVE_CANCEL_OWN_S = 0.05
-        with self.assertRaises(asyncio.TimeoutError):
-            await asyncio.wait_for(bot.live_cancel_command(["account"], NOW + 1_000), 0.5)
-        await asyncio.sleep(0.02)
-        self.assertEqual((ended, self.quoted()), ([[self.oid]], []))
-        self.assertFalse([t for t in asyncio.all_tasks() if t.get_name() == "live-cancel-own"])
+                async def hangs(ids):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        ended.append(ids)
+                self.api.remove_orders = hangs
+                bot.LIVE_CANCEL_OWN_S = own_s
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(bot.live_cancel_command(["account"], NOW + 1_000), 0.5)
+                await asyncio.sleep(0.02)
+                self.assertEqual((ended, self.quoted()), ([[self.oid]], [] if own_s < 0.5 else quoted))
+                self.assertFalse([t for t in asyncio.all_tasks() if t.get_name() == "live-cancel-own"])
+                await self.asyncTearDown()
+                self.ctl = None
 
     async def test_one_command_signs_in_for_ten_seconds_at_the_most(self):
         """Every request of the command signed in for itself, one after the other. Past its time none asks again, each failing with the

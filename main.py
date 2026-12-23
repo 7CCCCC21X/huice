@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.43"
+VERSION = "1.155.44"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -2161,12 +2161,6 @@ class Config:
         """1.155.44: the safe mode in one line, with the variables at fault — on every answer; "" outside it."""
         return f"安全模式：不下单（{'、'.join(self.safe_names)} 有问题，在 Railway 改对后自动恢复）" if self.safe else ""
 
-    @property
-    def live_shut(self) -> str:
-        """Why no real order may open here whatever LIVE and the saved settings say — the safe mode (1.155.44), the deployment's
-        hard switch; "" when neither holds."""
-        return self.safe_head or ("" if self.live_allowed else "部署变量 LIVE_TRADING_ALLOWED=off")
-
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Config":
         e = dict(os.environ if env is None else env)
@@ -2385,7 +2379,7 @@ class Config:
             hk_half_days=parse_dates(e.get("HK_HALF_DAYS", DEFAULT_SPECIAL_DAYS["HK_HALF"]), "HK_HALF_DAYS"),
             kr_late_days=parse_dates(e.get("KR_LATE_DAYS", DEFAULT_SPECIAL_DAYS["KR_LATE"]), "KR_LATE_DAYS"),
             web_port=0 if e.get("WEB", "on").strip().lower() in {"off", "0", "false", "no"}
-            else bounded_int(e, "WEB_PORT", bounded_int(e, "PORT", 0, 0, 65535) if e.get("PORT") else 0, 0, 65535),
+            else bounded_int(e, "WEB_PORT", 0 if "WEB_PORT" in e or not e.get("PORT") else bounded_int(e, "PORT", 0, 0, 65535), 0, 65535),
             web_token=e.get("WEB_TOKEN", "").strip(),
             live=live, live_mode=live_mode, live_allowed=live_allowed, safe=safe, live_key=live_key, live_account=live_account, live_chain=live_chain, live_rpc=live_rpc,
             live_taker_wait=bounded_int(e, "LIVE_TAKER_WAIT_SECONDS", 60, 5, 3600), live_taker_price=live_taker_price,
@@ -2407,7 +2401,7 @@ class Config:
             preopen_max_daily_loss_usd=parse_bounded(e, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             preopen_card_max_daily_loss_usd=parse_bounded(e, "PREOPEN_CARD_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             preopen_card_loss_lines=preopen_card_lines(e),
-            live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")) and not safe,  # (1.155.44: nothing on-chain by itself in the safe mode; /live redeem stands)
+            live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")) and not safe,  # (1.155.44: nothing on-chain in the safe mode — live.Chain.send)
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
             live_notify=not off(e.get("LIVE_NOTIFY", "on")),
@@ -2432,10 +2426,31 @@ SAFE_FIRST = (*SAFE_IDENTITY, "LIVE", "PREOPEN_15M", "RULE_TAKER")  # what the o
 TELEGRAM_TOKEN = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # what BotFather hands out
 
 
-def safe_why(name: str, error: BaseException | str) -> str:
-    """Why a variable does not read, for the owner: the message as it stands, its name (said beside it) taken off the front. One
-    of Python's own ("invalid literal for int() with base 10: '…'") quotes the value: put in words, the value left out."""
-    text = clean_error(error).strip()
+def safe_veil(text: str, *values: str) -> str:
+    """``text`` with what may be a secret cut to its first six characters: a private key or an API key pasted into another
+    variable's row is quoted whole by that one's own check, and what a variable is refused for goes to the log, to Telegram and
+    onto the control page. Every piece of the refused ``values`` longer than 16 characters (words with their spaces too), and —
+    whoever's it is — any unbroken run of 20 letters and digits or more that is no variable's name."""
+    known = [v.lower() for v in values]
+    out, i = [], 0
+    while i < len(text):
+        end = i
+        while known and end < len(text) and any(text[i:end + 1].lower() in v for v in known):
+            end += 1
+        if end - i > 16:
+            out.append(text[i:i + 6] + "…")
+            i = end
+        else:
+            out.append(text[i])
+            i += 1
+    return re.sub(r"[A-Za-z0-9+/=_-]{20,}", lambda hit: hit[0] if re.fullmatch(r"[A-Z][A-Z0-9_]*", hit[0]) else hit[0][:6] + "…", "".join(out))
+
+
+def safe_why(name: str, error: BaseException | str, *values: str) -> str:
+    """Why a variable does not read, for the owner: the message as it stands, its name (said beside it) taken off the front, a long
+    piece of the value (``values``) it quotes cut short (safe_veil). One of Python's own ("invalid literal for int() with base 10:
+    '…'") quotes the value: put in words, the value left out."""
+    text = safe_veil(clean_error(error).strip(), *values)
     ours = re.search(r"[\u4e00-\u9fff]", re.sub(r"'[^']*'|\"[^\"]*\"", "", text))  # (the quoted value may be Chinese; the words round it are Python's)
     if isinstance(error, (ValueError, ArithmeticError)) and not isinstance(error, RemoteError) and not ours:
         text = "填的内容读不懂（格式不对）"
@@ -2481,7 +2496,7 @@ def safe_config(env: Mapping[str, str], error: BaseException) -> Config:
         same = {k: out.pop(k) for k in list(out) if re.sub(r"\d+", "#", str(out[k])) == said}
         both = read({**kept, **{k: e[k] for k in same}}) if len(same) > 1 else None
         key = next(iter(same))
-        lines.append(f"{'、'.join(same)}：{safe_why(key, both if isinstance(both, Exception) else same[key])}")
+        lines.append(f"{'、'.join(same)}：{safe_why(key, both if isinstance(both, Exception) else same[key], *(e[k] for k in same))}")
     config = read({k: v for k, v in e.items() if k not in gone}, "\n".join(lines) or safe_why("", error))
     if isinstance(config, Config):
         return config
@@ -2510,22 +2525,30 @@ def start_config(env: Mapping[str, str] | None = None) -> Config:
     return config
 
 
-def safe_text(config: Config) -> str:
-    """The safe mode told in full: the owner's private message at the start, the control page's bar. "" outside it."""
+def safe_text(config: Config, unseen: str = "") -> str:
+    """The safe mode told in full: the owner's private message at the start, the control page's bar. "" outside it. ``unseen``: which
+    of the orders on the book the bot cannot tell for its own now, and what withdraws them (live.LiveBot.preopen_unseen)."""
     if not config.safe:
         return ""
     names = set(config.safe_names)
     said = [f"❗ 有变量填错，机器人进了安全模式（v{VERSION}）：不下单，只开 Telegram、控制台和撤单。", *(f"• {line}" for line in config.safe.split("\n"))]
-    if config.live_key and config.live_mode != "off":
-        said.append("原来挂着的单会全部撤掉。自动领取也先停，要领就发 /live redeem。")
-    elif not config.live_key and names & {*SAFE_IDENTITY, "LIVE"}:
+    if config.live_key:
+        if config.live_mode != "off" and "STATE_DB" not in names:
+            said.append("原策略挂着的单会全部撤掉。" if unseen else "原来挂着的单会全部撤掉。")
+        if unseen:
+            said.append(unseen)
+    elif names & {*SAFE_IDENTITY, "LIVE"}:
         said.append("账户没有打开：机器人现在撤不了单，要撤请到 predict.fun 自己撤（预挂的单到各自的签名时间会自动失效）。")
     page_shut = "WEB_CONTROL_KEY" in names
     if "ADMIN_USER_ID" in names:
         said.append("Telegram 命令现在谁发都不听（不知道管理员是谁）" + ("。" if page_shut else "，控制台照常。"))
     if page_shut:
         said.append("控制台现在进不去（口令没生效）" + ("。" if "ADMIN_USER_ID" in names else "，用 Telegram 命令。"))
-    said.append("怎么恢复：在 Railway 的 Variables 里把它改对或删掉，保存后会自动重新部署，之后照常交易。控制台保存过的设置都还在，安全模式里不能改。")
+    if config.live_key:
+        said.append("已结算的持仓先不领，恢复后照常领。")
+    said.append("怎么恢复：在 Railway 的 Variables 里把它改对或删掉，保存后会自动重新部署，之后照常交易。"
+                + ("控制台保存过的设置和交易记录都在原来的数据库里，现在读不到，改对后照旧。" if "STATE_DB" in names
+                   else "控制台保存过的设置都还在，安全模式里不能改。"))
     return "\n".join(said)
 
 
@@ -7959,7 +7982,7 @@ PREDICT_KEYS = {title: key for key, title, _ in PREDICT_ITEMS}
 PREDICT_STALE_MS = 90_000       # a book older than this is shown as stale and never recommended
 PREDICT_PARALLEL = 16           # Predict requests in flight at once, on Predict's own thread pool (predict_blocking): the
                                 # hot round (a dozen markets, each answer about a second) goes out in one batch
-PREDICT_POOL_WORKERS = 192      # (1.154.60: 64) that pool: the orderbook feed's requests and the real-trading client's, apart from the quote
+PREDICT_POOL_WORKERS = 256      # (1.154.60: 64; 1.155.44: 192) that pool: the orderbook feed's requests and the real-trading client's, apart from the quote
                                 # feeds' pool, where a 502-ing scraper held threads for the 12-second timeout (a round took 60 s).
                                 # It must hold every request the asyncio gates above it can let through at once, or an order or a
                                 # cancel that got its client's priority slot still waits in this pool's FIFO queue behind reads
@@ -7974,7 +7997,9 @@ PREDICT_POOL_WORKERS = 192      # (1.154.60: 64) that pool: the orderbook feed's
                                 # 1.154.60: 192 — at Predict's real limits (PREOPEN_APP_*) the pre-open mode's low client and its fresh-listing
                                 # client let 68 through each (28 reads, and two orders for each of twenty pairs placed side by side), beside
                                 # the feed's 16, the trader's 5 and the mode's other five clients: 182 at the most. Threads are started as
-                                # they are needed: without those limits no more of them than before
+                                # they are needed: without those limits no more of them than before. 1.155.44: 256 — the mode's cancel
+                                # client lets preopen.CANCEL_SLOTS (32, were 5) through: 209 at the most; short of them, with Predict
+                                # answering nothing, a withdrawal at its cancel time would wait for a thread behind the reads
 PREDICT_LADDER_PARALLEL = 8     # of those, at most this many may be ladder levels at once: a hot ladder's levels never
                                 # queue the daily cards' books behind them
 _PREDICT_POOL: ThreadPoolExecutor | None = None
@@ -22657,7 +22682,7 @@ function render(){const fm=focusMark();
   // (1.155.27, the seventh outside audit A3: the bar said 新单受限 in amber while this said 运行中 in green)
   $("livestate").className="state "+(L?(L.mode==="off"?"":L.mode==="pause"||L.paused||L.killed||(L.ready&&L.gate)?"warn":L.ready?"on":"off"):"");
   if(L&&L.allowed===false)$("livestate").textContent+=data.safe?"｜安全模式：不下单":"｜硬开关 LIVE_TRADING_ALLOWED=off";
-  $("modebtns").querySelectorAll("button").forEach(b=>{const doing=b.classList.contains("doing");b.disabled=!L||!data.enabled||doing;b.className=(L&&b.dataset.mode===L.mode?"pri":"")+(doing?" doing":"")});
+  $("modebtns").querySelectorAll("button").forEach(b=>{const doing=b.classList.contains("doing"),no=modeNo(b.dataset.mode);b.disabled=!L||!data.enabled||doing||!!no;b.title=no;b.className=(L&&b.dataset.mode===L.mode?"pri":"")+(doing?" doing":"")});
   $("livebtns").querySelectorAll("button").forEach(b=>{b.disabled=!liveOn||!data.enabled||b.classList.contains("doing")});  // (1.155.27, A4: one running stays dimmed)
   // 1.154.89 (an outside audit, 11-29: C01): 恢复 with something to lift — a pause, today's loss stop, the pre-open mode's own pause
   const rb=$("livebtns").querySelector('[data-act="resume"]'),hold=!!L&&!!(L.paused||L.killed||L.preopen_paused);
@@ -22709,7 +22734,10 @@ function modeAsk(to){const L=(data&&data.live)||{};
   return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")
     +(to==="on"&&L.paused?"\n\n现在还在“暂停开新仓”（"+L.paused+"）：切过去后要再点“恢复”才会下单。":"")
     +(to==="on"&&L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）：切过去后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
+function modeNo(v){return !data||!data.live?"":data.safe?"安全模式里不能切换：先在 Railway 把填错的变量改对"
+  :v==="on"&&data.live.allowed===false?"部署变量 LIVE_TRADING_ALLOWED=off：在 Railway 改成 on 并重新部署后才能切到 on":""}  // why the server would refuse it: asked nothing then
 async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
+  const no=modeNo(v);if(no)return toast(no,false);
   askAct({action:"mode",value:v},modeAsk(v)+"\n\n继续？",{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
 const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
@@ -24115,7 +24143,11 @@ class WebServer:
         (page_payload). 1.155.14 (outside audit E2): what the link alone still shows of it, by design (README, 控制台): the
         模拟交易 card's totals — counts, P&L, cost and open cost, real orders included (sim_report(public=True)) — never a
         trade, a position or an order of it."""
-        return bool(getattr(self.bot.config, "live_key", "")) or self.bot.sim_has_real()
+        # 1.155.44: ...and in the safe mode with the key, the account or the control key itself what does not read: none of them is
+        # in force then, and the page link alone opened the settings and the records of an account its owner had locked
+        config = self.bot.config
+        return (bool(getattr(config, "live_key", "")) or bool({*SAFE_IDENTITY, "WEB_CONTROL_KEY"} & set(getattr(config, "safe_names", ())))
+                or self.bot.sim_has_real())
 
     def journal_locked(self) -> bool:
         """The review data (every trade with its fills, costs and real order records) needs the control key once a
@@ -35957,7 +35989,7 @@ class Bot:
         own_groups = [[group, f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）", tally_name(card) if (card := tally_card(key)) else name]
                       for key, _, name, group in preopen_own_table() if key in picked]
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
-                "enabled": bool(self.config.web_control_key), "mode": "paper", "live": None, "safe": safe_text(self.config),
+                "enabled": bool(self.config.web_control_key), "mode": "paper", "live": None, "safe": self.safe_told(),
                 "settings": [{"key": key, "label": label, "hint": hint, "value": values.get(key, ""),
                               "saved": str(saved.get(key, "")) if isinstance(saved, dict) else "", "env": self.config.env.get(key, ""),
                               "overridden": isinstance(saved, dict) and key in saved,  # saved, if only as "" (CONTROL_CLEARABLE)
@@ -38054,22 +38086,38 @@ class Bot:
     TELEGRAM_SHUT_TRIES, TELEGRAM_SHUT_WAIT_S = 3, 5.0  # 1.155.44: refused this many times, so far apart, the token is what is wrong
     TELEGRAM_SHUT_AGAIN_S = 300.0                      # ...and asked again this often in the safe mode
 
+    def telegram_doubt(self, why: str) -> None:
+        """telegram_first's word: Telegram refused the token and is asked again (``why``), and "" once nothing speaks against it.
+        What trades waits for it (live.LiveBot)."""
+
+    def telegram_check(self) -> "asyncio.Task[Exception | None]":
+        """The start-up check (telegram_first), begun once a run: by run() — or before it, by what trades (live.LiveBot.run)."""
+        task = self.__dict__.get("telegram_checking")
+        if task is None:
+            task = self.__dict__["telegram_checking"] = asyncio.create_task(self.telegram_first(), name="telegram-first")
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())  # (its error is run()'s to raise)
+        return task
+
     async def telegram_first(self) -> Exception | None:
         """run()'s start-up check: telegram_hello's answer. 1.155.44 (P1-003, as any other variable that is wrong): a token Telegram
         refuses, or one bound to another service's webhook, with a real account configured — the process ended there and was started
         again into the same refusal, its orders on the book with nobody to withdraw them. Asked TELEGRAM_SHUT_TRIES times, it is
         the safe mode now (Config.safe): nothing opened, what rests withdrawn, the control page up and saying why; the commands
-        loop asks again, and once the token is taken the process ends for an ordinary start. Without an account: raised, as before."""
+        loop asks again, and once the token is taken the process ends for an ordinary start. Without an account: raised, as before.
+        From the first refusal to the last word on it nothing is placed (telegram_doubt)."""
         if self.telegram_shut:  # no token at all (start_config): nobody to ask
             self.hello_next = time.monotonic() + 1e9
             return ValueError("没有可用的 TELEGRAM_BOT_TOKEN")
         for left in range(self.TELEGRAM_SHUT_TRIES - 1, -1, -1):
             try:
-                return await self.telegram_hello()
+                down = await self.telegram_hello()
+                self.telegram_doubt("")  # (taken — or out of reach, which says nothing against the token)
+                return down
             except (RemoteError, ValueError) as error:
                 if not self.config.live_key:
                     raise
                 refused = error
+            self.telegram_doubt("Telegram 不接受 TELEGRAM_BOT_TOKEN，正在再问，问清楚之前不下单")
             if left:
                 await self.wait(self.TELEGRAM_SHUT_WAIT_S)
         self.hello_next = time.monotonic() + self.TELEGRAM_SHUT_AGAIN_S
@@ -38079,14 +38127,18 @@ class Bot:
             self.apply_config(self.control_config(safe_more(self.config, "TELEGRAM_BOT_TOKEN", why), self.store)[0])
         return refused
 
+    def safe_told(self) -> str:
+        """The safe mode in full, as it stands now (safe_text)."""
+        return safe_text(self.config)
+
     async def safe_notice(self) -> None:
-        """1.155.44: the safe mode told (safe_text) once a start: to the administrator in private — ADMIN_USER_ID itself at fault, to
+        """1.155.44: the safe mode told (safe_told) once a start: to the administrator in private — ADMIN_USER_ID itself at fault, to
         the private chats subscribed (told, not obeyed: commands stay the administrator's) — again until Telegram takes it."""
         admin, wait = self.config.admin_id, 60.0
         left = [(admin, 0)] if admin else [(int(sub["chat"]), int(sub.get("thread") or 0)) for sub in self.subscriptions().values()
                                            if sub.get("active") and int(sub.get("chat") or 0) > 0]
         while left and not self.telegram_shut and not self.stopping.is_set():
-            left = [chat for chat in left if not await self.tell(*chat, safe_text(self.config))]
+            left = [chat for chat in left if not await self.tell(*chat, self.safe_told())]
             if left:
                 await self.wait(wait)
                 wait = min(wait * 2, 600.0)
@@ -38224,7 +38276,10 @@ class Bot:
         # refusals are unchanged: a reported webhook and a token Telegram rejects still stop the start before any loop
         # (found only later, they end the commands loop: exit 1, and the next start refuses).
         self.note_version_start()  # 1.154.70: when this version first ran here (the review page's 版本更新起 ranges)
-        down = await self.telegram_first()
+        try:
+            down = await self.telegram_check()
+        finally:
+            self.__dict__.pop("telegram_checking", None)
         if self.config.safe:  # 1.155.44: a variable that does not read — or, just found, a token Telegram refuses
             LOG.error("安全模式：不下单，只开 Telegram、控制台和撤单。%s", self.config.safe.replace("\n", "；"))
             self.deliver("notice:safe", self.safe_notice)
@@ -38483,7 +38538,7 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     except Exception as error:
-        LOG.error("启动失败：%s", clean_error(error))
+        LOG.error("启动失败：%s", safe_veil(clean_error(error), *(str(v) for v in os.environ.values() if len(v) >= 32)))  # (1.155.44: a key pasted into another variable's row)
         return 1
     finally:
         if store:

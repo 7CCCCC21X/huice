@@ -1138,8 +1138,10 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
                 note(kind, until)
 
         async def send(self, method: str, path: str, payload: Any, timeout: int) -> bytes:
-            if core.predict_tail(path) == "/orders" and method == "POST" and before_send is not None:
-                why = before_send(payload)
+            if core.predict_tail(path) == "/orders" and method == "POST":
+                # (1.155.44: live.ORDERS_SHUT here too — said by PredictApi.send, its refusal read as an answer gone missing: the order's
+                # money and its window held until its end, though nothing had left)
+                why = live.ORDERS_SHUT or (before_send(payload) if before_send is not None else "")
                 if why:
                     raise NotSent(why)
             # the bot's own request path (its headers, its pooled connections: a plain request without them is refused with a 403

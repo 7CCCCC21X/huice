@@ -19,9 +19,7 @@ import logging
 import os
 import pathlib
 import re
-import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import types
@@ -204,19 +202,18 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((config.live_mode, config.live_allowed, config.live_auto_redeem, config.live, config.sim), ("pause", False, False, True, True))
         self.assertEqual(config.live_key, "0x" + "1" * 64, "the account stays: its orders are withdrawn with it")
         self.assertEqual(config.safe_head, "安全模式：不下单（POLL_SECONDS 有问题，在 Railway 改对后自动恢复）")
-        self.assertEqual(config.live_shut, config.safe_head)
         self.assertEqual(safe_of({**ENV, "POLL_SECONDS": "abc", "LIVE": "off"}).live_mode, "off", "LIVE=off stays off")
         text = m.safe_text(config)
-        for want in ("❗ 有变量填错", "不下单，只开 Telegram、控制台和撤单", "• POLL_SECONDS：必须是整数", "全部撤掉", "/live redeem", "Railway"):
+        for want in ("❗ 有变量填错", "不下单，只开 Telegram、控制台和撤单", "• POLL_SECONDS：必须是整数", "原来挂着的单会全部撤掉。", "已结算的持仓先不领，恢复后照常领。", "Railway", "控制台保存过的设置都还在，安全模式里不能改。"):
             self.assertIn(want, text)
+        self.assertNotIn("全部撤掉", m.safe_text(safe_of({**ENV, "POLL_SECONDS": "abc", "LIVE": "off"})), "switched off by the owner: no withdrawal promised")
         # without an account there is none to withdraw from: neither word
         alone = m.safe_text(safe_of({**{k: v for k, v in ENV.items() if not k.startswith("PREDICT_") and k != "LIVE"}, "POLL_SECONDS": "abc"}))
-        self.assertNotIn("撤不了单", alone)
-        self.assertNotIn("全部撤掉", alone)
+        for word in ("撤不了单", "全部撤掉", "已结算的持仓"):
+            self.assertNotIn(word, alone)
         # as configured, nothing of it
         plain = m.Config.from_env(ENV)
-        self.assertEqual((plain.safe, plain.safe_names, plain.safe_head, plain.live_shut, m.safe_text(plain), plain.live_mode, plain.live_allowed), ("", (), "", "", "", "on", True))
-        self.assertEqual(m.Config.from_env({**ENV, "LIVE_TRADING_ALLOWED": "off"}).live_shut, "部署变量 LIVE_TRADING_ALLOWED=off")
+        self.assertEqual((plain.safe, plain.safe_names, plain.safe_head, m.safe_text(plain), plain.live_mode, plain.live_allowed), ("", (), "", "", "on", True))
 
     def test_what_cannot_be_reached_is_said(self):
         """The administrator's own id wrong: no command is obeyed. The console's password wrong: nobody gets in there. Both: neither is offered."""
@@ -631,6 +628,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(text == m.safe_text(bot.config) for text in texts), 1, texts)
         self.assertTrue(any(text.startswith("🔒 安全模式：已登录 Predict 撤单、查账，不下单") for text in texts), texts)
         self.assertEqual([c for c in bot.live.api.calls if c[0] == "create"], [])
+        self.assertEqual([bot.telegram.calls.count(k) for k in ("getWebhookInfo", "getMe")], [1, 1], "one question about the token for the whole start")
         bot.stopping.set()
         self.assertEqual(await asyncio.wait_for(runner, 30), 0)
 

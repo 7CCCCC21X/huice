@@ -639,6 +639,13 @@ def live_pool_threads():
     # 1.154.33 (an outside review, CR-07): the clients on it now — the feed, the trader's, the pre-open mode's seven (api, cancel,
     # bulk, snapshot, fresh listings, and two on the borrowed key); the rule taker's run on their own pool (first_pool)
     assert m.PREDICT_POOL_WORKERS >= m.PREDICT_PARALLEL + 8 * _live.PredictApi.PARALLEL, m.PREDICT_POOL_WORKERS
+    # 1.155.44: at the most, at Predict's limits of 5,000 a minute (paced here at 3,560 reads and 3,880 orders) — the feed, the trader's
+    # own, the mode's two fast clients (its reads, and two orders for each pair placed side by side), its cancel client, its four others
+    import math
+    import preopen as _pre
+    fast = math.ceil(3560 / _pre.FAST_READS_PER) + 2 * math.ceil(3880 / _pre.FAST_WORKERS_PER)
+    most = m.PREDICT_PARALLEL + _live.PredictApi.PARALLEL + 2 * fast + _pre.CANCEL_SLOTS + 4 * _live.PredictApi.PARALLEL
+    assert m.PREDICT_POOL_WORKERS >= most, (m.PREDICT_POOL_WORKERS, most)
 
     def fake_get(url, payload=None, timeout=15, headers=None):
         _time.sleep(0.05 if url.endswith("/orders") else 0.8)
