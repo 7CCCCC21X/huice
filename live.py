@@ -4187,7 +4187,10 @@ class LiveBot(core.Bot):
         with contextlib.suppress(Exception):
             await self.live.sign_in()
             await self.live.verify_account()
-            self.live_notify("✅ Predict 登录成功，真实交易就绪。", key="signin")
+            if self.config.safe:
+                self.live_notify("✅ Predict 登录成功：挂着的单能撤、账能查了（安全模式，不下单）。", key="safe")
+            else:
+                self.live_notify("✅ Predict 登录成功，真实交易就绪。", key="signin")
 
     # --- 1.155.43 (the full review's P2-011): a part of the bot that stands still is told -------------------------------------------
     # The process going on with one part of it standing still was said in the log and on /diag alone: the sign-in failing for hours, the
@@ -8928,11 +8931,13 @@ class LiveBot(core.Bot):
     # when no chat is subscribed (never /subscribe'd, /pause'd, suspended); each sendMessage tried up to LIVE_NOTE_TRIES times
     LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
                                 "stall", "preopen:crash", "preopen:start",  # 1.155.43: a part of the bot that stands still (stall_watch), the pre-open mode ended or not started
+                                "safe",  # 1.155.44: the safe mode: whether what rests can be withdrawn
                                 "preopen:reconcile", "web:key", "predict:protocol"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
                        "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0,  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
                        "stall": 0, "preopen:crash": 3600, "preopen:start": 3600,  # (1.155.43; "stall": each kind an hour apart, stall_watch)
+                       "safe": 0,  # (once a start, and once more when a sign-in that failed then goes through)
                        "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, core.protocol_skip)
     LIVE_NOTE_TRIES = 3
 
@@ -11192,8 +11197,12 @@ class LiveBot(core.Bot):
         if tries == 1:
             self.live_note_error(f"{what}：{text}")
         wait = min(self.PREOPEN_RETRY_S * 2 ** min(tries - 1, 10), self.PREOPEN_CRASH_RETRY_S)
+        with contextlib.suppress(Exception):
+            self.preopen_pnl()  # (asked now, not at the next step: whether today's figure reads — preopen_day_hold)
+        rest = ("机器人的其他部分照常运行" if not self.preopen_day_hold() else
+                "设了日亏损停机线（LIVE_MAX_DAILY_LOSS_USD），预挂今天的盈亏读不出来就没法判断有没有到线，所以原策略和规则吃单也先不开新单，读出来或换了新文件就自动恢复；其他部分照常运行")
         if self.live_notify(f"⚠️ {what}：{text}（{wait:.0f} 秒后自动再试，之后越试越慢，最慢 {self.PREOPEN_CRASH_RETRY_S / 60:.0f} 分钟一次）。"
-                            f"机器人的其他部分照常运行。{self.preopen_file_hint()}", key="preopen:start"):
+                            f"{rest}。{self.preopen_file_hint()}", key="preopen:start"):
             self.stall_mode_down("preopen:start")
         self.preopen_retry(wait, f"没有启动成功：{text}")
 
@@ -11993,7 +12002,7 @@ class LiveBot(core.Bot):
         # failed once and was gone for good; 1.149.0's first good start after the outage still sent it.
         async def start_notice() -> None:
             if await self.after_hello():
-                self.live_notify(start, key="start")
+                self.live_notify(start, key="safe" if self.config.safe else "start")
         self.deliver("live:start-notice", start_notice)
         self.live_redeem_loop_start()  # 1.131.4: whatever the paper trader does (one per process: RDM-LOOP-NOT-STARTED)
         return await super().run()

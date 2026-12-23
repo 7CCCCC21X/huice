@@ -472,6 +472,16 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waits, [60.0, 120.0, 240.0, 480.0, 600.0, 600.0])
         self.assertEqual(bot.telegram.sent, [(ADMIN, m.safe_text(bot.config))])
 
+    async def test_a_sign_in_that_goes_through_later_is_told_too(self):
+        """Told first that nothing can be withdrawn, the administrator hears when it can — LIVE_NOTIFY off, nobody subscribed."""
+        bot = safe_bot({"POLL_SECONDS": "abc", "LIVE_NOTIFY": "off"})
+        self.assertFalse(bot.live.signed_in)
+        bot.live_last_signin = -1e9
+        await bot.live_ensure_ready()
+        await bot.drain_deliveries()
+        self.assertTrue(bot.live.signed_in)
+        self.assertEqual(bot.telegram.sent, [(ADMIN, "✅ Predict 登录成功：挂着的单能撤、账能查了（安全模式，不下单）。")])
+
     async def test_the_whole_run(self):
         """run() with a variable that does not read: the loops up, the notice out, the page's state served, a stop as ever."""
         class Market(m.Binance):
@@ -479,11 +489,11 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             async def sync_clock(self): pass
             async def prices(self): return {}
             async def get(self, path, **p): return []
-        config = safe_of({**ENV, "POLL_SECONDS": "abc", "PREOPEN_15M": "off", "RULE_TAKER": "off", "SYMBOLS": "UNITREEUSDT", "BASELINE_MODE": "manual", "HSI_FUTURES": "off", "KOSPI_INDEX": "off",
+        config = safe_of({**ENV, "POLL_SECONDS": "abc", "PREOPEN_15M": "off", "RULE_TAKER": "off", "LIVE_NOTIFY": "off", "SYMBOLS": "UNITREEUSDT", "BASELINE_MODE": "manual", "HSI_FUTURES": "off", "KOSPI_INDEX": "off",
                           "SSE_INDEX": "off", "BNB_TOUCH": "off", "PROBABILITY": "off", "WEB": "off"})
         bot = bot_of(config)
         bot.market = Market(config)
-        bot.store.put("subscriptions", {m.subscription_key(ADMIN, 0): {"chat": ADMIN, "thread": 0, "active": True}})
+        self.assertEqual((bot.subscriptions(), config.live_notify), ({}, False), "nobody subscribed, the notices of real orders off: told all the same")
         runner = asyncio.create_task(bot.run())
         for _ in range(300):
             await asyncio.sleep(0.01)
@@ -542,6 +552,28 @@ class LedgerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(made), 1)
             self.assertEqual((bot.preopen_start_tries, bot.preopen_down()), (0, ""))
             made[0].conn.close() if hasattr(made[0], "conn") else made[0].close()
+
+    async def test_under_a_daily_loss_line_the_notice_says_what_else_waits(self):
+        """The day's pre-open P&L is in that file: with a loss line set (the owner's choice, 1.155.10) the original strategy and the rule
+        taker open nothing until it reads — the notice does not say that the rest goes on as usual."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.damaged(folder)
+            bot = bot_of(m.Config.from_env({**ENV, **TRADER, "PREOPEN_DB": path, "RULE_TAKER": "off", "PREOPEN_EXCLUSIVE": "off"}))
+            self.assertEqual(bot.config.live_max_daily_loss_usd, 50)
+            bot.preopen_retry = lambda seconds, why: None
+            await bot.live_prepare()
+            await bot.preopen_apply()
+            await bot.drain_deliveries()
+            (text,) = [t for _, t in bot.telegram.sent if "没有启动成功" in t]
+            self.assertIn("设了日亏损停机线（LIVE_MAX_DAILY_LOSS_USD），预挂今天的盈亏读不出来就没法判断有没有到线，所以原策略和规则吃单也先不开新单，读出来或换了新文件就自动恢复；其他部分照常运行。", text)
+            self.assertNotIn("机器人的其他部分照常运行", text)
+            await step(bot, NOW, hsi(0.70, [("0.55", "300")], [("0.58", "400")], NOW))
+            self.assertEqual(bot.live.api.open, {})
+            # a new file (PREOPEN_DB pointed at it, or the damaged one moved away): it goes on by itself
+            pathlib.Path(path).unlink()
+            bot.preopen_day_read = None  # (read again a minute on: that minute over)
+            await step(bot, NOW + 60_000, hsi(0.70, [("0.55", "300")], [("0.58", "400")], NOW + 60_000))
+            self.assertEqual((bot.preopen_day_hold(), len(bot.live.api.open)), ("", 1))
 
     async def test_the_wind_down_of_a_mode_that_is_off(self):
         """Off, and its records hold orders that may rest: the controller to withdraw them failing is no end of the bot either."""
