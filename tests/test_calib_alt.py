@@ -204,7 +204,9 @@ try:
     asyncio.run(bot.cmd_calib(req()))
 finally:
     asyncio.sleep = real_sleep
-assert slept == [0.123], slept
+# (1.155.42: the snapshots are read a page at a time and put in order in lots, the loop's turn — a sleep of 0 — between two; the
+# breath is the one sleep that waits)
+assert [s for s in slept if s] == [0.123], slept
 bot.EXPORT_BREATH_S = 0
 menu = next(c.description for c in m.COMMANDS if c.name == "calib")
 assert "发两个文件：回测报告和模型快照" in menu and "/calib 文字" in menu and "/calib all" in menu and len(menu) <= 256, menu

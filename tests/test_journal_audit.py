@@ -113,7 +113,7 @@ hours = summary["hours"]
 assert [(h["h"], h["flat"], h["missing"]) for h in hours] == [(0, 2, 1), (1, 0, 0), (2, 0, 0)], hours  # J10: the later hours' known zeros
 TALLY = {"version": m.VERSION, "key": "BTC-5M", "name": "BTC 5分", "from": "2026-11-29", "to": "2026-11-29", "today": "2026-11-29", "cycle_ms": W,
          "cards": [{"key": "BTC-5M", "name": "BTC 5分"}], "ready": True, "range": "11-29 00:00–02:30", "windows": ROWS, **summary, "errors": [],
-         "tie": 0.0001, "source": "币安现货 1 分钟 K 线", "follow": m.tally_follow(ROWS), "fills": m.tally_fills(ROWS, []), "streak_fills": m.tally_streaks(ROWS, [], 0)}
+         "tie": 0.0001, "source": "币安现货 1 分钟 K 线", "follow": m.tally_follow(ROWS), "fills": m.tally_fills(ROWS, []), "streak_fills": m.tally_streaks(ROWS, [])}
 
 # --- the page's source ---------------------------------------------------------------------------------------------------------------------
 # (1.155.25: it reads when a newer body can be had — back; tests/test_review_refresh.py)

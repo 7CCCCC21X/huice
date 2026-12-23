@@ -103,7 +103,11 @@ sbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:
 calls = []
 rows = [{"t": NOW - 1000, "card": "BTC-15M", "kind": "window", "slug": "btc-1", "start": NOW - 60_000, "end": NOW + 840_000, "left": 840,
          "up": 0.55, "mkt": 0.5, "result": None}]
-sbot.window_rows = lambda: calls.append(1) or list(rows)
+# (1.155.42: the samples are read in pages, the loop's turn between two — a pass is the page from the first key and those after it;
+# the row is in the store, where a stand-in for window_rows fed it before)
+sbot.store.put("wsample:btc-1:840", dict(rows[0]))
+sbot.window_page = lambda start="", late=None, page=sbot.window_page: (calls.append(1) if not start else None) or page(start, late)
+sbot.window_rows = lambda: 1 / 0  # (...and never once more in one piece)
 doc = asyncio.run(sbot.cmd_samples(None))
 assert isinstance(doc, m.Document) and len(calls) == 1 and doc.caption.startswith("模型样本 1 条（已有结果 0 条），1 个市场"), (calls, doc)
 assert "btc-1" in doc.data.decode("utf-8") and doc.data.decode("utf-8") == sbot.window_csv(rows)

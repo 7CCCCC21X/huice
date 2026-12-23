@@ -92,21 +92,23 @@ def the_words() -> None:
 def sums_added_up() -> None:
     """One card's figures are what they were (test_tally holds them to the cent); two cards' sums together are one card's
     with both cards' windows — as if the second card's day followed the first's, a gap between."""
-    res = "uuuddxuuuuux"
+    res = "uuuddxuuuuudx"
     rows = [{"s": i * 5, "e": i * 5 + 5, "r": r} for i, r in enumerate(res)]
-    # (1.154.85: each decided — "at" — as its window starts, the run right before it known then: test_tally's figures)
-    fl = lambda i, up, down, price=0.47, result="", at=0: {"s": at + i * 5, "up": up, "down": down, "price": price, "result": result, "at": at + i * 5}
-    fills = [fl(1, 10, 0), fl(3, 10, 0), fl(5, 0, 10, result="u"), fl(6, 0, 10, 0.43), fl(9, 0, 10), fl(10, 10, 0), fl(10, 0, 10), fl(11, 10, 0), fl(99, 10, 0)]
+    # (1.155.42: each window by the run known as it opens — the one the window two before it ends: test_tally's figures)
+    fl = lambda i, up, down, price=0.47, result="", at=0: {"s": at + i * 5, "up": up, "down": down, "price": price, "result": result}
+    fills = [fl(1, 10, 0), fl(4, 10, 0), fl(5, 0, 10, result="u"), fl(7, 0, 10, 0.43), fl(9, 10, 0), fl(10, 0, 10), fl(11, 10, 0), fl(11, 0, 10), fl(12, 10, 0), fl(99, 10, 0)]
     one = m.tally_streak_sums(rows, fills)
-    assert m.tally_streak_view(one) == m.tally_streaks(rows, fills) and one["pending"] == 1
+    assert m.tally_streak_view(one) == m.tally_streaks(rows, fills) and (one["pending"], one["unknown"]) == (1, 1)
+    # (the file's 前面连 column stays the run right before a window: what happened, not what a quote could know — tally_runs)
     assert m.tally_runs(rows) == {0: ("", 0), 5: ("u", 1), 10: ("u", 2), 15: ("u", 3), 20: ("d", 1), 25: ("d", 2), 30: ("", 0), 35: ("u", 1), 40: ("u", 2),
-                                  45: ("u", 3), 50: ("u", 4), 55: ("u", 4)}, m.tally_runs(rows)
+                                  45: ("u", 3), 50: ("u", 4), 55: ("u", 4), 60: ("d", 1)}, m.tally_runs(rows)
     w = m.tally_window_fills(rows, fills)
-    assert sorted(w) == [5, 15, 25, 30, 45, 50, 55] and w[50]["up"] == w[50]["down"] == 10 and round(w[50]["pnl"], 4) == 0.6 and w[55]["o"] == "" and w[55]["pnl"] is None
+    assert sorted(w) == [5, 20, 25, 35, 45, 50, 55, 60] and w[55]["up"] == w[55]["down"] == 10 and round(w[55]["pnl"], 4) == 0.6 and w[60]["o"] == "" and w[60]["pnl"] is None
+    assert "at" not in w[55], "1.155.42: when a window's orders were decided no longer places it"
     assert (w[25]["o"], round(w[25]["pnl"], 4), round(w[25]["ev"], 4), round(w[25]["cost"], 4)) == ("u", -4.7, 0.3, 4.7), w[25]  # Predict's result over the candles'
     far = 10_000
-    rows2 = [{"s": far + i * 5, "e": far + i * 5 + 5, "r": "u"} for i in range(30)]
-    fills2 = [fl(i, 10, 0, 0.45, at=far) for i in range(4, 30)]  # 26 windows after four ups or more, the up side filled and won
+    rows2 = [{"s": far + i * 5, "e": far + i * 5 + 5, "r": "u"} for i in range(31)]
+    fills2 = [fl(i, 10, 0, 0.45, at=far) for i in range(5, 31)]  # 26 windows with four ups or more known as each opens, the up side filled and won
     two = m.tally_streak_sums(rows2, fills2)
     both = m.tally_streak_add(m.tally_streak_add(None, one), two)
     assert m.tally_streak_view(both) == m.tally_streaks(rows + rows2, fills + fills2)
@@ -126,11 +128,18 @@ async def one_card() -> None:
     assert lines[3] == ("预挂成交的那一边：有成交 50 场，只成交一边且分出涨跌的 45 场，成交那边赢 10 场（随机该 22.5 场，偏离 −3.7σ）——"
                         "有逆向选择（明显，超过 3σ）：成交那边赢得比随机少，被吃掉的多是要输的那边；保本要赢 49%"), lines[3]
     assert lines[4] == bot.TALLY_STREAK_HEAD and [x.split("：")[0] for x in lines[5:12]] == ["· " + n for n in (*m.TALLY_RUN_NAMES, "连 3 场以上合计", "其余合计")]
-    assert lines[5] == "· 前面没有连续：1 场 10 份，每份预期 +1.0¢ → 实际 +51.0¢（+$5.10，偏离 +1.0σ）；只成交一边赢 1/1（100%），保本 49%", lines[5]
-    assert lines[6] == ("· 连 1 场：48 场 530 份，每份预期 +1.1¢ → 实际 −25.9¢（−$137.40，偏离 −3.9σ）；只成交一边赢 9/44（20%），保本 49%；"
-                        "顺着 0/35（0%）、逆着 9/9（100%）；两边都成交 4 场 +$2.60"), lines[6]
-    assert lines[7:10] == ["· 连 2 场：没有成交", "· 连 3 场：没有成交", "· 连 4 场以上：没有成交"] and lines[10] == "· 连 3 场以上合计：没有成交"
-    assert lines[12:] == ["结论：样本太少（不到 20 场），先别下结论", "还有 1 场有成交但结果未定，没算进去"], lines[12:]
+    # 1.155.42: by the run known as each opens. Window 13's two before is the tie (11): no run; window 12's is the fifth down (10):
+    # four or more, filled up against it, won; the others' is one turn of the up-down-up day — a single up or down, and the fills
+    # sit on that side (the side the window right before, unknown then, went against)
+    assert lines[5] == "· 前面没有连续：1 场 20 份，每份预期 +1.5¢ → 实际 −48.5¢（−$9.70，偏离 −1.0σ）；只成交一边赢 0/1（0%），保本 48%", lines[5]
+    assert lines[6] == ("· 连 1 场：47 场 510 份，每份预期 +1.0¢ → 实际 −25.0¢（−$127.70，偏离 −3.8σ）；只成交一边赢 9/43（21%），保本 49%；"
+                        "顺着 9/9（100%）、逆着 0/34（0%）；两边都成交 4 场 +$2.60"), lines[6]
+    assert lines[7:9] == ["· 连 2 场：没有成交", "· 连 3 场：没有成交"]
+    assert lines[9] == "· 连 4 场以上：1 场 10 份，每份预期 +1.0¢ → 实际 +51.0¢（+$5.10，偏离 +1.0σ）；只成交一边赢 1/1（100%），保本 49%；顺着 —、逆着 1/1（100%）", lines[9]
+    assert lines[10] == lines[9].replace("· 连 4 场以上：", "· 连 3 场以上合计：")
+    assert lines[11] == ("· 其余合计：48 场 530 份，每份预期 +1.1¢ → 实际 −25.9¢（−$137.40，偏离 −3.9σ）；只成交一边赢 9/44（20%），保本 49%；"
+                         "顺着 9/9（100%）、逆着 0/34（0%）；两边都成交 4 场 +$2.60"), lines[11]
+    assert lines[12:] == ["结论：样本太少（不到 20 场），先别下结论（连 3 场以上每份 +51.0¢，其余每份 −25.9¢，相差 +1.5σ）", "还有 1 场有成交但结果未定，没算进去"], lines[12:]
     # the figures are the page's own
     page = bot.tally_payload("BTC-5M", "2026-11-08", "2026-11-08")
     assert bot.tally_card_text(page, page["streak_fills"], "今天") == text
@@ -144,7 +153,9 @@ async def one_card() -> None:
     assert rows[13][8:10] == ["", "0"] and rows[14] == ["BTC 5分", "2026-11-08 01:05:00", "2026-11-08 01:10:00", "102.0", "101.0", "跌", "", "", "涨", "1",
                                                         "20.0", "0.0", "9.7", "0.3", "-9.7"], rows[13:15]  # two levels of one window together
     filled = [r for r in rows[1:] if r[10]]
-    assert len(filled) == 50 and round(sum(float(r[14]) for r in filled if r[14]), 4) == -132.3 == m.tally_streaks(day_rows(), bot.tally_fill_rows(m.tally_card("BTC-5M"), {r["s"] for r in day_rows()}))["rest"]["pnl"]
+    by_run = m.tally_streaks(day_rows(), bot.tally_fill_rows(m.tally_card("BTC-5M"), {r["s"] for r in day_rows()}))
+    assert len(filled) == 50 and round(sum(float(r[14]) for r in filled if r[14]), 4) == -132.3 == round(by_run["rest"]["pnl"] + by_run["double"]["pnl"], 4)
+    assert (by_run["rest"]["pnl"], by_run["double"]["pnl"], by_run["unknown"]) == (-137.4, 5.1, 0), by_run
     # Predict's own result where the ledger keeps one is in its column, and settles the window
     kept = ledger([(13, 10, 0, 0.49, "up"), (15, 0, 10, 0.49, "split")])
     bot.preopen_rows = lambda: kept
@@ -169,21 +180,26 @@ async def several_cards() -> None:
     lines = text.split("\n")
     assert lines[0] == "📊 预挂按前面连涨 / 连跌｜29 张卡合计｜今天" and lines[1] == bot.TALLY_STREAK_HEAD, lines[:2]
     # two cards with the same fills: twice the windows, the shares and the money, a share as it was
-    assert lines[3].startswith("· 连 1 场：96 场 1,060 份，每份预期 +1.1¢ → 实际 −25.9¢（−$274.80，偏离 −5.5σ）；只成交一边赢 18/88（20%），保本 49%"), lines[3]
-    assert lines[8].startswith("· 其余合计：98 场 1,080 份") and lines[9] == "结论：样本太少（不到 20 场），先别下结论" and lines[10] == "还有 2 场有成交但结果未定，没算进去", lines[8:11]
+    assert lines[3].startswith("· 连 1 场：94 场 1,020 份，每份预期 +1.0¢ → 实际 −25.0¢（−$255.40，偏离 −5.3σ）；只成交一边赢 18/86（21%），保本 49%"), lines[3]
+    assert lines[7].startswith("· 连 3 场以上合计：2 场 20 份，每份预期 +1.0¢ → 实际 +51.0¢（+$10.20，偏离 +1.4σ）"), lines[7]
+    assert lines[8].startswith("· 其余合计：96 场 1,060 份") and lines[10] == "还有 2 场有成交但结果未定，没算进去", lines[8:11]
+    assert lines[9] == "结论：样本太少（不到 20 场），先别下结论（连 3 场以上每份 +51.0¢，其余每份 −25.9¢，相差 +2.1σ）", lines[9]
     assert lines[11] == "各卡（连 3 场以上 对 其余，每份实际；成交场次多的在前）：", lines[11]
-    assert sorted(lines[12:14]) == ["· BTC 5分：连 3 场以上 0 场 —｜其余 49 场 −24.5¢", "· ETH 5分：连 3 场以上 0 场 —｜其余 49 场 −24.5¢"], lines[12:14]
+    assert sorted(lines[12:14]) == ["· BTC 5分：连 3 场以上 1 场 +51.0¢｜其余 48 场 −25.9¢｜相差 +1.5σ", "· ETH 5分：连 3 场以上 1 场 +51.0¢｜其余 48 场 −25.9¢｜相差 +1.5σ"], lines[12:14]
     assert lines[14:] == ["没有预挂成交的卡 27 张", "单看一张卡（含每一场的明细文件）：/tally BTC-5M 7d"], lines[14:]
     rows = table(doc)
     assert doc.filename == "tally-streaks-20261108-20261108.csv" and rows[0] == list(m.Bot.TALLY_GROUP_COLUMNS) and len(rows) == 1 + 7 * 30
     assert [r[1] for r in rows[1:8]] == [*m.TALLY_RUN_NAMES, "连 3 场以上合计", "其余合计"] and {r[0] for r in rows[1:8]} == {"合计"}
-    # (a card's 连 1 场: 500 shares at 49¢ and 30 at 48¢ are worth 5.6 against a coin toss; two cards' σ is one's × √2, so z = −286 / 52.144)
-    assert rows[2][:10] == ["合计", "连 1 场", "96", "1060.0", "11.2", "-274.8", "52.144", "-5.48", "0.0106", "-0.2592"], rows[2]
+    # (a card's 其余: 500 shares at 49¢ and 30 at 48¢ are worth 5.6 against a coin toss; two cards' σ is one's × √2, so z = −286 / 52.144)
+    assert rows[7][:10] == ["合计", "其余合计", "96", "1060.0", "11.2", "-274.8", "52.144", "-5.48", "0.0106", "-0.2592"], rows[7]
+    # (a card's 连 1 场 is those without window 13's 20 shares — 10 at 49¢, 10 at 48¢, worth 0.3, lost: −9.7 — the one after the tie)
+    assert rows[2][:10] == ["合计", "连 1 场", "94", "1020.0", "10.6", "-255.4", "50.1896", "-5.3", "0.0104", "-0.2504"], rows[2]
     btc = [r for r in rows if r[0] == "BTC 5分"]
     one = m.tally_streaks(day_rows(), bot.tally_fill_rows(m.tally_card("BTC-5M"), {r["s"] for r in day_rows()}))
-    assert len(btc) == 7 and btc[1][2:6] == ["48", "530.0", "5.6", "-137.4"] and float(btc[6][5]) == one["rest"]["pnl"] == -132.3, btc
-    assert btc[1][6:8] == [str(one["groups"][1]["sigma"]), str(one["groups"][1]["z"])] and round(float(btc[1][6]) * 2 ** 0.5, 3) == 52.144, btc[1]
-    assert btc[1][10:] == ["44", "9", "0.4894", "35", "0", "9", "9", "4", "2.6"], btc[1]
+    assert len(btc) == 7 and btc[1][2:6] == ["47", "510.0", "5.3", "-127.7"] and float(btc[6][5]) == one["rest"]["pnl"] == -137.4, btc
+    assert btc[0][1:6] == ["前面没有连续", "1", "20.0", "0.3", "-9.7"] and btc[4][1:6] == ["连 4 场以上", "1", "10.0", "0.1", "5.1"] and btc[5][2:6] == btc[4][2:6], btc
+    assert btc[1][6:8] == [str(one["groups"][1]["sigma"]), str(one["groups"][1]["z"])] and round(float(btc[6][6]) * 2 ** 0.5, 3) == 52.144, btc[1]
+    assert btc[1][10:] == ["43", "9", "0.4896", "9", "9", "34", "0", "4", "2.6"], btc[1]
     # the words choose the cards: the 5-minute ones — three, one of them with fills on neither
     text5, doc5 = await bot.cmd_tally(req("/tally", "5分", "今天"))
     assert text5.startswith("📊 预挂按前面连涨 / 连跌｜3 张卡合计｜今天") and "没有预挂成交的卡 1 张" in text5 and len(table(doc5)) == 1 + 7 * 4

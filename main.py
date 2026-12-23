@@ -22,6 +22,7 @@ import gc
 import decimal
 import gzip
 import hashlib
+import heapq
 import html
 import http.client
 import inspect
@@ -60,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.41"
+VERSION = "1.155.42"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1634,6 +1635,13 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("SIM_OPEN_QUIET_MINUTES", "开盘后多少分钟不开新单", "0～60：指数 / 个股日涨跌市场在标的开盘后这么多分钟内不吃也不挂（集合竞价刚结束、行情源最容易滞后的几分钟，优势多半是假的）；0 = 不限"),
     ("SIM_AGAINST_MOVE_SIGMAS", "逆势不买：今日已动几个日 σ", "0～10：个股日涨跌市场，标的今天（盘中按实时价，盘后按代理）已经朝一边走了这么多个日 σ，就不再买另一边、挂着的撤掉——模型只按波动率算概率、不看趋势，海力士一天跌 10% 时它还给涨 15% 的概率，10¢ 的挂涨单被继续下跌的卖盘扫到（1.120.0）；默认 0 = 不限（先看模型的回测再决定）"),
     ("SIM_AGAINST_MOVE_INDEX", "逆势不买也管指数", "on = 恒指、KOSPI、上证的日涨跌卡也按上面的规则；默认 off：/calib 显示指数卡被压到低概率的那一边实际回来的比模型说的多"),
+    ("SIM_AGAINST_MOVE_TAKER_SESSION", "逆势不买只管盘中吃单", "on = 上面的规则只拦盘中的吃单（标的开盘、卡片按现货定价的时候）；盘后的吃单、所有挂单都不拦，已经挂着的也不为它撤。"
+     "默认 off = 吃单和挂单、盘中和盘后都拦（和之前一样）。“今日已动几个日 σ”大于 0 才起作用。"
+     "为什么分开：到 12-23 的实盘成交里，11-09 以来盘中逆势吃的 214 笔只赢 15 笔（模型说约 31%），亏 $1,232；同一段时间盘后逆势吃的 54 笔赢 23 笔、赚 $502，"
+     "逆势的挂单 144 笔赚 $529——原来的规则会把这两样一起拦掉。盘中逆势的单没有一笔到 1 个日 σ（最大 0.8），要拦住它们得填小数："
+     "按机器人自己的算法回放，填 0.1 拦 195 笔（赢 11 笔，亏 $1,106），0.25 拦 129 笔（亏 $327），0.5 只拦 19 笔；"
+     "其中指数卡的 96 笔还要打开上面的“逆势不买也管指数”才拦。"
+     "同样的单在 11-09 之前是赚的（83 笔赢 31 笔，+$2,319），所以默认不开；开了以后被拦下的会记进复盘页“被拦下的机会”，可以回头看拦得对不对（1.155.42）"),
     ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等"),
     ("SIM_MAX_FAIR_CENTS", "公平价最多按多少计（¢）", "50～100：这一边的公平价高于这个数时按这个数算净优势——模型再自信也只信到这里（出事时 95¢ 也能归零），接近必然的一边只在价格低到上限之下仍留足门槛时才吃、才挂：公平价 99.6¢、卖1 85¢，按 95 − 85.3 = 9.7¢ 判；100 = 按模型的公平价"),
     ("PROB_BIG_MOVE_SIGMAS", "大波动日放宽 σ（倍日 σ）", "0～10：指数 / 个股日涨跌卡片，今日相对参考收盘的涨跌幅超过这么多倍日 σ 时，剩余时段的 σ 按超出的比例放大（最多 2 倍，连续变化）：日 σ 来自 40 根日收盘，对当天的波动没有反应，大跌日里“跌 99.6¢”这种过度自信的公平价会被压回 90–97¢；0 = 关"),
@@ -1985,6 +1993,8 @@ class Config:
     sim_against_move_sigmas: float = 0.0       # SIM_AGAINST_MOVE_SIGMAS: a daily stock card's side the day's move has gone against by this many daily σ
     #                                            is not bought, a resting order there withdrawn (1.120.0); 0 = never (the default: 1.120.1, the model first)
     sim_against_move_index: bool = False       # SIM_AGAINST_MOVE_INDEX: ...the index cards too (off: /calib finds their low buckets paying more often than priced)
+    sim_against_move_taker_session: bool = False  # SIM_AGAINST_MOVE_TAKER_SESSION: ...the in-session taker alone — no buy after hours and no resting order is
+    #                                               refused for it, none resting withdrawn (1.155.42); off = every order, as before
     sim_no_odds_withdraw: int = 30             # SIM_NO_ODDS_WITHDRAW_MINUTES: a resting order on a market the bot cannot price (odds missing, suggestion held) this long is withdrawn; 0 = never
     sim_seconds: int = 5     # seconds between the trader's looks: the books judged, orders placed / withdrawn, real orders read back (SIM_SECONDS)
     sim_ways: str = "taker"  # which suggestions it takes: taker (吃单), maker (挂单) or both
@@ -2251,6 +2261,7 @@ class Config:
             sim_open_quiet_minutes=bounded_int(e, "SIM_OPEN_QUIET_MINUTES", 3, 0, 60),
             sim_against_move_sigmas=parse_bounded(e, "SIM_AGAINST_MOVE_SIGMAS", "0", 0, 10),
             sim_against_move_index=not off(e.get("SIM_AGAINST_MOVE_INDEX", "off")),
+            sim_against_move_taker_session=not off(e.get("SIM_AGAINST_MOVE_TAKER_SESSION", "off")),
             sim_no_odds_withdraw=bounded_int(e, "SIM_NO_ODDS_WITHDRAW_MINUTES", 30, 0, 1440),
             sim_ways=sim_ways, sim_markets=sim_markets, sim_skip=sim_skip, sources_off=sources_off,
             sim_maker_after_hours_markets=market_keys("SIM_MAKER_AFTER_HOURS_MARKETS"), sim_maker_deep_markets=market_keys("SIM_MAKER_DEEP_MARKETS"),
@@ -2538,6 +2549,23 @@ class Store:
         # the rows read ahead are the ones the pass would have come to
         while part := list(itertools.islice(texts, PARSE_CHUNK)):
             yield from zip([k for k, _ in part], parse_rows([text for _, text in part]))
+
+    def page(self, prefix: str, start: str = "", limit: int = PARSE_CHUNK) -> list[tuple[str, Any]]:
+        """each(prefix, start)'s first ``limit`` records, read and parsed here and now — and the read over with them (1.155.42):
+        what a pass in pages takes, a page at a time, the event loop's turn between two (the next page from the last key and
+        "\x00" on). each() left open across that turn would show every other read of this thread the table as it stood at
+        the pass's first row for as long as the pass took — a record committed meanwhile, queued no longer, found by neither;
+        a page holds nothing of the table once it is returned."""
+        texts = self._each_text(prefix, start)
+        try:
+            part = list(itertools.islice(texts, max(int(limit), 1)))
+        finally:
+            texts.close()  # (the table's read let go with it, whatever the page took)
+        out: list[tuple[str, Any]] = []
+        for at in range(0, len(part), PARSE_CHUNK):
+            lot = part[at:at + PARSE_CHUNK]
+            out.extend(zip([k for k, _ in lot], parse_rows([text for _, text in lot])))
+        return out
 
     def _each_text(self, prefix: str, start: str = "") -> Any:
         """each()'s rows before they are parsed: (key, JSON), the queued records in their places, a queued delete skipped;
@@ -7412,6 +7440,51 @@ INTRADAY_SHARE_MIN_DAYS = 10
 INTRADAY_SHARE_PRIOR = {"sh": 0.65, "sz": 0.65, "hk": 0.6, "kr": 0.6, "HSI": 0.55, "KOSPI": 0.6, "SSE": 0.65}
 VOL_KEEP_SECONDS = 3 * 86400  # the bars saved in the store serve after a restart while younger than this
 VOL_RETRY_SECONDS = 600       # a read of the bars that failed is tried again after this long, not after the refresh interval
+
+
+def wsample_order(row: Mapping) -> tuple[int, str]:
+    """What the samples are put in order by for a report (Bot.window_rows): when each was taken, then its market."""
+    return int(row.get("t") or 0), str(row.get("slug") or "")
+
+
+LOOP_TURNS = 3
+
+
+async def loop_turn() -> None:
+    """The event loop's turn between two slices of a pass made in pieces (1.155.42): LOOP_TURNS rounds of it (asyncio.sleep(0)
+    each). After one round the pass is first in line again — a timer that came due during the slice is read in that round, its
+    task woken only in the next, behind another slice, and what that task then starts behind a third."""
+    for _ in range(LOOP_TURNS):
+        await asyncio.sleep(0)
+
+
+async def sorted_later(rows: list, key: Any, lot: int = 1024) -> list:
+    """sorted(rows, key=key) — the same order, rows of one key as they came — made in pieces, the event loop's turn between
+    any two (1.155.42): the rows sorted ``lot`` at a time, the lots merged (heapq.merge: of two rows of one key the earlier
+    lot's first, each lot's own as its sort left them — what one stable sort gives). One sort of 300,000 samples held the
+    loop 0.3 s where measured, two thirds of it a single call nothing can interrupt; a lot of 1,024 is under a millisecond.
+    ``rows`` is emptied on the way — its rows are the returned list's — and the lots let go a few at a time: a third of a
+    million references dropped in one go, twice (the list given, the lots), were 8 ms of their own."""
+    if len(rows) <= lot:
+        out = sorted(rows, key=key)
+        rows.clear()
+        return out
+    lots = []
+    while rows:  # (from the end: nothing moved, the list a lot shorter each time)
+        lots.append(sorted(rows[-lot:], key=key))
+        del rows[-lot:]
+        await loop_turn()
+    lots.reverse()  # (the rows' own order again: of two rows of one key, the one that came first is in the earlier lot)
+    out = []
+    merged = heapq.merge(*lots, key=key)
+    while part := list(itertools.islice(merged, max(lot // 2, 1))):
+        out.extend(part)
+        await loop_turn()
+    del merged
+    while lots:
+        del lots[-max(32768 // max(lot, 1), 1):]
+        await loop_turn()
+    return out
 
 
 def sample_z(row: Mapping, raw: bool = False) -> float | None:
@@ -12727,8 +12800,7 @@ def tally_runs(rows: list[dict]) -> dict[int, tuple[str, int]]:
 def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
     """The pre-open mode's fills (``fills`` as tally_fills takes them) a window of ``rows``: start -> {up, down: the shares, parts:
     its records, result: Predict's where a record keeps it, o: the outcome u / d / s — Predict's, else the candles' — or "" while
-    neither says; what the fills cost and were worth against a coin toss (ev), and once the outcome is known what they made (pnl);
-    at: when its first order was decided (the records' "at", 0 when one has none: 1.154.85)}.
+    neither says; what the fills cost and were worth against a coin toss (ev), and once the outcome is known what they made (pnl)}.
     1.154.85 (an outside audit, 11-28): Predict's result is the one the bot holds anywhere (the row's "o": tally_official, which
     tally_summary set — a model-trader record Predict confirmed, another record of the window), not the fills' own records'
     alone: a window Predict settled 跌 with an up fill at 49¢ whose own record kept no result was booked by the candles' 涨,
@@ -12744,8 +12816,6 @@ def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
         w["parts"].append(f)
         w["result"] = w["result"] or (f["result"] if f["result"] in ("u", "d", "s") else "")
     for s, w in windows.items():
-        times = [int(f.get("at") or 0) for f in w["parts"]]
-        w["at"] = min(times) if all(times) else 0
         o = w["result"] or by_start[s].get("o") or by_start[s]["r"]
         w["o"] = o if o in ("u", "d", "s") else ""
         w["cost"] = sum(f["price"] * (f["up"] + f["down"]) for f in w["parts"])
@@ -12755,31 +12825,32 @@ def tally_window_fills(rows: list[dict], fills: list[dict]) -> dict[int, dict]:
     return windows
 
 
-def tally_known_runs(rows: list[dict], lag_ms: int = 0) -> Any:
-    """1.154.85: the run of ups or downs known at a moment, as a function of it — the run the latest window of ``rows`` over by then
-    ends (its end, plus ``lag_ms``: tally_lag, before the moment), as tally_follow chains them (adjacent windows both up or down):
-    (its side u / d, its length, 4 = 4 or more); ("", 0) when that window tied or had no candle; None when none of ``rows`` was
-    over yet (the run then lies before the range: not known here)."""
-    ends: list[int] = []
+def tally_open_runs(rows: list[dict]) -> dict[int, tuple[str, int] | None]:
+    """1.155.42: a window's start -> the run of ups or downs known as it opens — the run the window two before it ends, as
+    tally_follow chains them (adjacent windows both up or down): (its side u / d, its length, 4 = 4 or more). The window right
+    before ends as this one starts: nothing decided before the open knows its result, so it is left out. ("", 0) when the window
+    two before tied or had no candle, or the three are not adjacent (a closed market between: no run reaches the open); None
+    for a window the range does not hold the two before of (its run lies before the range: not known here).
+    Before (1.154.85, tally_known_runs) the run was the one known when the window's first order was decided: right while the
+    orders went out minutes ahead, but a card quoted at publication has them decided a day ahead — the owner's /tally of 12-17
+    to 12-23 grouped BTC 5 分's windows by runs that had ended exactly 24.0 hours before each of them opened, and its 连 3 场
+    以上每份 −6.8¢ was read out of what had nothing to do with those windows. The moment that counts is the last one a quote
+    can still be changed at — the open — whenever its orders first went out."""
+    before: dict[int, tuple[str, int] | None] = {}
     through: list[tuple[str, int]] = []
     prev, run = None, 0
-    for r in rows:
+    for i, r in enumerate(rows):
         linked = prev is not None and prev["r"] in ("u", "d") and r["s"] == prev["e"]
         run = (run + 1 if linked and r["r"] == prev["r"] else 1) if r["r"] in ("u", "d") else 0
-        ends.append(int(r["e"]) + lag_ms)
         through.append((r["r"], min(run, 4)) if run else ("", 0))
+        if prev is not None and prev["e"] != r["s"]:
+            before[r["s"]] = ("", 0)  # a closed market right before it: no run reaches it, whatever came earlier
+        elif i < 2:
+            before[r["s"]] = None
+        else:
+            before[r["s"]] = through[i - 2] if rows[i - 2]["e"] == prev["s"] else ("", 0)
         prev = r
-
-    def at(ms: int) -> tuple[str, int] | None:
-        i = bisect.bisect_right(ends, ms) - 1
-        return through[i] if i >= 0 else None
-    return at
-
-
-def tally_lag(card: Any) -> int:
-    """How long after a window's end its result is known (1.154.85): when the candle it is read from has closed — a window card's
-    ends on the boundary (the candle ending there), a daily market's is the noon-ET candle itself, a minute later."""
-    return 60_000 if isinstance(card, DayWindowSpec) else 0
+    return before
 
 
 def tally_streak_group(name: str) -> dict:
@@ -12787,10 +12858,10 @@ def tally_streak_group(name: str) -> dict:
             "one": {"n": 0, "won": 0, "cost": 0.0, "shares": 0.0}, "with": {"n": 0, "won": 0}, "against": {"n": 0, "won": 0}}
 
 
-def tally_streak_sums(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> dict:
+def tally_streak_sums(rows: list[dict], fills: list[dict]) -> dict:
     """tally_streaks' sums before they are shown — {groups: one a run length (TALLY_RUN_NAMES), double, rest, pending, unknown} — so
     that several cards' can be added up (tally_streak_add: /tally over every card, 1.154.51)."""
-    known = tally_known_runs(rows, lag_ms)
+    before = tally_open_runs(rows)
     groups = [tally_streak_group(name) for name in TALLY_RUN_NAMES]
     double, rest = tally_streak_group(f"连 {TALLY_RUN_DOUBLE} 场以上合计"), tally_streak_group("其余合计")
     pending = unknown = 0
@@ -12799,9 +12870,9 @@ def tally_streak_sums(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> d
         if not o:
             pending += 1  # neither Predict nor the candles say yet
             continue
-        run = known(w["at"]) if w["at"] else None
+        run = before[s]
         if run is None:
-            unknown += 1  # no moment on a record, or one before any window of the range was over: the run then is not known here
+            unknown += 1  # one of the range's first windows: the run known as it opened lies before the range
             continue
         side_run, length = run
         for g in (groups[length], double if length >= TALLY_RUN_DOUBLE else rest):
@@ -12871,10 +12942,10 @@ def tally_streak_view(sums: dict) -> dict:
             "pending": sums["pending"], "unknown": sums.get("unknown", 0), "at": TALLY_RUN_DOUBLE}
 
 
-def tally_streaks(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> dict:
+def tally_streaks(rows: list[dict], fills: list[dict]) -> dict:
     """预挂按前面连涨 / 连跌的场数 (1.154.38; the user: "连续涨 3 把，下一把预挂的就翻倍……连续涨跌的次数越多就赚的越多"): the
     pre-open mode's filled windows of the card in the range (``fills`` as tally_fills takes them), by the run of ups or downs
-    known when the window's first order was decided (tally_known_runs: the run the latest window over by then ends) — as
+    known as the window opens (tally_open_runs: the run the window two before it ends) — as
     tally_follow counts it: adjacent windows both up or down, a tie, a missing candle or a closed market between breaks it (0),
     1, 2, 3, 4+ — each group's shares, what they were worth at the order against a coin toss
     ((0.5 − price) a share, preopen.ev_line's way), what they made (Predict's result where the ledger holds it, else the
@@ -12886,9 +12957,10 @@ def tally_streaks(rows: list[dict], fills: list[dict], lag_ms: int = 0) -> dict:
     add several cards' sums up before the reading; one card's figures are what they were.
     1.154.85 (an outside audit, 11-28): the run was the one right before the window — whose last window ends as the window starts,
     after every pre-open order of it is placed and withdrawn: not one of them could have known it. 40 such bets, picked 20 and 20
-    by results that came after them, read 翻倍有数据支持. Now each window by the run known at its first order (``fills``' "at";
-    a window without one, or decided before any window of ``rows`` was over, counted apart as unknown); ``lag_ms``: tally_lag."""
-    return tally_streak_view(tally_streak_sums(rows, fills, lag_ms))
+    by results that came after them, read 翻倍有数据支持. Then each window by the run known at its first order.
+    1.155.42: by the run known as the window opens (tally_open_runs) — the orders of a card quoted at publication are decided a
+    day ahead, and the run known then is a day old; a window the range holds no two before of is counted apart as unknown."""
+    return tally_streak_view(tally_streak_sums(rows, fills))
 
 
 def updown_odds(price: float, line: float, sigma: float, years: float, drift: float = -0.5,
@@ -16047,8 +16119,9 @@ CONTROL_FORMS: dict[str, dict] = {
     "PROB_BIG_MOVE_SIGMAS": {"kind": "number", "group": "高级", "presets": ["0", "1", "1.5", "2", "3"], "unit": "σ", "zero": "关"},
     "SIM_AFTER_HOURS_MAX_SHARES": {"kind": "number", "group": "策略", "presets": ["0", "100", "200", "300", "500", "1000"], "unit": "份", "zero": "不限"},
     "SIM_OPEN_QUIET_MINUTES": {"kind": "number", "group": "策略", "presets": ["0", "1", "3", "5", "10"], "unit": "分钟", "zero": "不限"},
-    "SIM_AGAINST_MOVE_SIGMAS": {"kind": "number", "group": "策略", "presets": ["0", "0.5", "1", "1.5", "2"], "unit": "σ", "zero": "不限"},
+    "SIM_AGAINST_MOVE_SIGMAS": {"kind": "number", "group": "策略", "presets": ["0", "0.1", "0.25", "0.5", "1", "1.5", "2"], "unit": "σ", "zero": "不限"},  # (0.1, 0.25: 1.155.42 — the in-session taker's)
     "SIM_AGAINST_MOVE_INDEX": {"kind": "choice", "group": "策略", "options": [["on", "指数也管"], ["off", "只管个股"]]},
+    "SIM_AGAINST_MOVE_TAKER_SESSION": {"kind": "choice", "group": "策略", "options": [["off", "吃单挂单、盘中盘后都管"], ["on", "只管盘中吃单"]]},
     "SIM_NO_ODDS_WITHDRAW_MINUTES": {"kind": "number", "group": "策略", "presets": ["0", "10", "30", "60", "120"], "unit": "分钟", "zero": "不撤"},
     "SIM_WAYS": {"kind": "choice", "group": "策略", "options": [["taker", "只吃单"], ["maker", "只挂单"], ["both", "挂单和吃单"]]},
     "SIM_MARKETS": {"kind": "multi", "group": "策略", "options": [[k, n] for k, n in SIM_KINDS.items()]},
@@ -16260,8 +16333,11 @@ def ghost_unsure(trade: Mapping | None, book: Any) -> bool:
 
 
 def same_refusal(a: str, b: str) -> bool:
-    """Whether two refusal texts say the same thing, whatever their countdown ("N 秒后再试"): a refusal the size does not change."""
-    norm = lambda s: re.sub(r"\d+ 秒", "N 秒", str(s or ""))
+    """Whether two refusal texts say the same thing, whatever their countdown ("N 秒后再试"): a refusal the size does not change.
+    1.155.42: whatever the day's move stands at, too (sim_against_move: "今日已跌 2.1%、0.42 个日 σ，…") — in session that figure
+    moves with every print, and a side the rule keeps out for an afternoon had its note written again at every look (a DB
+    write and the review's cache dropped each time, as the countdowns' were before 1.150.0); which way the day went still counts."""
+    norm = lambda s: re.sub(r"今日已([跌涨]) [\d.]+%、[\d.]+ 个日 σ", r"今日已\1", re.sub(r"\d+ 秒", "N 秒", str(s or "")))
     return bool(a) and norm(a) == norm(b)
 
 
@@ -18048,6 +18124,7 @@ VERSION_KNOBS: dict[str, tuple[str, str, Any]] = {
     "sim_open_quiet_minutes": ("SIM_OPEN_QUIET_MINUTES", "", VERSION_UNRECORDED),
     "sim_against_move_sigmas": ("SIM_AGAINST_MOVE_SIGMAS", "", VERSION_UNRECORDED),
     "sim_against_move_index": ("SIM_AGAINST_MOVE_INDEX", "", False),
+    "sim_against_move_taker_session": ("SIM_AGAINST_MOVE_TAKER_SESSION", "", False),
     "sim_no_odds_withdraw": ("SIM_NO_ODDS_WITHDRAW_MINUTES", "", 0.0),
     "sim_taker_hold": ("SIM_TAKER_HOLD_SECONDS", "", 0.0),
     "sim_taker_hold_range": ("SIM_TAKER_HOLD_RANGE_SECONDS", "", VERSION_UNRECORDED),
@@ -18672,10 +18749,23 @@ def sim_maker_efficiency(trades: list[dict], pruned: Iterable[Mapping] | None = 
             "reasons": [{"why": why, "n": n} for why, n in sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]}
 
 
+def sim_block_maker(block: Mapping) -> bool:
+    """Whether a refused buy (Bot.sim_blocks) was a resting bid (its label 挂…) and not a taker's (吃…)."""
+    return str(block.get("label") or "").startswith("挂")
+
+
 def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) -> dict:
-    """What the buys the group cap refused (sim_blocks) would have done: each against a settled record on the same market
-    (the market's result is one; the block's side is read off its label against the record's), bought at the block's
-    price for ``shares`` (SIM_SHARES). How many are settled, how many of those would have won, their P&L, the rows."""
+    """What the buys the caps refused (sim_blocks) would have done: each against a settled record on the same market
+    (the market's result is one; the block's side is read off its label against the record's). How many are settled, how
+    many of those would have won, the rows.
+    1.155.42: a refused taker buy and a refused resting bid apart. The taker's quote was there to be bought, at its cost,
+    for the shares it showed: its P&L is (payout − cost) × those shares — the block's own "shares" (kept from 1.155.42 on:
+    sim_note_block), ``shares`` (SIM_SHARES) for an older one ("unsized") — and "pnl" is the takers' sum. A resting bid buys
+    only what someone sells into it, and nothing kept says how much that would have been: its row's P&L is what ``shares``
+    filled in full would have made, a bound and no estimate — summed apart ("maker"), never in "pnl". Before, every row was
+    booked as ``shares`` bought at the block's price: the owner's summary of 12-23 read +$2,507.74 over 34 settled rows, 28
+    of them resting bids — a 2¢ bid on the side that then won, noted as the market closed, was 300 shares bought at 2¢
+    (+$294.00) — and the 6 takers' rows together +$159."""
     settled: dict[str, dict] = {}
     for t in trades:
         if t.get("status") == "settled" and t.get("payout") is not None:
@@ -18688,11 +18778,20 @@ def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) 
         same = str(b.get("label") or "")[1:] == str(ref.get("label") or "")[1:]
         payout = float(ref["payout"]) if same else 1 - float(ref["payout"])
         price = float(b.get("price") or 0)
+        maker = sim_block_maker(b)
+        own = 0.0 if maker else max(float(b.get("shares") or 0), 0.0)  # what the taker's quote showed; none on a block of before 1.155.42
+        count = own or shares
         rows.append({"at": b.get("at"), "item": b.get("item", ""), "label": b.get("label", ""), "price": price, "why": b.get("why", ""),
-                     "payout": payout, "pnl": (payout - price) * shares})
+                     "payout": payout, "maker": maker, "shares": count, "sized": own > 0, "pnl": (payout - price) * count})
+
+    def part(maker: bool) -> dict:
+        mine = [r for r in rows if r["maker"] == maker]
+        return {"n": sum(sim_block_maker(b) == maker for b in blocks), "settled": len(mine), "wins": sum(r["payout"] == 1 for r in mine),
+                "losses": sum(r["payout"] == 0 for r in mine), "ties": sum(0 < r["payout"] < 1 for r in mine), "pnl": sum(r["pnl"] for r in mine)}
+    taker, maker = {**part(False), "unsized": sum(not (r["maker"] or r["sized"]) for r in rows)}, part(True)
     return {"n": len(blocks), "settled": len(rows), "shares": shares, "wins": sum(r["payout"] == 1 for r in rows),
             "losses": sum(r["payout"] == 0 for r in rows), "ties": sum(0 < r["payout"] < 1 for r in rows),
-            "pnl": sum(r["pnl"] for r in rows), "rows": rows[:30]}
+            "pnl": taker["pnl"], "taker": taker, "maker": maker, "rows": rows[:30]}
 
 
 # --- markouts: where the market goes after a fill (a fill that is followed by a fall was someone else's exit) ---------
@@ -20412,7 +20511,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <details class="fold" data-k="preopen" id="h-preopen" hidden><summary><h3>开盘前预挂</h3></summary><div id="a-preopen" hidden></div><details class="hint" id="p-preopen" hidden><summary>说明</summary><p>开盘前预挂模式（PREOPEN_15M）自己的记录，不受上面的筛选条影响：每场涨、跌两边各一张固定价买单，成交的那一边按官方结果结算（赢 = 1 − 价格、输 = −价格，每份，平局按 0.5）。记录 = 一次报价（同一场重新报价算两条），场次 = 不同的窗口；没成交就撤掉的场次不算输赢。按日期、开始时间都是场次开始的北京时间。</p></details></details>
 <details class="fold" data-k="ruletaker" id="h-rules" hidden><summary><h3>规则吃单 · 近 90 天</h3></summary><div id="a-rules"></div><details class="hint"><summary>说明</summary><p>黄金、原油 15 分钟的几个固定时段（控制台“规则吃单”一组，RULE_TAKER）：开场前盘口出现规则价格以下的指定方向就吃单，每场最多 RULE_SHARES 份。真实吃单和只记录（paper：按当时盘口记下会买到多少，不下单）分开算；成本含吃单手续费，按 Predict 的结果结算。不受上面的筛选条影响。规则吃单只保留开始时间在近 90 天内的场次，更早的、已经了结的记录会删掉，所以这里的合计是近 90 天的，不是开张以来的（1.154.82 起写明）。</p></details></details>
 <details class="fold" data-k="makers"><summary><h3>挂单效率</h3></summary><div id="a-makers"></div></details>
-<details class="fold" data-k="blocked"><summary><h3>被拦下的机会</h3></summary><div id="a-blocked"></div><details class="hint"><summary>说明</summary><p>组上限（SIM_GROUP_USD）最近一周拦下的买入：市场已出结果的，按每笔份数（SIM_SHARES）算若当时买入的盈亏——长期为正说明上限偏紧。</p></details></details></div></section>
+<details class="fold" data-k="blocked"><summary><h3>被拦下的机会</h3></summary><div id="a-blocked"></div><details class="hint"><summary>说明</summary><p>最近一周被上限拦下、没下的买入（组上限 SIM_GROUP_USD、单边上限等；每个市场每个方向只留最近一次），市场已出结果的拿来算。吃单：当时盘口上有货，按当时的价格和能买到的份数算若买入的盈亏——长期为正说明上限偏紧。挂单：要等别人来卖才成交，这些能成交多少无从知道，所以只列出来、不计入盈亏；表里“全部成交才”后面的数是按每笔份数（SIM_SHARES）全部成交算的，是个上限，不是预期。</p></details></details></div></section>
 <section class="box" id="statsbox"><div class="hd" id="statshd"><h2>统计与风险</h2><span class="sum" id="statsum"></span><button type="button" class="lnk" id="foldstats">展开</button></div>
 <div class="body" id="statsbody" hidden><div id="stats"></div>
 <h3 id="h-groups" hidden>分组</h3><div class="tbl" id="groups" hidden></div>
@@ -20455,7 +20554,7 @@ const LABELS={fair_up:"模型 涨/Yes 公平价",ref:"参考线",ref_note:"参�
   proxy:"代理",family:"合约来源",contract:"合约",quoted_ms:"报价时间",fetched_ms:"抓取时间",anchor:"锚点价格",anchor_ms:"锚点时间",
   anchor_note:"锚点说明",anchor_family:"锚点合约来源",approx:"锚点是近似值",parts:"另两个合约",remark:"备注",expiry_day:"A50 到期换月日",exchange_contract:"交易所合约",
   session:"时段",maps:"映射",code:"代码版本",sim_edge:"买入门槛",sim_shares:"每笔份数",sim_ways:"方式",sim_markets:"范围",sim_group_usd:"组上限（$，最坏单一事件）",sim_quiet_minutes:"结束前不交易（分钟）",sim_crypto_day_shares:"加密日涨跌每笔份数",sim_crypto_day_max_shares:"加密日涨跌每边上限",sim_crypto_day_edge:"加密日涨跌买入门槛",sim_crypto_day_quiet:"加密日涨跌结束前不买（分钟）",sim_maker_min_bid:"买1 最少份数",sim_maker_floor_shares:"托底单份数",sim_maker_floor:"托底单价格",sim_maker_floor_markets:"托底单只做",sim_maker_follow_settle:"买1 变了多久才改跟（秒）",sim_maker_sweep_settle:"击穿单多久才往上改挂（秒）",sigma_calib:"σ 自动校准",lead_quote:"交易所现价先行",sigma_raw:"σ（校准前）",sigma_factor:"σ 校准系数",sim_maker_exit:"挂单撤单线",sim_maker_session:"只在开盘时段挂单",sim_maker_deeper:"买1 不够跟买2",sim_taker_session:"只在开盘时段吃单",sim_maker_after_hours:"盘后挂单门槛",sim_taker_after_hours:"盘后吃单门槛",sim_after_hours_max_price:"盘后最高买价",sim_taker_after_hours_markets:"盘后吃单只做",sim_maker_after_hours_markets:"盘后挂单只做",sim_maker_spread:"挂单价差上限",sim_maker_deep:"低价挂单门槛",sim_maker_deep_only:"只挂低价挂单",sim_maker_deep_only_markets:"只挂低价只在",sim_maker_deep_markets:"低价挂单只做",deep:"低价挂单",sim_maker_points:"只挂积分已激活的",sim_shares_net:"份数上限按净头寸",sim_skip:"详细选项排除的市场",
-  sim_against_move_sigmas:"逆势不买（今日已动几个日 σ）",sim_against_move_index:"逆势不买也管指数",sim_taker_shares:"盘中吃单份数",sim_taker_after_hours_shares:"盘后吃单份数",sim_taker_max_shares:"每边吃单份数上限",sim_taker_sweep:"一次吃光份数上限",sim_taker_hold:"吃单前优势保持（秒）",sim_taker_hold_range:"价格阶梯吃单前优势保持（秒）",sim_max_fair:"公平价最多按多少计",sim_after_hours_max_shares:"盘后每边持仓上限",sim_open_quiet_minutes:"开盘后不开新单（分钟）",sim_no_odds_withdraw:"概率暂缺撤单（分钟）",live:"真实交易",live_account:"交易账户",live_max_order_usd:"单笔上限（$）",live_max_open_usd:"持仓加挂单上限（$）",
+  sim_against_move_sigmas:"逆势不买（今日已动几个日 σ）",sim_against_move_index:"逆势不买也管指数",sim_against_move_taker_session:"逆势不买只管盘中吃单",sim_taker_shares:"盘中吃单份数",sim_taker_after_hours_shares:"盘后吃单份数",sim_taker_max_shares:"每边吃单份数上限",sim_taker_sweep:"一次吃光份数上限",sim_taker_hold:"吃单前优势保持（秒）",sim_taker_hold_range:"价格阶梯吃单前优势保持（秒）",sim_max_fair:"公平价最多按多少计",sim_after_hours_max_shares:"盘后每边持仓上限",sim_open_quiet_minutes:"开盘后不开新单（分钟）",sim_no_odds_withdraw:"概率暂缺撤单（分钟）",live:"真实交易",live_account:"交易账户",live_max_order_usd:"单笔上限（$）",live_max_open_usd:"持仓加挂单上限（$）",
   min_edge:"最低净优势",fee_bps:"默认费率（基点）",trade_usd:"卡片吃单金额",a50_beta:"A50 β",kospi_beta:"KOSPI β",sigma_error:"σ 误差系数",beta_error:"β 误差",big_move:"大波动日放宽 σ（倍日 σ）",sse_sigma_extra:"上证盘中 σ 额外放大（倍）",rule:"规则",close:"收盘",
   source:"来源",day:"日期",history:"核验记录"};
 const MS_KEYS=new Set(["close_ms","sigma_ms","deadline_ms","start_ms","quoted_ms","fetched_ms","anchor_ms","at"]);
@@ -21250,13 +21349,16 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
     mb.append(d);if((mk.reasons||[]).length)mb.append($("div","sub","撤单原因（数字换成 N 后归并）"),table(["笔数","原因"],mk.reasons.map(x=>[x.n,x.why])))}}
   const bl=a.blocked||{},bb=document.getElementById("a-blocked");
   if(open){bb.replaceChildren();if(!bl.n)bb.append($("p","small mut","最近一周没有被组上限拦下的买入"));
-  else{const s=$("p","small","最近一周被拦下 "+bl.n+" 次，其中市场已出结果的 "+bl.settled+" 次"+(bl.settled?"；若按 "+num(bl.shares)+" 份买入：赢 "+bl.wins+" 输 "+bl.losses+(bl.ties?" 平 "+bl.ties:"")+"，盈亏 ":""));
-    if(bl.settled)s.append(pn(bl.pnl));bb.append(s);
-    if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","结果","若买入的盈亏","原因"],bl.rows.map(r=>[whenK(r.at),r.item,r.label,cent(r.price),r.payout===1?"赢":r.payout===0?"输":"平",money(r.pnl),r.why])))}}
+  else{const tk=bl.taker||{},bm=bl.maker||{},wl=x=>"赢 "+x.wins+" 输 "+x.losses+(x.ties?" 平 "+x.ties:"");  // 1.155.42: a refused taker buy and a refused resting bid apart — a bid fills only when someone sells into it
+    bb.append($("p","small","最近一周被拦下 "+bl.n+" 次（吃单 "+(tk.n||0)+"、挂单 "+(bm.n||0)+"），其中市场已出结果的 "+bl.settled+" 次"));
+    if(tk.settled){const s=$("p","small","吃单 "+tk.settled+" 次："+wl(tk)+"，若当时买入 ");s.append(pn(tk.pnl),"（按当时盘口能买到的份数"+(tk.unsized?"；其中 "+tk.unsized+" 次是 1.155.42 之前记的、没有份数，按 "+num(bl.shares)+" 份":"")+"）");bb.append(s)}
+    if(bm.settled)bb.append($("p","small mut","挂单 "+bm.settled+" 次："+wl(bm)+"。挂单要等别人来卖才成交，这些能成交多少无从知道，不计入盈亏；每次 "+num(bl.shares)+" 份全部成交才有 "+money(bm.pnl)+"，是上限不是预期——后来赢的那一边，很少有人肯按挂单的低价卖"));
+    if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","份数","结果","若买入的盈亏","原因"],bl.rows.map(r=>[whenK(r.at),r.item,r.label,cent(r.price),r.maker?{t:"—",k:""}:num(r.shares),
+      r.payout===1?"赢":r.payout===0?"输":"平",r.maker?{t:"全部成交才 "+money(r.pnl),k:""}:money(r.pnl),r.why])))}}
   hd.replaceChildren((S.label?S.label+"｜":"")+"标的 "+(a.items||[]).length+" 个"+((a.versions||[]).length?" · 改过的设置 "+a.versions.length+" 个":"")+(mk.fill_rate!=null?" · 挂单成交率 "+(mk.fill_rate*100).toFixed(0)+"%":"")+(pos?" · 预挂 "+po.total.windows+" 场"+(po.total.settled?"，已结算 ":""):""));
   if(pos&&po.total.settled)hd.append(poPn(po.total.pnl));
   if(evs)hd.append(" · EV 对实际（近 "+(ev.window_days||7)+" 天）"+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
-  if(bl.settled)hd.append(" · 被拦下的若买入 ",pn(bl.pnl));
+  if((bl.taker||{}).settled)hd.append(" · 被拦下的吃单若买入 ",pn(bl.pnl));  // (1.155.42: the takers' alone — a refused resting bid has no P&L to add)
   document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开"}
 function realView(){  // 1.155.2 (a check of the review page, 12-02): the live mode's real money in all — 原策略's real orders (data.real), 预挂's quotes and
   // 规则吃单's real windows (data.real_more) — each a part with its today, last 7 days, lifetime and what it holds open; the model trader's paper records
@@ -21628,9 +21730,9 @@ function tallyFills(j){  // 预挂成交的那一边 (1.144.0): how often the si
   if((f.levels||[]).length>1)out.push($("div","sub","按价格档（每档的挂单各算各的，只算只成交一边的）"),
     table(["档位","次数","那边赢","赢占比","随机该赢"],f.levels.map(l=>[(l.price*100).toFixed(1).replace(/\.0$/,"")+"¢",l.n,l.won,tallyPc(l.won,l.n),tallyPc(l.expected,l.n)])));
   return out}
-function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38): the pre-open mode's filled windows by the run known when their orders were decided (1.154.85) — does a share make more after a run (the doubling rule's question)?
-  const t=j.streak_fills,out=[$("div","sub","预挂按前面连涨 / 连跌的场数（本卡这段时间；前面 = 下单那一刻已经结束的最近几场；连续 = 相邻两场都分出涨跌，平、没数据、休市会断开）")];
-  if(!t||!(t.double.windows+t.rest.windows)){out.push($("p","small mut",t&&t.unknown?"这段时间本卡有成交、出了结果的 "+t.unknown+" 场都不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间）：把开始日期往前放一天再看":"这段时间本卡的预挂没有已出结果的成交"));return out}
+function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38): the pre-open mode's filled windows by the run known as they open (1.155.42) — does a share make more after a run (the doubling rule's question)?
+  const t=j.streak_fills,out=[$("div","sub","预挂按前面连涨 / 连跌的场数（本卡这段时间；前面 = 这一场开场前已经结束的最近几场，紧挨着的上一场不算；连续 = 相邻两场都分出涨跌，平、没数据、休市会断开）")];
+  if(!t||!(t.double.windows+t.rest.windows)){out.push($("p","small mut",t&&t.unknown?"这段时间本卡有成交、出了结果的 "+t.unknown+" 场都排在这段时间的最前面，前面连了几场要看更早的场次：把开始日期往前放一天再看":"这段时间本卡的预挂没有已出结果的成交"));return out}
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",cell=(...xs)=>{const sp=$("span","");sp.append(...xs);return sp};
   const win=x=>x.n?x.won+"/"+x.n+"（"+tallyPc(x.won,x.n)+"）":"—";
   const row=g=>{const sh=g.shares,o=g.one;return [g.name,g.windows||"—",sh?num(sh):"—",sh?per(g.ev/sh)+" → "+per(g.pnl/sh):"—",
@@ -21639,11 +21741,11 @@ function tallyStreaks(j){  // 预挂按前面连涨 / 连跌的场数 (1.154.38)
   out.push(table(["前面","有成交","成交份数","每份：预期→实际","实际−预期（偏离）","只成交一边赢","顺着方向赢","逆着方向赢","两边都成交"],
     [...t.groups.filter(g=>g.windows).map(row),row(t.double),row(t.rest)],{total:2}));  // (1.155.2: the two totals stay last when sorted)
   out.push($("p","small",(t.rate_double!=null&&t.rate_rest!=null?"连 "+t.at+" 场以上每份 "+per(t.rate_double)+"，其余每份 "+per(t.rate_rest)+(t.z!=null?"，相差 "+tallyZ(t.z):"")+" → ":"")+t.verdict));
-  out.push($("p","small mut","“前面没有连续”= 下单时最近结束的那一场平、没数据或不相连；“连 "+t.at+" 场以上合计”就是翻倍规则会翻倍的那些场。“顺着方向”= 前面连涨时成交在涨那边、连跌时成交在跌那边，“逆着”反过来；保本 = 这组成交的均价。"
-    +"预挂在开场前就下好了单，紧挨着的上一场那时还没结束，所以只按下单那一刻已经出了结果的场次算——这样分出来的才是真能照着翻倍的。"
+  out.push($("p","small mut","“前面没有连续”= 开场前最近结束的那一场平、没数据，或中间隔着休市；“连 "+t.at+" 场以上合计”就是翻倍规则会翻倍的那些场。“顺着方向”= 前面连涨时成交在涨那边、连跌时成交在跌那边，“逆着”反过来；保本 = 这组成交的均价。"
+    +"紧挨着的上一场要到这一场开场那一刻才出结果，开场前改不改挂单都用不上它，所以只按开场前已经出了结果的场次算——这样分出来的才是真能照着翻倍的。"
     +"连 "+t.at+" 场以上后翻倍，只有“连 "+t.at+" 场以上”每份明显比“其余”多（超过 2σ）才值得做；只是持平的话，翻倍只放大风险。"
     +(t.pending?"另有 "+t.pending+" 场结果还没定，没算进去。":"")
-    +(t.unknown?"另有 "+t.unknown+" 场不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间），没算进去。":"")));
+    +(t.unknown?"另有 "+t.unknown+" 场排在这段时间的最前面，前面连了几场要看更早的场次，没算进去。":"")));
   return out}
 function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{};el.replaceChildren();tallyLast=j;
   const multi=j.from!==j.to,days=j.days||[];if(multi&&!days.some(d=>d.d===tallyDay))tallyDay=days.length?days[days.length-1].d:"";
@@ -23204,6 +23306,9 @@ class WebServer:
         request goes on at once (cached: what is kept, or the busy answer) while the warm-up waits those out behind it.
         Never raises: with no warm-up the build is the route's, in one piece, as it always was."""
         try:
+            if self.is_control(path, "samples.csv"):
+                await self.warm_samples()  # (1.155.42)
+                return
             if not self.is_control(path, "journal.json"):
                 return
             plan: dict = {}
@@ -23228,6 +23333,35 @@ class WebServer:
                 await asyncio.wait({task}, timeout=self.WARM_POLL_S)
         except Exception as error:
             self.bot.log_limited("web-warm", f"复盘分段预算没做成（这次照旧一次算完）：{clean_error(error) or type(error).__name__}")
+
+    async def warm_samples(self) -> None:
+        """samples.csv made before its route (warm_for, 1.155.42) — in slices (Bot.samples_file: the samples read, put in order and
+        written a piece at a time, the loop's turn between any two) and kept (keep), where the route built it in one piece: 14–20 s
+        of the event loop at 300,000 samples where measured, every order, cancel and book behind it. One at a time, whoever asks
+        meanwhile waiting for the same one. Begun only when the route itself would build (due, not busy — the rule taker's
+        stretch, a pre-open cancel: the route then answers as ever, with what is kept or the busy answer); once begun it is
+        made to its end, its slices a few ms each. A bot without samples_file (the tests' own): the build is the route's."""
+        name, make = "samples.csv", getattr(self.bot, "samples_file", None)
+        if not callable(make) or not self.due(name) or self.busy():
+            return
+        task = self.warming.get(name)
+        if task is None:
+            task = self.warming[name] = asyncio.ensure_future(self.warm_samples_turn(name, make))
+            task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+        await asyncio.wait({task})
+
+    async def warm_samples_turn(self, name: str, make: Any) -> None:
+        """warm_samples' own work: the file made, and kept as a body made in slices is (keep: by what the slices took)."""
+        began = time.perf_counter()
+        try:
+            body = (await make())[0]
+        except Exception as error:  # (the route builds it in one piece then, and says what is wrong with it)
+            self.warms[1] += 1
+            self.bot.log_limited("web-warm", f"样本文件分段生成没做成（这次照旧一次做完）：{clean_error(error) or type(error).__name__}")
+            return
+        spent = time.perf_counter() - began
+        self.keep(name, body, 0.0, spent)
+        self.warms[0], self.warms[3] = self.warms[0] + 1, spent
 
     def warm_gate(self) -> asyncio.Lock:
         """One warm-up at a time (1.155.27, the seventh outside audit): the review page's first read asks for its list, 按市场,
@@ -23395,18 +23529,25 @@ class WebServer:
             # ahead, a slice at a time — it goes on with those, warm)
             with (self.bot.review_scope(ready) if ready is not None else self.bot.review_scope()):
                 body = build()
-            keep = self.CACHE_SECONDS.get(name.partition("?")[0], 0.0)
-            if keep > 0 and heavy:  # (by what it cost: HEAVY_KEEP_FACTOR — and WARM_KEEP_FACTOR its slices; a body that is not kept at all stays so)
-                keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * (time.perf_counter() - began)
-                                     + self.WARM_KEEP_FACTOR * (ready.spent if ready is not None else 0.0)))
+            took = time.perf_counter() - began
             if heavy:
                 self.forced_note(name, began)
-            self.built[name] = time.monotonic()
-            entry = self.cache[name] = (time.monotonic() + keep, body)
-            self.zips_prune()  # (the body replaced, or trimmed away above: its gzip goes with it)
+            entry = self.keep(name, body, took, ready.spent if ready is not None else 0.0)
         if review:
             WEB_KEPT.set(max(0.0, entry[0] - time.monotonic()))
         return entry[1]
+
+    def keep(self, name: str, body: bytes, took: float, spent: float = 0.0) -> tuple[float, bytes]:
+        """A body just made, kept (cached; warm_samples): for its interval (CACHE_SECONDS) — a heavy one's by what it cost: HEAVY_KEEP_FACTOR
+        times the seconds its build held the loop (``took``) and WARM_KEEP_FACTOR times its slices' (``spent``), HEAVY_KEEP_MAX_S at
+        the most; a body that is not kept at all stays so. Its entry: (when it is past its time, the body)."""
+        keep = self.CACHE_SECONDS.get(name.partition("?")[0], 0.0)
+        if keep > 0 and name.partition("?")[0] in self.HEAVY:
+            keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * took + self.WARM_KEEP_FACTOR * spent))
+        self.built[name] = time.monotonic()
+        entry = self.cache[name] = (time.monotonic() + keep, body)
+        self.zips_prune()  # (the body replaced, or trimmed away in cached: its gzip goes with it)
+        return entry
 
     def json_body(self, payload: Any) -> bytes:
         """The UTF-8 JSON of an answer (web_json, 1.154.89: a figure that is not finite written as null, never as NaN / Infinity,
@@ -25941,10 +26082,13 @@ class Bot:
             # 1.155.18 (the sixth outside audit, P2-16): a window the cards have moved past is never asked of again — its keys were kept for
             # good, some 9,500 a day on a process up for weeks
             self.wsample_done &= current
-        # (1.154.25: the day's pruning reads every sample — seconds of the event loop: with a clear stretch ahead of the rule taker)
+        # (1.154.25: the day's pruning reads every sample — seconds of the event loop: with a clear stretch ahead of the rule taker.
+        # 1.155.42: in slices where the bot's loops run — window_prune_job, a task of its own; the stretch ahead is asked for as before)
         if self.day_pass_due(self.wsample_pruned):
             self.wsample_pruned = time.monotonic()
-            if pruned := self.window_prune(now_ms):
+            if self.reference_tasks:
+                self.wsample_job = asyncio.create_task(self.window_prune_job(now_ms), name="wsample-prune")
+            elif pruned := self.window_prune(now_ms):  # (a one-off run, a test: here and now, in one piece)
                 LOG.info("模型样本整理：清掉 %d 条 %d 天前的", pruned, WSAMPLE_KEEP_DAYS)
         return taken
 
@@ -26077,19 +26221,29 @@ class Bot:
         factor = math.sqrt((math.fsum(moves.values()) + self.SIGMA_CALIB_PRIOR) / (n + self.SIGMA_CALIB_PRIOR)) if n else 1.0
         return min(max(factor, low), high), n
 
+    def sigma_first(self, firsts: dict, r: Mapping) -> None:
+        """A sample taken into a measure under way (sigma_measure; window_report_later's own, 1.155.42): ``firsts`` — calibration
+        key -> slug -> (seconds left, z) — keeps each market's earliest sample that counts (of two as early, the first met)."""
+        calib = self.sigma_key(r)
+        if calib is None or not self.sigma_counts(r, calib):
+            return
+        mine, slug, left = firsts.setdefault(calib, {}), str(r.get("slug")), int(r.get("left") or 0)
+        if slug not in mine or left > mine[slug][0]:
+            mine[slug] = (left, sample_z(r, raw=True))
+
+    @staticmethod
+    def sigma_moves_of(firsts: Mapping) -> dict[str, dict[str, float]]:
+        """sigma_first's markets as the factors are made of them: calibration key -> slug -> z²."""
+        return {calib: {slug: z * z for slug, (_, z) in mine.items() if z is not None} for calib, mine in firsts.items()}
+
     def sigma_measure(self) -> None:
         """Every key's factor measured in one pass over the samples (window_each: every card's rows, the ones whose market
         ended while the bot was down settled) — at the first call of sigma_calib. Seconds of the event loop with weeks of
         samples: once a start, where it was once every 5 minutes (1.154.25)."""
         firsts: dict[str, dict[str, tuple[int, float | None]]] = {}  # calibration key -> slug -> (seconds left, z) of the market's earliest sample counted
         for r in self.window_each():  # (a sample at a time: not every row of sixty days parsed and held at once)
-            calib = self.sigma_key(r)
-            if calib is None or not self.sigma_counts(r, calib):
-                continue
-            mine, slug, left = firsts.setdefault(calib, {}), str(r.get("slug")), int(r.get("left") or 0)
-            if slug not in mine or left > mine[slug][0]:
-                mine[slug] = (left, sample_z(r, raw=True))
-        moves: dict[str, dict[str, float]] = {calib: {slug: z * z for slug, (_, z) in mine.items() if z is not None} for calib, mine in firsts.items()}
+            self.sigma_first(firsts, r)
+        moves = self.sigma_moves_of(firsts)
         self.sigma_moves = moves
         self.sigma_calib_cache = {calib: self.sigma_factor(moves.get(calib, {})) for calib in {CRYPTO_DAY_CALIB, *self.updowns, *moves}}
 
@@ -26098,30 +26252,45 @@ class Bot:
         the earliest of them that counts (sigma_counts) is the market's, as the pass over every sample would have it; with
         none, the market counts for nothing (its samples dropped for their age: window_prune). The keys it touches get
         their factor anew — a sum over that card's windows, a fraction of a millisecond. Nothing before the first measure."""
+        self.sigma_note_many([(slug, rows)])
+
+    def sigma_note_many(self, markets: list[tuple[str, list]]) -> None:
+        """sigma_note for several markets at once (1.155.42: a pruning's, window_prune_end). Each used to get its card's factor
+        anew on its own — a sum over that card's every window, 0.3 ms a market: 1.4 s of the loop in one stretch for the 4,800
+        markets twenty days hold where measured. Every market's earliest counted sample is taken first, then the factor of
+        each key touched, once: the same factors — the same windows in each key's sum, whatever order they were put in
+        (sigma_factor: fsum) — and, a sample of any of them unreadable, the same nothing half counted."""
         moves = self.sigma_moves
         if moves is None:
             return
+        slug = ""
         try:
-            best: dict[str, Mapping] = {}
-            for r in rows:
-                calib = self.sigma_key(r)
-                if calib is not None and self.sigma_counts(r, calib) and (calib not in best or int(r.get("left") or 0) > int(best[calib].get("left") or 0)):
-                    best[calib] = r
-            changed = {calib: sample_z(r, raw=True) for calib, r in best.items()}
+            changes: list[tuple[str, dict]] = []
+            for slug, rows in markets:
+                best: dict[str, Mapping] = {}
+                for r in rows:
+                    calib = self.sigma_key(r)
+                    if calib is not None and self.sigma_counts(r, calib) and (calib not in best or int(r.get("left") or 0) > int(best[calib].get("left") or 0)):
+                        best[calib] = r
+                changes.append((slug, {calib: sample_z(r, raw=True) for calib, r in best.items()}))
         except Exception as error:
             # a sample that cannot be read as one (never this code's own): nothing half counted — every key measured again
             # from the samples at the next call, as before any was (the pass says what it stumbles on)
             self.sigma_moves, self.sigma_calib_cache = None, {}
             self.log_limited("sigma-note", f"σ 校准：{slug} 的样本读不出来（{clean_error(error) or type(error).__name__}），下一次全部重算")
             return
-        for calib in set(changed) | {calib for calib, mine in moves.items() if slug in mine}:
-            mine = moves.setdefault(calib, {})
-            z = changed.get(calib)
-            if z is None:
-                mine.pop(slug, None)
-            else:
-                mine[slug] = z * z
-            self.sigma_calib_cache[calib] = self.sigma_factor(mine)
+        touched: set[str] = set()
+        for slug, changed in changes:
+            for calib in set(changed) | {calib for calib, mine in moves.items() if slug in mine}:
+                mine = moves.setdefault(calib, {})
+                z = changed.get(calib)
+                if z is None:
+                    mine.pop(slug, None)
+                else:
+                    mine[slug] = z * z
+                touched.add(calib)
+        for calib in touched:
+            self.sigma_calib_cache[calib] = self.sigma_factor(moves[calib])
 
     def window_items(self, late: set | None = None) -> Any:
         """Every sample with its key, one at a time, in the keys' order (a market's samples follow one another); one whose
@@ -26130,25 +26299,129 @@ class Bot:
         Store.each — and a market's end queued then and written during the pass would be found by neither)."""
         self.store.flush(1.0)
         for key, row in self.store.each("wsample:"):
-            if not isinstance(row, dict):
-                continue
-            if row.get("final") is None:
-                end = self.store.get(f"updown:{row.get('slug')}:end")
-                if isinstance(end, dict) and end.get("close"):
-                    if not row.get("line"):
-                        start = self.store.get(f"updown:{row.get('slug')}:start")
-                        row["line"] = float(start.get("close") or 0) if isinstance(start, dict) else 0.0
-                    with contextlib.suppress(ValueError, TypeError, decimal.InvalidOperation):
-                        if self.window_settle_row(row, float(end["close"]), self.window_tie(row)):
-                            self.store.put(key, row)
-                            if late is not None:
-                                late.add(str(row.get("slug")))
-            elif row.get("result") is None and row.get("kind") == "window" and float(row.get("final") or 0) > 0:
-                # judged a tie with the index windows' band before 1.115.1: a spot window's own band is narrower, so its result may be known
-                with contextlib.suppress(ValueError, TypeError):
-                    if self.window_settle_row(row, float(row["final"]), self.window_tie(row)) and row.get("result") is not None:
+            if isinstance(row, dict):
+                self.window_item(key, row, late)
+                yield key, row
+
+    def window_item(self, key: str, row: dict, late: set | None = None) -> None:
+        """A sample as a pass takes it (window_items, window_page): one whose market ended while the bot was down settled on
+        the kept end, in ``row`` and in the store (its market's slug put in ``late``)."""
+        if row.get("final") is None:
+            end = self.store.get(f"updown:{row.get('slug')}:end")
+            if isinstance(end, dict) and end.get("close"):
+                if not row.get("line"):
+                    start = self.store.get(f"updown:{row.get('slug')}:start")
+                    row["line"] = float(start.get("close") or 0) if isinstance(start, dict) else 0.0
+                with contextlib.suppress(ValueError, TypeError, decimal.InvalidOperation):
+                    if self.window_settle_row(row, float(end["close"]), self.window_tie(row)):
                         self.store.put(key, row)
-            yield key, row
+                        if late is not None:
+                            late.add(str(row.get("slug")))
+        elif row.get("result") is None and row.get("kind") == "window" and float(row.get("final") or 0) > 0:
+            # judged a tie with the index windows' band before 1.115.1: a spot window's own band is narrower, so its result may be known
+            with contextlib.suppress(ValueError, TypeError):
+                if self.window_settle_row(row, float(row["final"]), self.window_tie(row)) and row.get("result") is not None:
+                    self.store.put(key, row)
+
+    # 1.155.42 (the owner's pick, 12-23: "三个慢命令改成分片") — a pass over the samples in slices. /samples held the event loop
+    # 14–20 s in one stretch at 304,000 samples where measured (the rows read and sorted 3.5–5 s, the CSV 11–15 s), /calib all
+    # 7.6–9.5 s, the day's pruning 3.0–3.6 s: nothing placed, withdrawn or looked at meanwhile — a pre-open cancel due in those
+    # seconds went out late, its order standing on its signature's expiry alone. The same rows, the same files, the same
+    # factors, made a piece at a time with the loop's turn between any two:
+    WSAMPLE_PAGE = PARSE_CHUNK // 2  # ...the samples read, parsed and settled this many at a time (window_page: 1.3 ms where measured)
+    WSAMPLE_LOT = 1024               # ...put in order, counted and let go in lots of this many (sorted_later, window_drop: under a ms)
+    WSAMPLE_CSV_LOT = 32             # ...their CSV written this many rows at a time (window_csv_texts: 36 µs a row where measured)
+
+    def window_page(self, start: str = "", late: set | None = None) -> tuple[list[tuple[str, dict]], str]:
+        """window_items a page at a time (1.155.42): the samples from the key ``start`` on — WSAMPLE_PAGE of them, cut back to
+        the last whole market (a market's samples follow one another: none is ever in two pages, so what a pass does with a
+        market it does with all of it) — each taken as a pass takes it (window_item), in one stretch of the loop; and the key
+        the next page starts at, "" after the last. Nothing of the table is held between two pages (Store.page), so each
+        reads the store as it stands then: nothing need be written first, as window_items' one long read needs."""
+        got = self.store.page("wsample:", start, self.WSAMPLE_PAGE)
+        more = ""
+        if len(got) >= self.WSAMPLE_PAGE:
+            market = got[-1][0].rpartition(":")[0]
+            cut = len(got)
+            while cut and got[cut - 1][0].rpartition(":")[0] == market:
+                cut -= 1
+            if cut:  # (the market the page ends in: whole in the next one)
+                more, got = got[cut][0], got[:cut]
+            else:  # a page of one market's samples (never this code's own: a market has four) — it goes on to that market's last
+                while True:
+                    rest = self.store.page("wsample:", got[-1][0] + "\x00", self.WSAMPLE_PAGE)
+                    same = list(itertools.takewhile(lambda item: item[0].rpartition(":")[0] == market, rest))
+                    got += same
+                    if len(same) < len(rest):
+                        more = rest[len(same)][0]
+                    if len(same) < len(rest) or len(rest) < self.WSAMPLE_PAGE:
+                        break
+        page = []
+        for key, row in got:
+            if isinstance(row, dict):
+                self.window_item(key, row, late)
+                page.append((key, row))
+        return page, more
+
+    def window_gate(self) -> asyncio.Lock:
+        """One pass over the samples in slices at a time (window_pass)."""
+        gate = self.__dict__.get("wsample_gate")
+        if gate is None:
+            gate = self.wsample_gate = asyncio.Lock()
+        return gate
+
+    @contextlib.asynccontextmanager
+    async def window_pass(self) -> Any:
+        """A pass over the samples in slices (1.155.42: /samples, /calib all, samples.csv, the day's pruning): one at a time —
+        each holds every row it reads, hundreds of megabytes at 300,000, and two would settle and count the same markets under
+        each other's hands — and with no automatic collection meanwhile (GcWatch.hold): the rows half read are a million young
+        objects, walked again and again as they grow (the 0.8 s stretches of the first try at slices). The caller lets its rows
+        go before it leaves (window_drop): what is still held when the collector is let on again is walked once."""
+        async with self.window_gate():
+            GC_WATCH.hold(counted=False)
+            try:
+                yield
+            finally:
+                GC_WATCH.release()
+
+    async def window_drop(self, *lists: list) -> None:
+        """A pass's rows let go (window_pass; a report's snapshots, a file's pieces) — WSAMPLE_LOT at a time, the loop's turn
+        between two: 300,000 samples freed in one go are a stretch of their own (0.3 s where measured). Whatever else still
+        refers to a row keeps it."""
+        for rows in lists:
+            while rows:
+                del rows[-self.WSAMPLE_LOT:]
+                await loop_turn()
+
+    async def window_rows_later(self, firsts: dict | None = None) -> list[dict]:
+        """window_rows for a command or a page's file (1.155.42): the same rows in the same order, a piece at a time — read in
+        pages (window_page), put in order in lots (sorted_later), the late ones counted in at the end as window_rows counts
+        them. Under window_pass. A sample written while the pass is under way is read or not, as it would be by a pass a
+        moment earlier or later; one settled meanwhile is read as its page finds it. ``firsts``: the factors' measure taken
+        on the way (sigma_first — the rows in the keys' order, as sigma_measure meets them)."""
+        late: set[str] = set()
+        rows: list[dict] = []
+        start = ""
+        while True:
+            page, start = self.window_page(start, late)
+            rows.extend(row for _, row in page)
+            if firsts is not None:
+                for _, row in page:
+                    self.sigma_first(firsts, row)
+            if not start:
+                break
+            await loop_turn()
+        rows = await sorted_later(rows, wsample_order, self.WSAMPLE_LOT)
+        if late and self.sigma_moves is not None:
+            mine: dict[str, list] = {slug: [] for slug in late}
+            for at in range(0, len(rows), self.WSAMPLE_LOT):
+                for row in rows[at:at + self.WSAMPLE_LOT]:
+                    if str(row.get("slug")) in mine:
+                        mine[str(row.get("slug"))].append(row)
+                await loop_turn()
+            for slug, kept in mine.items():
+                self.sigma_note(slug, kept)
+        return rows
 
     def window_each(self, late: set | None = None) -> Any:
         """Every sample, one at a time (window_items, without the keys)."""
@@ -26160,7 +26433,7 @@ class Bot:
         here on the kept end — and counted into the factors measured before (1.154.25: sigma_note)."""
         late: set[str] = set()
         rows = list(self.window_each(late))
-        rows.sort(key=lambda r: (int(r.get("t") or 0), str(r.get("slug") or "")))
+        rows.sort(key=wsample_order)
         if late and self.sigma_moves is not None:
             mine: dict[str, list] = {slug: [] for slug in late}
             for row in rows:
@@ -26180,33 +26453,67 @@ class Bot:
         cut, old = now_ms - WSAMPLE_KEEP_DAYS * DAY_MS, []
         late: set[str] = set()
         again: list[tuple[str, list]] = []  # (market slug, its samples kept): counted again after the pass
-        market, kept, lost = None, [], False  # the market under way (its keys' common part), its samples kept, whether one was dropped
+        self.window_prune_step(self.window_items(late), cut, late, old, again)
+        return self.window_prune_end(old, again)
 
-        def done() -> None:
+    @staticmethod
+    def window_prune_step(items: Any, cut: int, late: set, old: list, again: list) -> None:
+        """A pruning's samples — the whole pass's as they come (window_prune), or a page's (window_prune_later) — a market at a
+        time (its samples' keys follow one another): the ones older than ``cut`` into ``old``, and a market that lost one, or
+        was settled late on the way (``late``), into ``again`` with what is kept of it."""
+        for market, group in itertools.groupby(items, key=lambda item: item[0].rpartition(":")[0]):
+            kept, lost = [], False
+            for key, row in group:
+                try:
+                    aged = int(row.get("t") or 0) < cut
+                except (TypeError, ValueError):
+                    aged = False  # (no time to judge it by: kept)
+                if aged:
+                    old.append(key)
+                    lost = True
+                else:
+                    kept.append(row)
             slugs = {str(row.get("slug")) for row in kept} or {str(market).removeprefix("wsample:")}
             if lost or slugs & late:
                 again.extend((slug, [row for row in kept if str(row.get("slug")) == slug]) for slug in slugs)
-        for key, row in self.window_items(late):
-            if key.rpartition(":")[0] != market:
-                if market is not None:
-                    done()
-                market, kept, lost = key.rpartition(":")[0], [], False
-            try:
-                aged = int(row.get("t") or 0) < cut
-            except (TypeError, ValueError):
-                aged = False  # (no time to judge it by: kept)
-            if aged:
-                old.append(key)
-                lost = True
-            else:
-                kept.append(row)
-        if market is not None:
-            done()
+
+    def window_prune_end(self, old: list, again: list) -> int:
+        """What a pruning's pass found, put into effect — in one stretch, the pass over: the old samples dropped, then the
+        factors of the markets in ``again`` (sigma_note_many). The number dropped."""
         self.store.delete_keys(old)
         if self.sigma_moves is not None:
-            for slug, rows in again:
-                self.sigma_note(slug, rows)
+            self.sigma_note_many(again)
         return len(old)
+
+    async def window_prune_later(self, now_ms: int) -> int:
+        """window_prune in slices (1.155.42: it was 3.0–3.6 s of the loop in one stretch at 304,000 samples, once a day) — the
+        samples read a page at a time (window_page: whole markets), the loop's turn between two, and what the pass found put
+        into effect at its end in one stretch (window_prune_end), as window_prune does: nothing is dropped and no factor
+        touched before the pass is through, so one given up half-way — the bot stopping — has changed nothing but the late
+        samples it settled. The same samples dropped, the same factors: a sample that old is never written again, and a
+        market settled meanwhile (window_resolve) is one this pass has nothing to count again for."""
+        cut, old = now_ms - WSAMPLE_KEEP_DAYS * DAY_MS, []
+        late: set[str] = set()
+        again: list[tuple[str, list]] = []
+        async with self.window_pass():
+            start = ""
+            while True:
+                page, start = self.window_page(start, late)
+                self.window_prune_step(page, cut, late, old, again)
+                if not start:
+                    break
+                await loop_turn()
+            return self.window_prune_end(old, again)
+
+    async def window_prune_job(self, now_ms: int) -> None:
+        """The day's pruning as the running bot makes it (window_sample): in slices, a task of its own."""
+        try:
+            pruned = await self.window_prune_later(now_ms)
+        except Exception as error:  # (the next one a day on, as after a pruning that failed in one piece)
+            self.log_limited("wsample-prune", f"模型样本整理没做成（明天再做）：{clean_error(error) or type(error).__name__}")
+            return
+        if pruned:
+            LOG.info("模型样本整理：清掉 %d 条 %d 天前的", pruned, WSAMPLE_KEEP_DAYS)
 
     @staticmethod
     def left_text(left: int) -> str:
@@ -26219,6 +26526,48 @@ class Bot:
         rows = [r for r in self.window_rows() if r.get("up") is not None]
         if not rows:
             return []
+        factors = {key: self.sigma_calib(key) for key in sorted(self.window_calib_keys(rows))}
+        return self.window_lines(rows, factors, self.SIGMA_CALIB_PRIOR, self.config.sigma_calib)
+
+    async def window_report_later(self) -> list[str]:
+        """window_report for /calib all (1.155.42: it was 6.8 s of the loop in one stretch at 304,000 samples) — the samples read
+        and put in order in slices (window_rows_later), the lines made of them in a worker thread (window_lines: of the rows
+        and the factors alone), the loop free meanwhile. The factors are the ones in hand (sigma_calib), as window_report
+        shows them; never measured yet — SIGMA_CALIB off, no card priced since the start — they are measured for this report
+        on the way (sigma_first, in the keys' order: sigma_measure's figures), where window_report's first call measured them
+        in a pass of its own, seconds more of the loop."""
+        async with self.window_pass():
+            firsts: dict | None = None if self.sigma_moves is not None else {}
+            rows = await self.window_rows_later(firsts)
+            scored: list[dict] = []
+            try:
+                for at in range(0, len(rows), self.WSAMPLE_LOT):
+                    scored.extend(r for r in rows[at:at + self.WSAMPLE_LOT] if r.get("up") is not None)
+                    await loop_turn()
+                if not scored:
+                    return []
+                keys = sorted(await asyncio.to_thread(self.window_calib_keys, scored))
+                if self.sigma_moves is not None or firsts is None:
+                    factors = {key: self.sigma_calib(key) for key in keys}
+                else:
+                    moves = self.sigma_moves_of(firsts)
+                    factors = {key: self.sigma_factor(moves.get(key, {})) for key in keys}
+                return await asyncio.to_thread(self.window_lines, scored, factors, self.SIGMA_CALIB_PRIOR, self.config.sigma_calib)
+            finally:
+                await self.window_drop(scored, rows)
+
+    @staticmethod
+    def window_calib_keys(rows: list[dict]) -> set[str]:
+        """The calibration keys window_lines shows a factor of: each card's (its first sample's), the daily cards' pooled."""
+        firsts: dict[str, dict] = {}
+        for r in rows:
+            firsts.setdefault(str(r.get("card") or r.get("key")), r)
+        return {CRYPTO_DAY_CALIB if r.get("kind") == "day" else str(r.get("key")) for r in firsts.values()}
+
+    @classmethod
+    def window_lines(cls, rows: list[dict], factors: Mapping, prior: int, priced: bool) -> list[str]:
+        """window_report's lines from its rows (the samples with a fair price, in window_rows' order) and each key's factor
+        (window_calib_keys) — of them alone, so a command makes them in a worker thread (window_report_later)."""
         lines = [f"🧭 定时样本回测（15 分钟涨跌每个窗口在剩 14 / 10 / 5 / 2 分钟时各记一条，加密日涨跌在剩 12 / 6 / 2 小时和 30 分钟时：模型公平价、"
                  f"盘口中间价、σ、指数，出结果后评分；保留 {WSAMPLE_KEEP_DAYS} 天；/samples 导出 CSV）："]
         by_card: dict[str, list[dict]] = {}
@@ -26238,7 +26587,7 @@ class Bot:
                     mb, _ = brier_scores([r["mkt"] for r in with_mkt], [r["result"] for r in with_mkt])
                     closer = sum(abs(r["up"] - r["result"]) < abs(r["mkt"] - r["result"]) for r in with_mkt) / len(with_mkt)
                     against = f"，盘口中间价 {mb:.3f}（{len(with_mkt)} 条有盘口，模型更准的占 {closer:.0%}）"
-                lines.append(f"    剩 {self.left_text(left)}：{len(sel)} 条｜模型 Brier {brier:.3f}{against}，抛硬币 0.250")
+                lines.append(f"    剩 {cls.left_text(left)}：{len(sel)} 条｜模型 Brier {brier:.3f}{against}，抛硬币 0.250")
             bins = []
             for lo in (0.0, 0.2, 0.4, 0.6, 0.8):
                 sel = [r for r in done if lo <= r["up"] < lo + 0.2 or (lo == 0.8 and r["up"] == 1.0)]
@@ -26270,10 +26619,10 @@ class Bot:
                 if len(by_hour) > 1:
                     lines.append("      按开始时间：" + "、".join(f"{h} {math.sqrt(sum(z * z for z in v) / len(v)):.2f}（{len(v)}）" for h, v in sorted(by_hour.items())))
             pooled = items[0].get("kind") == "day"
-            factor, n = self.sigma_calib(CRYPTO_DAY_CALIB if pooled else str(items[0].get("key")))
+            factor, n = factors[CRYPTO_DAY_CALIB if pooled else str(items[0].get("key"))]
             lines.append(f"    σ 校准系数{'（BTC / ETH / BNB 日涨跌合并）' if pooled else ''}：×{factor:.2f}（按 {n} 个{'市场' if pooled else '窗口'}；"
-                         f"只算新估计法的样本，先验 {self.SIGMA_CALIB_PRIOR} 个按 1 计；"
-                         + ("卡片按它定价" if self.config.sigma_calib else "SIGMA_CALIB=off，卡片不用它") + "）")
+                         f"只算新估计法的样本，先验 {prior} 个按 1 计；"
+                         + ("卡片按它定价" if priced else "SIGMA_CALIB=off，卡片不用它") + "）")
         lines.append("    （市场不到 30 个时差别多半是运气；RMS z 稳定偏离 1 再调 σ 的分钟数或系数）")
         return lines
 
@@ -26284,13 +26633,19 @@ class Bot:
     def window_csv(self, rows: list[dict] | None = None) -> str:
         """Every sample as a CSV (a BOM for Excel; /samples, samples.csv): one row a sample, the result columns empty while
         the market has none. ``rows``: window_rows() already read (1.154.33, R21: /samples read and sorted them all twice)."""
+        return "".join(self.window_csv_texts(self.window_rows() if rows is None else rows))
+
+    def window_csv_texts(self, rows: Iterable[dict], lot: int = 0) -> Any:
+        """window_csv's text a piece at a time (1.155.42): the BOM, the heading and ``lot`` rows, then ``lot`` rows a piece —
+        joined, the file (0: all of it in one piece). What window_csv_later makes the file of, the loop's turn between two."""
         out = io.StringIO()
         out.write("\ufeff")
         writer = CsvSafeWriter(out)  # (1.155.10, B P1-14: no cell a formula)
         writer.writerow(self.WSAMPLE_COLUMNS)
         when = lambda ms: dt.datetime.fromtimestamp(int(ms) / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S") if ms else ""
         num = lambda v: "" if v is None else f"{v:.6g}" if isinstance(v, float) else v
-        for r in self.window_rows() if rows is None else rows:
+        n = 0
+        for r in rows:
             st = float(r.get("sigma") or 0) * math.sqrt(float(r.get("tau") or 0))
             writer.writerow([when(r.get("t")), r.get("card", ""), r.get("kind", ""), r.get("slug", ""), when(r.get("start")), when(r.get("end")),
                              r.get("left", ""), num(r.get("up")), num(r.get("mkt")), num(r.get("bid")), num(r.get("ask")), num(r.get("book_age")),
@@ -26302,7 +26657,46 @@ class Bot:
                              num(z) if r.get("move") is not None and (z := sample_z(r)) is not None else "",
                              num(r.get("up_index")), num(r.get("up_lead")), num(r.get("lead_gap")),
                              "" if r.get("lead_used") is None else int(bool(r.get("lead_used")))])
-        return out.getvalue()
+            n += 1
+            if lot and not n % lot:
+                yield out.getvalue()
+                out.seek(0)
+                out.truncate()
+        yield out.getvalue()
+
+    async def window_csv_later(self, rows: list[dict]) -> bytes:
+        """window_csv(rows) as UTF-8, a piece at a time (1.155.42): WSAMPLE_CSV_LOT rows written and encoded, the loop's turn,
+        the next — and the pieces joined in a worker thread (a join of megabytes lets the interpreter go: 50 ms of the loop at
+        77 MB otherwise; encoding the whole text at once, which does not, 150 ms). The same bytes: the same rows through the
+        same writer, and UTF-8 of a text is the UTF-8 of its pieces one after another."""
+        parts: list[bytes] = []
+        for text in self.window_csv_texts(rows, self.WSAMPLE_CSV_LOT):
+            parts.append(text.encode("utf-8"))
+            await loop_turn()
+        try:
+            return await asyncio.to_thread(b"".join, parts)
+        finally:
+            await self.window_drop(parts)  # (9,500 pieces of 8 KB freed at once were 3 ms)
+
+    async def samples_file(self) -> tuple[bytes, int, int, int]:
+        """/samples' and samples.csv's file made in slices (1.155.42: window_pass — the rows, their order, the CSV, each a piece
+        at a time): (the file — window_csv's bytes: the heading alone with no sample yet — its samples, those with a result,
+        their markets)."""
+        async with self.window_pass():
+            rows = await self.window_rows_later()
+            try:
+                done, slugs, part = 0, set(), []
+                for at in range(0, len(rows), self.WSAMPLE_LOT):
+                    part = rows[at:at + self.WSAMPLE_LOT]
+                    done += sum(r.get("result") is not None for r in part)
+                    slugs.update(r.get("slug") for r in part)
+                    await loop_turn()
+                markets = len(slugs)
+                del part
+                slugs.clear()  # (now, the rows still holding the names: left to the end, 94,000 names were freed there in one stretch — 19 ms)
+                return await self.window_csv_later(rows), len(rows), done, markets
+            finally:
+                await self.window_drop(rows)
 
     async def cmd_samples(self, req: Request) -> Any:
         """/samples: the samples' CSV as a Telegram document. 1.154.33 (an outside review, R21): the samples read once (they were
@@ -26314,13 +26708,12 @@ class Bot:
         elif not self.rules_clear(WebServer.HEAVY_CLEAR_S):
             return ("规则吃单正在优先时段（抢单时刻前后、开场前 15 分钟和盘中），样本导出这段时间不做——导出一次要占住机器人几秒；过一会儿再发 /samples，"
                     "或者发 /samples 强制 马上导出（这几秒规则吃单可能慢一点）")
-        rows = self.window_rows()
-        if not rows:
+        # 1.155.42: the file made a piece at a time (samples_file) — it was 14–20 s of the loop in one stretch at 300,000 samples
+        data, n, done, markets = await self.samples_file()
+        if not n:
             return "还没有样本：15 分钟涨跌 / 加密日涨跌的市场定价后，每个市场在固定的剩余时间各记一条（/calib 里有说明）。"
         day = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, BEIJING).strftime("%Y%m%d")
-        done = sum(r.get("result") is not None for r in rows)
-        return Document(f"model-samples-{day}.csv", self.window_csv(rows).encode("utf-8"),
-                        f"模型样本 {len(rows)} 条（已有结果 {done} 条），{len({r.get('slug') for r in rows})} 个市场；列的含义见 README")
+        return Document(f"model-samples-{day}.csv", data, f"模型样本 {n} 条（已有结果 {done} 条），{markets} 个市场；列的含义见 README")
 
     JOURNAL_CARDS_KEEP_S = 60.0  # the records' cards (journal_card_names) are read again after this long...
     JOURNAL_CARDS_AGAIN_S = 5.0  # ...or after this long, for a card asked for and not among them (one traded since)
@@ -27100,7 +27493,7 @@ class Bot:
             if not payload.get("ready"):
                 unread.append(tally_name(card))
                 continue
-            done.append((card, payload, tally_streak_sums(raw["rows"], raw["fills"], tally_lag(card)), raw))
+            done.append((card, payload, tally_streak_sums(raw["rows"], raw["fills"]), raw))
             await asyncio.sleep(reads * self.TALLY_PACE_S if len(cards) > 1 else 0)  # (the trader's turn between two cards, and Binance's limit)
         if len(cards) > 1:
             while len(self.tally_cache) > self.TALLY_KEEP_AFTER:
@@ -27160,12 +27553,12 @@ class Bot:
                  + ("" if view["z"] is None else f"，相差 {'+' if view['z'] >= 0 else '−'}{abs(view['z']):.1f}σ") + "）"
                  if view["rate_double"] is not None and view["rate_rest"] is not None else "")
         return (f"结论：{view['verdict']}{rates}" + (f"\n还有 {view['pending']} 场有成交但结果未定，没算进去" if view["pending"] else "")
-                + (f"\n另有 {view['unknown']} 场不知道下单时前面连了几场（下单早于这段时间里第一场结束，或记录里没有下单时间），没算进去"
+                + (f"\n另有 {view['unknown']} 场排在这段时间的最前面，前面连了几场要看更早的场次，没算进去"
                    if view.get("unknown") else ""))
 
-    # 1.154.85 (an outside audit, 11-28): 前面 = the windows over when the orders were decided — the one right before a window ends as
-    # it starts, after its pre-open orders: the run that counted there could not be known by any of them (tally_streaks)
-    TALLY_STREAK_HEAD = ("预挂按前面连涨 / 连跌的场数（前面 = 下单那一刻已经结束的最近几场，紧挨着的上一场那时还没结束；每份 = 按五五开的预期 → 实际；"
+    # 1.154.85 (an outside audit, 11-28): the window right before a window ends as it starts, after its pre-open orders: the run
+    # that counted there could not be known by any of them. 1.155.42: 前面 = the windows over as the window opens (tally_streaks)
+    TALLY_STREAK_HEAD = ("预挂按前面连涨 / 连跌的场数（前面 = 这一场开场前已经结束的最近几场，紧挨着的上一场到开场才结束、不算；每份 = 按五五开的预期 → 实际；"
                          "连续 = 相邻两场都分出涨跌，平、没数据、休市会断开；顺着 = 成交在连续的那个方向上，逆着 = 另一边）：")
 
     def tally_card_text(self, p: dict, view: dict, label: str) -> str:
@@ -27197,7 +27590,7 @@ class Bot:
         lines = [f"📊 预挂按前面连涨 / 连跌｜{len(views)} 张卡合计｜{label}", self.TALLY_STREAK_HEAD]
         if not total["double"]["windows"] and not total["rest"]["windows"]:
             return "\n".join([lines[0], "这段时间这些卡上预挂没有已出结果的成交，没有可统计的" + (f"（还有 {total['pending']} 场结果未定）" if total["pending"] else "")
-                              + (f"（另有 {total['unknown']} 场不知道下单时前面连了几场：下单早于这段时间里第一场结束，或记录里没有下单时间）" if total.get("unknown") else "")])
+                              + (f"（另有 {total['unknown']} 场排在这段时间的最前面，前面连了几场要看更早的场次）" if total.get("unknown") else "")])
         lines.extend(self.tally_group_line(g) for g in self.tally_view_groups(total))
         lines.append(self.tally_verdict_line(total))
         filled = sorted(((card, v) for card, v in views if v["double"]["windows"] + v["rest"]["windows"]),
@@ -27360,21 +27753,83 @@ class Bot:
         entry bar every sampled chance at least that good (and over the card's own error), as if a share had been bought
         at its ask — how many, on how many markets (a market's samples share one result: the markets are the sample
         size), the edge they claimed and what they made a share."""
-        rows = [v for _, v in self.store.items("shadow:") if isinstance(v, dict) and v.get("edge") is not None and v.get("market")]
+        rows = [v for _, v in self.store.items("shadow:") if self.shadow_kept(v)]
         if not rows:
             return []
-        now_ms = self.market.now_ms()
+        return self.shadow_lines(rows, self.market_results(rows, self.shadow_pseudo, self.market.now_ms()))
+
+    async def shadow_report_later(self) -> list[str]:
+        """shadow_report for /calib all (1.155.42): its rows read a page at a time, the markets' results in slices, the lines in
+        a worker thread — the same lines."""
+        rows = await self.store_rows_later("shadow:", self.shadow_kept)
+        try:
+            if not rows:
+                return []
+            results = await self.market_results_later(rows, self.shadow_pseudo, self.market.now_ms())
+            return await asyncio.to_thread(self.shadow_lines, rows, results)
+        finally:
+            await self.window_drop(rows)
+
+    @staticmethod
+    def shadow_kept(v: Any) -> bool:
+        return isinstance(v, dict) and v.get("edge") is not None and bool(v.get("market"))
+
+    @staticmethod
+    def shadow_pseudo(r: Mapping) -> dict:
+        """A shadow sample's market as sim_result reads one."""
+        return {"kind": r.get("kind"), "key": r.get("key"), "market": r["market"], "slug": r["market"], "settle": r.get("settle") or {}, "side": "up"}
+
+    def market_result(self, pseudo: dict, now_ms: int) -> float | None:
+        """A market's result for a report (sim_result), None while undecided — or for a record the bot can no longer read (a
+        market it no longer prices): not scored."""
+        try:
+            res = self.sim_result(pseudo, now_ms)
+        except Exception:
+            res = None
+        return res[0] if res else None
+
+    def market_results(self, rows: list[dict], pseudo_of: Any, now_ms: int) -> dict[str, float | None]:
+        """Each market's result for a report's rows (shadow_report, mark_report), asked once a market."""
         results: dict[str, float | None] = {}
+        for r in rows:
+            if r["market"] not in results:
+                results[r["market"]] = self.market_result(pseudo_of(r), now_ms)
+        return results
+
+    RESULTS_STEP_S = 0.002  # market_results_later: the loop's turn after this long of results (31 µs a market where measured)
+
+    async def market_results_later(self, rows: list[dict], pseudo_of: Any, now_ms: int) -> dict[str, float | None]:
+        """market_results in slices (1.155.42: 11,600 markets' results were 0.36 s of the loop in one stretch) — the same
+        results, each asked as the bot stands at its slice."""
+        results: dict[str, float | None] = {}
+        began = time.perf_counter()
         for r in rows:
             if r["market"] in results:
                 continue
-            pseudo = {"kind": r.get("kind"), "key": r.get("key"), "market": r["market"], "slug": r["market"],
-                      "settle": r.get("settle") or {}, "side": "up"}
-            try:
-                res = self.sim_result(pseudo, now_ms)
-            except Exception:  # a record the bot can no longer read: not scored
-                res = None
-            results[r["market"]] = res[0] if res else None
+            results[r["market"]] = self.market_result(pseudo_of(r), now_ms)
+            if time.perf_counter() - began >= self.RESULTS_STEP_S:
+                await loop_turn()
+                began = time.perf_counter()
+        return results
+
+    STORE_PAGE = PARSE_CHUNK // 2  # store_rows_later: records read at a time (about a ms a page of the reports' rows where measured)
+
+    async def store_rows_later(self, prefix: str, keep: Any) -> list:
+        """The records under ``prefix`` that ``keep`` takes — store.items' in the same order — read a page at a time
+        (Store.page: STORE_PAGE records, nothing of the table held between two), the loop's turn between two (1.155.42)."""
+        rows: list = []
+        start = ""
+        while True:
+            got = self.store.page(prefix, start, self.STORE_PAGE)
+            rows.extend(v for _, v in got if keep(v))
+            if len(got) < self.STORE_PAGE:
+                return rows
+            start = got[-1][0] + "\x00"
+            await loop_turn()
+
+    @staticmethod
+    def shadow_lines(rows: list[dict], results: Mapping) -> list[str]:
+        """shadow_report's lines from its rows and their markets' results — of them alone (a worker thread: shadow_report_later)."""
         scored = [(r, sim_payout(r["side"], float(results[r["market"]])) - float(r["cost"])) for r in rows if results.get(r["market"]) is not None]
         pending = len({r["market"] for r in rows if results.get(r["market"]) is None})
         lines = [f"🧪 加密日涨跌吃单门槛回测（每 {SHADOW_EVERY_MS // 60_000} 分钟看一次每个市场的两边：按卖1 买一笔的净优势 ≥ "
@@ -27398,21 +27853,35 @@ class Bot:
         """The all-market snapshots scored by kind, each market weighted once (its snapshots share one result): the
         model's Brier, and against the Predict middle where one was saved. A market's result comes from the bot's own
         settlement logic (sim_result), so a ladder level counts once its window is read to the end or it was touched."""
-        rows = [v for _, v in self.store.items("mark:") if isinstance(v, dict) and v.get("up") is not None]
+        rows = [v for _, v in self.store.items("mark:") if self.mark_kept(v)]
         if not rows:
             return []
-        now_ms = self.market.now_ms()
-        results: dict[str, float | None] = {}
-        for r in rows:
-            market = r["market"]
-            if market in results:
-                continue
-            pseudo = {"kind": r.get("kind"), "key": r.get("key"), "market": market, "settle": r.get("settle") or {}, "side": "up"}
-            try:
-                res = self.sim_result(pseudo, now_ms)
-            except Exception:  # a record whose market the bot no longer prices: not scored
-                res = None
-            results[market] = res[0] if res else None
+        return self.mark_lines(rows, self.market_results(rows, self.mark_pseudo, self.market.now_ms()))
+
+    async def mark_report_later(self) -> list[str]:
+        """mark_report for /calib all (1.155.42: 0.67–0.76 s of the loop in one stretch at 38,800 snapshots) — its rows read a
+        page at a time, the markets' results in slices, the lines in a worker thread: the same lines."""
+        rows = await self.store_rows_later("mark:", self.mark_kept)
+        try:
+            if not rows:
+                return []
+            results = await self.market_results_later(rows, self.mark_pseudo, self.market.now_ms())
+            return await asyncio.to_thread(self.mark_lines, rows, results)
+        finally:
+            await self.window_drop(rows)
+
+    @staticmethod
+    def mark_kept(v: Any) -> bool:
+        return isinstance(v, dict) and v.get("up") is not None
+
+    @staticmethod
+    def mark_pseudo(r: Mapping) -> dict:
+        """A snapshot's market as sim_result reads one."""
+        return {"kind": r.get("kind"), "key": r.get("key"), "market": r["market"], "settle": r.get("settle") or {}, "side": "up"}
+
+    @staticmethod
+    def mark_lines(rows: list[dict], results: Mapping) -> list[str]:
+        """mark_report's lines from its rows and their markets' results — of them alone (a worker thread: mark_report_later)."""
         lines = [f"📊 全市场快照（每 {MARK_EVERY_MS // 3_600_000} 小时一条，含阶梯各档，保留 {MARK_KEEP_DAYS} 天；各市场计一个权重）："]
         for kind, name in SIM_KINDS.items():
             mine = [r for r in rows if r.get("kind") == kind]
@@ -27541,19 +28010,30 @@ class Bot:
     def calibration_inputs(self, full: bool = True) -> tuple[list[dict], dict[str, float], str]:
         """What /calib's report is scored on, read from the store: the snapshots carrying the fit's inputs (full=False: the
         daily 涨跌 cards' alone — the three indices and the configured stock cards), the closes, and the note of old rows left out."""
-        saved = [v for _, v in self.store.items("pred:") if isinstance(v, dict)]
+        preds, skipped = self.calibration_preds([v for _, v in self.store.items("pred:") if isinstance(v, dict)], full)
+        return preds, self.calibration_outcomes(), skipped
+
+    def calibration_preds(self, saved: list[dict], full: bool) -> tuple[list[dict], str]:
+        """The snapshots a report is scored on, of those read (``saved``: every pred: record that is one), and its note of old
+        rows left out — of them and the configuration alone (1.155.42: calibration_text_later sifts them in its worker thread)."""
         preds = [v for v in saved if self.PRED_FIELDS <= v.keys()]  # snapshots from before 1.14 lack the fit's inputs
-        outcomes = {k.removeprefix("outcome:"): float(v) for k, v in self.store.items("outcome:")}
         skipped = f"（忽略 {len(saved) - len(preds)} 条旧格式快照）" if len(saved) > len(preds) else ""
         if not full:
             daily = set(PREDICT_KEYS.values()) | set(self.config.symbols)
             preds = [p for p in preds if p.get("key") in daily]
-        return preds, outcomes, skipped
+        return preds, skipped
 
-    def calibration_joined(self, scored: list[str], skipped: str, full: bool) -> str:
-        """The report's text around calibration_report's lines (``scored``): the whole one's other parts read here."""
+    def calibration_outcomes(self) -> dict[str, float]:
+        """The closes a report is scored against, read from the store."""
+        return {k.removeprefix("outcome:"): float(v) for k, v in self.store.items("outcome:")}
+
+    def calibration_joined(self, scored: list[str], skipped: str, full: bool, more: list[str] | None = None) -> str:
+        """The report's text around calibration_report's lines (``scored``): the whole one's other parts read here — or given
+        (``more``, 1.155.42: made in slices, calibration_more_later)."""
         if full:
-            return "\n".join([f"📐 概率模型回测（只评估，不会自动改参数）{skipped}"] + scored + self.mark_report() + self.shadow_report() + self.window_report())
+            if more is None:
+                more = self.mark_report() + self.shadow_report() + self.window_report()
+            return "\n".join([f"📐 概率模型回测（只评估，不会自动改参数）{skipped}"] + scored + more)
         return "\n".join([f"📐 概率模型回测·日涨跌卡（只评估，不会自动改参数）{skipped}"] + scored
                          + ["", "全市场快照、15 分钟窗口和影子样本等其余部分：/calib all"])
 
@@ -27568,8 +28048,34 @@ class Bot:
         """calibration_text for the commands (1.155.23): the same text, calibration_report — seconds of arithmetic, every day of
         a walk-forward check scored over the days before it (24,000 snapshots: 3.4 s) — run in a worker thread on the rows read
         here, the event loop free meanwhile: plain /calib held every order, cancel and book behind it for that long."""
-        preds, outcomes, skipped = self.calibration_inputs(full)
-        return self.calibration_joined(await asyncio.to_thread(calibration_report, preds, outcomes), skipped, full)
+        # 1.155.42: ...and nothing of it in one long stretch any more. The snapshots are read a page at a time (store_rows_later:
+        # 24,000 of them were a quarter of a second), and the whole report's other parts — the all-market snapshots, the shadow
+        # samples, the 15-minute windows: 7.6 s of the loop in one piece at 304,000 samples where measured — made in slices
+        # (calibration_more_later). The snapshots are sifted in the worker thread too (calibration_preds: 24,000 were 16 ms) and
+        # let go in lots (window_drop). The same text
+        saved = await self.store_rows_later("pred:", lambda v: isinstance(v, dict))
+        outcomes = self.calibration_outcomes()
+
+        def scored_of() -> tuple[list[str], str]:
+            preds, skipped = self.calibration_preds(saved, full)
+            return calibration_report(preds, outcomes), skipped
+        try:
+            scored, skipped = await asyncio.to_thread(scored_of)
+        finally:
+            await self.window_drop(saved)
+        return self.calibration_joined(scored, skipped, full, await self.calibration_more_later() if full else None)
+
+    async def calibration_more_later(self) -> list[str]:
+        """The whole report's parts after calibration_report's (calibration_joined: mark_report, shadow_report, window_report), each
+        made in slices (1.155.42) — with no automatic collection meanwhile (GcWatch.hold: the rows of each are tens or hundreds of
+        thousands of young objects, walked again and again as they grow), each part's rows let go before the next."""
+        GC_WATCH.hold(counted=False)
+        try:
+            marks = await self.mark_report_later()
+            shadow = await self.shadow_report_later()
+            return marks + shadow + await self.window_report_later()
+        finally:
+            GC_WATCH.release()
 
     def index_sigma_calibs(self) -> dict[tuple[str, str], tuple[float, int]]:
         """The σ factor of each index card and mode (盘中 / 盘后) from its scored snapshots (residual_factor), for
@@ -27713,13 +28219,28 @@ class Bot:
 
     def calib_rows(self) -> tuple[list[dict], dict[str, float]]:
         """calib_csv's rows as the store holds them: the snapshots, the oldest first, and the closes."""
+        return sorted((v for _, v in self.store.items("pred:") if self.calib_row(v)), key=self.calib_order), self.calib_outcomes()
+
+    async def calib_rows_later(self) -> tuple[list[dict], dict[str, float]]:
+        """calib_rows for the commands (1.155.42): the snapshots read a page at a time and put in order in lots (store_rows_later,
+        sorted_later) — the same rows in the same order."""
+        return await sorted_later(await self.store_rows_later("pred:", self.calib_row), self.calib_order), self.calib_outcomes()
+
+    @staticmethod
+    def calib_row(v: Any) -> bool:
+        return isinstance(v, dict) and bool(v.get("key")) and str(v.get("t") or "").isdigit()
+
+    @staticmethod
+    def calib_order(v: Mapping) -> tuple[int, str]:
+        return int(v["t"]), str(v["key"])
+
+    def calib_outcomes(self) -> dict[str, float]:
+        """calib_rows' closes: the ones kept that read as a number."""
         outcomes: dict[str, float] = {}
         for k, v in self.store.items("outcome:"):
             with contextlib.suppress(TypeError, ValueError):
                 outcomes[k.removeprefix("outcome:")] = float(v)
-        snaps = sorted((v for _, v in self.store.items("pred:") if isinstance(v, dict) and v.get("key") and str(v.get("t") or "").isdigit()),
-                       key=lambda v: (int(v["t"]), str(v["key"])))
-        return snaps, outcomes
+        return outcomes
 
     @classmethod
     def calib_table(cls, snaps: list[dict], outcomes: dict[str, float]) -> tuple[bytes, int, int]:
@@ -27756,12 +28277,16 @@ class Bot:
     async def calib_files(self, full: bool = True) -> list:
         """/calib all and /export 校准 (1.154.68): the whole report as a text file — Telegram splits a long message into pieces hard
         to copy whole — and the snapshots it scores (calib_csv). full=False (plain /calib, 1.155.23): the daily 涨跌 cards' report
-        as the first file. Each reads every snapshot on the loop — a breath between them — and is made of them in a worker
-        thread (calibration_text_later, calib_table)."""
+        as the first file. Each reads every snapshot — a page at a time since 1.155.42, a breath between the two — and is made of
+        them in a worker thread (calibration_text_later, calib_table)."""
         stamp = self.export_stamp()
         text = await self.calibration_text_later(full)
         await asyncio.sleep(self.EXPORT_BREATH_S)
-        data, n, scored = await asyncio.to_thread(self.calib_table, *self.calib_rows())
+        rows, outcomes = await self.calib_rows_later()
+        try:
+            data, n, scored = await asyncio.to_thread(self.calib_table, rows, outcomes)
+        finally:
+            await self.window_drop(rows)
         snaps = Document(f"calib-snapshots-{stamp}.csv", data,
                          f"日涨跌卡的模型快照 {n} 条（{scored} 条已有收盘）：每 30 分钟一条——当时的公平价、σ、β、盘口价，和后来的收盘")
         if full:
@@ -29375,6 +29900,7 @@ class Bot:
                 "sim_taker_sweep": c.sim_taker_sweep, "sim_max_fair": c.sim_max_fair, "sim_after_hours_max_shares": c.sim_after_hours_max_shares,
                 "sim_open_quiet_minutes": c.sim_open_quiet_minutes,
                 "sim_against_move_sigmas": c.sim_against_move_sigmas, **({"sim_against_move_index": True} if c.sim_against_move_index else {}),
+                **({"sim_against_move_taker_session": True} if c.sim_against_move_taker_session else {}),  # (1.155.42: written while it is on)
                 **({"sim_no_odds_withdraw": c.sim_no_odds_withdraw} if c.sim_no_odds_withdraw else {}),
                 **({"sim_taker_hold": c.sim_taker_hold} if c.sim_taker_hold else {}), "sim_taker_hold_range": c.sim_taker_hold_range,
                 "sim_ways": ways, "sim_markets": kinds,
@@ -30506,23 +31032,41 @@ class Bot:
         """'标的午休' in the lunch break, else '标的未开盘': how the lines that keep a daily card to its session begin."""
         return "标的午休" if mk.lunch else "标的未开盘"
 
-    def sim_against_move(self, mk: SimMarket, side: str) -> str:
+    def sim_against_move(self, mk: SimMarket, side: str, taker: bool = False) -> str:
         """Why a side of a daily stock card is not bought now, and a resting order there withdrawn (SIM_AGAINST_MOVE_SIGMAS,
         1.120.0): the day's move — the live print in session, the proxy's after hours — has gone against it by that
         many daily σ. The model is driftless: a stock down 10% on the day still gets the 涨 side priced off σ alone,
         and a bid there is hit by whoever sells into the fall first (11-05: SK Hynix 涨 bought at 10¢, the proxy
         −10% on the day, −28% on the week). The index cards only with SIM_AGAINST_MOVE_INDEX: /calib finds their
-        low buckets paying more often than priced. "" otherwise."""
+        low buckets paying more often than priced. "" otherwise.
+        ``taker``: asked for a taker buy (sim_taker_pick). With SIM_AGAINST_MOVE_TAKER_SESSION (1.155.42, off by default)
+        the rule is the in-session taker's alone — the card priced from the spot (in_session True; the lunch break is not):
+        a buy after hours, a resting order to place and one already resting are not judged by it. The owner's real fills
+        to 12-23: the in-session buys against the day's move since 11-09 won 15 of 214 where the model said 31% (−$1,232);
+        over the same weeks the buys against it after hours won 23 of 54 (+$502) and the resting orders against it made $529
+        on 144 — the rule as it was refuses all three alike. None of those in-session buys was a daily σ against the move
+        (0.8 the most): it takes a small count to refuse them. Replayed on the whole day's σ the rule counts in (each card's
+        and day's, from the calibration snapshots): 0.1 refuses 195 of the 214 (11 won, −$1,106), 0.25 129 (8 won, −$327),
+        0.5 19 — the buys lose at every count, a few 85¢ wins moving the money about. 96 of the 214 were the index cards',
+        refused only with SIM_AGAINST_MOVE_INDEX. Before 11-09 the same buys paid (31 of 83, +$2,319): a choice for the
+        owner, off by default."""
         sigmas = self.config.sim_against_move_sigmas
         if not sigmas or mk.kind != "close" or mk.move is None or not mk.sigma_day:
+            return ""
+        narrow = self.config.sim_against_move_taker_session
+        if narrow and not (taker and mk.in_session is True):
             return ""
         if mk.key in PREDICT_KEYS.values() and not self.config.sim_against_move_index:
             return ""
         against = mk.move < 0 if side == "up" else mk.move > 0 if side == "down" else False
         if not against or abs(mk.move) < sigmas * mk.sigma_day - 1e-12:
             return ""
+        name = mk.sides[0 if side == "up" else 1]
+        if narrow:  # (two decimals: the counts that matter in session are fractions of a σ)
+            return (f"今日已{'跌' if mk.move < 0 else '涨'} {abs(mk.move) * 100:.1f}%、{abs(mk.move) / mk.sigma_day:.2f} 个日 σ，"
+                    f"盘中不吃{name}（SIM_AGAINST_MOVE_SIGMAS，只管盘中吃单）")
         return (f"今日已{'跌' if mk.move < 0 else '涨'} {abs(mk.move) * 100:.1f}%、{abs(mk.move) / mk.sigma_day:.1f} 个日 σ，"
-                f"不买{mk.sides[0 if side == 'up' else 1]}、挂着的撤掉（SIM_AGAINST_MOVE_SIGMAS）")
+                f"不买{name}、挂着的撤掉（SIM_AGAINST_MOVE_SIGMAS）")
 
     def sim_open_quiet(self, mk: SimMarket, now_ms: int) -> str:
         """Why no new order goes on a daily card now, and a resting one is withdrawn: its underlying opens — the day's
@@ -31992,7 +32536,7 @@ class Bot:
         if not why and self.sim_taker_hold_left(mk, side, now_ms) > 0:
             why = f"净优势要连续保持 {self.sim_taker_hold(mk):g} 秒才吃（{self.sim_taker_hold_name(mk)}）"  # one wording: noted once, not every look
         if why:
-            self.sim_note_block(tid, mk, "吃" + mk.sides[0 if side == "up" else 1], q["cost"], why, now_ms)
+            self.sim_note_block(tid, mk, "吃" + mk.sides[0 if side == "up" else 1], q["cost"], why, now_ms, shares=q["got"])
             return
         if held is not None:
             new_tid = self.sim_rekey(tid, held)
@@ -32049,7 +32593,7 @@ class Bot:
         order and exposure limits and the balance too — the most they do (whole shares, the cheapest asks first), so
         a limit bounds the order instead of refusing it: 300 shares at a 77¢ cap are $231, over a $100 order limit;
         129 are not. (the quote, "" | why nothing may be bought)."""
-        quiet = self.sim_quiet(mk.settle, now_ms) or self.sim_open_quiet(mk, now_ms) or self.sim_against_move(mk, side)  # 1.120.0: not against the day's move
+        quiet = self.sim_quiet(mk.settle, now_ms) or self.sim_open_quiet(mk, now_ms) or self.sim_against_move(mk, side, taker=True)  # 1.120.0: not against the day's move
         if quiet:
             return q, quiet
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
@@ -32304,9 +32848,10 @@ class Bot:
         counts a taker's limit."""
         return float(trade.get("price") or 0)
 
-    def sim_note_block(self, tid: str, mk: SimMarket, label: str, price: float, why: str, now_ms: int) -> None:
+    def sim_note_block(self, tid: str, mk: SimMarket, label: str, price: float, why: str, now_ms: int, shares: float | None = None) -> None:
         """Remember a paper buy the group cap refused (per driver, the latest per market and side, a week), so the
-        journal can say what the rule kept out and what it would have cost."""
+        journal can say what the rule kept out and what it would have cost. ``shares`` (1.155.42): what a taker's quote
+        showed to buy at that cost — what it would have bought (sim_blocked_outcomes); none for a resting bid."""
         driver, name = market_driver(mk.kind, mk.key, mk.settle, mk.item)
         record = self.store.get(f"simblock:{driver}") or {}
         blocked = {k: v for k, v in (record.get("blocked") or {}).items()
@@ -32320,6 +32865,7 @@ class Bot:
             return
         blocked[tid] = {"at": now_ms, "market": mk.market, "item": mk.item, "label": label, "price": price, "why": why,
                         "first": int((old or {}).get("first") or now_ms), "kind": mk.kind, "key": mk.key,  # (the filter's card and kind: 1.107.0)
+                        **({"shares": round(float(shares), 6)} if shares and shares > 0 else {}),
                         **({"window": True} if (mk.settle or {}).get("window") else {})}
         if len(blocked) > 20:
             for key in sorted(blocked, key=lambda k: int(blocked[k].get("at") or 0))[:len(blocked) - 20]:
@@ -33294,7 +33840,7 @@ class Bot:
                 "source": "币安现货 1 分钟 K 线" if source == "spot" else "币安合约指数 1 分钟 K 线",
                 "follow": tally_follow(rows),                                                    # 1.144.0: 跟随还是反转
                 "fills": tally_fills(rows, fill_rows),                                           # 1.144.0: 预挂成交的那一边
-                "streak_fills": tally_streaks(rows, fill_rows, tally_lag(card))}                 # 1.154.38: 预挂按前面连涨 / 连跌的场数 (1.154.85: as known at the order)
+                "streak_fills": tally_streaks(rows, fill_rows)}                                  # 1.154.38: 预挂按前面连涨 / 连跌的场数 (1.155.42: as known at the open)
 
     def tally_fetch(self, source: str, symbol: str, chunks: list[int]) -> None:
         """The candle chunks read in the background, three at a time (tally_gate): one not read yet, one still filling; one
@@ -33342,9 +33888,8 @@ class Bot:
 
     def tally_fill_rows(self, card: Any, starts: set, ledger: list | None = None) -> list[dict]:
         """The pre-open mode's ledger records with a fill in the card's windows starting at ``starts`` (tally_fills): the window's
-        start, the shares filled a side, the price, Predict's result where the record keeps it (u / d / s, else ""), and when the
-        record was made — its orders decided (created_ms; 0 when it kept none: 1.154.85, tally_streaks). ``ledger``: the records
-        to look through in place of every one (1.154.51)."""
+        start, the shares filled a side, the price and Predict's result where the record keeps it (u / d / s, else "").
+        ``ledger``: the records to look through in place of every one (1.154.51)."""
         from preopen import has_fill, quote_of, window_of
         out = []
         for pair in self.preopen_rows() if ledger is None else ledger:
@@ -33356,7 +33901,7 @@ class Bot:
             q = quote_of(pair)
             if q["filled"] > 0:
                 out.append({"s": start, "up": q["filled_up"], "down": q["filled_down"], "price": q["price"],
-                            "result": {"up": "u", "down": "d", "split": "s"}.get(q["result"], ""), "at": int(pair.get("created_ms") or 0)})
+                            "result": {"up": "u", "down": "d", "split": "s"}.get(q["result"], "")})
         return out
 
     def tally_official(self, card: Any, starts: set, ledger: list | None = None) -> dict[int, str]:
@@ -33586,11 +34131,19 @@ class Bot:
             put("挂单效率", name, {"记录": value})
         for x in mk["reasons"]:
             put("挂单撤单原因", x["why"], {"记录": x["n"]})
+        # 1.155.42: a refused taker buy and a refused resting bid apart (sim_blocked_outcomes) — the first line's 盈亏 is the
+        # takers' alone, a resting bid's is what its shares filled in full would have made and says so on its line
         bl = analysis["blocked"]
-        put("被拦下的机会", f"最近一周 {bl['n']} 次，市场已出结果 {bl['settled']} 次，按 {bl['shares']:g} 份算",
+        tk, bm = bl["taker"], bl["maker"]
+        put("被拦下的机会", f"最近一周 {bl['n']} 次，市场已出结果 {bl['settled']} 次（盈亏只算吃单：挂单能成交多少无从知道）",
             {"记录": bl["n"], "已结算": bl["settled"], "赢": bl["wins"], "输": bl["losses"], "平": bl["ties"], "盈亏": r4(bl["pnl"])})
+        put("被拦下的机会", "其中吃单：按当时盘口能买到的份数算" + (f"（{tk['unsized']} 次是 1.155.42 之前记的，按 {bl['shares']:g} 份）" if tk["unsized"] else ""),
+            {"记录": tk["n"], "已结算": tk["settled"], "赢": tk["wins"], "输": tk["losses"], "平": tk["ties"], "盈亏": r4(tk["pnl"])})
+        put("被拦下的机会", f"其中挂单：盈亏是每次 {bl['shares']:g} 份全部成交才有的数（上限，不是预期）",
+            {"记录": bm["n"], "已结算": bm["settled"], "赢": bm["wins"], "输": bm["losses"], "平": bm["ties"], "盈亏": r4(bm["pnl"])})
         for r in bl["rows"]:
-            put("被拦下的机会", f"{when(r['at'])} {r['item']} {r['label']} @{r['price'] * 100:.1f}¢",
+            size = f"（挂单，{r['shares']:g} 份全部成交才有）" if r["maker"] else f" × {r['shares']:g} 份"
+            put("被拦下的机会", f"{when(r['at'])} {r['item']} {r['label']} @{r['price'] * 100:.1f}¢{size}",
                 {"记录": 1, "已结算": 1, "赢": int(r["payout"] == 1), "输": int(r["payout"] == 0), "平": int(0 < r["payout"] < 1), "盈亏": r4(r["pnl"])})
         return "\ufeff" + out.getvalue()
 
@@ -34855,6 +35408,7 @@ class Bot:
                   "SIM_MARKET_BLEND": market_blend_text(c.sim_market_blend) or "none",
                   "SIM_OPEN_QUIET_MINUTES": str(c.sim_open_quiet_minutes), "SIM_NO_ODDS_WITHDRAW_MINUTES": str(c.sim_no_odds_withdraw),
                   "SIM_AGAINST_MOVE_SIGMAS": plain(c.sim_against_move_sigmas), "SIM_AGAINST_MOVE_INDEX": flag(c.sim_against_move_index),
+                  "SIM_AGAINST_MOVE_TAKER_SESSION": flag(c.sim_against_move_taker_session),
                   "SIM_MARKETS": "all" if c.sim_markets >= set(SIM_KINDS) else ",".join(k for k in SIM_KINDS if k in c.sim_markets),
                   "SIM_GROUP_USD": plain(c.sim_group_usd), "SIM_TAKER_SESSION": flag(c.sim_taker_session),
                   "SIM_TAKER_AFTER_HOURS_CENTS": f"{c.sim_taker_after_hours * 100:g}", "SIM_AFTER_HOURS_MAX_PRICE_CENTS": f"{c.sim_after_hours_max_price * 100:g}", "SIM_SKIP": ",".join(sorted(c.sim_skip)),
@@ -37133,7 +37687,8 @@ class Bot:
         then finding no pool."""
         predict = getattr(self, "predict", None)
         found = [*list(getattr(predict, "express_tasks", None) or ()), getattr(predict, "cold_task", None), self.__dict__.get("tally_job"),
-                 *list((self.__dict__.get("tally_tasks") or {}).values()), self.__dict__.get("stock_kr_task"), self.__dict__.get("price_look")]
+                 *list((self.__dict__.get("tally_tasks") or {}).values()), self.__dict__.get("stock_kr_task"), self.__dict__.get("price_look"),
+                 self.__dict__.get("wsample_job")]  # (1.155.42: the day's pruning of the samples, in slices)
         return [task for task in found if isinstance(task, asyncio.Task) and not task.done()]
 
     async def run(self) -> int:

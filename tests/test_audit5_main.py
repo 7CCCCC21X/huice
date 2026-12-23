@@ -277,31 +277,35 @@ async def lock_for_all() -> None:
     bot.store.close()
 
 
-# --- /tally: the run known when the orders were decided; Predict's result over the candles' --------------------------------------------
+# --- /tally: the run known as the window opens; Predict's result over the candles' ------------------------------------------------------
 def streak_as_known() -> None:
     five = 300_000
     # ups in fours, a missing candle after each: the window after three ups (i % 5 == 3) went up, the one after the gap (i % 5 == 0) too
     rows = [{"s": i * five, "e": (i + 1) * five, "r": "x" if i % 5 == 4 else "u"} for i in range(200)]
     fill = lambda i, up, down, lead: {"s": i * five, "up": up, "down": down, "price": 0.47, "result": "", "at": i * five - lead}
     bets = lambda lead: [fill(i, 10, 0, lead) if i % 5 == 3 else fill(i, 0, 10, lead) for i in range(200) if i % 5 in (0, 3)]
-    # decided as the window starts (a moment no pre-open order has — it is withdrawn before): the run right before it, as the page had it
-    hindsight = m.tally_streaks(rows, bets(0))
-    assert hindsight["verdict"] == "连 3 场以上的场次每份赚得比其余多（明显，超过 3σ）：翻倍有数据支持" and hindsight["double"]["windows"] == 40
-    # decided four minutes ahead, as the pre-open mode does: the window right before is still running — the run known ends one sooner
-    ahead = m.tally_streaks(rows, bets(4 * 60_000))
-    assert "翻倍有数据支持" not in ahead["verdict"], ahead["verdict"]  # (1.154.84: 翻倍有数据支持 — the same 40 bets, the run picked after them)
-    assert ahead["groups"][2]["windows"] == 40 and ahead["groups"][2]["one"]["won"] == 40, "after three ups the run known at the order was two"
-    assert ahead["double"]["windows"] == 39 and ahead["double"]["one"]["won"] == 0 and ahead["unknown"] == 1, ahead["double"]  # (window 0: before the range)
-    assert ahead["verdict"].startswith("连 3 场以上的场次每份赚得比其余少")
-    # a record without the moment it was made: not grouped by a guess, counted apart
-    untimed = m.tally_streaks(rows, [{**f, "at": 0} for f in bets(0)])
-    assert untimed["double"]["windows"] + untimed["rest"]["windows"] == 0 and untimed["unknown"] == 80
-    # a daily market's result is read off its noon candle, a minute after its end (tally_lag): not known in that minute
+    # 1.154.84 grouped the window after three ups under 连 3 场 and read 翻倍有数据支持 — by the run right before it, whose last window
+    # ends as this one starts: nothing decided before the open knows it. Known as it opens is the run one window sooner: two ups
+    known = m.tally_streaks(rows, bets(4 * 60_000))
+    assert "翻倍有数据支持" not in known["verdict"], known["verdict"]
+    assert known["groups"][2]["windows"] == 40 and known["groups"][2]["one"]["won"] == 40, "after three ups the run known at the open was two"
+    assert known["double"]["windows"] == 39 and known["double"]["one"]["won"] == 0 and known["unknown"] == 1, known["double"]  # (window 0: before the range)
+    assert known["verdict"].startswith("连 3 场以上的场次每份赚得比其余少")
+    # 1.155.42: whenever the orders were decided — as the window starts, minutes ahead (1.154.85 grouped by that moment: right for
+    # those), a day ahead as a card quoted at publication has them, or with no moment on the record at all (1.154.85: all 80 unknown)
     day = m.DAY_MS
+    for made in (bets(0), bets(24 * 3_600_000), [{**f, "at": 0} for f in bets(0)], [{k: v for k, v in f.items() if k != "at"} for f in bets(0)]):
+        assert m.tally_streaks(rows, made) == known, "the run known as a window opens does not depend on when its orders went out"
+    # the owner's /tally of 12-17 to 12-23: BTC 5 分 quoted 24 hours ahead. A day of ups, then a day of up and down in turn — the second
+    # day's windows grouped by the run known at their orders were all 连 4 场以上 (the day before's), while each opened on a single turn
+    quiet = [{"s": i * five, "e": (i + 1) * five, "r": "u" if i < 288 or i % 2 else "d"} for i in range(576)]
+    late = [{"s": i * five, "up": 10, "down": 0, "price": 0.47, "result": "", "at": (i - 288) * five} for i in range(300, 576)]
+    turn = m.tally_streaks(quiet, late)
+    assert turn["double"]["windows"] == 0 and turn["groups"][1]["windows"] == 276 and turn["unknown"] == 0, (turn["double"], turn["groups"][1]["windows"])
+    # a daily market the same: three days of ups known as the fifth opens (the fourth ends then)
     daily = [{"s": i * day, "e": (i + 1) * day, "r": "u"} for i in range(6)]
-    known = m.tally_known_runs(daily, m.tally_lag(m.tally_card("BTC-1D")))
-    assert m.tally_lag(m.tally_card("BTC-1D")) == 60_000 and m.tally_lag(m.tally_card("BTC-5M")) == 0
-    assert known(3 * day + 30_000) == ("u", 2) and known(3 * day + 60_000) == ("u", 3) and known(day) is None
+    assert m.tally_open_runs(daily) == {0: None, day: None, 2 * day: ("u", 1), 3 * day: ("u", 2), 4 * day: ("u", 3), 5 * day: ("u", 4)}
+    assert not hasattr(m, "tally_known_runs") and not hasattr(m, "tally_lag"), "the run known at the order, and its minute's lag, are gone with it"
     # Predict's 跌 where the bot holds it (the row's "o": tally_summary from tally_official), an up fill at 49¢ whose own record kept none
     w = [{"s": 0, "e": five, "r": "u"}, {"s": five, "e": 2 * five, "r": "u"}]
     m.tally_summary(w, {five: "d"})  # (as tally_payload runs it, before the fills)
@@ -310,9 +314,14 @@ def streak_as_known() -> None:
     sides = m.tally_fills(w, [{"s": five, "up": 100.0, "down": 0.0, "price": 0.49, "result": "", "at": five - 60_000}])
     assert (sides["up"]["decided"], sides["up"]["won"], sides["kline"]) == (1, 0, 0), sides
     # the texts say what the run is now
-    assert "下单那一刻已经结束的最近几场" in m.Bot.TALLY_STREAK_HEAD and "只按下单那一刻已经出了结果的场次算" in m.JOURNAL_PAGE
-    line = m.Bot.tally_verdict_line(ahead)
-    assert "另有 1 场不知道下单时前面连了几场" in line, line
+    assert "这一场开场前已经结束的最近几场，紧挨着的上一场到开场才结束、不算" in m.Bot.TALLY_STREAK_HEAD and "只按开场前已经出了结果的场次算" in m.JOURNAL_PAGE
+    assert "下单那一刻" not in m.Bot.TALLY_STREAK_HEAD and "下单那一刻" not in m.JOURNAL_PAGE and "下单时前面连了几场" not in m.JOURNAL_PAGE
+    assert "这一场开场前已经结束的最近几场，紧挨着的上一场不算" in m.JOURNAL_PAGE and "开场前最近结束的那一场平、没数据，或中间隔着休市" in m.JOURNAL_PAGE
+    line = m.Bot.tally_verdict_line(known)
+    assert "另有 1 场排在这段时间的最前面，前面连了几场要看更早的场次，没算进去" in line, line
+    # ...and the several cards' text when none of their fills has a group yet: the windows left out are told of there too
+    none = m.Bot.tally_cards_text(m.Bot, [], {"double": {"windows": 0}, "rest": {"windows": 0}, "pending": 0, "unknown": 2}, "近 7 天", [])
+    assert none.endswith("没有可统计的（另有 2 场排在这段时间的最前面，前面连了几场要看更早的场次）") and none.count("\n") == 1, none
 
 
 asyncio.run(pace_to_nothing())

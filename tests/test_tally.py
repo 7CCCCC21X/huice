@@ -74,9 +74,8 @@ FILLS = ([(i, 10, 0, 0.49, "") for i in range(13, 52, 2)] + [(i, 10, 0, 0.49, ""
 
 def ledger(fills: list) -> list[dict]:
     """Pre-open ledger records as quote_of reads them: BTC-5M windows of the day, the price, the shares filled a side, the result kept.
-    1.154.85: each made (created_ms) as its window starts — a moment the pre-open mode never has (its orders are withdrawn before),
-    the window right before it over then: the run 预挂按前面连涨 / 连跌 groups it by is the one right before it, as these figures
-    were made on (orders decided ahead, as the mode decides them: tests/test_audit5_main.py)"""
+    (1.155.42: created_ms — here the window's start — no longer places a window in 预挂按前面连涨 / 连跌: the run known as the
+    window opens does, whenever its orders were decided: tests/test_audit5_main.py)"""
     out = []
     for n, (k, up, down, price, result) in enumerate(fills):
         start = DAY0 + k * 300_000
@@ -132,37 +131,50 @@ def unit_checks():
     assert few["one"]["verdict"] == f"样本太少（不到 {m.TALLY_MIN_FILLS} 场），先别下结论" and few["levels"] == [{"price": 0.49, "n": 1, "won": 1, "expected": 0.5}]
     assert m.tally_fills(rows, [])["windows"] == 0 and m.tally_fills(rows, [])["price"] is None and m.tally_fills([], [])["one"]["z"] is None
     assert len(ledger(FILLS)) == len(FILLS)
-    # 1.154.38: 预挂按前面连涨 / 连跌的场数 — the filled windows by the run right before each (tally_follow's chain: a missing candle or
+    # 1.154.38: 预挂按前面连涨 / 连跌的场数 — the filled windows by the run before each (tally_follow's chain: a missing candle or
     # a gap breaks it), what a share made against the coin toss, with or against the run, the doubling rule's windows (3+) against the rest
-    res = "uuuddxuuuuux"
+    # 1.155.42: the run known as the window opens — the one the window two before it ends (tally_open_runs): the window right before
+    # ends as this one starts. Windows 0 … 12: three ups, two downs, no candle, five ups, a down, no candle
+    res = "uuuddxuuuuudx"
     run_rows = [{"s": i * 5, "e": i * 5 + 5, "r": r} for i, r in enumerate(res)]
-    # (1.154.85: decided — "at" — as the window starts: the run right before it is the one known then, tally_known_runs)
-    fl = lambda i, up, down, price=0.47, result="": {"s": i * 5, "up": up, "down": down, "price": price, "result": result, "at": i * 5}
-    st = m.tally_streaks(run_rows, [fl(1, 10, 0), fl(3, 10, 0), fl(5, 0, 10, result="u"), fl(6, 0, 10, 0.43), fl(9, 0, 10), fl(10, 10, 0), fl(10, 0, 10),
-                                    fl(11, 10, 0), fl(99, 10, 0)])  # (11: no result yet; 99: not the range's)
+    assert m.tally_open_runs(run_rows) == {0: None, 5: None, 10: ("u", 1), 15: ("u", 2), 20: ("u", 3), 25: ("d", 1), 30: ("d", 2), 35: ("", 0), 40: ("u", 1),
+                                           45: ("u", 2), 50: ("u", 3), 55: ("u", 4), 60: ("u", 4)}, m.tally_open_runs(run_rows)
+    fl = lambda i, up, down, price=0.47, result="": {"s": i * 5, "up": up, "down": down, "price": price, "result": result}
+    st = m.tally_streaks(run_rows, [fl(1, 10, 0), fl(4, 10, 0), fl(5, 0, 10, result="u"), fl(7, 0, 10, 0.43), fl(9, 10, 0), fl(10, 0, 10), fl(11, 10, 0), fl(11, 0, 10),
+                                    fl(12, 10, 0), fl(99, 10, 0)])  # (1: the run lies before the range; 12: no result yet; 99: not the range's)
     g = st["groups"]
-    assert [(x["windows"], x["shares"], x["ev"], x["pnl"], x["z"]) for x in g] == [(1, 10.0, 0.7, -4.3, -1.0), (1, 10.0, 0.3, 5.3, 1.0), (1, 10.0, 0.3, -4.7, -1.0),
+    assert [(x["windows"], x["shares"], x["ev"], x["pnl"], x["z"]) for x in g] == [(1, 10.0, 0.7, -4.3, -1.0), (1, 10.0, 0.3, -4.7, -1.0), (1, 10.0, 0.3, 5.3, 1.0),
                                                                                    (2, 20.0, 0.6, -9.4, -1.41), (1, 20.0, 0.6, 0.6, None)], g
     assert [(x["one"], x["with"], x["against"], x["both"]) for x in g] == [
-        ({"n": 1, "won": 0, "price": 0.43}, {"n": 0, "won": 0}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # after a missing candle: no run
-        ({"n": 1, "won": 1, "price": 0.47}, {"n": 1, "won": 1}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # after an up, filled up, won
-        ({"n": 1, "won": 0, "price": 0.47}, {"n": 1, "won": 0}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # after two downs, down filled, Predict said up
-        ({"n": 2, "won": 0, "price": 0.47}, {"n": 1, "won": 0}, {"n": 1, "won": 0}, {"n": 0, "pnl": 0.0}),     # after three ups: one with, one against
-        ({"n": 0, "won": 0, "price": None}, {"n": 0, "won": 0}, {"n": 0, "won": 0}, {"n": 1, "pnl": 0.6})], g  # after four: both sides, hedged
+        ({"n": 1, "won": 0, "price": 0.43}, {"n": 0, "won": 0}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # 7: two before had no candle — no run
+        ({"n": 1, "won": 0, "price": 0.47}, {"n": 1, "won": 0}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # 5: a down known, down filled, Predict said up
+        ({"n": 1, "won": 1, "price": 0.47}, {"n": 1, "won": 1}, {"n": 0, "won": 0}, {"n": 0, "pnl": 0.0}),     # 9: two ups known, filled up, won
+        ({"n": 2, "won": 0, "price": 0.47}, {"n": 1, "won": 0}, {"n": 1, "won": 0}, {"n": 0, "pnl": 0.0}),     # 4 and 10: three ups known — one with, one against
+        ({"n": 0, "won": 0, "price": None}, {"n": 0, "won": 0}, {"n": 0, "won": 0}, {"n": 1, "pnl": 0.6})], g  # 11: four known — both sides, hedged
     assert (st["double"]["windows"], st["double"]["pnl"], st["double"]["z"], st["rest"]["windows"], st["rest"]["pnl"], st["rest"]["z"]) == (3, -8.8, -1.41, 3, -3.7, -0.58), st
-    assert (st["rate_double"], st["rate_rest"], st["z"], st["pending"], st["at"]) == (-0.22, -0.1233, -0.29, 1, 3), st
+    assert (st["rate_double"], st["rate_rest"], st["z"], st["pending"], st["at"], st["unknown"]) == (-0.22, -0.1233, -0.29, 1, 3, 1), st
     assert st["verdict"] == f"样本太少（不到 {m.TALLY_MIN_FILLS} 场），先别下结论" and st["rest"]["one"]["price"] == 0.4567
-    # forty runs of four ups (a missing candle between): the fourth window filled up and won, the first filled down and lost — doubling
-    # after three would pay; the other way round, it would lose more
-    blocks = [{"s": i * 5, "e": i * 5 + 5, "r": "x" if i % 5 == 4 else "u"} for i in range(200)]
-    good = m.tally_streaks(blocks, [fl(i, 10, 0) if i % 5 == 3 else fl(i, 0, 10) for i in range(200) if i % 5 in (0, 3)])
-    # (1.154.85: the first window's own run lies before the range — not known here, counted apart: tally_known_runs)
+    # when the orders were decided does not matter (1.154.85 grouped by it; a card quoted a day ahead then read a day-old run)
+    assert st == m.tally_streaks(run_rows, [{**f, "at": 1} for f in (fl(1, 10, 0), fl(4, 10, 0), fl(5, 0, 10, result="u"), fl(7, 0, 10, 0.43), fl(9, 10, 0), fl(10, 0, 10),
+                                                                    fl(11, 10, 0), fl(11, 0, 10), fl(12, 10, 0), fl(99, 10, 0))])
+    # a closed market breaks it: right before the window (no run reaches it, whatever came earlier — the second window too), or one
+    # window back (the run known is from before the break)
+    shut = [{"s": 0, "e": 5, "r": "u"}, {"s": 50, "e": 55, "r": "u"}, {"s": 55, "e": 60, "r": "u"}, {"s": 60, "e": 65, "r": "u"}, {"s": 65, "e": 70, "r": "u"},
+            {"s": 100, "e": 105, "r": "u"}]
+    assert m.tally_open_runs(shut) == {0: None, 50: ("", 0), 55: ("", 0), 60: ("u", 1), 65: ("u", 2), 100: ("", 0)}, m.tally_open_runs(shut)
+    assert m.tally_open_runs([]) == {} and m.tally_open_runs(run_rows[:1]) == {0: None}
+    # forty runs of five ups (a missing candle between): the fifth window — three ups known as it opens — filled up and won, the
+    # second — nothing known, the missing candle two before — filled down and lost: doubling after three would pay; the other way
+    # round, it would lose more
+    blocks = [{"s": i * 5, "e": i * 5 + 5, "r": "x" if i % 6 == 5 else "u"} for i in range(240)]
+    good = m.tally_streaks(blocks, [fl(i, 10, 0) if i % 6 == 4 else fl(i, 0, 10) for i in range(240) if i % 6 in (1, 4)])
+    # (the range's second window: the run known as it opened lies before the range — not known here, counted apart)
     assert (good["double"]["windows"], good["rest"]["windows"], good["rate_double"], good["rate_rest"]) == (40, 39, 0.53, -0.47) and good["z"] > 3, good
     assert good["unknown"] == 1 and good["pending"] == 0, good
     assert good["verdict"] == "连 3 场以上的场次每份赚得比其余多（明显，超过 3σ）：翻倍有数据支持", good["verdict"]
-    bad = m.tally_streaks(blocks, [fl(i, 0, 10) if i % 5 == 3 else fl(i, 10, 0) for i in range(200) if i % 5 in (0, 3)])
+    bad = m.tally_streaks(blocks, [fl(i, 0, 10) if i % 6 == 4 else fl(i, 10, 0) for i in range(240) if i % 6 in (1, 4)])
     assert bad["verdict"] == "连 3 场以上的场次每份赚得比其余少（明显，超过 3σ）：翻倍会亏得更多" and bad["double"]["against"] == {"n": 40, "won": 0}, bad
-    even = m.tally_streaks(blocks, [fl(i, 10, 0) for i in range(200) if i % 5 in (0, 3)])
+    even = m.tally_streaks(blocks, [fl(i, 10, 0) for i in range(240) if i % 6 in (1, 4)])
     assert even["z"] == 0.0 and even["verdict"] == "连 3 场以上和其余每份赚得差不多：翻倍只是把仓位放大，没有额外的优势", even
     assert m.tally_streaks(run_rows, [])["double"]["windows"] == 0 and m.tally_streaks([], [])["z"] is None
 
@@ -230,14 +242,29 @@ async def run():
     fill_rows = bot.tally_fill_rows(m.tally_card("BTC-5M"), {r["s"] for r in day_rows()})
     assert p["streak_fills"] == m.tally_streaks(p["windows"], fill_rows), p["streak_fills"]
     assert p["streak_fills"]["double"]["windows"] + p["streak_fills"]["rest"]["windows"] == 50 and p["streak_fills"]["pending"] == 0, p["streak_fills"]
+    # 1.155.42, the day's fills by the run known as each window opens (the window two before it; worked by hand from STEPS and FILLS):
+    # 11 (the tie's fill, Predict's 50/50: +$0.10) and 12 (up, won: +$5.10) open on the five downs 6–10 — 连 4 场以上, 12 against the
+    # run; 13 (two levels up, 20 shares, lost: −$9.70) opens on the tie — no run; from 14 on the window two before is one up or one
+    # down by itself, the fill's own side when it won (14–20 even, 81–89 odd: 9 with the run, all won) and the other when it lost
+    # (15–51 odd, 52–80 even: 34 against, none won); the four hedged windows +$2.60 together
+    sf = p["streak_fills"]
+    assert [(g["name"], g["windows"], g["shares"], g["ev"], g["pnl"]) for g in sf["groups"]] == [
+        ("前面没有连续", 1, 20.0, 0.3, -9.7), ("连 1 场", 47, 510.0, 5.3, -127.7), ("连 2 场", 0, 0.0, 0.0, 0.0), ("连 3 场", 0, 0.0, 0.0, 0.0),
+        ("连 4 场以上", 2, 20.0, 0.2, 5.2)], sf["groups"]
+    one = sf["groups"][1]
+    assert (one["one"], one["with"], one["against"], one["both"], one["z"]) == ({"n": 43, "won": 9, "price": 0.4896}, {"n": 9, "won": 9}, {"n": 34, "won": 0},
+                                                                                {"n": 4, "pnl": 2.6}, -3.75), one
+    assert (sf["groups"][4]["one"], sf["groups"][4]["with"], sf["groups"][4]["against"]) == ({"n": 1, "won": 1, "price": 0.49}, {"n": 0, "won": 0}, {"n": 1, "won": 1})
+    assert (sf["double"]["windows"], sf["double"]["pnl"], sf["rest"]["windows"], sf["rest"]["shares"], sf["rest"]["pnl"]) == (2, 5.2, 48, 530.0, -137.4), (sf["double"], sf["rest"])
+    assert (sf["rate_double"], sf["rate_rest"], sf["z"], sf["unknown"]) == (0.26, -0.2592, 1.44, 0), sf
     assert m.tally_streaks(day_rows(), fill_rows)["pending"] == 1, "without Predict's result the tie waits, as before"
     assert p["fills"]["both"] == {"n": 4, "uneven": 3, "heavy_won": 2} and (p["fills"]["unknown"], p["fills"]["split"]) == (0, 1) and p["checks"]["n"] == 2
     assert bot.tally_fill_rows(m.tally_card("ETH-5M"), {DAY0 + k * 300_000 for k in range(120)}) == []  # another card's windows: none of these
     kept = ledger([(13, 10, 0, 0.49, "up"), (14, 0, 0, 0.49, ""), (15, 0, 10, 0.49, "split")])  # the result the ledger keeps reaches the stat; an unfilled record is none
     bot.preopen_rows = lambda: kept
-    assert bot.tally_fill_rows(m.tally_card("BTC-5M"), {DAY0 + k * 300_000 for k in range(120)}) == [  # (1.154.85: when the record was made, "at")
-        {"s": DAY0 + 13 * 300_000, "up": 10.0, "down": 0.0, "price": 0.49, "result": "u", "at": DAY0 + 13 * 300_000},
-        {"s": DAY0 + 15 * 300_000, "up": 0.0, "down": 10.0, "price": 0.49, "result": "s", "at": DAY0 + 15 * 300_000}]
+    assert bot.tally_fill_rows(m.tally_card("BTC-5M"), {DAY0 + k * 300_000 for k in range(120)}) == [  # (1.155.42: without when the record was made)
+        {"s": DAY0 + 13 * 300_000, "up": 10.0, "down": 0.0, "price": 0.49, "result": "u"},
+        {"s": DAY0 + 15 * 300_000, "up": 0.0, "down": 10.0, "price": 0.49, "result": "s"}]
     bot.preopen_rows = lambda: rows
     # the range: a future day is today; more than TALLY_MAX_DAYS days are cut to the last ones; yesterday and the last 7 days
     assert (bot.tally_payload("BTC-5M", "2026-12-01", "2026-12-05")["from"], bot.tally_payload("BTC-5M", "2026-12-01", "2026-12-05")["to"]) == ("2026-11-08", "2026-11-08")
@@ -334,10 +361,15 @@ async def browser_check(bot):
                          "这些成交均价 48.9¢：成交那边赢的占比要高过 48.9% 才赚钱", "45 场还没有官方结果，按 K 线算", "另有 1 场官方 50/50，没算进去",
                          "两边都成交的 4 场两边对冲，不算输赢（其中两边不一样多的 3 场，多的那边赢 2 场）", "按价格档",  # 1.144.0
                          "预挂按前面连涨 / 连跌的场数", "连 3 场以上合计", "其余合计", "顺着方向赢", "逆着方向赢",
-                         "连 1 场\t48\t530\t+1.1¢ → −25.9¢", "9/44（20%） 保本49%", "0/35（0%）", "样本太少（不到 20 场），先别下结论",  # (after a run of 3+ the tie's alone)
-                         "连 4 场以上\t1\t10\t+1.0¢ → +1.0¢", "前面 = 下单那一刻已经结束的最近几场", "只按下单那一刻已经出了结果的场次算",  # 1.154.85
+                         # (1.155.42: by the run known as the window opens — the figures worked by hand above)
+                         "前面没有连续\t1\t20\t+1.5¢ → −48.5¢\t−$10.00（−1.0σ）\t0/1（0%） 保本49%", "连 1 场\t47\t510\t+1.0¢ → −25.0¢\t−$133.00（−3.8σ）\t9/43（21%） 保本49%\t9/9（100%）\t0/34（0%）\t4 场 +$2.60",
+                         "连 4 场以上\t2\t20\t+1.0¢ → +26.0¢\t+$5.00（+0.7σ）\t1/1（100%） 保本49%\t—\t1/1（100%）", "其余合计\t48\t530\t+1.1¢ → −25.9¢\t−$143.00（−3.9σ）\t9/44（20%） 保本49%",
+                         "连 3 场以上每份 +26.0¢，其余每份 −25.9¢，相差 +1.4σ → 样本太少（不到 20 场），先别下结论",
+                         "前面 = 这一场开场前已经结束的最近几场，紧挨着的上一场不算", "只按开场前已经出了结果的场次算", "“前面没有连续”= 开场前最近结束的那一场平、没数据，或中间隔着休市",
                          "“连 3 场以上合计”就是翻倍规则会翻倍的那些场", "“顺着方向”= 前面连涨时成交在涨那边"):  # 1.154.38
                 assert want in text, (want, text)
+            for gone in ("下单那一刻", "不知道下单时前面连了几场"):  # (1.154.85's wording: the run known at the first order)
+                assert gone not in text, gone
             assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), "no sideways scroll with the new tables"
             # 1.143.1: a dot tapped says its window; only the mismatches on request; a range of days: a row a day, the dots of the day picked
             await page.locator("#tally .tdots .tdot").nth(6).click()

@@ -58,6 +58,11 @@ def make_bot(key: str = KEY, real: bool = True):
     plain = bot.journal_payload
     bot.journal_payload = lambda full=False, history=None: built.append("full" if full else "list") or plain(full, history)
     bot.window_csv = lambda rows=None: built.append("samples") or "t,card\n"
+
+    async def samples_file():  # (1.155.42: what a request makes samples.csv by, ahead of its route — WebServer.warm_samples; window_csv is the route's own)
+        built.append("samples")
+        return b"t,card\n", 0, 0, 0
+    bot.samples_file = samples_file
     return bot, state, built
 
 
@@ -249,7 +254,9 @@ async def telegram() -> None:
         # /samples
         rows = [{"t": NOW - 1000, "card": "BTC-15M", "kind": "window", "slug": "btc-1", "start": NOW - 60_000, "end": NOW + 840_000, "left": 840,
                  "up": 0.55, "mkt": 0.5, "result": None}]
-        bot.window_rows = lambda: list(rows)
+        del bot.samples_file, bot.window_csv  # (the bot's own again: /samples makes its file of the samples kept — 1.155.42, in slices)
+        bot.store.put("wsample:btc-1:840", dict(rows[0]))
+        bot.window_rows = lambda: 1 / 0  # (never in one piece)
         told = await bot.cmd_samples(None)
         assert isinstance(told, str) and "样本导出这段时间不做" in told and "/samples 强制" in told, told
         assert isinstance(await bot.cmd_samples(req("/samples", "强制")), m.Document)
