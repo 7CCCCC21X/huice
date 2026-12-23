@@ -380,19 +380,21 @@ async def double_cancel():
     assert ((bot.store.get(f"sim:{tid}") or {}).get("live") or {}).get("order_id") == fresh["live"]["order_id"], bot.store.get(f"sim:{tid}")
 
     # (5) /live cancel all (the emergency stop) beside a pass with the same cancel: one removal, whichever path asked first. The pass did:
-    # the command leaves that request alone, and its reply counts it as sent and awaiting Predict's word — not "尚未发出"
+    # the command leaves that request alone, and its reply counts it as sent and awaiting Predict's word — not "尚未发出" (fair 56¢:
+    # neither side is worth an order — at 40¢ the pass also quotes 跌, and that one may not have reached Predict yet: counted, rightly)
     bot, tid, t, oid, n = await resting("maker", SIM_MAKER_EXIT_CENTS="5")
     rm = Held(bot.live.api, "remove_orders", lambda ids: list(ids) == [oid])
     T1 = NOW + 5_000
-    lane = asyncio.create_task(hsi_pass(bot, T1, 0.40))
+    lane = asyncio.create_task(hsi_pass(bot, T1, 0.56))
     await asyncio.wait_for(rm.came[0].wait(), WAIT)
+    assert [k for k, v in bot.sim_trades().items() if v is not t] == [], sorted(bot.sim_trades())
     asking = asyncio.create_task(bot.live_cancel_command(["all"], T1 + 100))
     await until(asking, rm.came[1])
     assert not rm.came[1].is_set(), "a second removal of the same order"
     reply = await asking
     rm.go[0].set(); await lane
     await bot.live_fills_wait()
-    assert "1 笔撤单请求已发送、待确认" in reply and "尚未发出" not in reply and reply.startswith("⏳"), reply
+    assert reply.startswith("⏳ 策略挂单 1 笔") and "1 笔撤单请求已发送、待确认" in reply and "尚未发出" not in reply, reply
     ended_once(bot, t, oid, n, T1 + 100)
     assert abs(bot.live_reserved(t)) < 1e-9, bot.live_reserved(t)  # its fills read (nothing filled): nothing reserved
     # ...the command did (1.155.46, the tenth outside review, P1-003: by the order's id, at once — it read the open list first, and the

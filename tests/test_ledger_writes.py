@@ -1078,8 +1078,8 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             other.execute("COMMIT")
             other.close()
             self.assertFalse(ctl.asks(), "(its next try is still ahead: the clock stands)")
-            ctl.ledger.keep, plain = (lambda rows=(), plain=ctl.ledger.keep: (asked.append(1), plain(rows))[1]), ctl.ledger.keep
             asked = []
+            ctl.ledger.keep = lambda rows=(), plain=ctl.ledger.keep: (asked.append(1), plain(rows))[1]
             ctl.keep_on_stop = True
             ctl.stop.set()
             await bot.preopen_task
