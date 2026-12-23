@@ -5337,10 +5337,11 @@ class Controller:
         return self.loss_stop(mine) if line else ""  # 1.155.12: this mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD)
 
     def blocked(self) -> str:
-        """Why nothing new goes out: stopping, an operator's stop (withdrawing), or the account not verified yet."""
+        """Why nothing new goes out: stopping, an operator's stop (withdrawing), the bot's token asked about again (1.155.44,
+        LiveBot.telegram_doubt: seconds, at a start — what rests is withdrawn at its time meanwhile), or the account not verified yet."""
         if self.stopped():
             return "进程或预挂模式停止中"
-        if why := self.withdrawing():
+        if why := self.withdrawing() or getattr(self.owner, "telegram_doubted", ""):
             return why
         return "账户未就绪" if not self.owner.live.ready else ""
 

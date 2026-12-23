@@ -2299,6 +2299,8 @@ class Chain:
                     raise
                 except Exception as error:
                     raise TxNotSent(f"交易记录没写下来，交易没发出（{core.clean_error(error) or type(error).__name__}）") from error
+                if ORDERS_SHUT:  # (shut while the note was written)
+                    raise TxNotSent(f"{ORDERS_SHUT}，交易没发出")
             # 1.150.0 (audit RDM-UNSENT-AS-SENT): the node's ANSWER to the raw transaction is told from a lost one. A refusal
             # (TX_REFUSED: no BNB for the gas, underpriced, a full pool) means it was never broadcast and cost nothing, yet it
             # counted as a sent failure — an hour's wait (README promised 5 分钟后再试 for 交易没发出去的) also when the wallet
@@ -10200,19 +10202,37 @@ class LiveBot(core.Bot):
         """1.155.44: which orders on the book this bot cannot tell for its own now, and what withdraws them: "" as a rule. With STATE_DB
         the variable that is wrong, every strategy's — this run began on a new, empty database. The pre-open mode's, its ledger file
         unreadable — its start failing, or, the mode off, the look for what it left there — or those a hand-over left (they are in
-        memory, and asked for at every new try: preopen_start_failed). Never withdrawn here: the account's own list holds the
-        orders placed by hand as well — that is /live cancel account's to be asked for."""
+        memory, and asked for at every new try: preopen_start_failed), or those of a file a new one has replaced (preopen_lost).
+        Never withdrawn here: the account's own list holds the orders placed by hand as well — that is /live cancel account's to
+        be asked for."""
         how = "要现在就撤，发 /live cancel account（账户上的挂单全部撤掉，手动挂的也在内）"
         if "STATE_DB" in self.config.safe_names:
             return f"STATE_DB 填错，读不到原来的记录：机器人认不出账户上哪些挂单是自己的，不会自动撤。{how}；不撤的话，预挂的单到各自的签名时间自动失效"
-        if getattr(self, "preopen", None) is not None:
+        if getattr(self, "preopen", None) is None:
+            if (handed := getattr(self, "preopen_handed", None)) is not None:
+                if (said := self.preopen_left_said(handed)) != "本模式的挂单已撤":
+                    return f"预挂没启动成功，{said}。{how}"
+            elif why := getattr(self, "preopen_start_why", "") or getattr(self, "preopen_left_why", ""):
+                return f"预挂的账本打不开（{why}）：认不出哪些挂单是预挂的，没法单独撤。{how}；不撤的话，到各自的签名时间自动失效"
+        seen = self.preopen_lost()
+        return f"预挂的账本换过新文件，旧账本里还挂着的单机器人认不出来，没法单独撤：{seen}。{how}；不撤的话，到各自的签名时间自动失效" if seen else ""
+
+    def preopen_lost(self) -> str:
+        """What the account shows of the orders on a pre-open ledger a new file has replaced (preopen_blind_note), "" for nothing. They are
+        on no record: the mode, running, quotes their windows again and they are withdrawn as orders nobody explains on its markets
+        (live_orphan_sweep) — paused, stopped or switched off it quotes none, and they rest until their signed expiry. Looked for as
+        long as one of them may rest: the days that mode quotes ahead (the note's time less the late fills' own window)."""
+        try:
+            note = self.store.get(self.PREOPEN_BLIND)
+        except Exception as error:  # (a stop's answer is not lost over this)
+            LOG.warning("预挂账本换过文件的标记没读出来：%s", core.clean_error(error) or type(error).__name__)
             return ""
-        if (handed := getattr(self, "preopen_handed", None)) is not None:
-            said = self.preopen_left_said(handed)
-            return "" if said == "本模式的挂单已撤" else f"预挂没启动成功，{said}。{how}"
-        if why := getattr(self, "preopen_start_why", "") or getattr(self, "preopen_left_why", ""):
-            return f"预挂的账本打不开（{why}）：认不出哪些挂单是预挂的，没法单独撤。{how}；不撤的话，到各自的签名时间自动失效"
-        return ""
+        until = int(note.get("until") or 0) if isinstance(note, dict) else 0
+        if self.market.now_ms() >= until - self.LIVE_LATE_FILLS_WINDOW_MS:
+            return ""
+        if n := len(self.live_unknown_open):
+            return f"账户上有 {n} 张没有记录的挂单，可能就是它们"
+        return "" if self.live_synced_at else "账户的挂单列表还没读到，不知道有没有"
 
     def safe_told(self) -> str:
         return core.safe_text(self.config, self.preopen_unseen())
@@ -11107,6 +11127,10 @@ class LiveBot(core.Bot):
                         elif unsettled:  # 1.154.26: ...or windows with fills whose result nobody has booked (preopen.awaiting_result)
                             self.preopen_start(wind_down="预挂模式关着，但还有已成交的场次没结算")
                             self.preopen.wound_told = True  # (nothing of it rests: no "挂单已全部撤完" notice again at every start)
+                        elif left is not None:
+                            # 1.155.44: the file reads and nothing of it rests: a start that failed before the mode was switched off is
+                            # over — every stop said until the next restart that the ledger does not open (preopen_unseen)
+                            self.preopen_start_why, self.preopen_start_tries = "", 0
                     except Exception as error:
                         await self.preopen_start_failed(error)  # 1.155.44: as a start with the mode on
 
@@ -11144,16 +11168,17 @@ class LiveBot(core.Bot):
         1.154.26 — preopen.awaiting_result). Either starts a controller that only winds down (preopen_apply). None when the
         file does not read (1.155.10, A R02: it was (0, 0) — nothing to wind down, and nothing looked again until the next
         settings save or restart, while the orders it holds rested until their signed expiry)."""
-        from preopen import awaiting_finals, awaiting_result, read_rows, resting_orders
+        from preopen import archive_rows, awaiting_finals, awaiting_result, read_rows, resting_orders
         try:
             rows = read_rows(self.config.preopen.db)
+            held = bool(rows) or archive_rows(self.config.preopen.db) > 0  # (1.155.44: all of them archived: the same file still)
         except Exception as error:
             self.preopen_left_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_unseen
             self.preopen_blind_note(None)
             LOG.warning("预挂记录读取失败（有没有要撤的旧单暂时不知道，过一会儿再读）：%s", self.preopen_left_why)
             return None
         self.preopen_left_why = ""
-        self.preopen_blind_note(bool(rows))
+        self.preopen_blind_note(held)
         if not rows:
             return 0, 0
         now = self.market.now_ms()
@@ -11755,21 +11780,24 @@ class LiveBot(core.Bot):
 
     def preopen_blind_note(self, held: bool | None) -> None:
         """1.155.44: the pre-open mode's ledger file did not read (``held`` None), or did: with records in it (True) or none (False).
-        A file that does not read is noted in the bot's own database. Its records back, the note goes; an empty ledger in its place
-        (PREOPEN_DB on a new file, as the notice advises): the fills in the old one are on no record any more, and the note
-        stands until none of them can be taken for a late fill of the original strategy's (PREOPEN_BLIND_MS). A note the bot's
-        database does not take stops nothing: the mode starts, or waits for its next try, all the same."""
+        Kept in the bot's own database: {"down": since when it does not read, "until": how long a replaced file's fills matter}. A
+        file that does not read is noted "down"; its records back, that goes; an empty ledger in its place (PREOPEN_DB on a new
+        file, as the notice advises): the fills in the old one are on no record any more, and that stands until none of them can be
+        taken for a late fill of the original strategy's (PREOPEN_BLIND_MS) — whatever the new file does meanwhile: one failed read
+        of it (a database locked for a moment) ended it, and the old file's fills were booked. A note the bot's database does not
+        take stops nothing: the mode starts, or waits for its next try, all the same."""
         try:
-            note = self.store.get(self.PREOPEN_BLIND)
-            noted, now = isinstance(note, dict), self.market.now_ms()
-            until = int(note.get("until") or 0) if noted else 0
+            note, now = self.store.get(self.PREOPEN_BLIND), self.market.now_ms()
+            note = note if isinstance(note, dict) else {}
+            new = {"until": note["until"]} if now < int(note.get("until") or 0) else {}
             if held is None:
-                if not noted or until:
-                    self.store.put(self.PREOPEN_BLIND, {"since": now})
-            elif noted and (now >= until if until else held):
+                new["down"] = note.get("down") or now
+            elif note.get("down") and not held:
+                new["until"] = now + self.PREOPEN_BLIND_MS
+            if new and new != note:
+                self.store.put(self.PREOPEN_BLIND, new)
+            elif note and not new:
                 self.store.delete_keys([self.PREOPEN_BLIND])
-            elif noted and not until:
-                self.store.put(self.PREOPEN_BLIND, {**note, "until": now + self.PREOPEN_BLIND_MS})
         except Exception as error:
             LOG.warning("预挂账本换过文件的标记没记下来：%s", core.clean_error(error) or type(error).__name__)
 
@@ -11780,9 +11808,11 @@ class LiveBot(core.Bot):
         if self.preopen_fills_why:
             return f"预挂的账本读不出来（{self.preopen_fills_why}）"
         note = self.store.get(self.PREOPEN_BLIND)
-        until = int(note.get("until") or 0) if isinstance(note, dict) else -1
-        return ("" if until < 0 or until and self.market.now_ms() >= until
-                else "预挂的账本换过新文件，旧账本里的成交不在记录里" if until else "预挂的账本打不开")
+        if not isinstance(note, dict):
+            return ""
+        if note.get("down"):
+            return "预挂的账本打不开"
+        return "预挂的账本换过新文件，旧账本里的成交不在记录里" if self.market.now_ms() < int(note.get("until") or 0) else ""
 
     def preopen_filled(self, days: int = 30) -> dict[tuple[str, int], float]:
         """The pre-open mode's fills by outcome (preopen.fills_by_outcome): recorded shares to the positions reconciliation —
@@ -11907,7 +11937,7 @@ class LiveBot(core.Bot):
         return self.preopen.status() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
-    telegram_doubted = ""   # ...and why nothing is placed until its last word: refused, asked again (telegram_doubt); "" otherwise
+    telegram_doubted = ""   # ...and why nothing is placed while a refused one is asked about again (telegram_doubt); "" otherwise
 
     def telegram_doubt(self, why: str) -> None:
         """Bot.telegram_doubt: no order, no transaction from the token's first refusal on — ten seconds and more pass before it is
@@ -11919,10 +11949,10 @@ class LiveBot(core.Bot):
         core.GC_WATCH.start()  # (1.154.43: before the pre-open ledger is read — its records are set aside from the collector as they come: GcWatch.set_aside)
         check = self.telegram_check()
         try:
-            # 1.155.44: Telegram's word on the token first (Bot.telegram_first) — a moment as a rule; out of reach, no longer than this
+            # 1.155.44: Telegram's word on the token first (Bot.telegram_first) — a moment as a rule; out of reach, no longer than this. Nor
+            # longer for one it refuses: the last word on that comes ten seconds and more later, and what begins here withdraws at its
+            # time meanwhile and places nothing (telegram_doubt: Controller.blocked, live_send_hold, ORDERS_SHUT)
             await asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S)
-            if self.telegram_doubted:
-                await asyncio.wait({check})
             await self.preopen_apply()  # PREOPEN_15M as the environment and the control page's saved values say at the start
             self.rules_start()
             self.preopen_share_start(self.PREOPEN_SHARE_DELAY_S)  # 1.154.53: the archive's counts ready before the review is first asked for

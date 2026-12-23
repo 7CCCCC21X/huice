@@ -2,11 +2,13 @@
 
 - Telegram refuses the token at the start: ten seconds and more pass before it is the safe mode, and the pre-open mode had filled the
   book by then, the redeem round signed its transactions. From the first refusal to the last word on it nothing leaves the process;
-- the emergency stop, and /live cancel all, over orders the bot cannot tell for its own — the pre-open ledger does not read, or STATE_DB
-  is the variable that is wrong: no success;
-- the pre-open ledger damaged, or a new file in its place: that mode's fills are not booked onto the original strategy's orders;
+- ...while what is due is withdrawn at its time: the pre-open mode begins with the first refusal, not with the last word;
+- the emergency stop, and /live cancel all, over orders the bot cannot tell for its own — the pre-open ledger does not read, a new file
+  replaced it, or STATE_DB is the variable that is wrong: no success; and none said to be left once there are none;
+- the pre-open ledger damaged, or a new file in its place: that mode's fills are not booked onto the original strategy's orders,
+  whatever a failed read of the new file does in the days that matters;
 - /live redeem, /live approve, /live resume, /preopen resume and /live mode in the safe mode: refused with the reason, at once;
-- a key pasted into another variable's row is quoted nowhere;
+- a key pasted into another variable's row is quoted nowhere, nor a wallet's phrase, with spaces or commas;
 - the account's data stays locked while the variable that locked it is the one that does not read;
 - the mode buttons that cannot do anything are off, and ask nothing;
 - PORT beside a WEB_PORT that is filled in is not read.
@@ -18,6 +20,7 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import time
@@ -31,6 +34,7 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 import live as L
 import preopen as P
+import rules as R
 import test_preopen as TP
 import test_safe_mode as S
 
@@ -60,6 +64,7 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
         await bot.telegram_first()
         self.assertEqual(seen, [("", DOUBT, DOUBT), DOUBT] * (bot.TELEGRAM_SHUT_TRIES - 1))
         self.assertEqual((bot.config.safe_names, L.ORDERS_SHUT), (("TELEGRAM_BOT_TOKEN",), bot.config.safe_head), "its last word: the safe mode")
+        self.assertEqual(bot.telegram_doubted, "", "nobody is asked any more: 正在再问 stood on the page for as long as the safe mode did")
 
     async def test_a_word_for_it_opens_again(self):
         for after in (None, m._net_error(ConnectionResetError(104, "reset"))):  # taken — or out of reach, which says nothing against it
@@ -97,10 +102,13 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({(doubt, safe) for _, _, doubt, safe in began}, {("", False)})
         self.assertLess(began[0][1], 0.5)
         self.assertEqual(bot.telegram.calls.count("getWebhookInfo"), 1)
-        # refused for good: they begin in the safe mode, nothing placed before it
-        began, bot = await self.run_of(Chat(refused=m.RemoteError(REFUSED)), first_s=0.01)
-        self.assertEqual({safe for *_, safe in began}, {True}, began)
-        # refused once, then taken: as configured
+        # refused for good: begun with the doubt in force — nothing placed, what is due withdrawn — not ten seconds later at the last word on it
+        began, bot = await self.run_of(Chat(refused=m.RemoteError(REFUSED)), first_s=0.01, again_s=0.4)
+        first_ones = {name: (at, doubt, safe) for name, at, doubt, safe in reversed(began)}
+        self.assertEqual({(doubt, safe) for _, doubt, safe in first_ones.values()}, {(DOUBT, False)}, began)
+        self.assertLess(max(at for at, *_ in first_ones.values()), 0.4)
+        self.assertEqual((bot.config.safe_names, bot.telegram_doubted), (("TELEGRAM_BOT_TOKEN",), ""))
+        # refused once, then taken: as configured from there
         chat = Chat(refused=m.RemoteError(REFUSED))
         asked_first = chat.call
 
@@ -111,7 +119,67 @@ class TokenTests(unittest.IsolatedAsyncioTestCase):
                 chat.refused = None
         chat.call = call
         began, bot = await self.run_of(chat, first_s=0.01)
-        self.assertEqual({(doubt, safe) for _, _, doubt, safe in began}, {("", False)}, began)
+        self.assertEqual((bot.telegram_doubted, L.ORDERS_SHUT, bot.config.safe), ("", "", ""), began)
+
+    async def test_a_window_due_meanwhile_is_withdrawn_at_its_time(self):
+        """The real controller on two windows an earlier run left resting, one of them at its cancel time while the refused token is asked
+        about again: off the book before the last word on the token, the other left alone and nothing placed. (That waited for
+        the last word: ten seconds, a window due in them left to its signed expiry.) The last word is the safe mode: the other too."""
+        env = {"PREOPEN_MARKETS": "btc,skhynix,unitree", "PREOPEN_SHARES": "50", "PREOPEN_AHEAD_MINUTES": "60", "PREOPEN_OPEN_QUIET_MINUTES": "0", "LIVE_MAX_OPEN_USD": "7000"}
+        with tempfile.TemporaryDirectory() as folder:
+            windows = [TP.market(at=TP.NOW + minutes * 60_000, mid=mid) for minutes, mid in ((30, 123), (45, 124))]
+            first, api, _ = TP.controller(windows, PREOPEN_DB=folder + "/p.sqlite3")
+            for window in windows:
+                await first.place_pair(P.candidate(window, TP.NOW, first.owner.config, first.settings))
+            pairs = sorted(first.ledger.rows.values(), key=lambda pair: pair["start_ms"])
+            due, starts = {str(o["id"]) for o in pairs[0]["orders"].values()}, pairs[0]["cancel_ms"] - 250
+            self.assertEqual((len(due), len(api.sent), len({o["id"] for p in pairs for o in p["orders"].values()})), (2, 4, 4))
+            await TP.PreopenTests.finish(self, first)
+            api.sent.clear()
+            bot = bot_of(m.Config.from_env({**ENV, "RULE_TAKER": "off", "PREOPEN_DB": folder + "/p.sqlite3", **env}), chat=Chat(refused=m.RemoteError(REFUSED)))
+            t0, plain, gone, made = time.monotonic(), api.remove_orders, [], []
+            bot.market.now_ms = lambda: starts + int((time.monotonic() - t0) * 1000)
+
+            async def remove_orders(ids):
+                gone.append((set(ids), bot.telegram_doubted, bool(bot.config.safe)))
+                return await plain(ids)
+
+            def factory(owner):
+                ctl = api.ctl = P.Controller(owner)
+                ctl.api = ctl.cancel_api = api
+                made.append(ctl)
+                return ctl
+
+            async def loops():
+                await bot.telegram_check()
+                for _ in range(300):
+                    if not [r for r in api.rows.values() if r["status"] == "OPEN"]:
+                        break
+                    await asyncio.sleep(0.01)
+                return 0
+            api.remove_orders, bot.preopen_factory, bot.preopen_share_start, bot._run_live = remove_orders, factory, lambda delay: None, loops
+            with mock.patch.object(L.LiveBot, "TELEGRAM_FIRST_S", 0.05), mock.patch.object(m.Bot, "TELEGRAM_SHUT_WAIT_S", 0.7):
+                self.assertEqual(await asyncio.wait_for(bot.run(), 15), 0)
+            self.assertEqual((len(made), len(made[0].ledger.rows), api.sent), (1, 2, []))
+            self.assertEqual(gone[0], (due, DOUBT, False), "at its time, the token still in doubt")
+            self.assertTrue(all(ids.isdisjoint(due) and safe for ids, _, safe in gone[1:]) and len(gone) > 1, gone)
+            self.assertFalse([r for r in api.rows.values() if r["status"] == "OPEN"])
+
+    async def test_neither_strategy_places_while_it_is_in_doubt(self):
+        ctl, api, _ = TP.controller()
+        ctl.owner.telegram_doubted = DOUBT
+        self.assertEqual((ctl.blocked(), ctl.hold(), ctl.withdrawing()), (DOUBT, DOUBT, ""), "nothing new; what rests is left to its time")
+        self.assertIn(f"暂停，{DOUBT}", ctl.status())
+        c = P.candidate(TP.market(), TP.NOW, ctl.owner.config, ctl.settings)
+        await ctl.place_pair(c)
+        self.assertEqual((api.sent, dict(ctl.ledger.rows)), ([], {}))
+        taker = R.RuleTaker.__new__(R.RuleTaker)
+        taker.owner, taker.settings = ctl.owner, types.SimpleNamespace(mode="on")
+        self.assertEqual(taker.block(1.0), DOUBT)
+        ctl.owner.telegram_doubted = ""
+        await ctl.place_pair(P.candidate(TP.market(), TP.NOW, ctl.owner.config, ctl.settings))
+        self.assertEqual(len(api.sent), 2)
+        await TP.PreopenTests.finish(self, ctl)
 
     async def test_a_telegram_that_says_nothing_holds_the_start_three_seconds_at_most(self):
         chat, plain = Chat(), Chat.call
@@ -169,6 +237,13 @@ class ShutTests(unittest.IsolatedAsyncioTestCase):
         L.orders_shut("")
         await chain.send(L.ADDRESSES[56]["USDT"], b"\xaa")
         self.assertEqual((len(signed), calls[-1]), (1, "eth_sendRawTransaction"))
+        # shut while its hash is noted on disk: signed, noted — and not sent
+        calls.clear()
+
+        async def noted(tx_hash): L.orders_shut(DOUBT)
+        with self.assertRaisesRegex(L.TxNotSent, f"^{DOUBT}，交易没发出$"):
+            await chain.send(L.ADDRESSES[56]["USDT"], b"\xaa", sent=noted)
+        self.assertNotIn("eth_sendRawTransaction", calls)
 
     def winners(self, bot, n: int) -> None:
         """``n`` won positions on the account, their markets settled."""
@@ -279,6 +354,13 @@ class ShutTests(unittest.IsolatedAsyncioTestCase):
         ctl.ledger.close()
 
 
+def still(owner):
+    """The real pre-open controller, its loops not run."""
+    ctl = P.Controller(owner)
+    ctl.run = lambda: asyncio.sleep(3600)
+    return ctl
+
+
 def damage(path: str) -> str:
     pathlib.Path(path).write_bytes(b"this is no database " * 400)
     return path
@@ -290,12 +372,81 @@ class UnseenTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.addCleanup(L.orders_shut, "")
 
-    async def bot(self, path: str, **env) -> L.LiveBot:
-        bot = bot_of(m.Config.from_env({**ENV, **TRADER, "RULE_TAKER": "off", "PREOPEN_EXCLUSIVE": "off", "LIVE_MAX_DAILY_LOSS_USD": "0", "PREOPEN_DB": path, **env}))
-        bot.preopen_retry = lambda seconds, why: None
+    BASE = {**ENV, **TRADER, "RULE_TAKER": "off", "PREOPEN_EXCLUSIVE": "off", "LIVE_MAX_DAILY_LOSS_USD": "0"}
+
+    async def bot(self, path: str, store=None, api=None, **env) -> L.LiveBot:
+        bot = bot_of(m.Config.from_env({**self.BASE, "PREOPEN_DB": path, **env}), store=store, api=api)
+        bot.preopen_factory, bot.preopen_retry = still, lambda seconds, why: None
         await bot.live_prepare()
         await bot.preopen_apply()
+        self.addCleanup(lambda: bot.preopen is not None and bot.preopen.ledger.close())
         return bot
+
+    async def test_the_orders_of_a_ledger_a_new_file_replaced(self):
+        """PREOPEN_DB on a new file, as the notice advises, and the stop pressed before the mode has quoted the old one's windows again (or with
+        the mode off): its orders rest on, on no record — the stop said 没有真实挂单可撤, green."""
+        row = lambda k: {"id": f"9{k}", "status": "OPEN", "marketId": "101", "amount": str(10 * WEI), "amountFilled": "0", "order": {"hash": f"0x{k:064x}", "side": 0}}
+        stops = ({"action": "stop"}, {"action": "cancel", "id": "all"})
+        for mode in ("on", "off"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                store, api = m.Store(":memory:"), S.FakeApi()
+                api.open = {r["id"]: r for r in map(row, range(3))}
+                await self.bot(damage(folder + "/p.sqlite3"), store=store, api=api, PREOPEN_15M=mode)
+                api.fail_open = "HTTP 500"  # (the account's list not read yet)
+                bot = await self.bot(folder + "/new.sqlite3", store=store, api=api, PREOPEN_15M=mode)
+                self.assertEqual((bot.preopen is None, bot.live_synced_at), (mode == "off", 0))
+                self.assertIn("预挂的账本换过新文件，旧账本里还挂着的单机器人认不出来，没法单独撤：账户的挂单列表还没读到，不知道有没有。", bot.preopen_unseen())
+                self.assertFalse((await bot.control_action({"action": "stop"}))["ok"])
+                await bot.live_action("resume", [], NOW)
+                api.fail_open = None
+                bot = await self.bot(folder + "/new.sqlite3", store=store, api=api, PREOPEN_15M=mode)
+                why = bot.preopen_unseen()
+                self.assertIn("没法单独撤：账户上有 3 张没有记录的挂单，可能就是它们。要现在就撤，发 /live cancel account（账户上的挂单全部撤掉，手动挂的也在内）；", why)
+                for data in stops:
+                    answer = await bot.control_action(data)
+                    self.assertEqual((answer["ok"], len(api.open)), (False, 3), answer)
+                    self.assertIn("❌ " + why, answer["message"])
+                # the safe mode's notice promises no more than it does
+                safe = bot_of(safe_of({**self.BASE, "PREOPEN_DB": folder + "/new.sqlite3", "PREOPEN_15M": mode, "POLL_SECONDS": "abc"}), store=store, api=api)
+                await safe.live_prepare()
+                self.assertIn("\n有记录的挂单会全部撤掉。\n预挂的账本换过新文件", safe.safe_told())
+                # the days that mode quotes ahead over: none of them rests, whatever else is open there (a manual order)
+                bot.market.now = NOW + 2 * m.DAY_MS
+                self.assertEqual(bot.preopen_unseen(), "")
+                bot.market.now = NOW + 2 * m.DAY_MS - 60_000
+                self.assertTrue(bot.preopen_unseen())
+                bot.market.now = NOW
+                # as it says: withdrawn with everything on the account — and a stop after it is one
+                await bot.control_action({"action": "cancel", "id": "account"})
+                self.assertEqual((api.open, bot.preopen_unseen()), ({}, ""))
+                for data in stops:
+                    self.assertTrue((await bot.control_action(data))["ok"])
+                with mock.patch.object(bot.store, "get", side_effect=sqlite3.OperationalError("database is locked")):
+                    self.assertEqual(bot.preopen_lost(), "", "a stop's answer is not lost over the note")
+
+    async def test_a_failed_start_is_over_once_the_mode_is_off_and_its_file_reads(self):
+        """One start fails in passing, the mode is switched off before the next try: every stop said 预挂的账本打不开 until the next restart."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + "/p.sqlite3"
+            first, api, _ = TP.controller(PREOPEN_DB=path)
+            await TP.PreopenTests.finish(self, first)
+            fails = lambda owner: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))
+            bot = bot_of(m.Config.from_env({**self.BASE, "PREOPEN_DB": path, "PREOPEN_15M": "on"}))
+            bot.preopen_factory, bot.preopen_retry = fails, lambda seconds, why: None
+            await bot.live_prepare()
+            await bot.preopen_apply(); await bot.preopen_apply()
+            self.assertEqual((bot.preopen_start_tries, bot.preopen_unseen().split("：")[0]), (2, "预挂的账本打不开（database is locked）"))
+            off = m.Config.from_env({**self.BASE, "PREOPEN_DB": path, "PREOPEN_15M": "off"})
+            bot.apply_config(off)
+            with mock.patch.object(P, "read_rows", side_effect=sqlite3.OperationalError("disk I/O error")):  # (it does not read yet: said still)
+                await bot.preopen_apply()
+            self.assertTrue(bot.preopen_start_why and bot.preopen_unseen())
+            with mock.patch.object(P, "resting_orders", lambda pair, now: 1), mock.patch.object(P, "read_rows", lambda path: [{"orders": {}}]):
+                await bot.preopen_apply()  # (orders of it may rest, and the start that would withdraw them fails: said still, no try forgotten)
+            self.assertEqual((bot.preopen_start_tries, bool(bot.preopen_unseen())), (3, True))
+            await bot.preopen_apply()  # it reads, nothing of it rests
+            self.assertEqual((bot.preopen_start_why, bot.preopen_start_tries, bot.preopen_unseen()), ("", 0, ""))
+            self.assertTrue((await bot.control_action({"action": "stop"}))["ok"])
 
     async def test_a_ledger_that_does_not_read(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -367,7 +518,7 @@ class UnseenTests(unittest.IsolatedAsyncioTestCase):
             await bot.preopen_apply()
             await bot.safe_notice()
             (text,) = [t for _, t in bot.telegram.sent if t.startswith("❗ 有变量填错")]
-            self.assertIn("\n原策略挂着的单会全部撤掉。\n预挂的账本打不开（", text)
+            self.assertIn("\n有记录的挂单会全部撤掉。\n预挂的账本打不开（", text)
             self.assertNotIn("原来挂着的单", text)
 
 
@@ -393,11 +544,7 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(m, "Store", lambda path: store):
             bot = T["make_bot"](SIM_WAYS="taker", PREOPEN_15M=mode, PREOPEN_DB=path, LIVE_MAX_DAILY_LOSS_USD="0", PREOPEN_EXCLUSIVE="off")
 
-        def factory(owner):
-            ctl = P.Controller(owner)
-            ctl.run = lambda: asyncio.sleep(3600)
-            return ctl
-        bot.preopen_factory, bot.preopen_retry = factory, lambda seconds, why: None
+        bot.preopen_factory, bot.preopen_retry = still, lambda seconds, why: None
         await bot.live_prepare()
         await bot.preopen_apply()
         self.addCleanup(lambda: bot.preopen is not None and bot.preopen.ledger.close())
@@ -450,15 +597,14 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
             store = m.Store(":memory:")
             bot = await self.start(damage(folder + "/bad.sqlite3"), store=store)
             self.assertIsNone(bot.preopen)
-            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"since"})
-            since = store.get(bot.PREOPEN_BLIND)["since"]
+            self.assertEqual(store.get(bot.PREOPEN_BLIND), {"down": NOW})
             bot.market.now += 45_000
             await bot.preopen_apply()  # (each new try: the first one's time stands)
-            self.assertEqual(store.get(bot.PREOPEN_BLIND), {"since": since})
+            self.assertEqual(store.get(bot.PREOPEN_BLIND), {"down": NOW})
             bot = await self.start(folder + "/new.sqlite3", store=store)
             self.assertIsNotNone(bot.preopen)
             until = bot.market.now_ms() + bot.PREOPEN_BLIND_MS
-            self.assertEqual(store.get(bot.PREOPEN_BLIND), {"since": since, "until": until})
+            self.assertEqual(store.get(bot.PREOPEN_BLIND), {"until": until})
             self.assertEqual(await self.look(bot, await self.order(bot)), 0.0)
             self.assertEqual(bot.preopen_fills_unknown(), "预挂的账本换过新文件，旧账本里的成交不在记录里")
             self.assertGreaterEqual(bot.PREOPEN_BLIND_MS, bot.LIVE_LATE_FILLS_WINDOW_MS + 2 * m.DAY_MS)
@@ -479,11 +625,11 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = m.Store(":memory:")
             bot = await self.start(damage(folder + "/bad.sqlite3"), store=store, mode="off")
-            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"since"})
+            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"down"})
             bot = await self.start(folder + "/new.sqlite3", store=store, mode="off")
             P.Ledger(folder + "/new.sqlite3").close()  # (an empty one; no file at all is no ledger either)
             self.assertEqual(bot.preopen_left(), (0, 0))
-            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"since", "until"})
+            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"until"})
             # its records read again by the same process: nothing is unknown any more
             path = folder + "/later.sqlite3"
             bot = await self.start(damage(path), store=m.Store(":memory:"), mode="off")
@@ -500,7 +646,53 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.look(bot, oid), 0.0)
             self.assertIn("预挂的账本读不出来（", bot.preopen_fills_unknown())
 
+    async def test_one_failed_read_of_the_new_file_ends_nothing(self):
+        """A database locked for a moment, days after the change: the new file's own records read again are not the old one's — the note was gone
+        with them, and that mode's ten shares were booked onto the original strategy's order."""
+        for mode in ("on", "off"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                store = m.Store(":memory:")
+                await self.start(damage(folder + "/bad.sqlite3"), store=store, mode=mode)
+                bot = await self.start(folder + "/new.sqlite3", store=store, mode=mode)
+                until = NOW + bot.PREOPEN_BLIND_MS
+                self.assertEqual(store.get(bot.PREOPEN_BLIND), {"until": until})
+                P.Ledger(folder + "/new.sqlite3").close()
+                self.ledger_other(folder + "/new.sqlite3")
+                with mock.patch.object(P, "Ledger", side_effect=sqlite3.OperationalError("database is locked")), \
+                        mock.patch.object(P, "read_rows", side_effect=sqlite3.OperationalError("database is locked")):
+                    bot = await self.start(folder + "/new.sqlite3", store=store, mode=mode)
+                    self.assertEqual((store.get(bot.PREOPEN_BLIND), bot.preopen_fills_unknown()[:8]), ({"until": until, "down": NOW}, "预挂的账本打不开"))
+                bot = await self.start(folder + "/new.sqlite3", store=store, mode=mode)
+                self.assertEqual((store.get(bot.PREOPEN_BLIND), bot.preopen_fills_unknown()), ({"until": until}, "预挂的账本换过新文件，旧账本里的成交不在记录里"))
+                self.assertEqual(await self.look(bot, await self.order(bot)), 0.0)
+                # damaged as well, and replaced: counted from the second change
+                bot.market.now = NOW + 3_600_000
+                bot.preopen_blind_note(None); bot.preopen_blind_note(False)
+                self.assertEqual(store.get(bot.PREOPEN_BLIND), {"until": until + 3_600_000})
+                # its time over while the file does not read: that alone is left
+                bot.market.now = until + 3_600_000
+                bot.preopen_blind_note(None)
+                self.assertEqual(store.get(bot.PREOPEN_BLIND), {"down": bot.market.now})
+
+    def ledger_other(self, path: str) -> None:
+        """A record of the new file's own, on another market: nothing to do with the ten shares."""
+        led = P.Ledger(path)
+        led.conn.execute("INSERT INTO pairs VALUES (?, ?)", ("w2", json.dumps({
+            "slug": "w2", "key": "BTC-15M", "market_id": "777", "start_ms": NOW - 600_000, "expires": NOW // 1000 - 500, "price": 0.49, "shares": 10, "accounted": True,
+            "orders": {"up": {"index_set": 1, "filled": 0.0, "state": "removed", "id": "19", "hash": "0x19", "finalized": True}}})))
+        led.conn.commit(); led.conn.close()
+
     async def test_a_ledger_whose_records_are_all_archived_is_the_old_one(self):
+        with tempfile.TemporaryDirectory() as folder:  # (the mode off: only the file is read)
+            store, path = m.Store(":memory:"), folder + "/archived.sqlite3"
+            led = P.Ledger(path)
+            led.conn.execute("CREATE TABLE IF NOT EXISTS archive (slug TEXT PRIMARY KEY, body TEXT)")
+            led.conn.execute("INSERT INTO archive (slug, body) VALUES (?, ?)", ("w0", json.dumps({"slug": "w0"})))
+            led.conn.commit(); led.conn.close()
+            with mock.patch.object(P, "read_rows", side_effect=sqlite3.OperationalError("database is locked")):
+                bot = await self.start(path, store=store, mode="off")
+            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"down"})
+            self.assertEqual((bot.preopen_left(), store.get(bot.PREOPEN_BLIND)), ((0, 0), None))
         with tempfile.TemporaryDirectory() as folder:
             store = m.Store(":memory:")
             await self.start(damage(folder + "/bad.sqlite3"), store=store)
@@ -517,7 +709,7 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
             trade = self.record(bot, oid)
             self.assertTrue(trade["live"].pop("adopted_price_fixed", True))
             trade["price"] = 0.10
-            bot.store.put(bot.PREOPEN_BLIND, {"since": NOW})
+            bot.store.put(bot.PREOPEN_BLIND, {"down": NOW})
             await self.look(bot, oid, minutes=3, since=NOW + 1_200_000)
             self.assertAlmostEqual(self.record(bot, oid)["price"], 0.10)
             bot.store.delete_keys([bot.PREOPEN_BLIND])
@@ -535,7 +727,7 @@ class LateFillTests(unittest.IsolatedAsyncioTestCase):
             # damaged again after the new file: noted anew
             bot.preopen_blind_note(None); bot.preopen_blind_note(False)
             bot.preopen_blind_note(None)
-            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"since"})
+            self.assertEqual(set(store.get(bot.PREOPEN_BLIND)), {"until", "down"})
 
     async def test_a_late_fill_that_is_one_is_booked_as_ever(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -623,7 +815,8 @@ class SettingTests(unittest.TestCase):
         six characters of it are said."""
         api_key, refused = "b54c8a1e-9d1f-4f7e-8a11-0c0f0e0d0c0b", 0
         phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow"  # (BIP-39's own published example)
-        for value in (KEY, KEY[2:], api_key, f"HSI={KEY}", f"{KEY} ", phrase):
+        words = set(phrase.split())
+        for value in (KEY, KEY[2:], api_key, f"HSI={KEY}", f"{KEY} ", phrase, phrase.replace(" ", ",")):
             pieces = {p[i:i + 8].lower() for p in (KEY[2:], api_key, phrase) for i in range(len(p) - 7)}
             for name in S.every_key():
                 env = {**ENV, name: value}
@@ -636,8 +829,15 @@ class SettingTests(unittest.TestCase):
                 with self.subTest(name=name, value=value):
                     said = (config.safe + m.safe_text(config) + config.safe_head).lower()
                     self.assertFalse([p for p in pieces if p in said], said[:300])
+                    self.assertLessEqual(len([w for w in words if w in said]), 3, said[:300])
                     self.assertIn(name, config.safe_names)
         self.assertGreater(refused, 700)
+
+    def test_a_slip_in_a_list_is_named_a_dozen_are_not(self):
+        why = lambda value: safe_of({**ENV, "SOURCES_OFF": value}).safe
+        self.assertTrue(why("eastmony").endswith("（不认识：eastmony）"), why("eastmony"))
+        self.assertTrue(why("a,b,c").endswith("（不认识：a、b、c）"))
+        self.assertTrue(why("a,b,c,d").endswith("（有 4 个不认识）"))
 
     def test_what_is_cut_and_what_stays(self):
         veil = m.safe_veil

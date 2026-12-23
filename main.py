@@ -2195,7 +2195,8 @@ class Config:
         sim_skip = market_keys("SIM_SKIP") if "SIM_SKIP" in e else frozenset(DEFAULT_SIM_SKIP)  # unset: the cards the model trader does not trade by default (1.135.0); set, even empty: as given
         sources_off = frozenset(t.strip().lower() for t in e.get("SOURCES_OFF", "").split(",") if t.strip())
         if unknown := sorted(sources_off - set(SourceHealth.NAMES)):
-            raise ValueError(f"SOURCES_OFF 只认 {'、'.join(SourceHealth.NAMES)}（不认识：{'、'.join(unknown)}）")
+            raise ValueError(f"SOURCES_OFF 只认 {'、'.join(SourceHealth.NAMES)}（"  # 1.155.44: more than a slip or two are not quoted — a wallet's words
+                             + (f"不认识：{'、'.join(unknown)}" if len(unknown) <= 3 else f"有 {len(unknown)} 个不认识") + "）")
         off = lambda value: str(value).strip().lower() in {"off", "0", "false", "no"}
         live_mode = {"on": "on", "1": "on", "true": "on", "yes": "on", "pause": "pause", "paused": "pause", "test": "pause"}.get(
             e.get("LIVE", "off").strip().lower(), "off")
@@ -2534,7 +2535,7 @@ def safe_text(config: Config, unseen: str = "") -> str:
     said = [f"❗ 有变量填错，机器人进了安全模式（v{VERSION}）：不下单，只开 Telegram、控制台和撤单。", *(f"• {line}" for line in config.safe.split("\n"))]
     if config.live_key:
         if config.live_mode != "off" and "STATE_DB" not in names:
-            said.append("原策略挂着的单会全部撤掉。" if unseen else "原来挂着的单会全部撤掉。")
+            said.append("有记录的挂单会全部撤掉。" if unseen else "原来挂着的单会全部撤掉。")
         if unseen:
             said.append(unseen)
     elif names & {*SAFE_IDENTITY, "LIVE"}:
@@ -38125,6 +38126,7 @@ class Bot:
             self.telegram_shut = self.telegram.shut = True
             why = f"Telegram 不接受它（{clean_error(refused)}）" if isinstance(refused, RemoteError) else refused
             self.apply_config(self.control_config(safe_more(self.config, "TELEGRAM_BOT_TOKEN", why), self.store)[0])
+            self.telegram_doubt("")  # (asked no more: the safe mode says why from here)
         return refused
 
     def safe_told(self) -> str:
