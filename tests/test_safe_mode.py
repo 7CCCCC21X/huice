@@ -218,6 +218,15 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((plain.safe, plain.safe_names, plain.safe_head, plain.live_shut, m.safe_text(plain), plain.live_mode, plain.live_allowed), ("", (), "", "", "", "on", True))
         self.assertEqual(m.Config.from_env({**ENV, "LIVE_TRADING_ALLOWED": "off"}).live_shut, "部署变量 LIVE_TRADING_ALLOWED=off")
 
+    def test_what_cannot_be_reached_is_said(self):
+        """The administrator's own id wrong: no command is obeyed. The console's password wrong: nobody gets in there. Both: neither is offered."""
+        said = lambda **wrong: [line for line in m.safe_text(safe_of({**ENV, **wrong})).split("\n") if "谁发都不听" in line or "进不去" in line]
+        self.assertEqual(said(POLL_SECONDS="abc"), [])
+        self.assertEqual(said(ADMIN_USER_ID="@me"), ["Telegram 命令现在谁发都不听（不知道管理员是谁），控制台照常。"])
+        self.assertEqual(said(WEB_CONTROL_KEY="short"), ["控制台现在进不去（口令没生效），用 Telegram 命令。"])
+        self.assertEqual(said(ADMIN_USER_ID="@me", WEB_CONTROL_KEY="short"),
+                         ["Telegram 命令现在谁发都不听（不知道管理员是谁）。", "控制台现在进不去（口令没生效）。"])
+
     def test_nobody_but_the_start_makes_it(self):
         with mock.patch.dict(os.environ, {**ENV, m.SAFE_ENV: "POLL_SECONDS：x"}, clear=True):
             self.assertEqual(m.Config.from_env().safe, "", "a variable of that name in Railway does nothing")

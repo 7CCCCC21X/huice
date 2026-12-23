@@ -2520,8 +2520,11 @@ def safe_text(config: Config) -> str:
         said.append("原来挂着的单会全部撤掉。自动领取也先停，要领就发 /live redeem。")
     elif not config.live_key and names & {*SAFE_IDENTITY, "LIVE"}:
         said.append("账户没有打开：机器人现在撤不了单，要撤请到 predict.fun 自己撤（预挂的单到各自的签名时间会自动失效）。")
+    page_shut = "WEB_CONTROL_KEY" in names
     if "ADMIN_USER_ID" in names:
-        said.append("Telegram 命令现在谁发都不听（不知道管理员是谁），控制台照常。")
+        said.append("Telegram 命令现在谁发都不听（不知道管理员是谁）" + ("。" if page_shut else "，控制台照常。"))
+    if page_shut:
+        said.append("控制台现在进不去（口令没生效）" + ("。" if "ADMIN_USER_ID" in names else "，用 Telegram 命令。"))
     said.append("怎么恢复：在 Railway 的 Variables 里把它改对或删掉，保存后会自动重新部署，之后照常交易。控制台保存过的设置都还在，安全模式里不能改。")
     return "\n".join(said)
 
