@@ -60,7 +60,7 @@ def bare_bot(ctl, api):
     """A LiveBot with what /live cancel account reads (as tests/test_preopen.py builds one): the controller, no records of its own."""
     bot = L.LiveBot.__new__(L.LiveBot)
     bot.preopen, bot.sim_trades, bot.stopping, bot.store = ctl, (lambda: {}), asyncio.Event(), m.Store(":memory:")
-    bot.live, bot.live_unknown_open = types.SimpleNamespace(ready=True, api=api), []
+    bot.live, bot.live_unknown_open = types.SimpleNamespace(ready=True, signed_in=True, api=api), []
     return bot
 
 

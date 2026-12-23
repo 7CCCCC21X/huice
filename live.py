@@ -10111,15 +10111,36 @@ class LiveBot(core.Bot):
                 if matches and words[0] not in {"all", "account"}:
                     await preopen.cancel_many(matches, "管理员撤单")
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
-                result = await self._live_cancel_command(words, now_ms)  # 1.141.1: the model trader's own few first
-                line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
+                result = await self.live_cancel_own(words, now_ms)  # 1.141.1: the model trader's own few first
+                try:
+                    line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
+                except Exception as error:  # 1.155.44 (P2-007): said beside what was done, not in its place
+                    LOG.exception("撤单命令：预挂这一部分出错")
+                    line = (f"预挂单没撤成（{core.clean_error(error) or type(error).__name__}）："
+                            + ("本模式的撤单循环接着撤" if getattr(preopen, "alive", False) else "再发一次"))
                 self.live_cancel_lines["preopen"] = line  # (1.154.76: the stop's and the page's verdict read it — live_cancel_failed)
+                try:
+                    status = preopen.status()
+                except Exception as error:
+                    LOG.exception("撤单命令：预挂的状态没读出来")
+                    status = f"预挂的状态没读出来（{core.clean_error(error) or type(error).__name__}）：/preopen 查看"
                 return (result + "\n已请求撤销预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + (f"\n{line}" if line else "")
-                        + "\n" + preopen.status())
+                        + "\n" + status)
         if preopen is None and words[:1] in (["all"], ["account"]) and self.config.preopen.enabled:
             waits = self.preopen_pause_now(None)  # 1.155.43: on, but without a controller (its start failed, tried again): paused as a running one is
-            return await self._live_cancel_command(words, now_ms) + "\n" + waits
-        return await self._live_cancel_command(words, now_ms)
+            return await self.live_cancel_own(words, now_ms) + "\n" + waits
+        return await self.live_cancel_own(words, now_ms)
+
+    async def live_cancel_own(self, words: list[str], now_ms: int) -> str:
+        """The model trader's part of a cancel command (_live_cancel_command), an error of its own said in its line of the reply.
+        1.155.44 (the read-only audit's P2-007): raised through live_cancel_others, it was the whole reply — the pre-open mode paused
+        and nothing saying so, its withdrawal (withdraw_all) never asked for."""
+        try:
+            return await self._live_cancel_command(words, now_ms)
+        except Exception as error:
+            LOG.exception("撤单命令：原策略这一部分出错")
+            return (f"❌ 原策略的撤单中途出错（{core.clean_error(error) or type(error).__name__}），可能没撤完："
+                    "/live 看还有没有挂着的，再发一次")
 
     def live_cancel_failed(self, text: str) -> bool:
         """Whether a /live cancel all|account (or the emergency stop's) left something it could not withdraw (1.154.76, an outside audit,
@@ -10133,6 +10154,10 @@ class LiveBot(core.Bot):
                 or any(part.startswith("规则吃单") and ("没撤成" in part or "结果未知" in part) for part in text.split("\n")))
 
     async def _live_cancel_command(self, words: list[str], now_ms: int) -> str:
+        """The model trader's orders of a cancel command — "all", "account", one order's id — and, "account", those on the account this
+        bot has no record of. 1.155.44 (the read-only audit's P2-007): the records first for the whole account too, their removals
+        sent by their ids with no list waited for, and the account's list read after them, for the rest (live_cancel_strays). That list
+        came first: one that could not be read, or a sign-in not there yet, left every order of the model trader resting."""
         trades = self.sim_trades()
         withdrawable = lambda t: (isinstance(t.get("live"), dict) and t["status"] == "resting"
                                   and t["live"].get("state") in {"open", "placing", "pending", "unknown"})
@@ -10149,104 +10174,8 @@ class LiveBot(core.Bot):
         again = {tid: t for tid, t in trades.items() if withdrawing(t)}
         if not words:
             return "用法：/live cancel all（撤掉本策略的全部真实挂单）、/live cancel account（撤掉账户上的全部挂单，含手动单）或 /live cancel <订单号>；/live release <订单号> 把状态未知的订单按不存在处理"
-        extra: list[str] = []  # the account's orders this bot has no record of
-        extra_v2: set[str] = set()  # 1.155.41: ...those of them on Predict's new protocol (withdrawn under /v2)
-        cut = ""  # 1.154.26: why the account's list is not known whole ("" when it is)
-        older: set[str] = set()  # ...the ids the pre-open mode's snapshot alone names (not this command's own read: they may be gone by now)
-        snapshot_age = 0         # ...and how old that snapshot is, seconds
-        if words[0] == "account":
-            if not self.live.ready:
-                return f"❌ 未就绪：{self.live.not_ready_why}"
-            # 1.154.76 (an outside audit, P0-1): only the orders someone here withdraws — this command's records (above), the pre-open
-            # mode's it still follows (withdraw_all), the rule taker's — are left to them; an order of a record that ended (done,
-            # its pair accounted) still on the account's list is withdrawn here like any stray one. Every record's ids were left
-            # out before: such an order stood through /live cancel account
-            known = {str(t["live"].get("order_id")) for t in trades.values()
-                     if isinstance(t.get("live"), dict) and t["live"].get("state") in {"open", "placing", "pending", "unknown", "cancelling"}}
-            preopen = getattr(self, "preopen", None)  # 1.141.1: the pre-open mode's own orders are its loop's to withdraw (in batches), not sent twice
-            pre_ids, pre_hashes = preopen.following() if preopen is not None else (set(), set())
-            # 1.154.33 (an outside review, CR-09): the rule taker's orders likewise — withdrawn by that taker beside this command
-            # (rules_withdraw); listed here too they went out twice and were reported as orders nobody here placed
-            rule_ids, rule_hashes = self.rules_withdrawable()
-            rows = await self.live.api.orders("OPEN")
-            whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
-            v2_cut = ""
-            if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
-                # 1.155.41: ...and the new protocol's open orders (GET /v2/orders: /v1's list holds none of them), each in /v1's shape
-                # and marked (preopen.v2_row). With /v1's list whole this command never looked there: a stray order of the new
-                # protocol stayed, the reply "没有真实挂单可撤。". Not read whole: the snapshot fills it in as it does /v1's; not
-                # read at all: the reply says so and is not a success
-                from preopen import v2_row
-                try:
-                    listed = await read_v2("OPEN")
-                    whole = whole and getattr(self.live.api, "predict_orders_complete", True)
-                    rows = rows + [v2_row(r) for r in listed if isinstance(r, dict)]
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    v2_cut = (f"新协议（/v2）的挂单列表没读到（{core.clean_error(error) or type(error).__name__}）："
-                              "那边没有记录的挂单这次没撤，再发一次 /live cancel account")
-            # 1.154.26 (the audit of 11-18, 2): this read stops at ORDERS_PAGES_MAX pages (1,000 orders at 50 a page) and says so
-            # (orders_complete — read here with nothing run since the read returned: this read's own word) — and with the pre-open
-            # mode's thousands on the book it always stops there. Nobody looked: an order beyond the cut (a manual one, one whose
-            # record was lost) was not withdrawn and the reply said nothing of it — "没有真实挂单可撤。" even. Now the pre-open
-            # mode's last whole snapshot of the account fills the list in (live_snapshot_fresh: every page, read every minute
-            # or two and taken while under LIVE_SNAPSHOT_MAX_AGE_MS old — an order placed since and listed past the cut is
-            # the one thing it cannot know; the reply says how old it is); with none young enough the reply says the list
-            # was cut and where, and is not a success
-            if not whole:
-                if self.live_snapshot_fresh(now_ms):
-                    seen = {str(r.get("id")) for r in rows}
-                    added = [r for r in self.preopen.account_rows if str(r.get("id")) not in seen]
-                    older, snapshot_age = {str(r.get("id")) for r in added}, max(0, now_ms - int(self.preopen.account_at)) // 1000
-                    rows = rows + added
-                else:
-                    cut = (f"账户挂单太多，这次只读到前 {len(rows)} 张：排在后面的挂单（手动单）没有撤到——"
-                           "过一两分钟再发一次 /live cancel account（预挂的账户快照读完整后会补上）")
-            # 1.154.85 (an outside audit, 11-28, N01): ...but not an order of theirs this list names by an id they hold none of — its
-            # answer lost, or still on its way: known to them by its hash alone (live_held_by_hash). Left to them, it went to a read
-            # by its hash, and one that did not know the order yet (Predict's reads lag a new order) found nothing to remove: no
-            # removal sent, the bid resting, the reply a ✅ (the pre-open mode's withdrawal names only the orders it has ids of).
-            # Withdrawn here now, by the id the list gives; sent twice at worst (their read finds it later: "nothing to remove")
-            by_hash_only = self.live_held_by_hash()
-            extra, hashed = [], []  # (hashed: those of extra known to the pre-open mode or the rule taker by their hash alone)
-            for r in rows:
-                rid, digest = str(r.get("id")), order_hash_of(r) or "-"
-                if rid in known or rid in pre_ids or rid in rule_ids:
-                    continue  # withdrawn by whoever holds its id
-                if digest in pre_hashes or digest in rule_hashes:
-                    if digest not in by_hash_only or r.get("id") in (None, ""):
-                        continue  # (its owner holds an id of it: that one's to withdraw)
-                    hashed.append(rid)
-                    # 1.154.85 (at the merge): the pre-open mode's order takes the list's id, as its snapshot walk gives one (account) —
-                    # withdrawn here, it was still named 结果未知 by the mode's own withdrawal (no id: unknown_orders), and the stop red
-                    pair = preopen.ledger.holder(digest) if preopen is not None and digest in pre_hashes else None
-                    if pair is not None:
-                        for o in pair["orders"].values():
-                            if not o.get("id") and digest in {str(o.get(k) or "").lower() for k in ("hash", "api_hash")}:
-                                o["id"] = rid
-                        preopen.keep(pair)  # (1.155.43: a write that fails holds back no withdrawal)
-                extra.append(rid)
-            extra_v2 = {str(r.get("id")) for r in rows if r.get("protocol") == core.PREDICT_PROTOCOL} & set(extra)
-            cut = cut or v2_cut
-            # 1.150.0 (audit FR-CANCEL-ACCOUNT-STALE-KEY): that read is the whole account's — every page, many of them beside the
-            # pre-open mode's thousands — and nothing holds the express lane meanwhile: this command takes no sim_lock, and the lane
-            # sends its cancels and quotes a freed slot again outside it (sim_express_after, live_requote_freed). A record taken
-            # above could be withdrawn by the lane and moved to tid#1 (partly filled: moved there by the re-quote), its slot quoted
-            # again — a fresh real order sent under the slot key — before the read answered. The loop below then withdrew the old
-            # object once more and saved it back under the slot key, over the fresh order's record in memory and in the store: that
-            # order rested with no record (outside LIVE_MAX_OPEN_USD and the share caps; the slot free again in the bot's eyes, so
-            # the next look sent a second order beside it), and the old record lived under two keys (partly filled: its shares
-            # counted twice in the caps, the P&L and the day's loss figure, two rows of them after a restart), the reply saying
-            # 确认撤掉 all the same. The stale key live_save cures for the sync, the blind cancel and the late-fill check
-            # (LIVE-DOUBLE-CANCEL, XR-LATEFILL-STALE-KEY). So only a record still at the key taken — this very object: the view is
-            # rebuilt only when there is none (startup), every write of a sim: record keeps it current — and still resting there
-            # is withdrawn and saved below; one the lane withdrew or moved meanwhile is the lane's to cancel. The set only narrows:
-            # nothing more is withdrawn or sent ("all" and a single order id take their records with no wait before the loop)
-            view = self.sim_trades()
-            targets = {tid: t for tid, t in targets.items() if view.get(tid) is t and withdrawable(t)}
-            again = {tid: t for tid, t in again.items() if view.get(tid) is t and withdrawing(t)}  # (as the targets: what the lane did meanwhile is its own)
-        elif words[0] != "all":
+        account = words[0] == "account"
+        if words[0] not in {"all", "account"}:
             targets = {tid: t for tid, t in targets.items() if str(t["live"].get("order_id")) == words[0]}
             again = {tid: t for tid, t in again.items() if str(t["live"].get("order_id")) == words[0]}
             if not targets and not again:
@@ -10267,37 +10196,18 @@ class LiveBot(core.Bot):
                 st["cancel_sent"] = 0  # (a removal in flight on another path, or one Predict confirmed, is left as it is)
                 st["events"].append({"at": now_ms, "what": "管理员撤单：之前的撤单请求未获 Predict 确认，现在再发一次"})
                 self.live_save(tid, t)
-        if not targets and not again and not extra:
-            return "没有真实挂单可撤。" if not cut else f"❌ 读到的挂单里没有要撤的，但{cut}"
         acting = {**targets, **again}
-        problems = [cut] if cut else []
-        if extra:
-            # (1.155.41: those of the new protocol under /v2 — live_remove_unrecorded)
-            result = await self.live_remove_unrecorded(extra, extra_v2, workers=3, patient=True, deadline=time.monotonic() + 60)  # 1.141.0: was one request for them all
-            self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in set(result["removed"])]
-            # 1.154.26 (the audit of 11-18, 2): an id Predict left out of every answer — neither removed nor "nothing to remove",
-            # three tries — was counted with those it said needed no removal ("称无需撤") under a ✅: it may well still rest.
-            # Counted with what was not withdrawn, the reply a ❌ asking for the command again
-            # (an id the snapshot alone named, left out of the answers: most likely gone since that snapshot — said so, not a miss)
-            silent = len([i for i in result["unanswered"] if i not in older])
-            gone = len(result["unanswered"]) - silent
-            missed = len(result["failed"]) + len(result["left"]) + silent
-            why = result["errors"][-1] if result["errors"] else ("Predict 的应答里没有它们" if silent else "一分钟内没撤完")
-            from_snapshot = len([i for i in extra if i in older])
-            what = (f"账户上无记录的挂单 {len(extra)} 张" if not hashed else "、".join(part for part in (  # (1.154.85, N01: said apart)
-                f"账户上无记录的挂单 {len(extra) - len(hashed)} 张" if len(extra) > len(hashed) else "",
-                f"预挂或规则吃单只记了哈希、没拿到订单号的挂单 {len(hashed)} 张（按账户列表上的订单号撤）") if part))
-            extra_text = (what + (f"（其中 {from_snapshot} 张是按预挂 {snapshot_age} 秒前的账户快照补上的）" if from_snapshot else "")
-                          + f"：Predict 确认撤掉 {len(result['removed'])} 张"
-                          + (f"，{len(result['noop'])} 张称无需撤" if result["noop"] else "")
-                          + (f"，{gone} 张快照里有、Predict 这次没提（多半已不在）" if gone else "")
-                          + (f"，{missed} 张没撤成（{why}），再发一次 /live cancel account" if missed else ""))
-            if missed:
-                problems.append(extra_text)
+        if not acting and not account:
+            return "没有真实挂单可撤。"
+        began, held = time.monotonic(), None
+        if account:
+            with contextlib.suppress(Exception):  # (before the first wait; asked again by live_cancel_strays: an error is that part's, no withdrawal's)
+                held = self.live_cancel_held()
+            await self.live_cancel_blind(acting, now_ms)  # 1.155.44: by their ids, now — a list that hangs holds none of them
         list_error = ""
         try:
-            if acting:
-                await self.live_sync_orders(acting, now_ms)
+            if left := {tid: t for tid, t in acting.items() if t["live"].get("state") != "done"}:
+                await self.live_sync_orders(left, now_ms)
         except Exception as error:
             list_error = core.clean_error(error) or type(error).__name__
         # an order of unknown state this pass found again (live_recheck: by the list or its hash) is removed now as well, by its id
@@ -10320,15 +10230,35 @@ class LiveBot(core.Bot):
             self.live_save(tid, t)
         if lost:
             await self.live_cancel_blind(lost, now_ms)
+        stray = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
+        if account:
+            try:
+                stray = await self.live_cancel_strays(acting, held, now_ms - int(began * 1000))
+            except Exception as error:
+                LOG.exception("撤单命令：账户上没有本地记录的挂单这一部分出错")
+                stray.update(read=False, problem=f"撤账户上没有本地记录的挂单时出错（{core.clean_error(error) or type(error).__name__}），"
+                                                 "可能没撤完，再发一次 /live cancel account")
+            if not acting and not stray["n"]:
+                if not stray["problem"]:
+                    return "没有真实挂单可撤。"
+                return ("❌ 读到的挂单里没有要撤的，但" if stray["read"] else "❌ 本地记录里没有原策略的挂单；") + stray["problem"]
+        problems = ([stray["problem"]] if stray["problem"] else []) + ([stray["text"]] if stray["missed"] else [])
         after = self.sim_trades()
-        states = [after.get(tid, t)["live"] for tid, t in targets.items()] + [t["live"] for t in again.values()]
+
+        def now_of(tid: str, t: dict) -> dict:
+            """The record's real order as it stands: at its key — unless the key's slot was quoted again while this command waited
+            (another order: counted as this one, a confirmed withdrawal read as none)."""
+            cur = (after.get(tid) or t).get("live") or {}
+            mine = t["live"]
+            return cur if any(cur.get(k) and cur.get(k) == mine.get(k) for k in ("order_id", "hash")) else mine
+        states = [now_of(tid, t) for tid, t in targets.items()] + [t["live"] for t in again.values()]
         confirmed = sum(s.get("state") == "done" for s in states)
         # 1.150.0: a removal another path has on its way (the step's sync, an express pass: live_cancels) is sent, its answer awaited —
         # this command's own pass left that order to it (live_cancel), and its cancel_sent is only set once Predict answers
         flying = lambda s: str(s.get("order_id") or "") in self.live_cancels
         sent = sum(s.get("state") == "cancelling" and (bool(s.get("cancel_sent")) or flying(s)) for s in states)
         unsent = sum(s.get("state") == "cancelling" and not s.get("cancel_sent") and not flying(s) for s in states)
-        if list_error:
+        if list_error and stray["read"]:  # (1.155.44: once — the account's part says so of the same list)
             # the open list could not be read: the cancels with an order id went out by id all the same (live_cancel_blind)
             note = f"账户挂单列表读取失败（{list_error}）：撤单改按订单号直接发送" + ("，未发出的下一轮重试" if unsent else "")
             if unsent:
@@ -10355,14 +10285,153 @@ class LiveBot(core.Bot):
                          + (f"，{len(failed)} 笔出错（{failed[0]}）" if failed else "")
                          + (f"，{unknown} 笔状态未知（下单或撤单是否生效未知，额度照旧占用；请在 Predict 核对，确认不存在后 /live release 释放）"
                             if unknown else ""))
-        if extra:
-            parts.append(extra_text)
-        if list_error and not unsent:
+        if stray["n"]:
+            parts.append(stray["text"])
+        if list_error and stray["read"] and not unsent:
             parts.append(extra_note)
-        parts.extend(p for p in problems if p != (extra_text if extra else None))
+        parts.extend(p for p in problems if p != stray["text"])
         pending = sent + unsent
         head = "❌ " if problems or failed or unknown else ("⏳ " if pending else "✅ ")
         return head + "；".join(parts) + ("" if not acting else "\n" + "、".join(f"{t['item']} {t['label']}" for t in acting.values()))
+
+    def live_cancel_held(self) -> tuple[set[str], set[str], set[str], set[str]]:
+        """The ids and the hashes of the orders the pre-open mode withdraws itself (1.141.1: in its own batches, from its loop), then
+        the rule taker's (rules_withdraw, beside the command): left to them by /live cancel account, never sent twice."""
+        preopen = getattr(self, "preopen", None)
+        pre_ids, pre_hashes = preopen.following() if preopen is not None else (set(), set())
+        rule_ids, rule_hashes = self.rules_withdrawable()
+        return pre_ids, pre_hashes, rule_ids, rule_hashes
+
+    async def live_cancel_strays(self, acting: dict[str, dict], held: tuple | None, clock_ms: int) -> dict:
+        """/live cancel account's second part, once the bot's own records are withdrawn (_live_cancel_command): the account's open
+        orders nobody here has a record of — a manual one, a lost record's — by the account's own list. ``acting``: the records this
+        command withdrew, every one with an order out as it began; ``held``: live_cancel_held then (None: not to be told);
+        ``clock_ms``: the bot's clock less the monotonic one (the requests before this took their time).
+        {"n": how many there were, "text": what became of them, "missed": how many were not withdrawn, "problem": what could not be
+        looked at ("" when all was), "read": whether the account's list — either protocol's — was}. Not a list that cannot be read, nor a
+        sign-in not there yet, raises: what was withdrawn by the records stands, and the reply says so (1.155.44)."""
+        preopen = getattr(self, "preopen", None)
+        cut = ""  # 1.154.26: why the account's list is not known whole ("" when it is)
+        older: set[str] = set()  # ...the ids the pre-open mode's snapshot alone names (not this command's own read: they may be gone by now)
+        snapshot_age = 0         # ...and how old that snapshot is, seconds
+        out = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
+        again = "再发一次 /live cancel account"
+        if not self.live.signed_in:  # (the list and the removals are Predict's API alone — until 1.155.44 this waited for the on-chain account check too)
+            return {**out, "read": False, "problem": f"没登录上 Predict（{self.live.not_ready_why}）：没有本地记录的挂单（手动单、旧版本留下的）"
+                                                     f"这次没撤，登录上后{again}"}
+        rows, unread = [], ""
+        try:
+            rows = await self.live.api.orders("OPEN")
+            whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
+        except Exception as error:
+            # 1.155.44: raised out of the command, with nothing withdrawn; now what can be known without this list is still done —
+            # /v2's own, the pre-open mode's snapshot of the account — and the reply says what was not looked at
+            whole, unread, out["read"] = False, core.clean_error(error) or type(error).__name__, False
+        v2_cut = ""
+        if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
+            # 1.155.41: ...and the new protocol's open orders (GET /v2/orders: /v1's list holds none of them), each in /v1's shape
+            # and marked (preopen.v2_row). With /v1's list whole this command never looked there: a stray order of the new
+            # protocol stayed, the reply "没有真实挂单可撤。". Not read whole: the snapshot fills it in as it does /v1's; not
+            # read at all: the reply says so and is not a success
+            from preopen import v2_row
+            try:
+                listed = await read_v2("OPEN")
+                whole = whole and getattr(self.live.api, "predict_orders_complete", True)
+                rows = rows + [v2_row(r) for r in listed if isinstance(r, dict)]
+                out["read"] = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                v2_cut = (f"新协议（/v2）的挂单列表没读到（{core.clean_error(error) or type(error).__name__}）："
+                          "那边没有记录的挂单这次没撤，再发一次 /live cancel account")
+        # 1.154.26 (the audit of 11-18, 2): this read stops at ORDERS_PAGES_MAX pages (1,000 orders at 50 a page) and says so
+        # (orders_complete — read here with nothing run since the read returned: this read's own word) — and with the pre-open
+        # mode's thousands on the book it always stops there. Nobody looked: an order beyond the cut (a manual one, one whose
+        # record was lost) was not withdrawn and the reply said nothing of it — "没有真实挂单可撤。" even. Now the pre-open
+        # mode's last whole snapshot of the account fills the list in (live_snapshot_fresh: every page, read every minute
+        # or two and taken while under LIVE_SNAPSHOT_MAX_AGE_MS old — an order placed since and listed past the cut is
+        # the one thing it cannot know; the reply says how old it is); with none young enough the reply says the list
+        # was cut and where, and is not a success
+        if not whole:
+            now_ms = clock_ms + int(time.monotonic() * 1000)  # (by now: a snapshot read since the command began is the best there is)
+            if self.live_snapshot_fresh(now_ms):
+                seen = {str(r.get("id")) for r in rows}
+                added = [r for r in self.preopen.account_rows if str(r.get("id")) not in seen]
+                older, snapshot_age = {str(r.get("id")) for r in added}, max(0, now_ms - int(self.preopen.account_at)) // 1000
+                rows = rows + added
+                if unread:
+                    cut = f"账户挂单列表没读到（{unread}）：没有本地记录的挂单只按预挂 {snapshot_age} 秒前的账户快照找，之后挂上的可能没撤到，{again}"
+            elif unread:
+                cut = f"账户挂单列表没读到（{unread}）：没有本地记录的挂单（手动单、旧版本留下的）这次没撤，{again}"
+            else:
+                cut = (f"账户挂单太多，这次只读到前 {len(rows)} 张：排在后面的挂单（手动单）没有撤到——"
+                       "过一两分钟再发一次 /live cancel account（预挂的账户快照读完整后会补上）")
+        # 1.154.85 (an outside audit, 11-28, N01): ...but not an order of theirs this list names by an id they hold none of — its
+        # answer lost, or still on its way: known to them by its hash alone (live_held_by_hash). Left to them, it went to a read
+        # by its hash, and one that did not know the order yet (Predict's reads lag a new order) found nothing to remove: no
+        # removal sent, the bid resting, the reply a ✅ (the pre-open mode's withdrawal names only the orders it has ids of).
+        # Withdrawn here now, by the id the list gives; sent twice at worst (their read finds it later: "nothing to remove")
+        by_hash_only = self.live_held_by_hash()
+        # 1.154.76 (an outside audit, P0-1): only the orders someone here withdraws — this command's records (acting), the pre-open
+        # mode's it still follows (withdraw_all), the rule taker's (1.154.33, CR-09: withdrawn by that taker beside this command;
+        # listed here too they went out twice and were reported as orders nobody here placed) — are left to them; an order of a
+        # record that ended (done, its pair accounted) still on the account's list is withdrawn here like any stray one. Every
+        # record's ids were left out before: such an order stood through /live cancel account
+        # 1.155.44: ...theirs as the command began, and theirs now — an order withdrawn meanwhile by whoever held it is no stray for
+        # a list that still shows it, nor is one placed since: the slots this command freed are quoted again (it pauses nothing)
+        now_held = self.live_cancel_held()
+        pre_ids, pre_hashes, rule_ids, rule_hashes = (a | b for a, b in zip(held or now_held, now_held))
+        known = {str(t["live"]["order_id"]) for t in acting.values() if t["live"].get("order_id")}
+        mine = {id(t) for t in acting.values()}
+        fresh: set[str] = set()  # ...the hashes of those placed since
+        for t in self.sim_trades().values():
+            st = t.get("live")
+            if isinstance(st, dict) and id(t) not in mine and st.get("state") in {"open", "placing", "pending", "unknown", "cancelling"}:
+                known.add(str(st.get("order_id")))
+                fresh.update(str(st[k]).lower() for k in ("hash", "local_hash") if st.get(k))
+        extra, hashed = [], []  # (hashed: those of extra known to the pre-open mode or the rule taker by their hash alone)
+        for r in rows:
+            rid, digest = str(r.get("id")), order_hash_of(r) or "-"
+            if rid in known or digest in fresh or rid in pre_ids or rid in rule_ids:
+                continue  # withdrawn by whoever holds its id
+            if digest in pre_hashes or digest in rule_hashes:
+                if digest not in by_hash_only or r.get("id") in (None, ""):
+                    continue  # (its owner holds an id of it: that one's to withdraw)
+                hashed.append(rid)
+                # 1.154.85 (at the merge): the pre-open mode's order takes the list's id, as its snapshot walk gives one (account) —
+                # withdrawn here, it was still named 结果未知 by the mode's own withdrawal (no id: unknown_orders), and the stop red
+                pair = preopen.ledger.holder(digest) if preopen is not None and digest in pre_hashes else None
+                if pair is not None:
+                    for o in pair["orders"].values():
+                        if not o.get("id") and digest in {str(o.get(k) or "").lower() for k in ("hash", "api_hash")}:
+                            o["id"] = rid
+                    preopen.keep(pair)  # (1.155.43: a write that fails holds back no withdrawal)
+            extra.append(rid)
+        extra_v2 = {str(r.get("id")) for r in rows if r.get("protocol") == core.PREDICT_PROTOCOL} & set(extra)
+        out["problem"] = "；".join(part for part in (cut, v2_cut) if part)
+        if not extra:
+            return out
+        # (1.155.41: those of the new protocol under /v2 — live_remove_unrecorded)
+        result = await self.live_remove_unrecorded(extra, extra_v2, workers=3, patient=True, deadline=time.monotonic() + 60)  # 1.141.0: was one request for them all
+        self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in set(result["removed"])]
+        # 1.154.26 (the audit of 11-18, 2): an id Predict left out of every answer — neither removed nor "nothing to remove",
+        # three tries — was counted with those it said needed no removal ("称无需撤") under a ✅: it may well still rest.
+        # Counted with what was not withdrawn, the reply a ❌ asking for the command again
+        # (an id the snapshot alone named, left out of the answers: most likely gone since that snapshot — said so, not a miss)
+        silent = len([i for i in result["unanswered"] if i not in older])
+        gone = len(result["unanswered"]) - silent
+        missed = len(result["failed"]) + len(result["left"]) + silent
+        why = result["errors"][-1] if result["errors"] else ("Predict 的应答里没有它们" if silent else "一分钟内没撤完")
+        from_snapshot = len([i for i in extra if i in older])
+        what = (f"账户上无记录的挂单 {len(extra)} 张" if not hashed else "、".join(part for part in (  # (1.154.85, N01: said apart)
+            f"账户上无记录的挂单 {len(extra) - len(hashed)} 张" if len(extra) > len(hashed) else "",
+            f"预挂或规则吃单只记了哈希、没拿到订单号的挂单 {len(hashed)} 张（按账户列表上的订单号撤）") if part))
+        extra_text = (what + (f"（其中 {from_snapshot} 张是按预挂 {snapshot_age} 秒前的账户快照补上的）" if from_snapshot else "")
+                      + f"：Predict 确认撤掉 {len(result['removed'])} 张"
+                      + (f"，{len(result['noop'])} 张称无需撤" if result["noop"] else "")
+                      + (f"，{gone} 张快照里有、Predict 这次没提（多半已不在）" if gone else "")
+                      + (f"，{missed} 张没撤成（{why}），再发一次 /live cancel account" if missed else ""))
+        return {**out, "n": len(extra), "text": extra_text, "missed": missed}
 
     @staticmethod
     def position_line(row: dict) -> str:

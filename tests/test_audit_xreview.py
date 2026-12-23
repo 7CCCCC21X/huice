@@ -1977,11 +1977,14 @@ async def cancel_account_stale_key():
     (live_requote_freed): a fresh real order at 挂. The command then withdrew the old object once more and saved it back under 挂,
     over the fresh order's record: that order rested with no record (outside LIVE_MAX_OPEN_USD and the share caps) and the next
     look sent a second one beside it; the old record lived under two keys — partly filled, its shares counted twice in the
-    exposure and stored twice (60 shares of a 30-share fill after a restart) — and the reply said 确认撤掉. Only a record still
-    resting at the key the command took is withdrawn and saved now."""
+    exposure and stored twice (60 shares of a 30-share fill after a restart) — and the reply said 确认撤掉.
+    1.155.44 (P2-007): the command withdraws its own records before it reads anything, so none can move from under it; what the lane
+    quotes while the account's list is read is an order with a record of its own, no stray: left where it is, on that list or not."""
     rows = lambda pairs: sorted((k.rsplit("|", 1)[-1], str((v.get("live") or {}).get("order_id")), (v.get("live") or {}).get("state"),
                                  v.get("status"), round(float(v.get("shares") or 0), 6)) for k, v in pairs)
-    for filled in (0, 30):  # a maker that filled nothing (moved to 挂#1 as withdrawn), and one 30 shares filled (moved by the re-quote)
+    # a maker that filled nothing (moved to 挂#1 as withdrawn), and one 30 shares filled (moved by the re-quote); the account's list as it
+    # was before the lane's fresh order, and as it is with it
+    for filled, listed in ((0, False), (30, False), (0, True), (30, True)):
         bot = make_bot(SIM_WAYS="maker", SIM_MAKER_EXIT_CENTS="6", SIM_MAKER_MIN_BID="100")
         await bot.live_prepare()
         api = bot.live.api
@@ -2003,12 +2006,14 @@ async def cancel_account_stale_key():
             if not params and not came.is_set():
                 came.set()
                 await go.wait()
+                got = await real(status, **params) if listed else got
             return got
         api.orders = orders
         bot.market.now = NOW + 1_000
         cmd = asyncio.ensure_future(bot.live_cancel_command(["account"], NOW + 1_000))
         await asyncio.wait_for(came.wait(), 20)
-        # meanwhile the lane: 60¢ fair against the 55¢ bid, under the 6¢ exit line -> withdrawn, the cancel confirmed, quoted again
+        assert (old["live"]["state"], sorted(api.open)) == ("done", []), (filled, old["live"]["state"], sorted(api.open))  # withdrawn before the list is read
+        # meanwhile the lane: 60¢ fair, the slot free -> quoted again
         bot.market.now = NOW + 1_300
         world["markets"] = [hsi(0.60, [("0.50", "300")], [("0.53", "400")], NOW + 1_300)]
         await bot.sim_express("HSI")
@@ -2026,7 +2031,7 @@ async def cancel_account_stale_key():
         resting = {str(v["live"].get("order_id")) for v in trades.values() if isinstance(v.get("live"), dict) and v["live"].get("state") == "open"}
         assert set(api.open) <= resting, (filled, sorted(api.open), sorted(resting))  # every order resting on Predict has its record
         assert abs(bot.live_exposure(trades) - bot.live_reserved(fresh) - bot.live_reserved(old)) < 1e-9, (filled, bot.live_exposure(trades))  # each once
-        assert "确认撤掉" not in reply, reply  # the lane withdrew the order, not this command
+        assert reply.startswith("✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔") and "无记录" not in reply, reply  # its own order alone: the fresh one is no stray
         # the next look places nothing beside the fresh order (the slot is not free in the bot's eyes)
         creates = sum(c[0] == "create" for c in api.calls)
         bot.market.now = NOW + 2_800
