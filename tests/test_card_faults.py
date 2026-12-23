@@ -401,6 +401,23 @@ async def daily_runs_broken() -> None:
     bot.sim_taker_seen = {f"{slug}|{side}|吃": NOW for slug in bot.sim_taker_cards for side in ("up", "down")}
     bot.sim_taker_unpriced("A", {"one"})
     assert bot.sim_taker_cards == {"one": "A", "else": "B"} and {tid.partition("|")[0] for tid in bot.sim_taker_seen} == {"one", "else"}, bot.sim_taker_seen
+    for how in ("step", "express"):  # ...and as a look goes: the one priced at five seconds is bought at ten, the other ten seconds from there
+        bot = paper(SIM_WAYS="taker", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0")
+
+        def two(now_ms, only=None):
+            one = market("A", now_ms)
+            with bot.card_guard("概率", "A", "A 卡") as looked:
+                if now_ms == NOW + 5_000:
+                    raise TypeError("float() argument must be a string or a real number, not 'NoneType'")
+            return [one] if looked.why else [one, dataclasses.replace(market("A", now_ms), market="slug-A2")]
+        bot.sim_markets_round = two
+        at = {}
+        for second in (0, 5, 10, 15, 20):
+            bot.market.now = NOW + second * 1000
+            await (bot.sim_express_look("A", bot.market.now) if how == "express" else decide(bot, bot.market.now))
+            for t in bot.sim_trades().values():
+                at.setdefault(t["market"], second)
+        assert at == {"slug-A": 10, "slug-A2": 20}, (how, at)
     print("DAILY_RUNS_BROKEN_OK")
 
 
