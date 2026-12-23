@@ -334,6 +334,7 @@ class Ledger:
                 self.conn.executemany("UPDATE pairs SET body=? WHERE slug=?", [(stored(row), row["slug"]) for row in signed])
         self.purged_count = purged_rows(self.conn)  # 1.155.10: archived records deleted, their counts kept (purge_archive)
         self.archived_count = self.archive_count() + self.purged_count  # (the status says how many: those kept as counts alone too)
+        self.held = bool(self.rows or self.archived_count)  # 1.155.46: the file's own records, told before any are handed over (inherit; LiveBot.preopen_blind_note)
         self.patience(WRITE_BUSY_MS)  # 1.155.46 (P1-005): from here on every write is the event loop's, a withdrawal waiting behind it
 
     def index(self, slug: str, row: dict) -> None:

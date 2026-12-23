@@ -834,6 +834,49 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(gone["slug"], on_file(bot.preopen))
             await bot.preopen_stop("end", keep=True)
 
+    async def test_a_new_file_in_a_damaged_ones_place_is_told_from_it_whatever_is_handed_over(self):
+        """The records handed over are the new controller's from its making, and over the file's own while the mode is off: the new file, empty,
+        counted as the damaged one read again — and a fill only that one had on record (its write got through) as nobody's: free to be booked
+        onto the original strategy's withdrawn order on that market (LiveBot.preopen_fills_unknown)."""
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as folder:
+                ctl, api, clock, pairs, _ = await book(folder)
+                path, made = pathlib.Path(ctl.owner.config.preopen.db), []
+
+                def factory(owner):
+                    made.append(again(ctl, api, clock, owner))
+                    return made[-1]
+                bot = bot_with(ctl, factory)
+                bot.store = P.core.Store(":memory:")
+                if not enabled:
+                    bot.config = types.SimpleNamespace(preopen=types.SimpleNamespace(enabled=False, db=str(path)))
+                pairs[0]["orders"]["up"].update(state="final", filled=10.0)
+                self.assertTrue(ctl.keep(pairs[0]))
+                refuse(ctl)
+                pairs[1]["reason"] = "最后的改动"
+                self.assertFalse(ctl.keep(pairs[1]))
+                bot.preopen, bot.preopen_task, ctl.alive = ctl, None, False  # (ended by itself)
+                stop = bot.preopen_stop
+
+                async def stop_and_damage(why, keep=False, timeout=20.0):
+                    await stop(why, keep, timeout)
+                    for end in ("-wal", "-shm"):
+                        pathlib.Path(f"{path}{end}").unlink(missing_ok=True)
+                    path.write_bytes(b"not a database, " * 400)
+                bot.preopen_stop = stop_and_damage
+                await bot.preopen_apply()
+                del bot.preopen_stop
+                self.assertEqual((bot.preopen, list(bot.preopen_unsaved), set(bot.store.get(bot.PREOPEN_BLIND)), bot.preopen_fills_unknown()),
+                                 (None, [pairs[1]["slug"]], {"down"}, "预挂的账本打不开"))
+                path.rename(path.with_name("damaged.sqlite3"))  # (put away by hand: the next try makes a new one)
+                await bot.preopen_apply()
+                self.assertEqual((bot.preopen, set(bot.preopen.ledger.rows), bot.preopen.ledger.rows[pairs[1]["slug"]]["reason"]),
+                                 (made[-1], {pairs[1]["slug"]}, "最后的改动"), "(the handed-over record: started for it, the mode off)")
+                self.assertEqual((set(bot.store.get(bot.PREOPEN_BLIND)), bot.preopen_fills_unknown()),
+                                 ({"until"}, "预挂的账本换过新文件，旧账本里的成交不在记录里"))
+                bot.preopen_retry_task.cancel()
+                await bot.preopen_stop("end", keep=True)
+
     async def test_switched_off_the_mode_ends_once_its_records_are_written(self):
         """Every order withdrawn and nothing waited for: it stopped there, and what the file had not taken went with it."""
         with tempfile.TemporaryDirectory() as folder:

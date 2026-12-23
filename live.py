@@ -11220,10 +11220,12 @@ class LiveBot(core.Bot):
         1.154.26 — preopen.awaiting_result). Either starts a controller that only winds down (preopen_apply). None when the
         file does not read (1.155.10, A R02: it was (0, 0) — nothing to wind down, and nothing looked again until the next
         settings save or restart, while the orders it holds rested until their signed expiry)."""
-        from preopen import archive_rows, awaiting_finals, awaiting_result, resting_orders
+        from preopen import archive_rows, awaiting_finals, awaiting_result, read_rows, resting_orders, with_left
         try:
-            rows = self.preopen_file_rows()
+            rows = read_rows(self.config.preopen.db)
             held = bool(rows) or archive_rows(self.config.preopen.db) > 0  # (1.155.44: all of them archived: the same file still)
+            if self.preopen_unsaved:  # (1.155.46: as preopen_file_rows — after the look at what the file itself holds)
+                rows = with_left(rows, self.preopen_unsaved)
         except Exception as error:
             self.preopen_left_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_unseen
             self.preopen_blind_note(None)
@@ -11241,8 +11243,9 @@ class LiveBot(core.Bot):
         self.preopen_day_read = None  # a controller holds the ledger from here: its own records count (preopen_pnl), not a figure read off the file
         preopen = self.preopen = (self.preopen_factory or Controller)(self)
         self.preopen_start_why = self.preopen_left_why = ""  # (1.155.44)
-        ledger = getattr(preopen, "ledger", None)
-        self.preopen_blind_note(bool(getattr(ledger, "rows", None) or getattr(ledger, "archived_count", 0)))
+        # 1.155.46: by what the file itself held when it was opened — a new one in a damaged one's place, with the records handed over in it
+        # already, counted as the old one, and the fills only that one has as nobody's
+        self.preopen_blind_note(bool(getattr(getattr(preopen, "ledger", None), "held", False)))
         self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
         owed, refused = self.preopen_owed, self.preopen_unwritten
