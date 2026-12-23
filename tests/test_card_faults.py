@@ -277,10 +277,10 @@ async def runs_broken() -> None:
     bought = lambda bot: sorted(t["key"] for t in bot.sim_trades().values() if not t.get("maker"))
     since = lambda bot: {tid.partition("|")[0][5:]: (at - NOW) // 1000 for tid, at in bot.sim_taker_seen.items()}
 
-    def fresh():
+    def fresh(fair=0.70):
         bot = paper(SIM_WAYS="taker", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0")
         bot.card_names = lambda: {name: f"{name} 卡" for name in ("A", "B")}
-        bot.sim_markets_round = lambda now_ms, only=None: [market(name, now_ms) for name in ("A", "B") if only in (None, name)]
+        bot.sim_markets_round = lambda now_ms, only=None: [market(name, now_ms, fair) for name in ("A", "B") if only in (None, name)]
         return bot
 
     async def look(bot, second, how="step"):
@@ -308,22 +308,23 @@ async def runs_broken() -> None:
     for second in (0, 5, 10):
         await look(whole, second)
     assert bought(whole) == ["A", "B"], bought(whole)
-    for how in ("step", "express"):
-        for part in ("sim_take", "sim_markets_round"):
-            bot = fresh()
-            await look(bot, 0)
-            assert since(bot) == {"A": 0, "B": 0} and bought(bot) == [], (how, part, since(bot))
-            mend = broken(bot, part)
-            await look(bot, 5, how)
-            assert since(bot) == {"B": 0}, (how, part, since(bot), "A was not judged: its run is over, B's goes on")
-            assert [(r["part"], r["n"]) for r in bot.card_faults()] == [("决策" if part == "sim_take" else "定价", 1)], bot.card_faults()
-            mend()
-            await look(bot, 10)
-            assert bought(bot) == ["B"] and since(bot)["A"] == 10, (how, part, bought(bot), since(bot), "ten seconds in a row: not for A")
-            await look(bot, 19)
-            assert bought(bot) == ["B"], (how, part)
-            await look(bot, 20)
-            assert bought(bot) == ["A", "B"], (how, part, bought(bot))
+    for how, part, fair, side in [(how, part, fair, side) for how in ("step", "express") for part in ("sim_take", "sim_markets_round")
+                                  for fair, side in ((0.70, "up"), (0.25, "down"))]:  # (at 25¢ the other side is the cheap one)
+        bot = fresh(fair)
+        await look(bot, 0)
+        assert since(bot) == {"A": 0, "B": 0} and bought(bot) == [], (how, part, since(bot))
+        assert set(bot.sim_taker_seen) == {f"slug-{name}|{side}|吃" for name in ("A", "B")}, (side, bot.sim_taker_seen)
+        mend = broken(bot, part)
+        await look(bot, 5, how)
+        assert since(bot) == {"B": 0}, (how, part, since(bot), "A was not judged: its run is over, B's goes on")
+        assert [(r["part"], r["n"]) for r in bot.card_faults()] == [("决策" if part == "sim_take" else "定价", 1)], bot.card_faults()
+        mend()
+        await look(bot, 10)
+        assert bought(bot) == ["B"] and since(bot)["A"] == 10, (how, part, bought(bot), since(bot), "ten seconds in a row: not for A")
+        await look(bot, 19)
+        assert bought(bot) == ["B"], (how, part)
+        await look(bot, 20)
+        assert bought(bot) == ["A", "B"], (how, part, bought(bot))
     # the makers' half of a look raising cuts it short before the taker's: not judged either
     for how in ("step", "express"):
         bot = paper(SIM_WAYS="both", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0", SIM_MAKER_MIN_BID="1000")

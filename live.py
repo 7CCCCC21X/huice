@@ -10303,10 +10303,8 @@ class LiveBot(core.Bot):
             self.sim_save([(tid, t)])
         was_unknown = {tid for tid, t in again.items() if t["live"].get("state") == "unknown"}
         by_id = {tid for tid in was_unknown if self.live_cancel_lost(tid, again[tid], now_ms)}  # 1.155.46: withdrawn by their ids with the rest, below
-        for tid, t in again.items():
+        for tid, t in again.items():  # (one of unknown state is in neither case below: live_cancel_lost has dealt with it)
             st = t["live"]
-            if tid in was_unknown:
-                continue
             if st.get("state") == "open":  # (1.154.76: an ended record's order still open — withdrawn by this pass, below)
                 st.update(state="cancelling", cancel_why=st.get("cancel_why") or "管理员撤单", cancel_sent=0)
                 st["events"].append({"at": now_ms, "what": "管理员撤单：这笔记录已结束，订单仍挂着，现在撤掉"})
@@ -11247,9 +11245,9 @@ class LiveBot(core.Bot):
         self.preopen_blind_note(bool(getattr(ledger, "rows", None) or getattr(ledger, "archived_count", 0)))
         self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
-        owed, refused, unsaved = self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved
+        owed, refused = self.preopen_owed, self.preopen_unwritten
         self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved = {}, (0, ""), {}
-        if owed or refused[0] or unsaved:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
+        if owed or refused[0]:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
             preopen.take_over(owed, *refused)  # (1.155.46: its records are this one's since it was made: Controller's constructor)
         if wind_down:  # nothing new goes out: the orders still resting are withdrawn, then it stops itself
             preopen.wind_down(wind_down)

@@ -4850,16 +4850,12 @@ class Controller:
 
     def drop(self, slug: str) -> None:
         """A record of which nothing was ever sent, gone (Ledger.drop)."""
-        ask = self.asks()
-        error = self.ledger.drop(slug, ask)
-        if ask:
-            self.wrote(error)
+        self.wrote(self.ledger.drop(slug, self.asks()))  # (the file not asked: no error, but owed — for wrote no good news)
 
     def move(self, moves: list[tuple[str, str]]) -> None:
         """Records under new keys (Ledger.move); none to move says nothing about the file (keep)."""
-        ask = self.asks()
-        error = self.ledger.move(moves, ask)
-        if ask and moves:
+        error = self.ledger.move(moves, self.asks())
+        if moves:
             self.wrote(error)
 
     def wrote(self, error: Exception | None, said: str = "") -> None:

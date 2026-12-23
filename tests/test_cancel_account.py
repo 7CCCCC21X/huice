@@ -754,14 +754,29 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rec["live"]["state"], "unknown")
         self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "，1 笔状态未知（下单或撤单是否生效未知" in text, text)
 
+    async def test_one_with_no_id_is_looked_for_first(self):
+        """Predict never gave it an id: nothing to ask by, nothing said of one — the list, by its hash, names it, and it goes by that."""
+        bot = await self.lost()
+        self.rec["live"].update(order_id=None)
+        self.assertTrue(self.rec["live"].get("hash"))
+        bot.sim_save([(SLOT, self.rec)])
+        log = wire(self.api)
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual((log[0], log[-1], self.api.open), ("orders+", f"remove {self.oid}", {}), log)
+        events = [e["what"] for e in self.rec["live"]["events"]]
+        self.assertFalse([what for what in events if "按订单号直接撤" in what], events)
+        self.assertTrue([what for what in events if "又找到了" in what], events)
+        self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+
     async def test_a_request_already_out_is_left_to_its_path(self):
         """Its removal on its way on another path: none beside it; that one through and the order still unknown, it is asked for after
         the list. Its placement still on its way: none at all — the answer withdraws it."""
         bot = await self.lost()
         bot.live_cancels.add(self.oid)
-        real = self.api.orders
+        real, held = self.api.orders, []
 
         async def orders(status="OPEN", **params):
+            held.append((self.rec["live"]["state"], [e["what"] for e in self.rec["live"]["events"]]))
             bot.live_cancels.discard(self.oid)
             await real(status, **params)
             return []
@@ -772,7 +787,7 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         log = wire(self.api)
         await bot.live_cancel_command(["all"], NOW + 1_000)
         self.assertEqual(log, ["orders+", f"remove {self.oid}"], "after the list, the other path's request gone")
-        self.assertEqual(self.api.open, {})
+        self.assertEqual((held, self.api.open), ([("unknown", [])], {}), "its record as that path has it, until then")
         bot = await self.lost()
         self.api.order = order
         bot.live_placing.add(SLOT)

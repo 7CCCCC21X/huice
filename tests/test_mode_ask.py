@@ -199,6 +199,17 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                                                      "请看清现在的设置，再点一次。"})
         self.assertEqual(bot.config.rules.mode, "off")
 
+    async def test_a_preset_is_held_to_the_same(self):
+        """None of the presets touches the three settings today; one that turned one on would be asked about like any save."""
+        self.assertFalse([name for name, _, _, values in m.CONTROL_PRESETS if set(values) & set(m.Bot.CONTROL_REAL)])
+        bot = bot_of({"LIVE": "pause"}, LIVE="off")
+        with patch.object(m, "CONTROL_PRESETS", (("x", "试一试", "", {"LIVE": "on", "SIM_EDGE_CENTS": "12"}),)):
+            r = await bot.control_action({"action": "preset", "name": "x"})
+            self.assertEqual(r, {"ok": False, "message": "没有执行：这一步会把真实交易模式从 LIVE=pause 变成 LIVE=on，要先在页面上确认过才执行。请刷新控制台页面，再点一次。"})
+            self.assertEqual((bot.config.live_mode, bot.store.get("control:env")), ("pause", {"LIVE": "pause"}))
+            r = await bot.control_action({"action": "preset", "name": "x", "asked": asked(bot, {"LIVE": "on"})})
+            self.assertEqual((r["ok"], bot.config.live_mode, bot.config.sim_edge), (True, "on", 0.12), r)
+
     async def test_a_stop_is_never_in_question(self):
         """关, 暂停 and paper: nothing named, or what no longer holds — done all the same; so is a save that starts nothing."""
         stale = {"LIVE": ["off", "off"], "PREOPEN_15M": ["off", "off"], "RULE_TAKER": ["off", "off"]}

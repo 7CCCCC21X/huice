@@ -245,6 +245,15 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             refuse(ctl, False)
             self.assertTrue(ctl.keep())
             self.assertEqual((sorted(on_file(ctl)), ctl.ledger.unsaved), (sorted(x["slug"] for x in pairs[:2]), {}))
+            # the mode's own, the first write the file refuses: known as any other's — nothing new meanwhile, and tried again
+            refuse(ctl)
+            self.assertEqual((ctl.unwritten_ms, ctl.hold()), (0, ""))
+            ctl.drop(pairs[1]["slug"])
+            self.assertEqual((ctl.unwritten_ms, ctl.hold()), (clock.ms, f"记录写不进数据库（{WHY}），写得进去就继续"))
+            refuse(ctl, False)
+            clock.ms += P.WRITE_RETRY_MS
+            ctl.write_again(clock.ms)
+            self.assertEqual((ctl.unwritten_ms, ctl.hold(), list(on_file(ctl))), (0, "", [pairs[0]["slug"]]))
             await finish(ctl)
 
     async def test_the_tries_grow_apart(self):
@@ -815,6 +824,9 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bot.preopen)
             self.assertEqual((bot.preopen_file_day(), bot.preopen_filled().get(key)), (-4.9, 10.0))
             self.assertEqual({row["slug"] for row in bot.preopen_rows()}, {pair["slug"] for pair in pairs[:2]})
+            total = bot.preopen_review()["total"]  # (the review page's two readers of the file: its analysis, its tables by day)
+            self.assertEqual((total["records"], total["pnl"]), (2, -4.9))
+            self.assertEqual([(card["records"], card["pnl"]) for card in bot.preopen_cards("2026-11-06", "2026-11-06")], [(2, -4.9)])
             self.assertEqual(sum(row.get("pnl") or 0 for row in P.read_rows(ctl.settings.db)), 0, "(the file itself: neither)")
             bot.preopen_start()
             self.assertEqual((bot.preopen.daily_pnl(), bot.preopen_unsaved, sorted(bot.preopen.ledger.rows)), (-4.9, {}, sorted(pair["slug"] for pair in pairs[:2])))
@@ -852,17 +864,19 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
 
     async def test_off_with_records_owed_a_controller_is_started_to_write_them(self):
         """The mode off, its last controller ended by itself with nothing on the book and something unwritten: started once more for that
-        alone, without a word, and over once it is written. Nothing owed: none is started."""
+        alone, without a word, and over once it is written — the withdrawals themselves among it: the file's copies say the orders rest,
+        memory is what counts. Nothing owed: none is started."""
         for owed in (True, False):
             with self.subTest(owed=owed), tempfile.TemporaryDirectory() as folder:
                 ctl, api, clock, pairs, _ = await book(folder)
+                refuse(ctl, owed)
                 await ctl.cancel_many(pairs, "预挂模式已关闭", free=True)
                 await asyncio.gather(*ctl.settling.values(), return_exceptions=True)
                 for pair in pairs:
                     for o in pair["orders"].values():
                         o.update(state="final", filled=0.0, verified_ms=clock.ms)
                     pair.update(phase="closed", accounted=True)
-                self.assertTrue(ctl.keep(pairs))
+                self.assertEqual(ctl.keep(pairs), not owed)
                 refuse(ctl)
                 if owed:
                     pairs[1]["reason"] = "最后的改动"
@@ -892,6 +906,21 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({row["slug"]: row.get("reason") for row in P.read_rows(bot.config.preopen.db)}[pairs[1]["slug"]],
                                  "最后的改动" if owed else "预挂模式已关闭")
                 self.assertEqual((bot.preopen_unsaved, len(made), bot.notes), ({}, 1 if owed else 0, []))
+
+    async def test_off_with_records_owed_and_a_file_that_does_not_read(self):
+        """Whether orders of it may rest is not known then: it is looked at again by itself (1.155.10), what is owed kept until it reads — no
+        controller made on it, whose failure would start the crash notices."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            await finish(ctl)
+            made = []
+            bot = bot_with(ctl, lambda owner: made.append(owner) or ctl)
+            bot.config = types.SimpleNamespace(preopen=types.SimpleNamespace(enabled=False, db=ctl.owner.config.preopen.db))
+            bot.preopen_unsaved, later = {pairs[1]["slug"]: None}, []
+            bot.preopen_retry = lambda wait, why: later.append(wait)
+            with patch.object(P, "read_rows", side_effect=P.sqlite3.DatabaseError("database disk image is malformed")):
+                await bot.preopen_apply()
+            self.assertEqual((made, later, bot.preopen_unsaved, bot.notes), ([], [60.0], {pairs[1]["slug"]: None}, []))
 
     async def test_the_old_records_stay_in_the_file_while_some_are_owed(self):
         """The mode off and its start failing: the hour's move of the old records out of the file (preopen_tidy) would archive the older copy
@@ -982,6 +1011,8 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(ctl.keep(pair))
                 self.assertFalse(ctl.keep([pair]))
             slugs, digest = [pair["slug"] for pair in pairs], pairs[4]["orders"]["up"]["hash"]
+            pairs[3].update(phase="closed", accounted=True, accounted_day=ctl.beijing_day(), pnl=-4.9)
+            self.assertEqual((ctl.keep(pairs[3]), ctl.daily_pnl()), (False, -4.9), "a loss learned meanwhile counts at once")
             ctl.drop(slugs[4])
             ctl.move([(slugs[5], slugs[5] + "@0")])
             self.assertEqual(asked, ["save"])
@@ -1049,8 +1080,12 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ctl.asks(), "(its next try is still ahead: the clock stands)")
             ctl.ledger.keep, plain = (lambda rows=(), plain=ctl.ledger.keep: (asked.append(1), plain(rows))[1]), ctl.ledger.keep
             asked = []
+            ctl.keep_on_stop = True
+            ctl.stop.set()
+            await bot.preopen_task
+            self.assertEqual((asked, on_file(ctl)[pairs[1]["slug"]].get("reason")), ([1], "最后的改动"), "by its run()")
             await bot.preopen_stop("设置改变", keep=True)
-            self.assertEqual((asked, bot.preopen_unsaved), ([1], {}), "once: by its run()")
+            self.assertEqual((asked, bot.preopen_unsaved), ([1], {}), "and not once more")
             self.assertEqual({row["slug"]: row.get("reason") for row in P.read_rows(ctl.settings.db)}[pairs[1]["slug"]], "最后的改动")
 
     async def test_a_window_held_back_by_the_file_goes_right_after_its_next_try(self):
@@ -1088,6 +1123,38 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             ctl.place_pair = None
             self.assertEqual(await turn() if not ctl.queued.clear() and api.sent.clear() is None else 0, P.ERROR_RETRY_MS)
             self.assertIn("NoneType", ctl.error)
+
+            async def broken(c):  # ...also with the file refusing meanwhile: its next try has nothing to do with it
+                ctl.wrote(P.sqlite3.OperationalError("database is locked"))
+                raise RuntimeError("别的错")
+            ctl.place_pair = broken
+            self.assertEqual((await turn(), ctl.error, bool(ctl.unwritten_ms)), (P.ERROR_RETRY_MS, "别的错", True))
+            await finish(ctl)
+
+    async def test_a_pair_taken_back_on_a_locked_file_asks_it_once(self):
+        """Both requests of a new pair refused by the rate limiter and the file locked just then: the first answer's write is refused, the
+        second's and the record's delete are noted — one wait for the lock, not three."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, fourth = await book(folder)
+            asked, held = [], []
+            for name in ("save", "save_many", "delete"):
+                def wrapped(*args, name=name, plain=getattr(ctl.ledger, name)):
+                    asked.append(name)
+                    return plain(*args)
+                setattr(ctl.ledger, name, wrapped)
+
+            async def limited(body):
+                if not held:
+                    held.append(self.locked(ctl))
+                raise m.RemoteError("HTTP 429: Too Many Requests")
+            api.create_order = limited
+            self.assertEqual(await ctl.place_pair(fourth), "")
+            self.assertEqual((asked, fourth["slug"] in ctl.ledger.rows, list(ctl.ledger.unsaved)), (["save", "save"], False, [fourth["slug"]]))
+            held[0].execute("COMMIT")
+            held[0].close()
+            clock.ms += P.WRITE_RETRY_MS
+            ctl.write_again(clock.ms)
+            self.assertEqual((ctl.unwritten_ms, sorted(on_file(ctl))), (0, sorted(pair["slug"] for pair in pairs)))
             await finish(ctl)
 
     async def test_the_hours_archive_on_a_locked_file(self):
