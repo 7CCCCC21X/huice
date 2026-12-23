@@ -8,7 +8,9 @@
   pre-open mode, the rule taker: each one's value now and after — goes with the request (asked). The server turns none of them on that was
   not asked about, nor once any of the three is another than the question said (control_unasked): "清除全部" asked with LIVE on, Telegram's
   /live mode pause, the old question confirmed — real orders were on again. Nor does it clear settings saved since the question listed them
-  (rev). A stop is never in question: 关, 暂停 and paper go as they are; Telegram's commands too.
+  (rev). A stop is never in question: 关, 暂停 and paper go as they are; Telegram's commands too. Nor is a restore or a 清除全部 that ends or
+  pauses real trading held to more than having been asked about: refused because 规则吃单 had been switched off on the phone meanwhile, it left
+  real trading on (an independent re-check). The question that turns the mode on again names which of the two others start with it.
 - 清除全部's answer (the page's, the change log's, the private notice's) says what changed: the mode first, then every setting.
 - 1.155.45 (the owner: "加上确认框"): 开盘前预挂's and 规则吃单's own 开 ask as well, in those same words — what is, what will be, and what
   would hold the orders back all the same (LIVE not on, a pause, the day's stop). Off and paper go at once, as before.
@@ -61,21 +63,25 @@ def asked(bot, after: "dict | None" = None, *, reset: bool = False) -> dict:
 class Ask(unittest.IsolatedAsyncioTestCase):
     async def test_a_restore_that_changes_the_mode_needs_the_mode_named(self):
         """恢复环境变量 on LIVE, as a page loaded before this version sends it, and as one whose data are old does."""
-        for env, saved, after in (("on", "pause", "on"), ("on", "off", "on"), ("off", "on", "off"), ("pause", "on", "pause")):
+        for env, saved, after in (("on", "pause", "on"), ("on", "off", "on"), ("off", "on", "off"), ("pause", "on", "pause"), ("pause", "off", "pause"),
+                                  ("off", "pause", "off")):
+            down = ("off", "pause", "on").index(after) < ("off", "pause", "on").index(saved)
             for back in (None, "", "  "):
                 bot = bot_of({"LIVE": saved, "SIM_EDGE_CENTS": "12"}, LIVE=env)
                 self.assertEqual(bot.config.live_mode, saved)
                 rest = {"PREOPEN_15M": ["off", "off"], "RULE_TAKER": ["off", "off"]}
                 self.assertEqual(asked(bot, {"LIVE": after}), {"LIVE": [saved, after], **rest})
-                for data in ({}, {"live_after": after}, {"asked": None}, {"asked": "on"}, {"asked": [saved, after]}):
+                other = {"on": "off", "off": "pause", "pause": "on"}
+                named = [] if down else [{"live_after": after}]  # (a stop: a page of 1.155.44 or 45 named the mode that follows — that is a question too)
+                for data in ({}, *named, {"live_after": other[after]}, {"live_after": ""}, {"asked": None}, {"asked": "on"}, {"asked": [saved, after]}):
                     r = await bot.control_action({"action": "set", "values": {"LIVE": back}, **data})
                     self.assertFalse(r["ok"], (env, saved, data))
                     self.assertEqual(r["message"], f"没有执行：这一步会把真实交易模式从 LIVE={saved} 变成 LIVE={after}（环境变量的值），要先在页面上确认过才执行。"
                                                    "请刷新控制台页面，再点一次。")
-                other = {"on": "off", "off": "pause", "pause": "on"}
-                for pair, said in (([saved, other[after]], f"LIVE={saved} → LIVE={other[after]}" if saved != other[after] else f"LIVE={saved}（不变）"),
-                                   ([after, after], f"LIVE={after}（不变）"), (None, "LIVE=？（不变）"), ([saved], "LIVE=？（不变）"),
-                                   ([saved, "<b>"], f"LIVE={saved} → LIVE=？"), ([saved, 7], f"LIVE={saved} → LIVE=？"), ({"a": 1}, "LIVE=？（不变）")):
+                for pair, said in () if down else (
+                        ([saved, other[after]], f"LIVE={saved} → LIVE={other[after]}" if saved != other[after] else f"LIVE={saved}（不变）"),
+                        ([after, after], f"LIVE={after}（不变）"), (None, "LIVE=？（不变）"), ([saved], "LIVE=？（不变）"),
+                        ([saved, "<b>"], f"LIVE={saved} → LIVE=？"), ([saved, 7], f"LIVE={saved} → LIVE=？"), ({"a": 1}, "LIVE=？（不变）")):
                     r = await bot.control_action({"action": "set", "values": {"LIVE": back}, "asked": {"LIVE": pair, **rest}})
                     self.assertFalse(r["ok"], (env, saved, pair))
                     self.assertEqual(r["message"], f"没有执行：你确认之前设置已经变了。真实交易模式：确认框里写的是 {said}，现在是 LIVE={saved} → LIVE={after}。"
@@ -86,6 +92,42 @@ class Ask(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(r["ok"], r)
                 self.assertEqual((bot.config.live_mode, bot.store.get("control:env")), (after, {"SIM_EDGE_CENTS": "12"}))
                 self.assertEqual(len(bot.told), 1)
+
+    async def test_a_restore_that_stops_goes_by_any_question(self):
+        """恢复环境变量 on LIVE and 清除全部 that end real trading, or pause it, asked about — and something else saved before the answer:
+        done all the same. Refused, they left it on (an independent re-check: 规则吃单 switched off on the phone, the restore then not
+        carried out)."""
+        env = {"PREOPEN_DB": os.path.join(tempfile.gettempdir(), "no-such-folder-46", "p.db")}
+        saved = {"LIVE": "on", "PREOPEN_15M": "on", "RULE_TAKER": "on"}
+        for then, was in (("off", "on"), ("pause", "on"), ("off", "pause")):
+            for body in ({"action": "set", "values": {"LIVE": None}}, {"action": "reset"}):
+                for between in ({}, {"RULE_TAKER": "off"}, {"SIM_EDGE_CENTS": "13"}, {"PREOPEN_15M": "off", "SIM_EDGE_CENTS": "13"}):
+                    for how in ("asked", "live_after", "odd"):
+                        bot = bot_of({**saved, "LIVE": was}, LIVE=then, **env)
+                        bot.preopen_apply = lambda *a, **k: asyncio.sleep(0)
+                        words = ({"live_after": then} if how == "live_after" else {"asked": {"LIVE": ["?", "?"]}, "rev": "x"} if how == "odd" else
+                                 {"asked": asked(bot, {"LIVE": then}, reset=body["action"] == "reset"), "rev": bot.control_payload()["rev"]})
+                        if between:
+                            self.assertTrue(bot.control_set(between)["ok"])
+                        for none in ({}, {"live_after": "on"}, {"asked": "x"}, {"asked": None}):
+                            r = await bot.control_action({**body, **none})
+                            self.assertEqual((r["ok"], bot.config.live_mode), (False, was), ("nothing asked at all", body, none, r))
+                            self.assertIn("要先在页面上确认过才执行", r["message"])
+                        r = await bot.control_action({**body, **words})
+                        self.assertEqual((r["ok"], bot.config.live_mode), (True, then), (body, between, how, r))
+                        self.assertIn(f"LIVE={then}", r["message"])
+        # not a stop: the mode stays on, and what 清除全部 lists has changed — or it would turn a strategy on: asked again, as before
+        bot = bot_of({"SIM_EDGE_CENTS": "12", "RULE_TAKER": "off"}, LIVE="on", RULE_TAKER="on", **env)
+        old = {"action": "reset", "asked": asked(bot, reset=True), "rev": bot.control_payload()["rev"]}
+        self.assertFalse(bot.control_stops(bot.config))
+        self.assertTrue(bot.control_set({"SIM_SHARES": "7"})["ok"])
+        r = await bot.control_action(old)
+        self.assertEqual((r["ok"], bot.config.rules.mode), (False, "off"))
+        self.assertIn("网页设置又改过", r["message"])
+        # ...nor is a step up to a pause one (real trading was off: it signs in and may place a test order)
+        bot = bot_of({"LIVE": "off"}, LIVE="pause", **env)
+        r = await bot.control_action({"action": "set", "values": {"LIVE": None}, "asked": {"LIVE": ["on", "pause"]}})
+        self.assertEqual((r["ok"], bot.config.live_mode), (False, "off"))
 
     async def test_a_restore_that_changes_no_mode_goes_through(self):
         bot = bot_of({"LIVE": "on"}, LIVE="on")  # (saved as the environment has it: given back, nothing changes)
@@ -108,15 +150,17 @@ class Ask(unittest.IsolatedAsyncioTestCase):
     async def test_a_reset_that_changes_the_mode_needs_it_named_too(self):
         saved = {"LIVE": "on", "SIM_EDGE_CENTS": "12", "PREOPEN_15M": "on"}
         bot = bot_of(saved, LIVE="off")
-        for data in ({}, {"live_after": "off"}):
+        for data in ({}, {"live_after": "on"}, {"rev": bot.control_payload()["rev"]}):
             r = await bot.control_action({"action": "reset", **data})
             self.assertFalse(r["ok"], data)
             self.assertEqual(r["message"], "没有执行：这一步会把真实交易模式从 LIVE=on 变成 LIVE=off（环境变量的值）、开盘前预挂从 on 变成 off（环境变量的值），"
                                            "要先在页面上确认过才执行。请刷新控制台页面，再点一次。")
-        r = await bot.control_action({"action": "reset", "asked": {**asked(bot, reset=True), "PREOPEN_15M": ["on", "on"]}})
-        self.assertFalse(r["ok"])
-        self.assertIn("开盘前预挂：确认框里写的是 on（不变），现在是 on → off。请看清", r["message"])
         self.assertEqual((bot.config.live_mode, bot.config.sim_edge, bot.store.get("control:env")), ("on", 0.12, saved), "nothing cleared")
+        # one that turns the mode on is held to every word of it
+        up = bot_of({**saved, "LIVE": "off"}, LIVE="on")
+        r = await up.control_action({"action": "reset", "asked": {**asked(up, reset=True), "PREOPEN_15M": ["on", "on"]}})
+        self.assertEqual((r["ok"], up.config.live_mode), (False, "off"))
+        self.assertIn("开盘前预挂：确认框里写的是 on（不变），现在是 on → off。请看清", r["message"])
         r = await bot.control_action({"action": "reset", "asked": asked(bot, reset=True), "rev": bot.control_payload()["rev"]})
         self.assertTrue(r["ok"], r)
         self.assertEqual((bot.config.live_mode, bot.store.get("control:env")), ("off", None))
@@ -392,6 +436,8 @@ async def in_the_browser() -> bool:
                 # 恢复环境变量 on the LIVE card: asked, with what is and what will be; 取消 sends nothing
                 text = await press(back("LIVE"))
                 assert text.startswith("真实交易模式\n现在：LIVE=pause\n之后：LIVE=on\n\n会在 Predict 真实下单") and "Railway 里填的值（LIVE=on）" in text, text
+                # 1.155.46: ...and which of the two others start with it, by their switches — not 开着的话
+                assert "原策略的每个决定都真实下单；开盘前预挂开着，也开始下单；规则吃单只记录，不下单。\n" in text, text
                 if shots:
                     await page.screenshot(path=os.path.join(shots, "restore-live.png"))
                 await answer("取消", done=False)
@@ -432,6 +478,7 @@ async def in_the_browser() -> bool:
                 # 清除全部: the mode first, then every setting that will be another
                 text = await press("#reset")
                 assert "真实交易模式\n现在：LIVE=off\n之后：LIVE=on\n\n会在 Predict 真实下单" in text and "另外会改 " in text, text
+                assert "原策略的每个决定都真实下单；开盘前预挂没开；规则吃单开着，也开始下单。\n" in text, ("as 清除全部 leaves them, the first one on still", text)
                 assert "触发买入的净优势（¢/份）：12¢ → 10¢" in text and "开盘前预挂（15 分钟市场）：on → off" in text and "SIM_" not in text, text
                 assert "每张卡的当日止损线（$）：$150 → $0（不设）" in text and "黄金 15 分钟：当日止损线（$）：$250 → $0（跟所有卡一样）" in text, text
                 assert "BTC 5 分钟：当日止损线（$）：off（不停这张卡） → $0（跟所有卡一样）" in text and "没点亮的卡存过的 2 项单独设置也会一起清掉。" in text and "PREOPEN_" not in text, text
@@ -580,7 +627,16 @@ async def the_strategies_own_switches() -> None:
                 held = ("\n\n现在还在“暂停开新仓”（午休）：{0}后要再点“恢复”才会下单。\n\n今日亏损停机正在生效（亏到线了）：{0}后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。")
                 assert on == "规则吃单\n现在：off\n之后：on\n\n规则吃单会真实下单。" + held.format("开启"), on
                 assert off == "规则吃单\n现在：off\n之后：paper\n\n规则吃单只记录，不下单。", off
-                assert live.endswith("开盘前预挂、规则吃单开着的话也开始下单。" + held.format("切过去")), live
+                assert live.endswith("原策略的每个决定都真实下单；开盘前预挂没开；规则吃单没开。" + held.format("切过去")), live
+                # 1.155.46: the mode's question names each of the two as it is (or will be: after)
+                lines = await page.evaluate("""() => { const was = data.settings, out = [];
+                    for (const a of ['on', 'off']) for (const b of ['on', 'paper', 'off']) {
+                      data.settings = was.map(s => s.key === 'PREOPEN_15M' ? {...s, value: a} : s.key === 'RULE_TAKER' ? {...s, value: b} : s);
+                      out.push([a, b, othersSay(), othersSay({LIVE: 'on'}), othersSay({PREOPEN_15M: 'on', RULE_TAKER: 'off'})]) }
+                    data.settings = was; return out }""")
+                word = {"on": "开着，也开始下单", "off": "没开", "paper": "只记录，不下单"}
+                assert lines == [[a, b, *[f"开盘前预挂{word[a]}；规则吃单{word[b]}。"] * 2, "开盘前预挂开着，也开始下单；规则吃单没开。"]
+                                 for a in ("on", "off") for b in ("on", "paper", "off")], lines
                 # where it starts nothing, nothing asked: the safe mode (the server refuses every save, and says why), no real trading here
                 # (...said here on the page alone: the server, which can trade, turns nothing on that was not asked about — 1.155.46)
                 n = len(sent)

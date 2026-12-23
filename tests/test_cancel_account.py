@@ -13,6 +13,10 @@
   form, "all" for every order. P1-004: each protocol's list is whole, or the reply says it is not; the pre-open mode's snapshot fills
   in the new protocol's only when that mode read it. OPT-001: the ids an answer names are gone through once, not again for every order
   on the account. OPT-003: "all" and "account" are no order's id — the pre-open mode's records are not looked through for one.
+- 1.155.46 as well, two independent readings of it: a removal by its id that got no answer is asked for once more by the same command, not
+  twice, and counted as what it is; with requests that hang the command ends in about a minute (it is cut off at a minute and a half): its
+  first pass's removals the whole of what waits for them, a list after them waited for twelve seconds, a pass over it cut at forty-five.
+  And a lock on the pre-open ledger gone within seconds is no pause that "没写进数据库", nor a stop that failed.
 
 Offline. Run: python tests/test_cancel_account.py
 """
@@ -21,6 +25,7 @@ import copy
 import dataclasses
 import pathlib
 import sys
+import time
 import types
 import unittest
 
@@ -811,6 +816,157 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n恒生指数 挂涨")
         self.assertEqual(await bot.live_cancel_command(["all"], NOW + 2_000), "没有真实挂单可撤。")
         self.assertEqual(await bot.live_cancel_command([self.oid], NOW + 2_000), f"没有订单号为 {self.oid} 的真实挂单（/live 查看）")
+
+    # --- how long it takes while Predict does not answer (1.155.46) -------------------------------------------------------------------
+    def hang(self, what: str) -> list[str]:
+        """The account's requests of a kind hang: "removals" — the first of them fails after 0.4 s, as one of the client's own does after its
+        twelve, any later one stands for good —, "lists" — for good. The requests as they go out."""
+        seen = []
+        remove, orders = self.api.remove_orders, self.api.orders
+
+        async def removals(ids):
+            seen.append("remove " + ",".join(ids))
+            if "removals" in what:
+                await asyncio.sleep(0.4 if len([w for w in seen if w != "list"]) == 1 else 60)
+                raise m.RemoteError("timed out")
+            return await remove(ids)
+
+        async def lists(status="OPEN", **params):
+            seen.append("list")
+            if "lists" in what:
+                await asyncio.sleep(60)
+            return await orders(status, **params)
+        self.api.remove_orders, self.api.orders = removals, lists
+        return seen
+
+    def quick(self, bot, again: float = 0.2, lists: float = 0.3, whole: float = 0.8) -> None:
+        """The command's times in tenths of a second (what hangs for good is a minute: a pass that is not cut is no matter of a slow machine)."""
+        bot.LIVE_CANCEL_AGAIN_S, bot.LIVE_CANCEL_LIST_S, bot.LIVE_CANCEL_PASS_S = again, lists, whole
+
+    async def test_nothing_answers_each_removal_goes_out_once(self):
+        """Every request hangs: the removals by their ids, then a list waited for LIVE_CANCEL_LIST_S — and no removal after it. They were sent
+        again over a list not read: twice the time, and the command cut off without a word of what it did."""
+        cls = L.LiveBot
+        self.assertEqual((cls.LIVE_CANCEL_AGAIN_S, cls.LIVE_CANCEL_LIST_S, cls.LIVE_CANCEL_PASS_S), (5.0, 12.0, 45.0))
+        for word in ("all", "account", "its id"):
+            for unknown in (False, True):
+                with self.subTest(word, unknown=unknown):
+                    bot = await (self.lost() if unknown else self.bot())
+                    self.quick(bot)
+                    seen = self.hang("removals lists")
+                    text = await asyncio.wait_for(bot.live_cancel_command([self.oid if word == "its id" else word], NOW + 1_000), 20)
+                    self.assertEqual([what for what in seen if what != "list"], [f"remove {self.oid}"])
+                    self.assertEqual("list" in seen, True, "looked for on the list, for its time")
+                    self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "Predict 确认撤掉 0 笔，1 笔撤单请求尚未发出（下一轮重试" in text, text)
+                    self.assertIn("没等到应答", text, "the list, cut short: said in words")
+                    self.assertNotIn("状态未知（下单或撤单", text)
+                    live = bot.sim_trades()[SLOT]["live"]
+                    self.assertEqual((live["state"], bool(live.get("cancel_sent")), bot.live_cancels), ("cancelling", False, set()), "the step sends it again")
+                    events = [e["what"] for e in live["events"]]
+                    self.assertFalse([what for what in events if "又找到了" in what], "asked for by its id and not answered: not an order found again")
+
+    async def test_refused_at_once_it_is_sent_again_over_a_list_not_read(self):
+        """The removal refused at once (a rate limit, a 502) and the list not to be read either: sent once more, as ever — it is the wait that a
+        second round is spared, not the second try."""
+        for unknown in (False, True):
+            bot = await (self.lost() if unknown else self.bot())
+            self.quick(bot)
+            remove, tries = self.api.remove_orders, []
+
+            async def flaky(ids):
+                tries.append(list(ids))
+                if len(tries) == 1:
+                    raise m.RemoteError("HTTP 502: bad gateway")
+                return await remove(ids)
+            self.api.remove_orders = flaky
+            self.list_down()
+            text = await bot.live_cancel_command(["all"], NOW + 1_000)
+            self.assertEqual((tries, self.api.open), ([[self.oid], [self.oid]], {}), unknown)
+            self.assertIn("Predict 确认撤掉 1 笔", text)
+            self.assertEqual([e["what"] for e in self.rec["live"]["events"]].count("管理员撤单：状态未知的订单又找到了，随即撤单"), 0, unknown)
+
+    async def test_the_removals_alone_hang_and_the_second_round_is_cut(self):
+        """The list answers, no removal does: the pass over it asks for each once more, and is cut LIVE_CANCEL_PASS_S after the command's first
+        request — what the list showed filled is on file, nothing is left marked as on its way, the reply says what is not withdrawn."""
+        for word in ("all", "account"):
+            with self.subTest(word):
+                bot = await self.bot()
+                self.quick(bot)
+                self.api.open[self.oid]["amountFilled"] = str(3 * L.WEI)
+                seen = self.hang("removals")
+                text = await asyncio.wait_for(bot.live_cancel_command([word], NOW + 1_000), 20)
+                self.assertEqual([what for what in seen if what != "list"], [f"remove {self.oid}"] * 2, "asked for once more")
+                self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "Predict 确认撤掉 0 笔，1 笔撤单请求尚未发出" in text, text)
+                self.assertEqual(bot.live_cancels, set())
+                saved = bot.store.get(f"sim:{SLOT}")
+                self.assertEqual((saved["shares"], [f["shares"] for f in saved["fills"]], saved["live"]["state"], bool(saved["live"].get("cancel_sent"))),
+                                 (3.0, [3.0], "cancelling", False), "on file")
+
+    async def test_the_pass_has_its_time_from_the_commands_first_request(self):
+        """LIVE_CANCEL_PASS_S counts from there — a first round that took all of it leaves the second one a list's time."""
+        for whole, least in ((3.0, 2.95), (0.1, 0.65)):  # (0.4 s of the first round and 0.3 of a list: 0.7)
+            bot = await self.bot()
+            self.quick(bot, whole=whole)
+            self.hang("removals")
+            began = time.monotonic()
+            await asyncio.wait_for(bot.live_cancel_command(["all"], NOW + 1_000), 20)
+            took = time.monotonic() - began
+            self.assertGreater(took, least, whole)
+
+    async def test_a_first_round_answered_in_time_is_followed_by_an_unhurried_pass(self):
+        """Predict answers, if slowly: nothing is cut — a list that takes longer than LIVE_CANCEL_LIST_S is waited for as ever."""
+        bot = await self.lost()
+        self.rec["live"].update(order_id=None)  # (no id: the list has to be asked)
+        bot.sim_save([(SLOT, self.rec)])
+        self.quick(bot, again=0.2, lists=0.05, whole=0.1)
+        orders = self.api.orders
+
+        async def slow(status="OPEN", **params):
+            await asyncio.sleep(0.3)
+            return await orders(status, **params)
+        self.api.orders = slow
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual(self.api.open, {})
+        self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+
+    async def test_the_accounts_two_lists_are_waited_for_as_long_each(self):
+        """/live cancel account: after removals that hung, the old protocol's list and the new one's are given LIVE_CANCEL_LIST_S each, and the
+        reply names the one that did not answer; after removals that were answered each takes as long as it takes."""
+        async def slow(plain, seconds):
+            await asyncio.sleep(seconds)
+            return await plain("OPEN")
+        for hung, old_s, new_s, unread in ((True, 60.0, 0.0, ["账户"]), (True, 0.0, 60.0, ["新协议"]), (True, 60.0, 60.0, ["账户", "新协议"]), (False, 0.4, 0.4, [])):
+            with self.subTest(hung=hung, unread=unread):
+                bot = await self.bot(preopen=True)
+                self.quick(bot, lists=0.3 if hung else 0.05)
+                self.new_protocol("901")
+                self.ctl.account_at = 0  # (no snapshot to fill a list in)
+                if hung:
+                    self.hang("removals")
+                whole, new, wanted = self.api.orders, self.api.predict_orders, []
+
+                async def orders(status="OPEN", **params):
+                    if params:  # (the pass over the records: its own read)
+                        return await whole(status, **params)
+                    wanted.append("old")
+                    return await slow(whole, old_s)  # (sixty seconds: cut, or the command below is)
+
+                async def predict_orders(status="OPEN", max_pages=None):
+                    wanted.append("new")
+                    return await slow(new, new_s)
+                self.api.orders, self.api.predict_orders = orders, predict_orders
+                began = time.monotonic()
+                text = await asyncio.wait_for(bot.live_cancel_command(["account"], NOW + 1_000), 20)
+                took = time.monotonic() - began
+                self.assertEqual(wanted, ["old", "new"])
+                self.assertEqual("账户挂单列表没读到（没等到应答）" in text, "账户" in unread, text)
+                self.assertEqual("新协议（/v2）的挂单列表没读到（没等到应答）" in text, "新协议" in unread, text)
+                self.assertEqual(sorted(self.resting), ["901"] if "新协议" in unread else [], "what the lists show is withdrawn")
+                if not hung:
+                    self.assertGreater(took, 0.75)
+                    self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+                await self.close()
+                self.ctl = None
 
     # --- what is looked through, and how often (OPT-001, OPT-003) ---------------------------------------------------------------
     @staticmethod

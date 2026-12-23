@@ -2860,7 +2860,14 @@ def stored(row: dict) -> str:
     orders = row.get("orders")
     if isinstance(orders, dict) and any(unsigned(o) is not o for o in orders.values()):
         row = {**row, "orders": {side: unsigned(o) for side, o in orders.items()}}
-    return json.dumps(row, ensure_ascii=False)
+    text = json.dumps(row, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # 1.155.46: half a character in a text of an answer (JSON's \ud83d without its other half) is none that SQLite takes: the write was
+        # refused for good, and tried again beside this mode's withdrawals it ended the mode. In escapes: the same when read back
+        text = json.dumps(row)
+    return text
 
 
 def read_rows(path: str) -> list[dict]:

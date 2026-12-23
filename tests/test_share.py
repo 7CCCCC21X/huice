@@ -14,7 +14,9 @@ background — a step at a time, not while the rule taker goes first — then th
 records of the windows that have a working one too; an hour's pass is read on the caller's own turn, or by the
 keeper's own look when nobody asks; a row replaced, a pass, a closed ledger, a stop and a failure under a round; the
 note's words for each state and /preopen's line; the same with the mode off (the ledger's file by its path); a small
-archive and a ledger in memory as they always were; a bot nothing runs in the background of. And the exports: /export 全部
+archive and a ledger in memory as they always were; a bot nothing runs in the background of; the file held by another
+program as the counts are written into it (1.155.46: a twentieth of a second of the loop, not five, and once more at the
+keeper's next look). And the exports: /export 全部
 makes the review once for all its files (its own task's alone), /summary and /export 预挂 say the note. Entirely offline.
 
 Run: python tests/test_share.py
@@ -626,6 +628,65 @@ async def the_mode_off(folder) -> None:
     print("THE_MODE_OFF_OK")
 
 
+async def a_file_another_program_holds(folder) -> None:
+    """1.155.46: the mode off, the counts written over a connection of their own — sqlite3's five seconds of waiting for another
+    program's lock stood the whole bot still, and what was not written then was written after the next pass at the earliest:
+    never, with the mode off. 50 ms, and the keeper writes them at its next look. A controller's connection the same."""
+    kept = lambda path: (json.loads(row[0])["count"] if (row := reader.execute("SELECT body FROM settings WHERE key=?", (P.SHARE_KEY,)).fetchone()) else None)
+    for running in (False, True):
+        db = folder / f"held{running:d}.sqlite3"
+        led, saved, _ = build(db, windows=20)
+        if not running:
+            led.close()
+        reader, other = sqlite3.connect(str(db)), sqlite3.connect(str(db), isolation_level=None)
+        bot = bot_on(led if running else None, Clock(NOW), **({} if running else {"PREOPEN_DB": str(db)}))
+        bot.PREOPEN_SHARE_EVERY_S = 0.05
+        other.execute("BEGIN IMMEDIATE")
+        began = time.perf_counter()
+        await bot.preopen_share_round()
+        took = time.perf_counter() - began
+        assert took < 3.0, f"the loop stood still for the lock: {took:.2f} s"
+        assert bot.preopen_share.count == 234 and kept(db) is None and bot.preopen_share_unkept(), "counted, not in the file yet"
+        assert dumped(bot.preopen_review()) == exact(saved), "the figures are there all the same"
+        assert not bot.preopen_share_due(), "(nothing to count: only to write)"
+        writes, real = [], P.share_save
+
+        def share_save(conn, share):
+            done = real(conn, share)
+            writes.append(done)
+            return done
+        P.share_save = share_save
+        try:
+            bot.preopen_share_start(delay=0.05)
+            for _ in range(200):
+                if writes:
+                    break
+                await REAL_SLEEP(0.01)
+            assert writes and not any(writes) and kept(db) is None, "tried again, still held"
+            other.execute("COMMIT")
+            for _ in range(300):
+                if kept(db) == 234:
+                    break
+                await REAL_SLEEP(0.01)
+            assert kept(db) == 234 and writes[-1] and bot.preopen_share_saved == (bot.preopen_share.top, 234) and not bot.preopen_share_unkept(), writes
+            n = len(writes)
+            await REAL_SLEEP(0.25)  # (some looks on)
+            assert len(writes) == n and not bot.preopen_share_task.done(), "written once"
+        finally:
+            P.share_save = real
+        await stopped(bot)
+        # nothing counted, nothing to write; no counts in hand, the same
+        bot.preopen_share.count = 0
+        assert not bot.preopen_share_unkept()
+        bot.preopen_share = None
+        assert not bot.preopen_share_unkept()
+        reader.close()
+        other.close()
+        if running:
+            led.close()
+    print("A_FILE_ANOTHER_PROGRAM_HOLDS_OK")
+
+
 async def a_small_archive_as_it_was(folder) -> None:
     """Within what a call may read nothing changes: the figures at once and exact, no keeper, no note — and what counts cannot
     stand for is read record by record, as before."""
@@ -805,6 +866,7 @@ async def run() -> None:
         kept_in_the_file(folder)
         await the_real_trader(folder)
         await the_mode_off(folder)
+        await a_file_another_program_holds(folder)
         await a_small_archive_as_it_was(folder)
         await a_ledger_in_memory()
         await one_review_for_an_export(folder)

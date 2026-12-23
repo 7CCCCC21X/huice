@@ -5462,7 +5462,10 @@ class LiveBot(core.Bot):
             return f"每轮最多读 {self.LIVE_REDEEM_READS} 个市场，{max(1, round(wait / 60))} 分钟后起轮到读它的市场时"
         return f"{max(1, round(wait / 60))}～{round((wait + self.LIVE_REDEEM_SECONDS) / 60)} 分钟后的下一轮"
 
-    async def live_sync_orders(self, active: dict[str, dict], now_ms: int) -> None:
+    async def live_sync_orders(self, active: dict[str, dict], now_ms: int, until: float | None = None) -> None:
+        """``until`` (1.155.46; monotonic): a cancel command that has sent the removals by their ids already, and waited long for the
+        answers. The list is waited for LIVE_CANCEL_LIST_S at the most, its turn included; over one that does not read no removal is
+        sent by its id once more; and what the records' own requests have no answer to by then is left to the step."""
         # 1.137.1: the step reads the pages until every active record's order is seen (LIVE_STEP_PAGES at most) whenever the pre-open
         # snapshot stands for the whole account, or within a minute of this bot's own whole read; the rest of the records are read by
         # their hash (live_track). The 11-07 /diag: 同步 10.5 s of an 11.3 s step, twenty pages against the pre-open mode's thousands
@@ -5493,15 +5496,17 @@ class LiveBot(core.Bot):
         order_markets = sorted({str(t.get("market_id") or (t["live"].get("want") or {}).get("market_id") or "") for t in active.values()} - {""})
         by_market = bounded and self.live_market_filter is not False and 0 < len(order_markets) <= self.LIVE_MARKET_READS
         try:
-            open_rows = await self.live_orders_by_market(order_markets) if by_market else None
-            if open_rows is None:
-                by_market = False
-                open_rows = await (self.live.api.orders("OPEN", stop_ids=wanted, max_pages=self.LIVE_STEP_PAGES) if bounded else self.live.api.orders("OPEN"))
-            else:
+            async with asyncio.timeout(None if until is None else self.LIVE_CANCEL_LIST_S):
+                open_rows = await self.live_orders_by_market(order_markets) if by_market else None
+                if open_rows is None:
+                    by_market = False
+                    open_rows = await (self.live.api.orders("OPEN", stop_ids=wanted, max_pages=self.LIVE_STEP_PAGES) if bounded else self.live.api.orders("OPEN"))
+            if by_market:
                 self.live.api.orders_complete = False  # the chosen markets' lists, whole each — never the whole account (live_full_list: the snapshot)
         except Exception:
             self.live_sync_failed_ms = now_ms  # a failure after the last success: no new order until a read succeeds (live_send_hold)
-            await self.live_cancel_blind(active, now_ms)  # the cancels need no list: a list that cannot be read must not keep an order resting
+            if until is None:
+                await self.live_cancel_blind(active, now_ms)  # the cancels need no list: a list that cannot be read must not keep an order resting
             with contextlib.suppress(Exception):  # 1.138.1: the slots those confirmed cancels freed are quoted again (the gates judge the hold)
                 await self.live_requote_freed([tid for tid, t in active.items() if t["live"].get("state") == "done"], now_ms)
             raise
@@ -5589,7 +5594,12 @@ class LiveBot(core.Bot):
         working = time.monotonic()
         token = LIVE_UNREAD.set(set())  # (1.155.18, P2-02: this pass's own — live_unread_now)
         try:
-            await asyncio.gather(*(one(tid, trade) for tid, trade in list(active.items()) if tid not in later))
+            async with asyncio.timeout(None if until is None else max(0.0, until - working)):
+                await asyncio.gather(*(one(tid, trade) for tid, trade in list(active.items()) if tid not in later))
+        except TimeoutError:  # (until: a record's own errors are noted on it, none of them comes here)
+            for tid, trade in active.items():  # ...what the list showed of them (their fills) is kept all the same
+                self.live_save(tid, trade)
+            return
         finally:
             LIVE_UNREAD.reset(token)
         page = int(getattr(self.live.api, "ORDERS_PAGE", 50) or 50)
@@ -9173,6 +9183,7 @@ class LiveBot(core.Bot):
                 # 1.155.24: nor the cards their own loss line holds today (PREOPEN_CARD_MAX_DAILY_LOSS_USD, a card's own) — said, as the mode's
                 # (the cards first, as the mode's line above: preopen_active reads the configuration, and is asked only with a card stopped)
                 lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍不挂（各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复）"
+            unsaved = await self.preopen_pause_kept(mode, unsaved)  # (after the last write of this command: nothing is waited for before one)
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
             return await self.live_cancel_command(words, now_ms)
@@ -10154,8 +10165,34 @@ class LiveBot(core.Bot):
                     + ("会恢复挂单" if value else "仍是暂停"))
         return ""
 
+    async def preopen_pause_kept(self, preopen: Any, unsaved: str) -> str:
+        """``unsaved`` (preopen_pause_now's warning) as a command ends: "" once the file has the pause after all. 1.155.46: a write waits
+        another program's lock out no more (preopen.WRITE_BUSY_MS), it is refused and made half a second on (Controller.write_again) — so a
+        lock of a moment had the emergency stop answer 没写进数据库 and count as failed, everything withdrawn and the pause on file
+        by the time it was read. Looked at again here, for as long as such a lock is waited for before it is told at all
+        (preopen.LOCK_WAIT_MS), the bot running on meanwhile; any other refusal — a full disk — is told as it is."""
+        if not unsaved or preopen is None:
+            return unsaved
+        from preopen import LOCK_WAIT_MS
+        until = time.monotonic() + LOCK_WAIT_MS / 1000
+        while True:
+            mode = getattr(self, "preopen", None) or preopen  # (settings saved meanwhile: the next controller has it to write — preopen_stop)
+            with contextlib.suppress(Exception):
+                if mode is getattr(self, "preopen", None):
+                    mode.write_again(mode.now())  # (at its own times, as its loop asks: for one whose loop has ended as well)
+                if mode.ledger.pause() == preopen.manual_pause:  # the file's own word
+                    return ""
+            since = int(getattr(mode, "unwritten_ms", 0) or 0)
+            if (not since or "locked" not in str(getattr(mode, "unwritten_why", "")) or mode.now() - since >= LOCK_WAIT_MS
+                    or time.monotonic() >= until):
+                return unsaved
+            await asyncio.sleep(0.1)
+
     LIVE_CANCEL_OWN_S = 5.0       # 1.155.44: a cancel command's model-trader part has this long before the pre-open mode's starts beside it
     LIVE_CANCEL_SIGN_IN_S = 10.0  # ...and goes on signing in for this long, a try under way finished
+    LIVE_CANCEL_AGAIN_S = 5.0     # 1.155.46: ...and its removals by id not all answered within this: Predict hangs. From there a list is...
+    LIVE_CANCEL_LIST_S = 12.0     # ...waited for this long at the most (one request's time, its turn behind the step's own included)...
+    LIVE_CANCEL_PASS_S = 45.0     # ...and the pass over it, the removals sent once more, ends this long after the first went out — one list's time on at the least
 
     async def live_cancel_others(self, words: list[str], now_ms: int) -> str:
         """The model trader's part of a cancel command and the pre-open mode's. 1.155.44: and, for "all", the orders this bot cannot tell
@@ -10176,6 +10213,7 @@ class LiveBot(core.Bot):
                 self.live_cancel_lines["pause"] = unsaved
                 if matches:
                     await preopen.cancel_many(matches, "管理员撤单")
+                    unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
                     return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
                 # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
                 # that hang (a sign-in: twelve seconds a try) held its withdrawal back until the command was cut off, never asked for
@@ -10192,6 +10230,7 @@ class LiveBot(core.Bot):
                 finally:
                     own.cancel()  # (the command cut off: its part with it, as when it was awaited here; nothing once it is done)
                 self.live_cancel_lines["preopen"] = line  # (1.154.76: the stop's and the page's verdict read it — live_cancel_failed)
+                unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
                 try:
                     status = preopen.status()
                 except Exception as error:
@@ -10322,15 +10361,23 @@ class LiveBot(core.Bot):
         if account:
             with contextlib.suppress(Exception):  # (before the first wait; asked again by live_cancel_strays: an error is that part's, no withdrawal's)
                 held = self.live_cancel_held()
+        first = time.monotonic()
         await self.live_cancel_blind(acting, now_ms)  # 1.155.44: by their ids, now — a list that hangs holds none of them (1.155.46: whatever the command)
+        # 1.155.46: what refused them at once is asked again below, whether the list reads or not. Requests that hang are not, for as long:
+        # the list and the removals sent once more took the command to twice its time, past the minute and a half it is cut off at
+        spent = time.monotonic() - first
+        until = first + max(self.LIVE_CANCEL_PASS_S, spent + self.LIVE_CANCEL_LIST_S) if spent >= self.LIVE_CANCEL_AGAIN_S else None
+        asked_by_id = {tid for tid in by_id if again[tid]["live"].get("state") != "unknown"}
         list_error = ""
         try:
             if left := {tid: t for tid, t in acting.items() if t["live"].get("state") != "done"}:
-                await self.live_sync_orders(left, now_ms)
+                await self.live_sync_orders(left, now_ms, until)
         except Exception as error:
-            list_error = core.clean_error(error) or type(error).__name__
+            list_error = self.live_cancel_said(error)
         # an order of unknown state this pass found again (live_recheck: by the list or its hash) is removed now as well, by its id
-        found = {tid: t for tid, t in again.items() if tid in was_unknown and t["live"].get("state") in {"open", "cancelling"}
+        # (1.155.46: not one whose removal by its id got no answer just above: that is no order found again, and whether it is asked for
+        # once more was the pass over the list's to say; one Predict had "nothing to remove" for, and the list shows, is)
+        found = {tid: t for tid, t in again.items() if tid in was_unknown - asked_by_id and t["live"].get("state") in {"open", "cancelling"}
                  and t["live"].get("order_id") and not t["live"].get("cancel_sent") and str(t["live"]["order_id"]) not in self.live_cancels}
         for tid, t in found.items():
             t["live"].update(state="cancelling", cancel_why=t["live"].get("cancel_why") or "管理员撤单")
@@ -10348,7 +10395,7 @@ class LiveBot(core.Bot):
         stray = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
         if account:
             try:
-                stray = await self.live_cancel_strays(acting, held, now_ms - int(began * 1000))
+                stray = await self.live_cancel_strays(acting, held, now_ms - int(began * 1000), None if until is None else self.LIVE_CANCEL_LIST_S)
             except Exception as error:
                 LOG.exception("撤单命令：账户上没有本地记录的挂单这一部分出错")
                 stray.update(read=False, problem=f"撤账户上没有本地记录的挂单时出错（{core.clean_error(error) or type(error).__name__}），"
@@ -10409,6 +10456,11 @@ class LiveBot(core.Bot):
         head = "❌ " if problems or failed or unknown else ("⏳ " if pending else "✅ ")
         return head + "；".join(parts) + ("" if not acting else "\n" + "、".join(f"{t['item']} {t['label']}" for t in acting.values()))
 
+    @staticmethod
+    def live_cancel_said(error: Exception) -> str:
+        """An error of a list a cancel command read, for its reply (a wait it cut short itself has no words of its own)."""
+        return core.clean_error(error) or ("没等到应答" if isinstance(error, TimeoutError) else type(error).__name__)
+
     def live_cancel_lost(self, tid: str, trade: dict, now_ms: int) -> bool:
         """An order of unknown state that Predict gave an id: asked to be withdrawn by that id, like any other (its removal is
         live_cancel_blind's to send). Not — False, left as it is — one with no id, with a removal out already (live_cancels), or whose
@@ -10430,11 +10482,12 @@ class LiveBot(core.Bot):
         rule_ids, rule_hashes = self.rules_withdrawable()
         return pre_ids, pre_hashes, rule_ids, rule_hashes
 
-    async def live_cancel_strays(self, acting: dict[str, dict], held: tuple | None, clock_ms: int) -> dict:
+    async def live_cancel_strays(self, acting: dict[str, dict], held: tuple | None, clock_ms: int, within: float | None = None) -> dict:
         """/live cancel account's second part, once the bot's own records are withdrawn (_live_cancel_command): the account's open
         orders nobody here has a record of — a manual one, a lost record's — by the account's own list. ``acting``: the records this
         command withdrew, every one with an order out as it began; ``held``: live_cancel_held then (None: not to be told);
-        ``clock_ms``: the bot's clock less the monotonic one (the requests before this took their time).
+        ``clock_ms``: the bot's clock less the monotonic one (the requests before this took their time); ``within``: how long each of the
+        two lists is waited for (1.155.46: Predict hangs — None: for as long as it takes, twenty pages of one are read whole).
         {"n": how many there were, "text": what became of them, "missed": how many were not withdrawn, "problem": what could not be
         looked at ("" when all was), "read": whether the account's list — either protocol's — was}. Not a list that cannot be read, nor a
         sign-in not there yet, raises: what was withdrawn by the records stands, and the reply says so (1.155.44)."""
@@ -10449,12 +10502,13 @@ class LiveBot(core.Bot):
                                                      f"这次没撤，登录上后{again}"}
         rows, unread = [], ""
         try:
-            rows = list(await self.live.api.orders("OPEN"))
-            whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
+            async with asyncio.timeout(within):
+                rows = list(await self.live.api.orders("OPEN"))
+                whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
         except Exception as error:
             # 1.155.44: raised out of the command, with nothing withdrawn; now what can be known without this list is still done —
             # /v2's own, the pre-open mode's snapshot of the account — and the reply says what was not looked at
-            whole, unread, out["read"] = False, core.clean_error(error) or type(error).__name__, False
+            whole, unread, out["read"] = False, self.live_cancel_said(error), False
         new, v2_whole, v2_unread = [], True, ""
         if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
             # 1.155.41: ...and the new protocol's open orders (GET /v2/orders: /v1's list holds none of them), each in /v1's shape
@@ -10463,14 +10517,15 @@ class LiveBot(core.Bot):
             # snapshot has that protocol's orders too (1.155.46, below)
             from preopen import v2_row
             try:
-                listed = await read_v2("OPEN")
-                v2_whole = getattr(self.live.api, "predict_orders_complete", True)
+                async with asyncio.timeout(within):
+                    listed = await read_v2("OPEN")
+                    v2_whole = getattr(self.live.api, "predict_orders_complete", True)
                 new = [v2_row(r) for r in listed if isinstance(r, dict)]
                 out["read"] = True
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                v2_whole, v2_unread = False, core.clean_error(error) or type(error).__name__
+                v2_whole, v2_unread = False, self.live_cancel_said(error)
         # 1.154.26 (the audit of 11-18, 2): this read stops at ORDERS_PAGES_MAX pages (1,000 orders at 50 a page) and says so
         # (orders_complete — read here with nothing run since the read returned: this read's own word) — and with the pre-open
         # mode's thousands on the book it always stops there. Nobody looked: an order beyond the cut (a manual one, one whose
@@ -10966,7 +11021,7 @@ class LiveBot(core.Bot):
         """The counts in hand are the archive's as it was at ``stamp`` (preopen_share_stamp, taken before they were brought up
         to date: what a pass moved in meanwhile is the next look's): noted, and written into the ledger's file when they
         changed — the next start has them."""
-        if share.count and (share.top, share.count) != getattr(self, "preopen_share_saved", ()):
+        if self.preopen_share_unkept():
             self.preopen_share_keep(source, share)
         self.preopen_share_seen = stamp
 
@@ -10981,7 +11036,8 @@ class LiveBot(core.Bot):
                 done = False
             else:
                 import sqlite3
-                conn = sqlite3.connect(source)
+                from preopen import WRITE_BUSY_MS
+                conn = sqlite3.connect(source, timeout=WRITE_BUSY_MS / 1000)  # (1.155.46: five seconds of the event loop on a file another program holds)
                 try:
                     done = share_save(conn, share)
                 finally:
@@ -10990,6 +11046,12 @@ class LiveBot(core.Bot):
             done = False
         if done:
             self.preopen_share_saved = (share.top, share.count)
+
+    def preopen_share_unkept(self) -> bool:
+        """1.155.46: whether the counts in hand are not in the ledger's file yet — it was held or full as they were made: written once
+        more at the keeper's next look (one small row), not left to the next pass that moves records in."""
+        share = getattr(self, "preopen_share", None)
+        return share is not None and bool(share.count) and (share.top, share.count) != getattr(self, "preopen_share_saved", ())
 
     def preopen_share_start(self, delay: float = 0.0) -> None:
         """The keeper of the archive's counts (preopen_share_keeper) started unless it runs, its first look ``delay`` on — and
@@ -11044,6 +11106,8 @@ class LiveBot(core.Bot):
             try:
                 if self.preopen_share_due():
                     await self.preopen_share_round()
+                elif self.preopen_share_unkept():
+                    self.preopen_share_keep(self.preopen.ledger if self.preopen is not None else self.config.preopen.db, self.preopen_share)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -11241,19 +11305,27 @@ class LiveBot(core.Bot):
     def preopen_start(self, wind_down: str = "") -> None:
         from preopen import Controller
         self.preopen_day_read = None  # a controller holds the ledger from here: its own records count (preopen_pnl), not a figure read off the file
-        preopen = self.preopen = (self.preopen_factory or Controller)(self)
+        preopen = (self.preopen_factory or Controller)(self)
+        owed, refused = self.preopen_owed, self.preopen_unwritten
+        # 1.155.46: taken over before anything here says there is one — an error on the way left a controller standing with no task of its own:
+        # it quoted and withdrew nothing, and no later start made another. None now, and what it was to take is the next try's (preopen_start_failed)
+        try:
+            if owed or refused[0]:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
+                preopen.take_over(owed, *refused)  # (1.155.46: its records are this one's since it was made: Controller's constructor)
+            if wind_down:  # nothing new goes out: the orders still resting are withdrawn, then it stops itself
+                preopen.wind_down(wind_down)
+        except Exception:
+            with contextlib.suppress(Exception):
+                preopen.ledger.close()
+            raise
+        self.preopen = preopen
+        self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved = {}, (0, ""), {}
         self.preopen_start_why = self.preopen_left_why = ""  # (1.155.44)
         # 1.155.46: by what the file itself held when it was opened — a new one in a damaged one's place, with the records handed over in it
         # already, counted as the old one, and the fills only that one has as nobody's
         self.preopen_blind_note(bool(getattr(getattr(preopen, "ledger", None), "held", False)))
         self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
-        owed, refused = self.preopen_owed, self.preopen_unwritten
-        self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved = {}, (0, ""), {}
-        if owed or refused[0]:  # 1.155.43: what the last one's file did not take, and that it refused (Controller.take_over)
-            preopen.take_over(owed, *refused)  # (1.155.46: its records are this one's since it was made: Controller's constructor)
-        if wind_down:  # nothing new goes out: the orders still resting are withdrawn, then it stops itself
-            preopen.wind_down(wind_down)
         task = self.preopen_task = asyncio.create_task(preopen.run(), name="preopen")
 
         def finished(t: asyncio.Task) -> None:
@@ -11994,11 +12066,12 @@ class LiveBot(core.Bot):
                 self.preopen.speed_told = asyncio.create_task(told(), name="preopen-speed-told")  # (held: the loop keeps no task alive by itself)
             return words
         if action in {"pause", "resume"}:
-            unsaved = self.preopen_pause_now(self.preopen, action == "pause")  # (1.154.76: a write that fails holds back no withdrawal)
-            if action == "pause" and (line := await self.preopen.withdraw_all("管理员暂停开盘前模式")):
-                return (f"{unsaved}\n" if unsaved else "") + line + "\n" + self.preopen.status()
-            if unsaved:
-                return unsaved + "\n" + self.preopen.status()
+            mode = self.preopen
+            unsaved = self.preopen_pause_now(mode, action == "pause")  # (1.154.76: a write that fails holds back no withdrawal)
+            line = await mode.withdraw_all("管理员暂停开盘前模式") if action == "pause" else ""
+            unsaved = await self.preopen_pause_kept(mode, unsaved)
+            if unsaved or line:
+                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
         elif action:
             return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速｜/preopen 排队"
         return self.preopen.status() + self.preopen_share_line()

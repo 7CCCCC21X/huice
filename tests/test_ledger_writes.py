@@ -20,6 +20,9 @@ setting. Now:
   mode switched off ends once they are written;
 - P1-005: the first write refused for a lock waited sqlite3's 5 seconds out, a withdrawal at its cancel time behind it. 50 ms now, one
   write asked for between the file's tries (Controller.asks), a lock told once it has lasted those 5 seconds.
+- two independent readers of that: a stop, a pause or a resume that met a lock of a moment answered 没写进数据库, the stop as one that
+  failed (LiveBot.preopen_pause_kept looks again as the command ends); a text with half a character in it (JSON's \\ud83d alone) was refused by
+  the file for good, and handed on to the next controller it left one attached that never ran (preopen.stored, LiveBot.preopen_start).
 
 The file here refuses writes as a real one does (PRAGMA query_only: SQLite's own error at the statement, the reads go on).
 
@@ -125,6 +128,16 @@ def again(ctl, api, clock, bot=None, **env):
     api.ctl = new
     new.owner.market.now_ms = lambda: clock.ms
     return new
+
+
+class Running:
+    """A clock that runs (a test's own stands still)."""
+    def __init__(self):
+        self.began = time.monotonic()
+
+    @property
+    def ms(self) -> int:
+        return NOW + int((time.monotonic() - self.began) * 1000)
 
 
 class LedgerWrites(unittest.IsolatedAsyncioTestCase):
@@ -1107,6 +1120,197 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
             ctl.write_again(clock.ms)
             self.assertEqual((ctl.unwritten_ms, ctl.ledger.kept(P.LOSS_STOP_KEY)["line"]), (0, 5.0))
             await finish(ctl)
+
+    # --- 1.155.46, found by two independent readers -------------------------------------------------------------------------------------
+    async def commanded(self, folder, factory=None):
+        """A running mode on a clock that runs, on a bot whose other two strategies have nothing to withdraw: the commands an operator
+        pauses and resumes it with."""
+        ctl, api, _, pairs, _ = await book(folder)
+        clock = Running()
+        ctl.owner.market.now_ms = lambda: clock.ms
+        bot = bot_with(ctl, factory and factory(ctl, api, clock))
+        bot.preopen_start()
+        await until(lambda: ctl.alive)
+
+        async def own(words, now_ms):
+            return "没有真实挂单可撤。"
+
+        async def rules(why):
+            return ""
+        bot.live_cancel_own, bot.rules_withdraw = own, rules
+        bot.store = types.SimpleNamespace(delete_keys=lambda keys: None)
+        bot.live_kill_record = dict
+        bot.preopen_share_line = lambda: ""
+        one = str(pairs[0]["orders"]["up"]["id"])
+        return ctl, api, clock, bot, {
+            "/live cancel all": (True, lambda: bot.live_cancel_command(["all"], clock.ms)),
+            "/live cancel account": (True, lambda: bot.live_cancel_command(["account"], clock.ms)),
+            "/live cancel <its id>": (True, lambda: bot.live_cancel_command([one], clock.ms)),
+            "/preopen pause": (True, lambda: bot.cmd_preopen(m.Request("/preopen", ["pause"], 1, 0, 1))),
+            "/preopen resume": (False, lambda: bot.cmd_preopen(m.Request("/preopen", ["resume"], 1, 0, 1))),
+            "/live resume": (False, lambda: bot.live_action("resume", [], clock.ms))}
+
+    def held(self, ctl, seconds: float):
+        """Another program's lock on the file, let go after ``seconds``. What lets it go now."""
+        other, loop = self.locked(ctl), asyncio.get_running_loop()
+
+        def gone():
+            if other.in_transaction:
+                other.execute("COMMIT")
+        loop.call_later(seconds, gone)
+        return gone
+
+    async def test_a_lock_of_a_moment_is_not_told_by_the_command_that_met_it(self):
+        """Every command that pauses or resumes the mode, the file locked for a third of a second as it writes: answered once the file has it,
+        in that time — it said 没写进数据库, and the stop's green toast was a red one, with the pause on file by the time it was read."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, bot, commands = await self.commanded(folder)
+            for name, (pauses, command) in commands.items():
+                with self.subTest(name):
+                    ctl.manual_pause = ctl.ledger.pause(not pauses)
+                    self.held(ctl, 0.3)
+                    began = time.monotonic()
+                    text = await command()
+                    took = time.monotonic() - began
+                    self.assertNotIn("没写进数据库", text)
+                    self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), ctl.ledger.owes), (pauses, pauses, False), "on file")
+                    self.assertTrue(0.25 < took < 4.0, f"{took:.2f}")
+                    if name in {"/live cancel all", "/live cancel account"}:
+                        self.assertFalse(bot.live_cancel_failed(text), text)
+                        self.assertEqual(bot.live_cancel_lines["pause"], "")
+            await until(lambda: resting(api) == 0)
+            await bot.preopen_stop("end", keep=True)
+
+    async def test_a_lock_that_lasts_and_a_full_disk_are_told_as_before(self):
+        """The lock's own five seconds over (P.LOCK_WAIT_MS, a third of a second here): said, and the stop is no success. A file that refuses for
+        another reason: said at once, nothing waited for."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, bot, commands = await self.commanded(folder)
+            for name, (pauses, command) in commands.items():
+                for full in (False, True):
+                    with self.subTest(name, full=full), patch.object(P, "LOCK_WAIT_MS", 20_000 if full else 350):
+                        ctl.manual_pause = ctl.ledger.pause(not pauses)
+                        let_go = refuse(ctl) if full else self.held(ctl, 30)
+                        began = time.monotonic()
+                        text = await command()
+                        took = time.monotonic() - began
+                        why = WHY if full else "database is locked"
+                        self.assertIn(f"⚠️ 预挂的{'暂停' if pauses else '恢复'}没写进数据库（{why}）：这次运行里已{'暂停' if pauses else '恢复'}，写得进去后自动补记", text)
+                        self.assertTrue(took < 10 if full else 0.3 < took < 4.0, f"{took:.2f}")
+                        self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), ctl.ledger.owes), (pauses, not pauses, True), "in force, and owed")
+                        if name in {"/live cancel all", "/live cancel account"}:
+                            self.assertTrue(bot.live_cancel_failed(text), text)
+                        refuse(ctl, False) if full else let_go()
+                        await until(lambda: not ctl.unwritten_ms, 15)
+                        self.assertEqual(ctl.ledger.pause(), pauses, "written by its loop in the end")
+            await bot.preopen_stop("end", keep=True)
+
+    async def test_the_pause_is_looked_for_with_the_controller_there_is(self):
+        """Settings saved while the command waits for the lock: the next controller has the pause to write. And one whose loop has ended, still
+        attached: nobody else tries the file for it."""
+        with tempfile.TemporaryDirectory() as folder:
+            made = []
+
+            def handed(ctl, api, clock):
+                def factory(owner):
+                    made.append(ctl if not made else again(ctl, api, clock, owner))
+                    return made[-1]
+                return factory
+            ctl, api, clock, bot, commands = await self.commanded(folder, handed)
+            let_go = self.held(ctl, 30)
+            command = asyncio.create_task(commands["/preopen pause"][1]())
+            await until(lambda: ctl.manual_pause and resting(api) == 0)
+            await bot.preopen_stop("设置改变", keep=True)
+            bot.preopen_start()
+            self.assertEqual((len(made), bot.preopen is made[1], made[1].manual_pause, command.done()), (2, True, True, False))
+            let_go()
+            text = await asyncio.wait_for(command, 5)
+            self.assertNotIn("没写进数据库", text)
+            self.assertEqual((made[1].ledger.pause(), made[1].ledger.owes), (True, False))
+            # its loop ended by itself (a crash), the controller still attached
+            bot.preopen_retry = lambda wait, why: None
+
+            def broken(now):
+                raise RuntimeError("a loop failed")
+            made[1].check_loss_stop = broken
+            await until(lambda: bot.preopen_task.done())
+            self.assertEqual((bot.preopen is made[1], made[1].alive), (True, False))
+            for name in ("/preopen resume", "/preopen pause"):
+                with self.subTest(name):
+                    self.held(made[1], 0.3)
+                    self.assertNotIn("没写进数据库", await commands[name][1]())
+                    self.assertEqual(made[1].ledger.pause(), name == "/preopen pause")
+            await bot.preopen_stop("end", keep=True)
+
+    async def test_half_a_character_in_an_answers_text_is_written(self):
+        """JSON's \\ud83d without its other half, in the text of an answer: json.loads takes it, SQLite does not. That record's write was refused for
+        good; noted under a lock it raised from the loop that writes what is owed, and ended the mode."""
+        half = json.loads('"HTTP 400: \\ud83d 余额不足"')
+        with tempfile.TemporaryDirectory() as folder:
+            ctl, api, clock, pairs, _ = await book(folder)
+            slugs = [pair["slug"] for pair in pairs]
+            pairs[0]["orders"]["up"]["error"] = half
+            self.assertTrue(ctl.keep(pairs[0]))
+            self.assertEqual(on_file(ctl)[slugs[0]]["orders"]["up"]["error"], half, "the same when read back")
+            self.assertEqual(P.stored({"reason": "余额不足", "orders": {}}), '{"reason": "余额不足", "orders": {}}', "any other text as it was")
+            other = self.locked(ctl)
+            pairs[1]["reason"] = half
+            self.assertFalse(ctl.keep(pairs[1]))
+            ctl.keep([pairs[0], pairs[2]])
+            other.execute("COMMIT")
+            other.close()
+            clock.ms += P.WRITE_RETRY_MS
+            ctl.write_again(clock.ms)
+            self.assertEqual((ctl.unwritten_ms, on_file(ctl)[slugs[1]]["reason"], gist(on_file(ctl))), (0, half, gist(ctl.ledger.rows)))
+            # ...and handed to the next controller while the file refuses it
+            bot = bot_with(ctl, lambda owner: ctl)
+            bot.preopen_start()
+            await asyncio.sleep(0.05)
+            refuse(ctl)
+            pairs[2]["reason"] = half
+            self.assertFalse(ctl.keep(pairs[2]))
+            await bot.preopen_stop("设置改变", keep=True)
+            new = again(ctl, api, clock, bot)
+            self.assertEqual((new.ledger.rows[slugs[2]]["reason"], sorted(new.ledger.unsaved)), (half, [slugs[2]]))
+            self.assertTrue(new.keep())
+            self.assertEqual(on_file(new)[slugs[2]]["reason"], half)
+            await finish(new)
+
+    async def test_a_start_that_fails_half_way_leaves_no_controller_behind(self):
+        """An error between the controller made and its task started — what the last one's file did not take being handed over, a wind-down told:
+        it stayed attached with nothing running it, quoting and withdrawing nothing, and every later start took it for a running one."""
+        for part, wind_down in (("take_over", ""), ("wind_down", "预挂模式已关闭")):
+            with self.subTest(part), tempfile.TemporaryDirectory() as folder:
+                ctl, api, clock, pairs, _ = await book(folder)
+                made = []
+
+                def factory(owner):
+                    made.append(ctl if not made else again(ctl, api, clock, owner))
+                    if len(made) == 2:
+                        def broken(*a):
+                            raise RuntimeError("boom")
+                        setattr(made[-1], part, broken)
+                    return made[-1]
+                bot = bot_with(ctl, factory)
+                bot.preopen_start()
+                await asyncio.sleep(0.05)
+                refuse(ctl)
+                bot.preopen_pause_now(ctl)
+                pairs[0]["reason"] = "没写进去的"
+                self.assertFalse(ctl.keep(pairs[0]))
+                await bot.preopen_stop("设置改变", keep=True)
+                kept = lambda: (dict(bot.preopen_owed), dict(bot.preopen_unsaved), bot.preopen_unwritten)
+                before = kept()
+                self.assertTrue(before[0] == {"paused": True} and pairs[0]["slug"] in before[1] and before[2][0], before)
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    bot.preopen_start(wind_down)
+                self.assertEqual((bot.preopen, kept()), (None, before), "nobody there, and what it was to take is the next one's")
+                with self.assertRaises(P.sqlite3.ProgrammingError):
+                    made[1].ledger.conn.execute("SELECT 1")
+                bot.preopen_start(wind_down)
+                self.assertTrue(bot.preopen is made[2] and not bot.preopen_task.done())
+                self.assertEqual((made[2].manual_pause, made[2].ledger.rows[pairs[0]["slug"]]["reason"], kept()), (True, "没写进去的", ({}, {}, (0, ""))))
+                await bot.preopen_stop("end", keep=True)
 
     async def test_the_last_try_before_the_close_is_made_whatever_was_said_before(self):
         """A lock refused a write a moment ago and is gone: the mode's way out asks once more (the next try's time is not waited for)."""

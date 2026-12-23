@@ -12,11 +12,14 @@ stale account asked for a *failed* read, which a read never made is not. Now:
 - a cancellation (the job's time limit, the bot stopping) is held back by none of this;
 - 1.155.46 (the tenth outside review, P2-001): a look that raised breaks its taker's run of buyable looks (SIM_TAKER_HOLD_SECONDS) as
   one that cannot judge the market does — the run went on over it, and the taker bought on "ten seconds in a row" with one unseen.
+  So does a daily card's odds raising, which leaves that one card out and the others priced; and a resting record that raises is
+  passed over in the express lane too, as in the step, its market judged all the same: it ended the run at every look there.
 
 Run: python tests/test_card_faults.py
 """
 import asyncio
 import dataclasses
+import datetime as dt
 import pathlib
 import sys
 import time
@@ -354,6 +357,84 @@ async def runs_broken() -> None:
     print("RUNS_BROKEN_OK")
 
 
+async def daily_runs_broken() -> None:
+    """...the same for a daily card (恒生指数), whose odds are worked out beside the others' (odds_items) and noted as 概率: left out of a
+    look that prices the other cards on it, its run is over — and theirs goes on."""
+    bought = lambda bot: sorted(t["key"] for t in bot.sim_trades().values() if not t.get("maker"))
+    since = lambda bot: {tid.partition("|")[0]: (at - NOW) // 1000 for tid, at in bot.sim_taker_seen.items()}
+    day = dt.date(2026, 10, 5)
+    good = m.close_odds("恒生指数", m.D("24600"), m.D("24720"), 0.01, 0.5, day, m.D("0.01"), "昨收", "恒指现货（盘中直接用现货）", "σ")
+
+    def fresh():
+        bot = paper(HSI_FUTURES="on", SIM_WAYS="taker", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0")
+        priced = type(bot).odds_items.__get__(bot)
+        board(bot, A=0.70)
+        bot.odds_items = priced  # (board's cards beside the real daily ones)
+        bot.hsi_odds, bot.sse_odds, bot.kospi_odds = (lambda now_ms: good), (lambda now_ms: None), (lambda now_ms: None)
+        return bot, m.predict_slug(bot.config.predict_slugs["HSI"], day)
+
+    async def look(bot, slug, second, key=""):
+        bot.market.now = NOW + second * 1000
+        bot.predict.books["HSI"] = book([("0.55", "300")], [("0.58", "400")], bot.market.now, slug, "HSI")
+        await (bot.sim_express_look(key, bot.market.now) if key else decide(bot, bot.market.now))
+
+    def raising(now_ms):
+        raise TypeError("float() argument must be a string or a real number, not 'NoneType'")
+    for how in ("step", "express"):
+        bot, slug = fresh()
+        await look(bot, slug, 0)
+        assert since(bot) == {"slug-A": 0, slug: 0} and bot.sim_taker_cards == {"slug-A": "A", slug: "HSI"}, (since(bot), bot.sim_taker_cards)
+        bot.hsi_odds = raising
+        await look(bot, slug, 5, "HSI" if how == "express" else "")
+        if how == "express":
+            assert since(bot) == {"slug-A": 0}, (how, since(bot), "not judged at five seconds: its run is over")
+            await look(bot, slug, 5, "A")
+        assert since(bot) == {"slug-A": 0} and list(faults(bot, "概率")) == ["HSI"], (how, since(bot), bot.card_faults())
+        bot.hsi_odds = lambda now_ms: good
+        await look(bot, slug, 10)
+        assert bought(bot) == ["A"] and since(bot)[slug] == 10, (how, bought(bot), since(bot))
+        await look(bot, slug, 20)
+        assert bought(bot) == ["A", "HSI"], (how, bought(bot))
+    # a card of two markets, one of them handed over priced: the run of that one goes on, the other's is over
+    bot = paper()
+    bot.sim_taker_cards = {"one": "A", "two": "A", "else": "B"}
+    bot.sim_taker_seen = {f"{slug}|{side}|吃": NOW for slug in bot.sim_taker_cards for side in ("up", "down")}
+    bot.sim_taker_unpriced("A", {"one"})
+    assert bot.sim_taker_cards == {"one": "A", "else": "B"} and {tid.partition("|")[0] for tid in bot.sim_taker_seen} == {"one", "else"}, bot.sim_taker_seen
+    print("DAILY_RUNS_BROKEN_OK")
+
+
+async def record_beside_its_market() -> None:
+    """A resting record that raises whenever it is looked at (a damaged row), its market looked at by the express lane between the
+    steps: passed over there as in the step — the market is judged, its taker bought after ten seconds in a row like the other's."""
+    async def bought_at(damaged: bool) -> tuple[dict[str, int], "m.Bot"]:
+        bot = paper(SIM_WAYS="both", SIM_TAKER_HOLD_SECONDS="10", SIM_TAKER_MAX_SHARES="0", SIM_TAKER_SWEEP_SHARES="0")
+        bot.card_names = lambda: {name: f"{name} 卡" for name in ("A", "B")}
+        bot.sim_markets_round = lambda now_ms, only=None: [market(name, now_ms) for name in ("A", "B") if only in (None, name)]
+        await decide(bot, NOW)
+        assert {t["key"]: t["status"] for t in bot.sim_trades().values()} == {"A": "resting", "B": "resting"}
+        if damaged:
+            bot.sim_trades()["slug-A|up|挂"]["version"] = "damaged"
+        at: dict[str, int] = {}
+        for second in range(1, 31):
+            bot.market.now = NOW + second * 1000
+            if second % 5 == 0:
+                await decide(bot, bot.market.now)
+            elif second % 3 == 0:
+                for name in ("A", "B"):
+                    await bot.sim_express_look(name, bot.market.now)
+            for t in bot.sim_trades().values():
+                if not t.get("maker"):
+                    at.setdefault(t["key"], second)
+        return at, bot
+    whole, bot = await bought_at(False)
+    assert whole == {"A": 10, "B": 10} and not bot.card_faults(), (whole, bot.card_faults())
+    broken, bot = await bought_at(True)
+    assert broken == whole, (broken, "the record's error is the record's alone, in the express lane as in the step")
+    assert {(r["part"], r["key"]) for r in bot.card_faults()} == {("记录", "slug-A|up|挂")}, bot.card_faults()
+    print("RECORD_BESIDE_ITS_MARKET_OK")
+
+
 async def records_apart() -> None:
     """Three resting orders; the sellers come down through two of them, and one record raises after its fill was booked."""
     bot = paper()
@@ -681,6 +762,8 @@ async def run() -> None:
     markets_apart()
     await decisions_apart()
     await runs_broken()
+    await daily_runs_broken()
+    await record_beside_its_market()
     await records_apart()
     await requotes_apart()
     closes_apart()
