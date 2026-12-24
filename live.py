@@ -2009,6 +2009,38 @@ def position_mark(row: dict) -> Any:
     return ("position", str(mid), str(which)) if mid not in (None, "") and which is not None else row_mark(row)
 
 
+def position_side(row: dict) -> tuple[str, int]:
+    """A position row's market id and the index set of the outcome it is of — 0 where the row does not say which: none stated, or
+    nothing int() reads ('YES', '1.0', a list). 1.155.47 (the read-only audit, P2-030): one such row raised out of whatever read
+    the positions — the minute's check of them first of all (live_late_fills): no late fill was booked any more, on any market."""
+    market = row.get("market") if isinstance(row.get("market"), dict) else {}
+    outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+    index_set = 0
+    with contextlib.suppress(TypeError, ValueError, OverflowError):
+        index_set = max(0, int(outcome.get("indexSet") or 0))
+    return str(market.get("id") or row.get("marketId") or ""), index_set
+
+
+def position_unread(row: dict) -> str:
+    """What a position row leaves unsaid, in words: how many shares it holds, or of which outcome ("": neither, or it holds nothing)."""
+    try:
+        shares = from_wei(int(str(row.get("amount") or "0")))
+    except (ValueError, OverflowError):
+        return f"份数读不懂（{core.brief_error(repr(row.get('amount')), 40)}）"
+    if shares <= 0 or position_side(row)[1]:
+        return ""
+    stated = row["outcome"].get("indexSet") if isinstance(row.get("outcome"), dict) else None
+    return "没写是哪一边" if stated in (None, "", 0, "0") else f"分不出是哪一边（写的是 {core.brief_error(repr(stated), 40)}）"
+
+
+def position_name(row: dict) -> str:
+    """A position row's market and outcome, as it names them."""
+    market = row.get("market") if isinstance(row.get("market"), dict) else {}
+    outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+    mid, index_set = position_side(row)
+    return f"{market.get('title') or market.get('question') or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
+
+
 def order_hash_of(row: dict) -> str:
     inner = row.get("order") if isinstance(row.get("order"), dict) else {}
     return str(inner.get("hash") or row.get("hash") or row.get("orderHash") or "").lower()
@@ -3185,6 +3217,7 @@ class LiveBot(core.Bot):
         self.live_positions_cut = False  # the last positions read for a reconciliation came cut at the page cap
         self.live_positions_busy = ""    # ...or left a surplus that cannot be told from the pre-open mode's shares: why (1.150.0)
         self.live_late_checked = -1e9    # when the ended orders were last set against the account's positions (live_late_fills)
+        self.live_murky: dict[str, str] = {}  # market id -> what a position row of it left unsaid at the last look (live_late_fills, 1.155.47)
         self.live_trim_seen: dict[tuple[str, int], tuple[float, int]] = {}  # outcome -> (the holding's shortfall seen, when): trimmed once it stands a minute
         self.live_errors: list[str] = []  # the latest failures, newest last, for /live
         self.live_sync_why = ""  # 1.155.43: why the last step's sync of the real orders failed, "" when it did not (stall_watch)
@@ -6263,12 +6296,13 @@ class LiveBot(core.Bot):
         complete = getattr(self.live.api, "positions_complete", True)
         key_of = lambda t: (str((t["live"].get("want") or {}).get("market_id") or t.get("market_id") or ""), int((t["live"].get("want") or {}).get("index_set") or 0))
         held: dict[tuple[str, int], tuple[float, float | None, str]] = {}
+        unread = []  # 1.155.47 (P2-030): the rows that do not say how many shares, or of which outcome — said, not compared
         for row in rows:
-            market = row.get("market") if isinstance(row.get("market"), dict) else {}
-            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            k = (str(market.get("id") or row.get("marketId") or ""), int(outcome.get("indexSet") or 0))
+            k, name = position_side(row), position_name(row)
             shares, price = self.position_shares(row), self.position_price(row)
-            name = f"{market.get('title') or market.get('question') or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
+            if gap := position_unread(row):
+                unread.append(f"{name}" + (f" {shares:g} 份" if shares else "") + f"：{gap}")
+                continue
             was = held.get(k, (0.0, None, name))
             held[k] = (was[0] + shares, price if price is not None else was[1], name)
         recs: dict[tuple[str, int], list[tuple[str, dict]]] = {}
@@ -6297,7 +6331,9 @@ class LiveBot(core.Bot):
                  + f"；对不上的 {len(gaps)} 个方向" + (f"（列出前 {self.REPORT_GROUPS} 个）" if len(gaps) > self.REPORT_GROUPS else "") + f"，一致的 {len(same)} 个"
                  + (f"；{len(busy & (set(held) | set(recs)))} 个方向有预挂订单的成交还没读完，稍后再比" if busy & (set(held) | set(recs)) else "")
                  + (f"；上次自动核对 {(now_ms - self.live_late_checked) // 1000} 秒前" if self.live_late_checked > 0 else "")
-                 + (f"\n⚠️ {blind}：预挂成交的份数没有全算进来，会显示成“差”" if blind else "")]
+                 + (f"\n⚠️ {blind}：预挂成交的份数没有全算进来，会显示成“差”" if blind else "")
+                 + (f"\n⚠️ 读不懂的持仓 {len(unread)} 行，没有算进来（它们的市场先不按持仓校正份数）：" + "；".join(unread[:self.REPORT_GROUPS])
+                    + ("；…" if len(unread) > self.REPORT_GROUPS else "") if unread else "")]
         for _, name, shares, price, recorded, po, gap, r in gaps[:self.REPORT_GROUPS]:
             lines.append(f"{name}：账户 {shares:g} 份" + (f"（均价 {core.cents(price)}）" if price is not None else "") + f"，记录 {recorded:g} 份"
                          + (f"，预挂/规则吃单 {po:g} 份" if po else "") + f"，差 {gap:+g} 份")
@@ -6307,7 +6343,7 @@ class LiveBot(core.Bot):
                              f"订单 #{st.get('order_id') or '-'}，Predict 状态 {st.get('api_status') or '?'}")
         if same:
             lines.append("一致：" + "；".join(f"{name} {shares:g} 份" for name, shares in sorted(same, key=lambda x: -x[1])[:8]) + ("；…" if len(same) > 8 else ""))
-        if not gaps and not same:
+        if not gaps and not same and not unread:
             lines.append("没有持仓，也没有在持的记录")
         return "\n".join(lines)
 
@@ -6351,7 +6387,8 @@ class LiveBot(core.Bot):
         average price × the shares it bought — the fee its price carries was paid in the shares cut, not in USDT
         (1.150.0: left in the cost as well, it was counted twice); a taker whose shares were booked from the holding
         (live_from_holding), net of the fee already: its price × shares, kept like a maker's. A list that cannot be
-        read, or came cut at the page cap, changes nothing."""
+        read, or came cut at the page cap, changes nothing. 1.155.47: a row that does not say how many shares it holds, or of which
+        outcome, is left out (position_unread): its market's records are not trimmed or re-priced on what the other rows say."""
         if now_ms - self.live_late_checked < self.LIVE_LATE_FILLS_MS:
             return
         if self.rules_quiet() > 0:
@@ -6401,16 +6438,21 @@ class LiveBot(core.Bot):
         held: dict[tuple[str, int], float] = {}
         priced: dict[tuple[str, int], tuple[float, float]] = {}  # outcome -> (Σ price × shares, Σ shares) of the rows stating a price
         pos_time: dict[tuple[str, int], int] = {}
+        murky: dict[str, str] = {}  # market id -> what a row of it leaves unsaid
         for row in rows:
-            market = row.get("market") if isinstance(row.get("market"), dict) else {}
-            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            k = (str(market.get("id") or row.get("marketId") or ""), int(outcome.get("indexSet") or 0))
+            k = position_side(row)
+            if gap := position_unread(row):
+                murky.setdefault(k[0], f"{position_name(row)}：{gap}")
+                continue
             shares = self.position_shares(row)
             held[k] = held.get(k, 0.0) + shares
             price = self.position_price(row)
             if price is not None and shares > 0:
                 priced[k] = (priced.get(k, (0.0, 0.0))[0] + price * shares, priced.get(k, (0.0, 0.0))[1] + shares)
             pos_time[k] = max(pos_time.get(k, 0), self.position_time(row))
+        if fresh := [why for m_id, why in murky.items() if self.live_murky.get(m_id) != why]:  # said once, not every minute (/live, the log)
+            self.live_note_error(f"持仓核对跳过 {len(murky)} 个市场里读不懂的行（{'；'.join(fresh[:3])}）：这些市场先不按持仓校正份数，别的市场照常")
+        self.live_murky = murky
         pos_price = {k: round(v / n, 6) for k, (v, n) in priced.items() if n > 0}
         recorded: dict[tuple[str, int], float] = {}
         for tid, t in live:
@@ -6599,7 +6641,7 @@ class LiveBot(core.Bot):
             st, k = t["live"], key_of(t)
             backfilled = st.get("adopted") or any("补记" in str(e.get("what") or "") for e in st.get("events") or ())
             price = pos_price.get(k)
-            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or po.get(k) or blind:
+            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or po.get(k) or blind or k[0] in murky:
                 continue  # (1.131.5: the pre-open mode holds the outcome too — the average is not this record's alone)
             if any(o is not t and key_of(o) == k and float(o.get("shares") or 0) > 1e-9 for _, o in open_recs):
                 continue  # several records hold the outcome: the average price is not this one's alone
@@ -6615,7 +6657,7 @@ class LiveBot(core.Bot):
         for tid, t in open_recs:
             groups.setdefault(key_of(t), []).append((tid, t))
         for k, recs in groups.items():
-            if not k[0] or not k[1] or k in seen or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
+            if not k[0] or not k[1] or k in seen or k[0] in murky or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
                 continue  # a working order with fills there: its fills and the holding are not settled against each other yet
             pk = po.get(k, 0.0)  # 1.131.5: the pre-open mode's fills there are post-only makers, no fee taken: the shortfall is the records' alone
             total, got = recorded.get(k, 0.0) - pk, (held[k] - pk if k in held else None)
@@ -7408,7 +7450,8 @@ class LiveBot(core.Bot):
         have filled. None when the positions cannot be read now, or not whole (live_positions_cut), or when a surplus cannot
         be told from the pre-open mode's shares, or (1.154.85) none here while the market's other side lacks shares a fill of
         this order may have merged with into USDT (live_merged_away), or (1.155.14) a surplus while another order of this
-        trader there may still hold it unread (live_late_unread) — live_positions_busy says why."""
+        trader there may still hold it unread (live_late_unread), or (1.155.47) while a row of this market does not say how many
+        shares it holds, or of which outcome (position_unread) — live_positions_busy says why."""
         self.live_positions_cut, self.live_positions_busy = False, ""
         want = trade["live"].get("want") or {}
         mid, index_set = str(want.get("market_id") or trade.get("market_id") or ""), int(want.get("index_set") or 0)
@@ -7428,12 +7471,18 @@ class LiveBot(core.Bot):
             # the list was cut at the page cap: a position missing from it says nothing — never "it filled nothing" (1.83.0)
             self.live_positions_cut = True
             return None
+        def murky_in(rows: list) -> bool:
+            # 1.155.47 (P2-030): a row of this very market that does not say what it holds may be this order's fill: "nothing beyond the
+            # records" would end it "filled nothing" (it raised here, the record's look cut short; an amount unread counted as none)
+            gap = next((why for row in rows if position_side(row)[0] == mid and (why := position_unread(row))), "")
+            if gap:
+                self.live_positions_busy = f"持仓列表里这个市场有一行{gap}，可能是它的成交：请在 Predict 核对，确认这张单不存在后 /live release"
+            return bool(gap)
+
         def held_in(rows: list) -> float:
             held = 0.0
             for row in rows:
-                market = row.get("market") if isinstance(row.get("market"), dict) else {}
-                outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-                if str(market.get("id") or row.get("marketId") or "") == mid and int(outcome.get("indexSet") or 0) == index_set:
+                if position_side(row) == (mid, index_set):
                     with contextlib.suppress(ValueError, TypeError):
                         held += from_wei(int(str(row.get("amount") or "0")))
             for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}"):
@@ -7449,6 +7498,8 @@ class LiveBot(core.Bot):
                         held = max(held, from_wei(int(str(note.get("amount") or "0"))))
             return held
 
+        if murky_in(rows):
+            return None
         held = held_in(rows)
         # the records' shares on this outcome — this one's own booked ones too (1.154.76, an outside audit, P2-8: an order that had
         # filled 40 of 100 before it went unknown read its own 40 as "the account holds 40 more", and beside the pre-open mode's
@@ -7501,6 +7552,8 @@ class LiveBot(core.Bot):
                 self.live_positions = (rows, time.time())
                 if not getattr(self.live.api, "positions_complete", True):
                     self.live_positions_cut = True
+                    return None
+                if murky_in(rows):
                     return None
                 held = held_in(rows)
                 before = explained
@@ -7584,10 +7637,8 @@ class LiveBot(core.Bot):
                 recorded[j] = recorded.get(j, 0.0) + shares
         held: dict[int, float] = {}
         for row in rows:
-            market = row.get("market") if isinstance(row.get("market"), dict) else {}
-            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            if str(market.get("id") or row.get("marketId") or "") == mid:
-                j = int(outcome.get("indexSet") or 0)
+            m_id, j = position_side(row)
+            if m_id == mid:
                 with contextlib.suppress(ValueError, TypeError):
                     held[j] = held.get(j, 0.0) + from_wei(int(str(row.get("amount") or "0")))
         here = recorded.get(index_set, 0.0) - held.get(index_set, 0.0)
@@ -7648,9 +7699,10 @@ class LiveBot(core.Bot):
         for row in rows:
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
-            k = (str(market.get("id") or row.get("marketId") or ""), int(outcome.get("indexSet") or 0))
+            k, gap = position_side(row), position_unread(row)  # (1.155.47: a row that does not say which outcome: listed, and said so)
             title, question = str(market.get("title") or "").strip(), str(market.get("question") or "").strip()
-            h = held.setdefault(k, {"name": f"{(question if len(question) > len(title) else title) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}",
+            h = held.setdefault(k, {"name": f"{(question if len(question) > len(title) else title) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
+                                            + (f"（{gap}，没法和记录对）" if gap else ""),
                                     "shares": 0.0, "price": None, "at": 0, "value": None, "url": "", "status": ""})
             shares = self.position_shares(row)
             h["shares"] += shares
@@ -10800,7 +10852,7 @@ class LiveBot(core.Bot):
     def position_shares(row: dict) -> float:
         try:
             return from_wei(int(str(row.get("amount") or "0")))
-        except ValueError:
+        except (ValueError, OverflowError):
             return 0.0
 
     def position_token(self, row: dict) -> str:

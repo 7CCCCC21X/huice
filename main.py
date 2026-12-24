@@ -37165,7 +37165,8 @@ class Bot:
                                + f"、按哈希单读 {sync['reads']} 张" + (f"（另 {sync['later']} 张轮到再读）" if sync["later"] else "")
                                + f"、核对 {sync['records']} 条记录 {sync['work_s']:.1f}s"
                                # 1.154.9: the minute's positions check, in the step too (its pages: the pre-open mode's positions)
-                               + (f"；每分钟一次的持仓核对上次 {late['s']:.1f}s（{late['pages']} 页）" if (late := getattr(self, "live_late_last", None)) else "") + "）")
+                               + (f"；每分钟一次的持仓核对上次 {late['s']:.1f}s（{late['pages']} 页）" if (late := getattr(self, "live_late_last", None)) else "")
+                               + (f"，跳过了 {len(bad)} 个市场里读不懂的持仓（/live fills 看是哪一行）" if (bad := getattr(self, "live_murky", None)) else "") + "）")
                 rates = getattr(self, "live_request_rates", None)
                 if name == "模拟交易" and rates and (rate_list := rates()):
                     # 1.154.3: not "the same API key" any more — the pre-open mode may have its own (PREOPEN_API_KEY); each key's
