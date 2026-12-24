@@ -157,6 +157,20 @@ async def the_note() -> None:
     for none in (0, 0.0, None, -3):
         bot.sim_note_block(tid + "#x", mk, "吃Yes", 0.5, f"原因 {none!r}", NOW, shares=none)
         assert "shares" not in {x["id"]: x for x in bot.sim_blocks()}[tid + "#x"], none
+    # 1.155.50: one count wherever they are counted — a refused buy made minutes later is none of the group cap's in /sim or on the odds
+    # page, the review page and the export keep it, marked
+    mine = {**next(iter(bot.sim_trades().values())), "market": b["market"], "item": b["item"], "opened": NOW + 60_000, "filled": NOW + 60_000}
+    assert (mine["label"], mine["status"]) == ("吃No", "filled") and mine["shares"] > 0, mine
+    text = "\n".join(bot.sim_risk_lines(bot.sim_report()))
+    capped = [x["id"] for x in bot.sim_report()["blocks"] if m.sim_block_kind(x["why"]) == "group"]
+    assert "⛔ 组上限 $259 一周内拦下 2 笔" in text and sorted(capped) == sorted([b["id"], tid]), (text, capped)
+    assert not any(x.get("went") for x in bot.journal_payload()["blocks"])
+    bot.store.put("sim:later|down|吃", mine)
+    text = "\n".join(bot.sim_risk_lines(bot.sim_report()))
+    assert "⛔ 组上限 $259 一周内拦下 1 笔" in text, text
+    assert {x["id"] for x in bot.journal_payload()["blocks"] if x.get("went")} == {b["id"]} and len(bot.journal_payload()["blocks"]) == len(bot.sim_blocks())
+    assert bot.journal_payload()["analysis"]["blocked"]["went"] == 1
+    bot.store.delete_keys(["sim:later|down|吃"])
     # the outcome: the market settled No — the 37 shares the quote showed, not SIM_SHARES (100 here)
     won = m.sim_blocked_outcomes([b], [settled(b["market"], "吃No", 1.0)], cfg.sim_shares)
     assert cfg.sim_shares == 100 and near(won["pnl"], (1 - b["price"]) * 37) and won["rows"][0]["sized"] and won["taker"]["unsized"] == 0, won
@@ -277,7 +291,7 @@ async def the_page(browser, url: str) -> None:
         analysis(); const one = document.querySelector('#a-blocked p').textContent, row = [...document.querySelectorAll('#a-blocked table tr')].pop().textContent;
         data.analysis.blocked = {n: 0, went: 2, settled: 0, shares: 300, rows: []}; analysis(); const late = document.getElementById('a-blocked').textContent;
         data.analysis.blocked = keep; analysis();
-        const kb = data.blocks, risks = [[{why: '超过组上限 $300'}, {why: '结束前 2 分钟不交易'}], [{why: '结束前 2 分钟不交易'}], []].map(b => { data.blocks = b; risk();
+        const kb = data.blocks, risks = [[{why: '超过组上限 $300'}, {why: '超过组上限 $300', went: true}, {why: '结束前 2 分钟不交易'}], [{why: '结束前 2 分钟不交易'}], [{why: '超过组上限 $300', went: true}]].map(b => { data.blocks = b; risk();
           return (document.getElementById('risk').textContent.match(/最近一周[^：]*：/) || [''])[0] });
         data.blocks = kb; risk(); return {one, row, late, risks} }""")
     assert r["one"] == "最近一周被拦下 1 次（吃单 1、挂单 0），其中市场已出结果的 0 次；另有 2 次几分钟内就买成或挂上了，不算" and r["row"] == "优势没保持够久110——", r

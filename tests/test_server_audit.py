@@ -170,7 +170,7 @@ def reference_payload(self, full: bool = False, history: int | None = None) -> d
                       for kind, name in S.SIM_KINDS.items() if any(t["kind"] == kind for t in values)],
             "modes": [{"name": name, **S.sim_stats([t for t in values if t["maker"] == maker])}
                       for name, maker in (("挂单", True), ("吃单", False)) if any(t["maker"] == maker for t in values)],
-            "groups": S.sim_groups(values), "sources": S.sim_sources(values), "blocks": self.sim_blocks(),
+            "groups": S.sim_groups(values), "sources": S.sim_sources(values), "blocks": S.sim_blocks_marked(self.sim_blocks(), values),  # (1.155.50: "went")
             "versions": self.version_starts(),
             "summary": self.summary_rows(values, marks),
             "analysis": self.sim_analysis(values, marks),

@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.49"
+VERSION = "1.155.50"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -19880,7 +19880,10 @@ def sim_blocks_went(blocks: list[dict], trades: list[dict]) -> list[bool]:
     withdrawn, or for the 30 seconds an edge has to hold, and the same buy made seconds later, stood among the missed ones with the P&L
     it "would have" made — 5 of 104 in the owner's export of 11-27.)"""
     made: dict[tuple, list[int]] = {}
+    wanted = {str(b.get("market") or "") for b in blocks}
     for t in trades:
+        if str(t.get("market") or "") not in wanted:
+            continue
         maker = bool(t.get("maker"))
         if maker or float(t.get("shares") or 0) > 0:
             made.setdefault((str(t.get("market") or ""), str(t.get("label") or "")[1:], maker), []).append(int(t.get("opened") or 0))
@@ -19889,6 +19892,12 @@ def sim_blocks_went(blocks: list[dict], trades: list[dict]) -> list[bool]:
         at = int(b.get("at") or 0)
         out.append(any(at <= x <= at + BLOCK_WENT_MS for x in made.get((str(b.get("market") or ""), str(b.get("label") or "")[1:], sim_block_maker(b)), ())))
     return out
+
+
+def sim_blocks_marked(blocks: list[dict], trades: list[dict]) -> list[dict]:
+    """The refused buys as they are, those made after all (sim_blocks_went) marked "went": the lists the pages count leave them out,
+    /export json's keeps them."""
+    return [{**b, "went": True} if gone else b for b, gone in zip(blocks, sim_blocks_went(blocks, trades))]
 
 
 def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) -> dict:
@@ -22606,7 +22615,7 @@ function groups(){
   g.hidden=h.hidden=rows.length<2;if(rows.length<2)return;
   g.replaceChildren(table(["分组","已结算","盈亏","下单时预期","成交时预期","不一致"],rows.map(r=>[r.name,r.settled+" 笔",money(r.pnl),money(r.expected),money(r.expected_fill),r.mismatch]),{sort:false}).firstChild)}  // (1.155.2: by kind, then by way — two breakdowns: not sorted together)
 function risk(){  // the open positions by the event that settles them (ten markets can be one risk), the sources they rest on, the buys the cap refused
-  const el=document.getElementById("risk"),h=document.getElementById("h-risk"),gs=(data.groups||[]),src=data.sources||[],bl=data.blocks||[];
+  const el=document.getElementById("risk"),h=document.getElementById("h-risk"),gs=(data.groups||[]),src=data.sources||[],bl=(data.blocks||[]).filter(b=>!b.went);  // (1.155.50: went — bought after all minutes later: not refused, as the table under 复盘分析 counts)
   el.hidden=h.hidden=!gs.length&&!bl.length;if(el.hidden)return;
   const parts=[];
   if(gs.length){parts.push(hint("持仓按结算事件分组：同一标的的几档、同一指数同一天的几笔，一次行情一起亏。最坏单一事件 = 对这组最不利的那一个走势（涨到某档、跌到某档、收涨/收跌、都没触及）下的合计盈亏；挂单按未成交份数另计。"+(data.group_cap?"每组最坏单一事件不超过 $"+data.group_cap+"（SIM_GROUP_USD），超过的建议不买、记在下面。":"")));
@@ -34789,7 +34798,9 @@ class Bot:
                       "modes": [{"name": name, **sim_stats([t for t in values if t["maker"] == maker])}
                                 for name, maker in (("挂单", True), ("吃单", False)) if any(t["maker"] == maker for t in values)],
                       "groups": [] if private else sim_groups(values), "sources": [] if private else sim_sources(values),
-                      "blocks": [] if private else self.sim_blocks(),  # the public page: the totals only, never a position's name or cost
+                      # (the public page: the totals only, never a position's name or cost; 1.155.50: those bought after all are left out, as
+                      # the review counts them — /sim's "组上限 … 拦下 N 笔" and the review page's say one number)
+                      "blocks": [] if private else [b for b in sim_blocks_marked(self.sim_blocks(), values) if not b.get("went")],
                       "group_cap": self.config.sim_group_usd, "rows": [] if private else rows, "private": private}
             if private:  # (the tests, TRADE_AUDIT: the kept figures' answer against this walk, at every such report)
                 quick = self.sim_report_totals()
@@ -35060,7 +35071,7 @@ class Bot:
                 "modes": [{"name": name, **sim_stats_of(rows)}
                           for name, maker in (("挂单", True), ("吃单", False)) if (rows := [c for c in figs if c[SIM_STAT_MAKER] == maker])],
                 "groups": sim_groups(values), "sources": sim_sources(values),
-                "blocks": [b for b in self.sim_blocks() if block_matches(b, flt, traded)],
+                "blocks": [b for b in sim_blocks_marked(self.sim_blocks(), list(self.sim_trades().values())) if block_matches(b, flt, traded)],
                 "summary": self.summary_rows(values, marks, flt), "analysis": self.sim_analysis(values, marks, flt),
                 "unrealized": totals["unrealized"], "marked": totals["marked"],
                 **({"real": part(True), "paper": part(False)} if any(live) else {}), "real_more": []}
@@ -35169,7 +35180,7 @@ class Bot:
                           for kind, name in SIM_KINDS.items() if (part := [c for c in figs if c[SIM_STAT_KIND] == kind])],
                 "modes": [{"name": name, **sim_stats_of(part)}
                           for name, maker in (("挂单", True), ("吃单", False)) if (part := [c for c in figs if c[SIM_STAT_MAKER] == maker])],
-                "groups": sim_groups(values), "sources": sim_sources(values), "blocks": self.sim_blocks(),
+                "groups": sim_groups(values), "sources": sim_sources(values), "blocks": sim_blocks_marked(self.sim_blocks(), values),
                 "versions": self.version_starts(),  # 1.154.70: the review page's ranges 从某个版本更新起
                 "summary": self.summary_rows(values, marks),  # per day the records were opened on, per kind and way under each, and 累计 (the pre-open quotes counted in)
                 "analysis": self.sim_analysis(values, marks),  # per underlying, per edge / fair bucket, per session part, the makers, the refused buys
