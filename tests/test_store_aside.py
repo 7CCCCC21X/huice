@@ -502,24 +502,39 @@ class Stores(unittest.TestCase):
         self.assertEqual(self.disk(), {("sim:8#1" if i == 8 else f"sim:{i}"): {"n": 39, "i": i} for i in range(50) if i != 7})
 
     def test_the_disk_failing_in_the_middle_of_the_records_one_by_one(self):
-        """The batch taken apart for a record's sake, and the disk failing then: nothing of it written, nothing set aside, all of it tried again."""
+        """The batch taken apart for a record's sake, and the disk failing then, at whichever of them — a delete too, which is not lost for it:
+        nothing of it written, nothing set aside, all of it tried again."""
         store, real, calls = self.store, m.Store._apply, []
+        kinds = {"a put": [("a", 1)], "the bad one": [(BAD, 3)], "a delete": [("old", None)], "a move's delete": [("mv", None)], "a move's new record": [("mv#1", 1)]}
+        for what, failing in kinds.items():
+            with self.subTest(what):
+                store.replace([BAD, "a", "mv#1"], [("old", 0), ("mv", 1)])
+                self.settled()
+                calls.clear()
 
-        def once(conn, rows):
-            calls.append(len(rows))
-            if len(calls) == 3:  # (1: the batch, whole; 2: its first record; 3: its second)
-                raise sqlite3.OperationalError("disk I/O error")
-            real(conn, rows)
-        store._apply = once
-        store.put_many([("a", 1), ("b", 2), (BAD, 3), ("c", 4)])
-        deadline = _mono() + 5
-        while not store.write_error:
-            self.assertLess(_mono(), deadline)
-            time.sleep(0.01)
-        self.assertEqual((self.disk(), store.aside_rows(), len(store.queue)), ({}, {}, 1))
-        self.assertTrue(store.reached(store.mark(), 5.0, ("a",)))
-        self.assertEqual((self.disk(), list(store.aside_rows())), ({"a": 1, "b": 2, "c": 4}, [BAD]))
-        self.assertFalse(store.writer_conn.in_transaction)
+                def once(conn, rows):
+                    if [(key, text if text is None else json.loads(text)) for key, text in rows] == failing and not calls:
+                        calls.append(what)
+                        raise sqlite3.OperationalError("disk I/O error")
+                    real(conn, rows)
+                hold = threading.Event()
+                store._apply = lambda conn, rows: (hold.wait(5), once(conn, rows))
+                store.put("busy", 1)
+                time.sleep(0.02)  # (the writer at it: what follows goes in one batch, behind)
+                store.put_many([("a", 1), (BAD, 3)])
+                store.delete_keys(["old"])
+                store.replace(["mv"], [("mv#1", 1)])
+                store._apply = once
+                hold.set()
+                deadline = _mono() + 5
+                while not store.write_error:
+                    self.assertLess(_mono(), deadline)
+                    time.sleep(0.001)
+                self.assertEqual((self.disk(), store.aside_rows()), ({"old": 0, "mv": 1, "busy": 1}, {}))
+                self.assertTrue(store.reached(store.mark(), 5.0, ("a",)))
+                self.assertEqual((self.disk(), list(store.aside_rows()), calls), ({"a": 1, "mv#1": 1, "busy": 1}, [BAD], [what]))
+                self.assertFalse(store.writer_conn.in_transaction)
+                del store._apply
 
     def test_how_long_a_write_has_waited(self):
         store = self.store
