@@ -14,7 +14,6 @@ market's — each case worked twice: by the rule as it was, and as it is.
 Run: python tests/test_quotes_exact.py
 """
 import asyncio
-import contextlib
 import dataclasses
 import datetime as dt
 import logging
@@ -31,7 +30,6 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
-import live as L
 import preopen as P
 import test_keys as K
 import test_preopen as TP

@@ -24,7 +24,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import offline  # noqa: F401  (blocks real HTTP)
-import live
 import main as m
 import preopen
 
