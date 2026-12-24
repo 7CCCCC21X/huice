@@ -856,10 +856,10 @@ async def maker_rules():
     assert "sim_maker_deep_markets" not in dbot.sim_version() and dbot.sim_maker_reason(wide(0.38, NOW), {}, NOW)[0] is not None  # no list: every market
     # a maker mode set while SIM_WAYS=taker (the 10-08 case: 低价挂单 25¢ on, 挂单 off) places nothing: the order check and /sim say so
     tbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SIM_MAKER_DEEPER": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0", "SIM_MAKER_DEEP_CENTS": "25"}), m.Store(":memory:"), FM(NOW), None)
-    assert tbot.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, "SIM_WAYS=taker：只吃单（盘后挂单 / 低价挂单模式要先打开挂单）")
+    assert tbot.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, m.SIM_TAKERS_ONLY + "（盘后挂单 / 低价挂单模式要先打开挂单）")
     assert "低价挂单模式已设置，但现在只吃单，不会挂单" in tbot.sim_text()
     plain = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), FM(NOW), None)
-    assert plain.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, "SIM_WAYS=taker：只吃单") and "不会挂单" not in plain.sim_text()
+    assert plain.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, m.SIM_TAKERS_ONLY) and "不会挂单" not in plain.sim_text()
     # --- no spread limit by default (SIM_MAKER_SPREAD_CENTS=0): the 10-08 ask "价差大也挂，比如两边都是 5，公平价 40" — bids 5¢ on
     # both sides (涨 5¢×300; 跌 5¢ = a 95¢ ask ×200), fair 40¢: the 跌 bid is joined at 5¢ with 55¢ of edge; the deep-bid mode
     # then puts it a cent in front, on this and any book, when the edge there clears its bar
@@ -1047,7 +1047,7 @@ async def maker_rules():
     await step(bot, NOW + 180_000, pts(NOW + 180_000))
     assert bot.sim_trades()["pts|up|挂"]["price"] == 0.55
     row = {r["item"]: r for r in bot.sim_checks(NOW + 180_000)}["pts"]
-    assert row["points"] == "积分已激活" and row["points_active"] is True and row["maker_why"].startswith("已有挂单中") and row["taker_why"] == "SIM_WAYS=maker：只挂单"
+    assert row["points"] == "积分已激活" and row["points_active"] is True and row["maker_why"].startswith("已有挂单中") and row["taker_why"] == m.SIM_MAKERS_ONLY
     assert row["session"] is None and row["bid"] == [0.55, 300.0] and row["ask"] == [0.58, 400.0] and row["url"].startswith(m.PREDICT_SITE) and row["kind"] == "指数/个股日涨跌"
     bot.predict.market_meta["202"] = ({"rewards": {"current": None}, "trading_status": "OPEN"}, time.monotonic())
     await step(bot, NOW + 190_000, pts(NOW + 190_000))
@@ -1371,7 +1371,7 @@ async def taker_gap():
     g = mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)
     assert g["state"] == "off" and g["text"] == "不在模拟交易范围，不吃单" and g["sides"] == [] and mbot.sim_near({"x": g}) == []
     mbot.config = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0", "SIM_WAYS": "maker", "SIM_MARKETS": "all", **LEGACY})
-    assert mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)["text"] == "SIM_WAYS=maker：只挂单，不吃单"
+    assert mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)["text"] == m.SIM_MAKERS_ONLY + "，不吃单"
     # after hours: the after-hours bar and price limit set the cap; the line says so
     hbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0",
                                     "SIM_WAYS": "both", "SIM_MARKETS": "all", "SIM_TAKER_AFTER_HOURS_CENTS": "15", "SIM_AFTER_HOURS_MAX_PRICE_CENTS": "60", **LEGACY}),
@@ -2339,8 +2339,8 @@ async def why_rows():
     taker = m.Bot(m.Config.from_env({**env, "SIM_WAYS": "taker"}), m.Store(":memory:"), FM(NOW), None)
     taker.sim_markets = lambda now, only=None: [card()]
     tw = taker.why_payload()
-    assert tw["ways"] == "只吃单" and tw["markets"]["201"]["maker"]["text"] == "不挂单：SIM_WAYS=taker：只吃单"
-    assert sides(taker) == {"挂涨": ("off", "SIM_WAYS=taker：只吃单"), "挂跌": ("off", "SIM_WAYS=taker：只吃单")}
+    assert tw["ways"] == "只吃单" and tw["markets"]["201"]["maker"]["text"] == "不挂单：“做哪种单”选的是只吃单（SIM_WAYS=taker）"
+    assert sides(taker) == {"挂涨": ("off", m.SIM_TAKERS_ONLY), "挂跌": ("off", m.SIM_TAKERS_ONLY)}
     # 只挂低价挂单 (SIM_MAKER_DEEP_ONLY, a 25¢ bar): the 11-04 KOSPI card, 涨 17.4¢ fair, 买1 5¢×100, 卖1 43¢×300
     deep = m.Bot(m.Config.from_env({**env, "SIM_MAKER_DEEP_CENTS": "25", "SIM_MAKER_DEEP_ONLY": "on"}), m.Store(":memory:"), FM(NOW), None)
     deep.sim_markets = lambda now, only=None: [card(0.174, [("0.05", "100")], [("0.43", "300")])]

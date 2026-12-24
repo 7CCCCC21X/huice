@@ -4729,8 +4729,9 @@ class Controller:
             self.ledger.inherit(left)  # 1.155.46 (P1-001): what the last controller's file did not take, before anything is read off the records
         self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)  # (ms, text): the last problems (the error setter)
-        self._error = ""
+        self._error, self.error_ms = "", 0
         self.error = ""
+        self.stop_words = ""  # 1.155.50: the operator's stop that refused an order at its gate, as the order's record says it (before_send)
         self.unwritten_ms, self.unwritten_why = 0, ""  # 1.155.43: since when the ledger cannot be written (0: it can), and what it says (wrote)
         self.write_wait_ms, self.write_again_ms = WRITE_RETRY_MS, 0  # ...how long after the last try the next is, and when (write_again)
         self.alive = True
@@ -4994,13 +4995,17 @@ class Controller:
         """The latest problem (the status line); each new one kept with its time (/preopen check) and announced once in a while."""
         text = str(text or "")
         fresh = text and text != self._error
-        self._error = text
+        self._error, self.error_ms = text, self.now() if text else 0
         if fresh:
             self.errors.append((self.now(), text))
             # 1.154.60: one notice a kind of problem, whatever figures it carries — keyed by the text with its numbers taken out. A
             # cooldown's "（20 秒后重试）", "（19 秒后重试）" … and "扫描 <window>：…" were each a key of their own, so each went
             # out: a 429 made a dozen messages in its twenty seconds (a simulation of the limits given too high: 130 in ten minutes)
             self.notify(f"⚠️ 开盘前预挂：{text}", key="preopen:error:" + NOTICE_FIGURES.sub("#", text)[:40])
+
+    def error_text(self) -> str:
+        """最近问题, with when it was last met (1.155.50: one long over read as the state now), or 无."""
+        return f"{self.error}（{when(self.error_ms, self.now())}）" if self.error else "无"
 
     def notify(self, text: str, key: str = "") -> bool:
         """A line to the administrator's chats (LiveBot.live_notify: a keyed notice repeats at most every LIVE_NOTE_SECONDS); whether a
@@ -5540,7 +5545,7 @@ class Controller:
         for p in stuck[:3]:
             states = "/".join(f"{s} {o['state']}" for s, o in p["orders"].items())
             self.notify(f"⚠️ 预挂 {p.get('name') or p['slug']} 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清：{states}；"
-                        f"{p.get('reason') or ''}；最近问题：{self.error or '无'}" + (f"（另有 {len(stuck) - 3} 档同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
+                        f"{p.get('reason') or ''}；最近问题：{self.error_text()}" + (f"（另有 {len(stuck) - 3} 档同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
                         key="preopen:stuck:" + p["slug"])
 
     def queued_keys(self) -> list[str]:
@@ -5564,7 +5569,7 @@ class Controller:
         lines = [f"开盘前预挂体检 {hms(now)}：{'有问题' if problems else '正常'}" + ("" if self.alive else f"；本模式已停止：{self.error}")]
         lines.append(f"限流：{cooldown or '没有冷却'}；24 小时内触发 {len(limited)} 次" + (f"，最近 {hms(limited[-1])}" if limited else ""))
         lines.append(f"账户快照：{'还没读到' if not self.account_at else str((now - self.account_at) // 1000) + ' 秒前'}；余额 {self.balance:.2f}U，"
-                     f"账户挂单占用 {self.open_reserved:.2f}U，本模式预留 {self.risk():.2f}U（{f'限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '不设上限'}）"
+                     f"账户挂单占用 {self.open_reserved:.2f}U，本模式预留 {self.risk():.2f}U（{f'限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '不设上限'}）"
                      + (f"；另有 {self.unmanaged} 笔两个策略都没记录的挂单：" + "；".join(self.unmanaged_detail) + ("…" if self.unmanaged > len(self.unmanaged_detail) else "")
                         if self.unmanaged else ""))
         lines.append(f"新挂：{hold or '正常'}；队列 {rounds_text(self.queued_keys())}，等候 {rounds_text(self.parked)}"
@@ -6288,11 +6293,11 @@ class Controller:
         side_usd = self.settings.side_usd if side_usd is None else side_usd
         limit = self.settings.max_open_usd  # 0: none (1.132.3) — the balance (one pair's worth) and the per-order cap still hold
         if limit and (reserved := self.risk()) + pair_usd > limit + 1e-9:  # (1.155.46, OPT-002: a walk of every record not accounted — one, not another for the words)
-            return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:g}U，限额 {limit:g}U（PREOPEN_MAX_OPEN_USD）"
+            return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:.12g}U，限额 {limit:.12g}U（PREOPEN_MAX_OPEN_USD）"
         if (usable := self.usable_balance()) < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
-            return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:g}U）"
+            return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:.12g}U）"
         if side_usd > self.owner.config.live_max_order_usd:
-            return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:g}U"
+            return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:.12g}U"
         return ""
 
     def card_hold(self, rolling: Any) -> str:
@@ -6419,6 +6424,8 @@ class Controller:
         # backlog). A request that would go out on the cooling key is refused by that key's own client (PredictApi.call and send: its
         # blocked_until); with no further key ready the borrowed key's too, here, as before. Cancels never pass here (POST /orders only)
         if why := self.blocked() or ("" if self.more_ready() else self.cooldown()):
+            if why == self.withdrawing():
+                self.stop_words = core.clean_error(why)
             return why
         digest = str(signed_of(body).get("hash") or "").lower()  # (1.155.38: a Predict-protocol body is not wrapped in data)
         pair = self.ledger.holder(digest)  # (by the hash index: this walked every record, four times a pair — Audit PRE-LEDGER-GROWTH)
@@ -6527,7 +6534,7 @@ class Controller:
             if self.alive and (why := self.hold()):
                 out["hold"] = str(why)
         if self.error:
-            out["error"] = str(self.error)[:300]
+            out["error"] = self.error_text()[:300]
         with contextlib.suppress(Exception):
             out["reconcile"] = {"found": len(self.recon.found), "line": self.recon.line(self.reconciling()).strip()}
         return out
@@ -7969,8 +7976,9 @@ class Controller:
             # pair's, in memory and in the file — the new orders rested on Predict with nothing to withdraw them at their
             # cancel time, their money not reserved. Kept, it is closed and released below (nothing of it went out) and the
             # window quoted again under a new attempt (supersedable; a free withdrawal is no strike)
-            self.error = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")
-            why = self.error  # (1.155.43: a delete the file refuses says its own)
+            why = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")  # (1.155.43: a delete the file refuses says its own)
+            if not why or why != self.stop_words:
+                self.error = why  # (1.155.50: not the owner's own pause or a loss line — the state's own words, gone with it; this stayed after a resume)
             self.drop(pair["slug"])
             LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], why)
             return ""
@@ -10315,7 +10323,7 @@ class Controller:
                 + (f"；本次启动接管 {count_text(len(self.resumed_windows), self.resumed)}" if self.resumed else "")
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
                 + (f"；重新报价 {count_text(self.requoted_rounds, self.requoted)}" if self.requoted else "") + "\n"
-                f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
+                f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
@@ -10335,7 +10343,7 @@ class Controller:
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + self.faults_line()
-                + f"\n最近问题：{self.error or '无'}"
+                + f"\n最近问题：{self.error_text()}"
                 + self.protocol_line()
                 + (f"\n{self.allowance_note}" if self.allowance_note else "")
                 + (f"\n{unwritten}" if (unwritten := self.unwritten_text(self.now())) else "")

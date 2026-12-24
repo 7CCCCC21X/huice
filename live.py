@@ -1227,6 +1227,10 @@ LIVE_CANCEL_LINES: contextvars.ContextVar = contextvars.ContextVar("live_cancel_
 # Predict's sign-in hanging, four orders' removals waited their twelve seconds each, and the command was cut off at ninety
 SIGN_IN_TRIES: contextvars.ContextVar[dict | None] = contextvars.ContextVar("sign_in_tries", default=None)
 
+# 1.155.50: the chat whose /live command is being carried out (0: none — the control page's): it is answered with what the command
+# comes to, and not given the same text again as a notice (live_test_done)
+ANSWERED_CHAT: contextvars.ContextVar[int] = contextvars.ContextVar("answered_chat", default=0)
+
 
 class SendRefused(core.RemoteError):
     """A local gate refused the order inside the request slot, before its bytes were dispatched: nothing went out."""
@@ -3038,7 +3042,8 @@ class LiveTrader:
                          + ("" if yb_ok or not std_ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"))
         else:
             lines.append(f"授权：未读到（{self.approvals_error or '尚未读取'}）")
-        lines.append(f"风控：单笔 ≤${c.live_max_order_usd:g}｜持仓+挂单 ≤${c.live_max_open_usd:g}｜日亏损 ≤${c.live_max_daily_loss_usd:g}"
+        lines.append(f"风控：单笔 ≤${c.live_max_order_usd:.12g}｜持仓+挂单 ≤${c.live_max_open_usd:.12g}｜"
+                     + (f"日亏损 ≤${c.live_max_daily_loss_usd:.12g}" if c.live_max_daily_loss_usd else "日亏损 不限") +  # (1.155.50: 0 is no line, not "≤$0")
                      f"｜吃单 封顶限价单，{c.live_taker_wait} 秒未成交撤单"
                      f"｜自动领取 {'开' if c.live_auto_redeem else '关'}")
         if c.safe:
@@ -3078,8 +3083,8 @@ class LiveTrader:
                          "tone": "bad" if not ok else "ok" if yb_ok else "warn"})
         else:
             rows.append({"k": "授权", "v": f"未读到（{self.approvals_error or '尚未读取'}）", "tone": "warn"})
-        rows.append({"k": "风控", "v": f"单笔 ≤${c.live_max_order_usd:g}，持仓+挂单 ≤${c.live_max_open_usd:g}，日亏损 "
-                     + (f"≤${c.live_max_daily_loss_usd:g}" if c.live_max_daily_loss_usd else "不限")
+        rows.append({"k": "风控", "v": f"单笔 ≤${c.live_max_order_usd:.12g}，持仓+挂单 ≤${c.live_max_open_usd:.12g}，日亏损 "
+                     + (f"≤${c.live_max_daily_loss_usd:.12g}" if c.live_max_daily_loss_usd else "不限")
                      + f"，吃单封顶限价单 {c.live_taker_wait} 秒未成交撤单，自动领取{'开' if c.live_auto_redeem else '关'}", "tone": ""})
         if not c.live_allowed and not c.safe:  # (1.155.44: the safe mode is told on top of the page)
             rows.append({"k": "硬开关", "v": "部署变量 LIVE_TRADING_ALLOWED=off，不会自动真实下单（最多 pause；只有手动的挂单测试能发一张不超过 $2、只挂不吃的单）；数据库里保存的模式改不了它", "tone": "warn"})
@@ -3091,6 +3096,7 @@ def short_addr(address: str) -> str:
 
 
 def money(x: float) -> str:
+    x = round(x, 2)  # (1.155.50: never −$0.00)
     return f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
 
 
@@ -3592,6 +3598,21 @@ class LiveBot(core.Bot):
         limit = self.live_unit_cap(trade)
         return max(float(trade.get("price") or 0), limit + core.taker_fee(limit, int((st.get("want") or {}).get("fee_bps") or 0)))
 
+    def live_small_why(self, mk: core.SimMarket, shares: float, taker: bool) -> str:
+        """What keeps an order of ``shares`` under Predict's minimum: the count an order asks for, by the setting in force — or, where a cap
+        left fewer than that, the cap (1.155.50, the walkthrough of 1.155.49, 31: with 5 shares of room left the advice was still
+        提高 SIM_SHARES, which changes nothing there)."""
+        c = self.config
+        after = taker and mk.in_session is False and c.sim_taker_after_hours_shares > 0
+        key = "SIM_TAKER_AFTER_HOURS_SHARES" if after else "SIM_TAKER_SHARES" if taker and c.sim_taker_shares > 0 else "SIM_SHARES"
+        full = float(self.sim_taker_shares(mk) if taker else min(c.sim_shares, self.sim_order_cap(mk)))
+        if shares < full - 1e-9:
+            return f"额度只剩 {shares:g} 份，不是每次份数设小了"
+        beta = self.sim_beta(mk.settle)  # a market in beta's own count, where that is what binds
+        if beta is not None and shares >= self.sim_order_cap(mk) - 1e-9:
+            key = f"{beta.env}_SHARES"
+        return f"把“{core.CONTROL_NAMES.get(key, key)}”调大：{key}"
+
     def live_room(self, trades: dict[str, dict], mk: core.SimMarket, side: str, price: float, shares: float,
                   taker: dict | None = None) -> str:
         c = self.config
@@ -3643,14 +3664,12 @@ class LiveBot(core.Bot):
             price, shares = self.sim_taker_limit(taker), float(taker.get("want") or self.sim_taker_shares(mk))  # the LIMIT order asks for the count at its limit: the most it can cost
         notional = float(price) * float(shares)
         if notional < MIN_ORDER_USD - 1e-9:
-            beta = self.sim_beta(mk.settle)  # the count that binds: a market in beta's own, else SIM_SHARES
-            more = f"{beta.env}_SHARES" if beta is not None and float(shares) >= self.sim_order_cap(mk) - 1e-9 else "SIM_SHARES"
-            return f"本单 ${notional:,.2f} 低于 Predict 最低订单金额 ${MIN_ORDER_USD:g}（提高 {more}）"
+            return f"本单 ${notional:,.2f} 低于 Predict 最低订单金额 ${MIN_ORDER_USD:g}（{self.live_small_why(mk, float(shares), taker is not None)}）"
         if notional > c.live_max_order_usd + 1e-9:
-            return f"单笔 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g}"
+            return f"单笔 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g}"
         exposure = self.live_exposure(trades)
         if exposure + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
@@ -3837,14 +3856,14 @@ class LiveBot(core.Bot):
         exposure = self.live_exposure(trades)
         left = c.live_max_open_usd - exposure
         if left < MIN_ORDER_USD - 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 已占满 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}（剩 ${max(left, 0.0):,.2f}，不够一份）"
+            return f"持仓+挂单 ${exposure:,.2f} 已占满 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}（剩 ${max(left, 0.0):,.2f}，不够一份）"
         usd = self.live.usd()
         if usd is not None and usd < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f} 不够一份"
         if usd is not None and (spent := sum(self.live_spent_all(trades))) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f}，读到之后又成交了 ${spent:,.2f}，剩下的不够一份"
         if c.live_max_order_usd < MIN_ORDER_USD - 1e-9:
-            return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g} 不够一份"
+            return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g} 不够一份"
         return ""
 
     def live_daily_pnl(self, trades: dict[str, dict], now_ms: int) -> float:
@@ -4839,10 +4858,10 @@ class LiveBot(core.Bot):
             return quiet  # decided before the market's last minutes, sent inside them: not sent (1.102.1: 15 分钟涨跌最后 90 秒)
         notional = float((st.get("want") or {}).get("shares") or trade.get("order") or 0) * self.live_unit_cap(trade)
         if notional > c.live_max_order_usd + 1e-9:
-            return f"单笔最多 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g}"
+            return f"单笔最多 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g}"
         others = self.live_exposure(trades) - self.live_reserved(trade)
         if others + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${others:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${others:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
@@ -9503,9 +9522,10 @@ class LiveBot(core.Bot):
         chats only; its pace is the web server's (LIVE_NOTE_EVERY: none of its own)."""
         self.live_notify(text, key="web:key")
 
-    def live_notify(self, text: str, key: str = "") -> bool:
+    def live_notify(self, text: str, key: str = "", but: int = 0) -> bool:
         """A line to every active subscription (the administrator's chats); a keyed notice repeats at most every
-        LIVE_NOTE_SECONDS (LIVE_NOTE_EVERY: its own pace). True when it was given to at least one chat.
+        LIVE_NOTE_SECONDS (LIVE_NOTE_EVERY: its own pace). True when it was given to at least one chat. ``but`` (1.155.50): the
+        chat that is answered with the same text (ANSWERED_CHAT), 0 for none.
 
         1.150.0 (audit LIVE-NOTIFY-PRIORITY): the unkeyed notices (📤 each placement, ✅ each fill, 💵, ℹ️ …) are coalesced
         per chat: each one joins that chat's buffer, and one batch delivery per chat sends everything buffered as ONE message, then whatever
@@ -9528,7 +9548,8 @@ class LiveBot(core.Bot):
         # 1.155.18 (the sixth outside audit, P2-14): the private chats alone — these are the real account's (each order and fill, the
         # signer's address with its gas, a redeem's transaction): a group the administrator subscribed for the price alerts read
         # them all, LIVE_NOTIFY off too for the must-notices
-        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active") and int(sub.get("chat") or 0) > 0}
+        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items()
+                   if sub.get("active") and int(sub.get("chat") or 0) > 0 and not (but and int(sub.get("chat") or 0) == but)}
         if not targets and must and self.config.admin_id:  # (as suspend_target's notice: the administrator's private chat)
             targets = {core.subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
         if not targets or (key and self.stopping.is_set()):
@@ -9616,6 +9637,36 @@ class LiveBot(core.Bot):
         return ("\n这只是不再发提醒，机器人照常下单、撤单。要停止下单，发 /live pause。"
                 "\n到止损线停下、哪一部分停住不动这类大事，仍会私聊管理员。")
 
+    ORDERS_SHOWN = 20  # /live orders: this many of the newest
+
+    def live_orders_lines(self, rows: list[dict], raw: bool, whole: bool) -> str:
+        """/live orders' list, from the colon on (1.155.50: it was the rows' JSON, each cut off at 300 characters): the newest
+        ORDERS_SHOWN, each with its number, side, price, shares and the market this bot knows it by, and how many there are."""
+        if not rows:
+            return "：\n无"
+        shown = rows[:self.ORDERS_SHOWN]
+        head = f"（读到 {len(rows):,}{'' if whole else '+'} 张" + (f"，列出最新的 {len(shown)} 张" if len(rows) > len(shown) else "") + "）："
+        as_sent = lambda r: core.brief_error(json.dumps(r, ensure_ascii=False), 300)
+        if raw:
+            return head + "\n" + "\n".join(map(as_sent, shown))
+        from preopen import order_brief, v2_row
+        known, lines = self.live_known_markets(), []
+        for sent in shown:
+            try:
+                row = sent if isinstance(sent.get("order"), dict) else v2_row(sent)
+                filled = from_wei(int(str(row.get("amountFilled") or 0)))
+                if not int(str(row["order"].get("makerAmount") or 0)):
+                    raise ValueError("no figures")
+            except (AttributeError, TypeError, ValueError, core.RemoteError):
+                lines.append(as_sent(sent))  # (not the shape it is read by: as it came)
+                continue
+            market = row.get("market") if isinstance(row.get("market"), dict) else {}
+            mid = str(market.get("id") or row.get("marketId") or "")
+            name = self.live_market_of(row, known)
+            lines.append(order_brief({**row, "market": {"title": name}} if name else row) + (f"，已成交 {filled:g} 份" if filled > 0 else "")
+                         + ("" if name else f"｜不是机器人做的市场{f'（市场号 {mid}）' if mid else ''}，可能是你手动挂的"))
+        return head + "\n" + "\n".join(lines)
+
     LIVE_WORDS = ("停止下单：/live pause（恢复：/live resume）\n撤掉全部挂单：/live cancel all\n切换模式：/live mode off｜pause｜on\n"
                   "看状态：/live\n其他：/live check｜test｜orders｜positions｜fills｜redeem｜approve｜release｜log")
 
@@ -9650,7 +9701,11 @@ class LiveBot(core.Bot):
                 return "清除记录中，结果随后发来"
             return {"check": "自检中，结果随后发来", "redeem": "领取中，结果随后发来", "fills": "持仓核对中，结果随后发来",
                     "approve": "授权发送中（缺的每笔发一笔交易、等它上链），结果随后发来"}[action]
-        return await self.live_action(action, req.args[1:], self.market.now_ms())
+        asked = ANSWERED_CHAT.set(int(req.chat or 0))
+        try:
+            return await self.live_action(action, req.args[1:], self.market.now_ms())
+        finally:
+            ANSWERED_CHAT.reset(asked)
 
     PAUSE_BACK = "没有暂停的状态（会接着下单）"  # what a restart returns to while a pause is not in the database (control_unkept)
 
@@ -9770,17 +9825,18 @@ class LiveBot(core.Bot):
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
             rows = await self.live.api.orders("OPEN")
-            text = "Predict 上的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in rows[:20]) or "无")
+            raw = words[:1] == ["raw"]  # 1.155.50: the rows as Predict sends them only when asked for (each was cut off at 300 characters as well)
+            text, listed = "Predict 上的开放订单" + self.live_orders_lines(rows, raw, bool(getattr(self.live.api, "orders_complete", True))), []
             if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
                 # 1.155.41: ...and the new protocol's (GET /v2/orders — /v1's list holds none of them: it read "无" with orders resting there)
                 try:
                     listed = await read_v2("OPEN", max_pages=1)
-                    text += "\n新协议（/v2）的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in listed[:20]) or "无")
+                    text += "\n新协议（/v2）的开放订单" + self.live_orders_lines(listed, raw, bool(getattr(self.live.api, "predict_orders_complete", True)))
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
                     text += f"\n新协议（/v2）的开放订单没读到：{core.clean_error(error) or type(error).__name__}"
-            return text
+            return text + ("\n原始数据：/live orders raw" if (rows or listed) and not raw else "")
         if action == "positions":
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
@@ -9936,6 +9992,7 @@ class LiveBot(core.Bot):
                 # the stop (live_check_kill / live_send_block) compares the model trader's day PLUS the pre-open mode's against
                 # LIVE_MAX_DAILY_LOSS_USD (1.125.0): the page shows that same sum (day_pnl), daily_pnl stays the model trader's own
                 "preopen_pnl": (pre_pnl := self.preopen_pnl()), "rules_pnl": (rule_pnl := self.rules_pnl()), "day_pnl": own_pnl + pre_pnl + rule_pnl,
+                "day_note": self.preopen_day_note(),
                 "caps": {"order": c.live_max_order_usd, "open": c.live_max_open_usd, "daily_loss": c.live_max_daily_loss_usd},
                 "loss_floor": self.live_resumed_floor(),  # 1.150.0: where the loss stop stands after today's /live resume (None: at the cap)
                 # (1.154.89, C01: ...and where it would stand if 恢复 lifted today's standing stop now — the figure the resume keeps)
@@ -10491,7 +10548,7 @@ class LiveBot(core.Bot):
             return f"今日停止开新仓（{killed}）"
         exposure = self.live_exposure(self.sim_trades())
         if exposure + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         return ""
 
     LIVE_TEST_OPEN = "live:test-open"  # the tests whose order was not known off the book, by hash (1.155.10)
@@ -10537,7 +10594,7 @@ class LiveBot(core.Bot):
             kept.pop(str(record.get("hash") or "").lower(), None)
         if kept or self.store.get(self.LIVE_TEST_OPEN) is not None:
             self.store.put(self.LIVE_TEST_OPEN, kept)
-        self.live_notify(text)
+        self.live_notify(text, but=ANSWERED_CHAT.get())  # (1.155.50: /live test's answer is this text — the chat that asked read it twice)
         return text
 
     async def live_test_leftovers(self, now_ms: int) -> list[str]:
@@ -10790,6 +10847,8 @@ class LiveBot(core.Bot):
             return f"❌ {unseen}\n" + ("原策略" if text.startswith("没有真实挂单可撤。") else "") + text
         return text
 
+    PREOPEN_PAUSED_HOW = "预挂的详情：/preopen；恢复预挂：/preopen resume"
+
     async def live_cancel_both(self, words: list[str], now_ms: int) -> str:
         preopen = getattr(self, "preopen", None)
         if preopen is not None and words:
@@ -10801,7 +10860,7 @@ class LiveBot(core.Bot):
                 if matches:
                     await preopen.cancel_many(matches, "管理员撤单")
                     unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
-                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
+                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + self.PREOPEN_PAUSED_HOW
                 # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
                 # that hang (a sign-in: twelve seconds a try) held its withdrawal back until the command was cut off, never asked for
                 own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
@@ -10818,13 +10877,10 @@ class LiveBot(core.Bot):
                     own.cancel()  # (the command cut off: its part with it, as when it was awaited here; nothing once it is done)
                 self.live_cancel_lines["preopen"] = line  # (1.154.76: the stop's and the page's verdict read it — live_cancel_failed)
                 unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
-                try:
-                    status = preopen.status()
-                except Exception as error:
-                    LOG.exception("撤单命令：预挂的状态没读出来")
-                    status = f"预挂的状态没读出来（{core.clean_error(error) or type(error).__name__}）：/preopen 查看"
-                return (result + "\n已请求撤销预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + (f"\n{line}" if line else "")
-                        + "\n" + status)
+                # 1.155.50 (the walk-through of 12-24): what was withdrawn first — the answer to a stop that took 13,603 pre-open orders off
+                # the book began "没有真实挂单可撤。", the model trader's own word — and no whole /preopen page after it: where to look
+                theirs = ("已请求撤销预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + (f"\n{line}" if line else "") + "\n" + self.PREOPEN_PAUSED_HOW)
+                return f"{theirs}\n原策略{result}" if result.startswith("没有真实挂单可撤。") else f"{result}\n{theirs}"
         if preopen is None and words[:1] in (["all"], ["account"]) and self.config.preopen.enabled:
             waits = self.preopen_pause_now(None)  # 1.155.43: on, but without a controller (its start failed, tried again): paused as a running one is
             result = await self.live_cancel_own(words, now_ms)
@@ -11448,10 +11504,13 @@ class LiveBot(core.Bot):
         # showing only the model trader's part read e.g. −$15 of a −$50 cap while the stop had tripped at a combined −$55
         own, pre, rule = self.live_daily_pnl(trades, now_ms), self.preopen_pnl(), self.rules_pnl()
         floor = self.live_resumed_floor()  # 1.150.0: after /live resume the stop stands a cap's worth further down: said, beside the cap
-        lines.append(f"持仓+挂单 ${exposure:,.2f} / ${self.config.live_max_open_usd:g}｜今日已结算盈亏 {money(own + pre + rule)}"
+        lines.append(f"持仓+挂单 ${exposure:,.2f} / ${self.config.live_max_open_usd:.12g}｜今日已结算盈亏 {money(own + pre + rule)}"
                      + (f"（原策略 {money(own)}" + (f" + 预挂 {money(pre)}" if pre else "") + (f" + 规则吃单 {money(rule)}" if rule else "") + "）" if pre or rule else "")
-                     + f"（上限 −${self.config.live_max_daily_loss_usd:g}" + (f"；今天手动恢复过，停机线 {money(floor)}" if floor is not None else "")
+                     + (f"（上限 −${self.config.live_max_daily_loss_usd:.12g}" if self.config.live_max_daily_loss_usd else "（亏损不设上限")  # (1.155.50: it read "上限 −$0")
+                     + (f"；今天手动恢复过，停机线 {money(floor)}" if floor is not None else "")
                      + f"）｜挂单中 {resting}｜今日下单 {placed_today}｜失败 {failed_today}")
+        if left_out := self.preopen_day_note():
+            lines.append(left_out)
         if hold := self.preopen_day_hold():  # 1.155.10 (A R02): why nothing new goes out, with no stop written
             lines.append(f"⚠️ {hold}")
         lines.append(self.live_redeem_status_line())
@@ -11550,14 +11609,16 @@ class LiveBot(core.Bot):
             self.preopen_share, why = None, "failed"
             LOG.warning("预挂复盘的归档统计没用上（归档小就逐条读，大就这次只算工作记录）：%s", core.clean_error(error) or type(error).__name__)
         many = self.preopen_archive_rows()
-        if many < 0 or many > self.PREOPEN_ARCHIVE_WALK:
+        if self.preopen_review_bare(many):
             # 1.154.53: never the archive record by record on the event loop once it is large (11-26: 187,104 records, twenty
             # seconds in which the bot did nothing else) or of a size nobody could say. The working records alone — every
             # fill and every P&L is theirs (an archived record filled nothing) — and said: the older days' records, windows
             # and withdrawals come out short
             if not rows and many < 0:
                 return None
-            out = review(rows, now_ms)
+            out = (self.review_held() or {}).pop("preopen-bare", None)  # (1.155.50: made ahead of a stepped build — review_thunk)
+            if out is None:
+                out = review(rows, now_ms)
             out["archive_note"] = (
                 (f"归档的 {many:,} 条旧记录" if many >= 0 else "归档的旧记录") + "（都是没成交、已撤的挂单）" + self.preopen_share_word(why)
                 + "：这里暂时只算了账本里的工作记录——较早日子的挂出记录数、场次数、已撤数会偏少，成交和盈亏不受影响")
@@ -11582,6 +11643,12 @@ class LiveBot(core.Bot):
         return out if rows or more[0] else None
 
     PREOPEN_ARCHIVE_WALK = 2_000    # an archive of more records than this is never walked record by record on the event loop (preopen.SHARE_LOOP_ROWS)
+
+    def preopen_review_bare(self, many: int) -> bool:
+        """Whether the review without the archive's counts is the working records' alone (preopen_review_build): an archive of
+        ``many`` records too large to be read on the event loop, or of a size nobody could say (-1)."""
+        return many < 0 or many > self.PREOPEN_ARCHIVE_WALK
+
     PREOPEN_SHARE_DELAY_S = 30.0    # after a start the archive's counts are made ready this long on (the start's own work first; at once when somebody asks)...
     PREOPEN_SHARE_EVERY_S = 60.0    # ...then looked at this often: the records a pass moved into the archive since are counted in...
     PREOPEN_SHARE_PAUSE_S = 0.01    # ...a long read a step at a time, in a thread (1.155.49), this long after each...
@@ -12274,6 +12341,18 @@ class LiveBot(core.Bot):
             self.preopen_read_again()
         return min(0.0, day)
 
+    def preopen_day_note(self) -> str:
+        """1.155.50: what of the pre-open mode's day the day's P&L leaves out — its gain, while it is off (preopen_pnl) — "" for nothing:
+        with the mode switched off the day read $0.00 where it had stood at +$1,163, and nothing said why."""
+        if self.preopen_active() and not getattr(self.preopen, "winding", ""):
+            return ""
+        preopen = getattr(self, "preopen", None)
+        try:
+            day = float(preopen.daily_pnl()) if preopen is not None else self.preopen_file_day()
+        except Exception:  # (preopen_pnl says that it does not read, and holds new orders on it)
+            return ""
+        return (f"预挂没在运行：它今天赚的 {money(day)} 不算进这个数（止损线只计它的亏损）" if day is not None and day >= 0.005 else "")
+
     def preopen_day_hold(self) -> str:
         """Why no new order of the model trader's or the rule taker's goes out now: today's pre-open P&L could not be read
         (preopen_unread — the mode not running and its ledger file unreadable: damaged, a full or read-only volume), so the
@@ -12508,8 +12587,10 @@ class LiveBot(core.Bot):
 
     def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
         """What a stepped build's worker runs for one ``part`` of its plan (WebServer.journal_json): the accessor the build
-        itself will ask, with the same arguments — or None for one it leaves to the build. The review itself only by the
-        archive's counts (``share``: ready and fit); what it does without them reads the ledger's file, the build's own to do."""
+        itself will ask, with the same arguments — or None for one it leaves to the build. The review itself by the archive's
+        counts (``share``: ready and fit) — or, 1.155.50, without them, over the working records alone where that is what the
+        build would do (preopen_review_bare: a start's first seconds, 0.9 s of the event loop at 43,000 records). A small
+        archive is read off the ledger's file then: the build's own to do."""
         kind, args = part[0], tuple(part[1:])
         if kind == "model":
             # the model trader's own figures (core.Bot.journal_model). Read here, on the loop's thread: the records and the
@@ -12518,10 +12599,15 @@ class LiveBot(core.Bot):
             self.review_part(("model-pruned",), lambda: self.sim_pruned(None), (values, marks))
             return lambda: self.journal_model(values, marks)
         if kind == "review":
-            if share is None:
-                return None
             from preopen import review
             now_ms = self.market.now_ms()
+            if share is None:
+                if not self.preopen_review_bare(self.preopen_archive_rows()):
+                    return None
+
+                def bare() -> None:
+                    kept["preopen-bare"] = review(rows, now_ms)
+                return bare
 
             def make() -> None:
                 kept["preopen"] = review(rows, now_ms, share) if rows or share.count else None

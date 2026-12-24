@@ -482,11 +482,11 @@ class RuleValues(Case):
             bot = await sw.ready(RULE_TAKER=mode)
             for key, value, why in self.WRONG:
                 with self.subTest(mode=mode, key=key, value=value):
-                    self.assertEqual(bot.control_set({key: value}), {"ok": False, "message": why})
+                    self.assertEqual(bot.control_set({key: value}), {"ok": False, "message": m.control_named(why)})
             first = next(iter(m.RULE_SETTING_KEYS.values()))
-            self.assertEqual(bot.control_set({first: "96"})["message"], f"{first} 是 0（不做这条规则）或 1～95（¢，最高买价），现在是 96")
+            self.assertEqual(bot.control_set({first: "96"})["message"], m.control_named(f"{first} 是 0（不做这条规则）或 1～95（¢，最高买价），现在是 96"))
             live = next(iter(m.RULE_LIVE_KEYS.values()))
-            self.assertEqual(bot.control_set({live: "98"})["message"], f"{live} 是 0（盘中不做）或 1～97（¢，开场后的最高买价），现在是 98")
+            self.assertEqual(bot.control_set({live: "98"})["message"], m.control_named(f"{live} 是 0（盘中不做）或 1～97（¢，开场后的最高买价），现在是 98"))
             self.assertEqual(bot.store.get("control:env") or {}, {}, "none of them saved")
             answer = bot.control_set({"RULE_GOLD_SHARES": "70"})
             self.assertTrue(answer["ok"] and "RULE_GOLD_SHARES=70（原 50）" in answer["message"], answer)

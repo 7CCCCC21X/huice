@@ -231,7 +231,7 @@ async def run():
     st, j = await post(port, {"key": KEY, "action": "set", "values": {"SIM_SECONDS": "3", "PREDICT_POLL_SECONDS": "5"}})
     assert st == 200 and bot.config.sim_seconds == 3 and bot.predict.config.predict_poll == 5 and (await get_json(port, "control.json"))["cadence"] == {"sim": 3, "book": 5, "cold": 30}, (st, j)
     st, j = await post(port, {"key": KEY, "action": "set", "values": {"SIM_SECONDS": "2"}})
-    assert st == 400 and j == {"ok": False, "message": "SIM_SECONDS 必须在 3～60 之间"} and bot.config.sim_seconds == 3, (st, j)
+    assert st == 400 and j == {"ok": False, "message": "SIM_SECONDS 必须在 3～60 之间（就是“检查订单的频率（秒）”这一项）"} and bot.config.sim_seconds == 3, (st, j)
     st, j = await post(port, {"key": KEY, "action": "set", "values": {"SIM_SECONDS": "", "PREDICT_POLL_SECONDS": ""}})
     assert st == 200 and bot.config.sim_seconds == 5 and bot.predict.config.predict_poll == 10, (st, j)
     # the detail chips: SIM_SKIP names single markets left out (upper-cased, deduplicated), the catalog flags them, "" clears it

@@ -291,13 +291,13 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("ledger gone")
 
         def no_status():
-            raise RuntimeError("no such column")
+            raise AssertionError("the whole /preopen page is not part of the answer (1.155.50)")
         self.ctl.withdraw_all, self.ctl.status = broken, no_status
         for alive, goes_on in ((True, "本模式的撤单循环接着撤"), (False, "再发一次")):
             self.ctl.alive = alive
             with self.assertLogs(L.LOG, "ERROR"):
                 text = await bot.live_cancel_command(["account"], NOW + 1_000)
-            self.assertIn(f"\n已请求撤销预挂单，预挂模式已暂停。\n预挂单没撤成（ledger gone）：{goes_on}\n预挂的状态没读出来（no such column）：/preopen 查看", text)
+            self.assertIn(f"已请求撤销预挂单，预挂模式已暂停。\n预挂单没撤成（ledger gone）：{goes_on}\n预挂的详情：/preopen；恢复预挂：/preopen resume", text)
             self.assertTrue(bot.live_cancel_failed(text))
         self.assertEqual(sorted(self.api.open), [], "the model trader's order was withdrawn")
 

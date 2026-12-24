@@ -604,7 +604,7 @@ async def browser_check(bot):
         await why.click()
         await card.locator(".lrow .whyb").wait_for(timeout=10000)
         body = await card.locator(".lrow .whyb").inner_text()
-        assert "挂单：不挂单：价格阶梯只做吃单" in body and "吃单：" in body and "数据 " in body, body
+        assert "挂单：不挂（价格阶梯只做吃单）" in body and "吃单：" in body and "数据 " in body, body
         assert await card.locator(".lrow .whyh").inner_text() == "▾ 为什么挂 / 不挂单" and await card.locator(".lrow").count() == 1
         await card.locator(".lrow .whyh").click()
         assert await card.locator(".lrow .whyb").count() == 0 and await card.locator(".lrow").count() == 1  # the level stays open

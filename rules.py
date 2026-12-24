@@ -317,6 +317,7 @@ def windows(rule: Rule, from_ms: int, to_ms: int) -> list[int]:
 
 
 def money(x: float) -> str:
+    x = round(x, 2)  # (1.155.50: never −$0.00)
     return ("+$" if x >= 0 else "−$") + f"{abs(x):,.2f}"
 
 
@@ -2444,7 +2445,7 @@ class RuleTaker:
             left = self.settings.max_day_usd - spent_on(self.recs, day_of(now), self.settings.mode)
             take = min(take, self.fit(w, limit, max(left, 0.0), whole=False))  # (1.155.41: ...the day's cap likewise)
             if left < 1.0:
-                w["word"] = f"今天已花 ${self.settings.max_day_usd - left:,.2f}，到了每天上限 ${self.settings.max_day_usd:g}（RULE_MAX_DAY_USD）"
+                w["word"] = f"今天已花 ${self.settings.max_day_usd - left:,.2f}，到了每天上限 ${self.settings.max_day_usd:.12g}（RULE_MAX_DAY_USD）"
                 return
         take = take.to_integral_value(rounding="ROUND_FLOOR")
         if take < 1 or float(take * limit) < 1.0:  # Predict's minimum order ($1, live.MIN_ORDER_USD)
@@ -3853,7 +3854,7 @@ class RuleTaker:
                     f"到开场前 {ORDER_BEFORE_MS // 1000} 秒（订单签到开场前 {EXPIRY_BEFORE_S} 秒到期，Predict 不收有效期不足 2 分钟的单；最后 2 分钟也吃：RULE_TAIL=on）")
                  + (f"；设了盘中价格的规则开场后接着买（开场 {LIVE_START_MS // 1000} 秒后到结束前 {ORDER_BEFORE_MS // 1000} 秒，"
                     f"第 1 分钟最高按盘前的价格）" if in_course else "")
-                 + (f"｜每天最多花 ${s.max_day_usd:g}（今天已花 ${spent_on(recs, day_of(now), s.mode):,.2f}）" if s.max_day_usd else "")
+                 + (f"｜每天最多花 ${s.max_day_usd:.12g}（今天已花 ${spent_on(recs, day_of(now), s.mode):,.2f}）" if s.max_day_usd else "")
                  + f"｜推送 {'已连接' if self.stream.ws is not None else '未连接' + ('（' + self.stream.error + '）' if self.stream.error else '')}"]
         if s.mode == "on" and (why := self.block(0.0)):
             lines.append(f"⏸ 现在不下单：{why}")
