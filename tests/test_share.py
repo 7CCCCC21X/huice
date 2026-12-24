@@ -21,7 +21,7 @@ makes the review once for all its files (its own task's alone), /summary and /ex
 
 Run: python tests/test_share.py
 """
-import asyncio, contextlib, contextvars, copy, json, pathlib, sqlite3, sys, tempfile, time, types
+import asyncio, contextlib, contextvars, copy, json, pathlib, sqlite3, sys, tempfile, threading, time, types
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
@@ -83,9 +83,34 @@ def exact(saved, now=NOW):
 dumped = lambda review: json.dumps({k: v for k, v in (review or {}).items() if k != "archive_note"}, ensure_ascii=False, sort_keys=True, default=str)
 
 
+class Seen(dict):
+    """What counting() counts: ``n`` parses in all, ``here`` of them on the event loop's own thread. ``hold(n)`` (1.155.49: the keeper reads in a
+    thread now): the keeper's thread stands still after its n-th until ``let_go`` — a round caught in the middle, whatever the machine."""
+    def __init__(self):
+        super().__init__(n=0, here=0)
+        self.at, self.caught, self.go = 0, threading.Event(), threading.Event()
+
+    def hold(self, n):
+        self.at = n
+        self.caught.clear()
+        self.go.clear()
+
+    def let_go(self):
+        self.at = 0
+        self.go.set()
+
+    def count(self):
+        if threading.current_thread() is threading.main_thread():
+            self["here"] += 1
+        elif self.at and self["n"] >= self.at:
+            self.caught.set()
+            assert self.go.wait(30), "never let go"
+        self["n"] += 1
+
+
 def counting():
     """preopen's json.loads counted: how many records (and kept counts) a call parsed."""
-    seen = {"n": 0}
+    seen = Seen()
     real = json.loads
 
     class Json:
@@ -93,7 +118,7 @@ def counting():
 
         @staticmethod
         def loads(text, *a, **kw):
-            seen["n"] += 1
+            seen.count()
             return real(text, *a, **kw)
     P.json = Json
     return seen
@@ -279,21 +304,17 @@ def bot_on(led, clock, **env):
     return bot
 
 
-async def settled(bot, turns=200_000) -> None:
+async def settled(bot) -> None:
     """Until the keeper has the counts ready (its round over)."""
-    for _ in range(turns):
-        if getattr(bot, "preopen_share", None) is not None and not bot.preopen_share_away:
-            return
-        await REAL_SLEEP(0)
-    raise AssertionError("the keeper never had the counts ready")
+    await until(lambda: getattr(bot, "preopen_share", None) is not None and not bot.preopen_share_away, "the keeper never had the counts ready")
 
 
-async def until(what, turns=200_000) -> None:
-    for _ in range(turns):
-        if what():
-            return
-        await REAL_SLEEP(0)
-    raise AssertionError("never came")
+async def until(what, else_said="never came", seconds=60.0) -> None:
+    end, turns = time.monotonic() + seconds, 0
+    while not what():
+        assert time.monotonic() < end, else_said
+        turns += 1
+        await REAL_SLEEP(0 if turns < 1_000 else 0.001)  # (every turn of the loop looked at first; then room for the keeper's thread)
 
 
 async def stopped(*bots) -> None:
@@ -356,13 +377,14 @@ async def the_real_trader(folder) -> None:
             # --- the keeper: a step, the loop's turn, a step — then the exact figures, and the counts in the file
             await settled(bot)
             assert bot.preopen_share.count == 1404 and seen["n"] == 1404 and not task.done()
+            assert seen["here"] == 0, "(1.155.49) not a record of them parsed on the event loop"
             assert bot.preopen_share_line() == "\n归档计数：已备好（1,404 条；后台每分钟跟进新归档的，复盘不再整读归档）"
             steps = [x for x in naps if 0 < x < 1.0]
             assert len(steps) >= 1404 // P.SHARE_STEP + 1 and min(steps) >= 0.01, (len(steps), min(steps))  # (a hundred rows a step, the loop's turn after each)
             ready = bot.preopen_review()
             assert dumped(ready) == exact(saved) and "archive_note" not in ready and seen["n"] == 1404
             assert bot.preopen_share_saved == (1404, 1404) and P.share_load(led.conn, led.path).count == 1404 and bot.preopen_share_seen == (led.path, 1404)
-            seen["n"] = 0  # (share_load's own parse above)
+            seen["n"] = seen["here"] = 0  # (share_load's own parse above)
             assert bot.preopen_range("按价格档位")[1] is bot.preopen_share and not bot.preopen_share_due()
             # --- an hour's pass moves two records in. Asked for first: read on the caller's own turn, and the file follows
             for k in (3, 5):
@@ -370,10 +392,10 @@ async def the_real_trader(folder) -> None:
                 led.save(extra)
                 saved.append(extra)
             assert led.archive_old(NOW) == 2 and bot.preopen_share_due()
-            assert dumped(bot.preopen_review()) == exact(saved) and seen["n"] == 2 and bot.preopen_share_saved == (1406, 1406) and not bot.preopen_share_due()
+            assert dumped(bot.preopen_review()) == exact(saved) and seen["n"] == seen["here"] == 2 and bot.preopen_share_saved == (1406, 1406) and not bot.preopen_share_due()
             assert json.loads(led.conn.execute("SELECT body FROM settings WHERE key=?", (P.SHARE_KEY,)).fetchone()[0])["count"] == 1406
             # ...and nobody asking: the keeper's own look (every PREOPEN_SHARE_EVERY_S) counts them in, in one piece — the counts are
-            # never away for it — and the file follows
+            # never away for it — and the file follows. (1.155.49: beside the event loop, on a copy: the counts in use stay as they are)
             await stopped(bot)
             bot.PREOPEN_SHARE_EVERY_S = 0.02
             bot.preopen_share_start(delay=0.02)
@@ -382,10 +404,10 @@ async def the_real_trader(folder) -> None:
                 led.save(extra)
                 saved.append(extra)
             assert led.archive_old(NOW) == 2
-            seen["n"], kept = 0, bot.preopen_share
+            seen["n"], seen["here"], kept = 0, 0, bot.preopen_share
             del naps[:]
             await until(lambda: bot.preopen_share_saved == (1408, 1408))
-            assert bot.preopen_share is kept and kept.count == 1408 and seen["n"] == 2 and not naps and not bot.preopen_share_away
+            assert bot.preopen_share.count == 1408 and kept.count == 1406 and seen["n"] == 2 and not seen["here"] and not naps and not bot.preopen_share_away
             assert dumped(bot.preopen_review()) == exact(saved) and seen["n"] == 2
             await REAL_SLEEP(0.1)  # (several looks on: nothing more to do, nothing done)
             assert seen["n"] == 2 and not naps
@@ -401,7 +423,7 @@ async def the_real_trader(folder) -> None:
             seen["n"] = 0
             bot2.preopen_share_start()
             await until(lambda: naps)
-            assert set(naps) == {1.0} and bot2.preopen_share_waiting and seen["n"] == 0
+            assert set(naps) == {1.0} and bot2.preopen_share_waiting and seen["n"] == 0, (set(naps), seen)
             assert bot2.preopen_review()["archive_note"] == NOTE(1408, WAITING)
             assert bot2.preopen_share_line() == "\n归档计数：后台准备中，在等规则吃单的优先时段过去；这期间复盘只算工作记录（成交和盈亏不受影响）"
             await settled(bot2)
@@ -465,18 +487,21 @@ async def the_real_trader(folder) -> None:
             bot = bot_on(led, clock)
             bots.append(bot)
             seen["n"] = 0
+            seen.hold(300)
             bot.preopen_share_start()
-            await until(lambda: seen["n"] >= 300)
-            assert bot.preopen_share_away and seen["n"] < 1408
+            await until(seen.caught.is_set)
+            assert bot.preopen_share_away and seen["n"] == 300
             held = json.loads(led.conn.execute("SELECT body FROM archive ORDER BY rowid DESC LIMIT 1").fetchone()[0])
             held["orders"]["down"]["state"] = "not_sent"
             led.save(held)
             saved[next(i for i, x in enumerate(saved) if x["slug"] == held["slug"])] = held
             gen = P.share_gen(led.conn)
             assert led.archive_old(NOW) == 1 and P.share_gen(led.conn) == gen + 1
+            seen.let_go()
             await settled(bot)
-            # (the three steps read before it are let go — no further step of a read gone stale — and the archive is read once more)
-            assert seen["n"] == 300 + 1408 and bot.preopen_share.count == 1408 and bot.preopen_share.sent == {"up": 1408, "down": 1407}, (seen, bot.preopen_share.sent)
+            # (the three steps read before it are let go, and the one under way beside the loop as it came — no further step of a read gone
+            # stale — and the archive is read once more)
+            assert 300 + 1408 < seen["n"] <= 300 + P.SHARE_STEP + 1408 and bot.preopen_share.count == 1408 and bot.preopen_share.sent == {"up": 1408, "down": 1407}, (seen, bot.preopen_share.sent)
             assert dumped(bot.preopen_review()) == exact(saved) and P.share_load(led.conn, led.path).sent == {"up": 1408, "down": 1407}
             await stopped(bot)
 
@@ -487,13 +512,15 @@ async def the_real_trader(folder) -> None:
             bot = bot_on(led, clock)
             bots.append(bot)
             seen["n"] = 0
+            seen.hold(300)
             bot.preopen_share_start()
-            await until(lambda: seen["n"] >= 300)
+            await until(seen.caught.is_set)
             for k in (11, 13):
                 extra = pair(2, NOW - 7 * DAY - k * 1_000, 3)
                 led.save(extra)
                 saved.append(extra)
             assert led.archive_old(NOW) == 2
+            seen.let_go()
             await settled(bot)
             assert seen["n"] == 1410 and bot.preopen_share.count == 1410 and bot.preopen_share_seen == (led.path, 1408) and bot.preopen_share_due()
             assert dumped(bot.preopen_review()) == exact(saved) and seen["n"] == 1410 and not bot.preopen_share_due()
@@ -505,12 +532,16 @@ async def the_real_trader(folder) -> None:
             bot = bot_on(led, clock)
             bots.append(bot)
             seen["n"] = 0
+            seen.hold(300)
             bot.preopen_share_start()
-            await until(lambda: seen["n"] >= 300)
+            await until(seen.caught.is_set)
             led.close()
             led = P.Ledger(str(db))
             bot.preopen = types.SimpleNamespace(ledger=led)
+            seen["n"] = 300  # (the new one's own read of its records is not the keeper's)
+            seen.let_go()
             await settled(bot)
+            assert seen["n"] == 1410, "(1.155.49: the keeper reads on a connection of its own — not a row of it twice)"
             assert dumped(bot.preopen_review()) == exact(saved) and bot.preopen_share_saved == (bot.preopen_share.top, 1410)
 
             # --- stopped in the middle of a round (the bot stops): nothing said to have failed, no counts left half made
@@ -520,10 +551,38 @@ async def the_real_trader(folder) -> None:
             bot = bot_on(led, clock)
             bots.append(bot)
             seen["n"] = 0
-            bot.preopen_share_start()
-            await until(lambda: seen["n"] >= 300)
-            await stopped(bot)
+            seen.hold(300)
+            readers, real_reader, out = [], P.ShareReader, threading.Event()
+
+            class Reader(real_reader):
+                def __init__(self, *a):
+                    super().__init__(*a)
+                    readers.append(self)
+
+                def step(self):
+                    try:
+                        return super().step()
+                    finally:
+                        if self.over:
+                            out.set()
+            P.ShareReader = Reader
+            try:
+                bot.preopen_share_start()
+                await until(seen.caught.is_set)
+                await stopped(bot)
+            finally:
+                P.ShareReader = real_reader
             assert bot.preopen_share is None and getattr(bot, "preopen_share_failed", -1.0) < 0 and P.share_load(led.conn, led.path) is None
+            # ...its connection let go by the thread that was in the middle of a read on it, once it is out of it: never under it
+            assert len(readers) == 1 and readers[0].over and readers[0].lock.locked() and not out.is_set()
+            assert readers[0].conn.execute("SELECT 1").fetchone() == (1,), "closed under the thread's own read"
+            seen.let_go()
+            await until(out.is_set)
+            try:
+                readers[0].conn.execute("SELECT 1")
+                raise AssertionError("the thread left its connection open")
+            except sqlite3.ProgrammingError as exc:
+                assert "closed" in str(exc), exc
 
             # --- a round that fails: said once, the keeper lives, the note says when it is tried again — and it is
             bot = bot_on(led, clock)

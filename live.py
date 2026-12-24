@@ -10341,6 +10341,8 @@ class LiveBot(core.Bot):
         word = "暂停" if value else "恢复"
         if preopen is None:
             self.preopen_owed = {**self.preopen_owed, "paused": value}
+            if self.preopen_opening:  # 1.155.49: a stop in a start's first seconds: what rests goes as soon as the records of it are read (Controller.withdrawing)
+                return f"机器人刚重启，预挂的记录还在读：已记下{word}，读完就{'把挂着的预挂单撤掉，不挂新的' if value else '照常挂单'}"
             return f"开盘前预挂现在没在跑（还没启动成功）：已记下{word}，启动后{'先不挂单' if value else '照常挂单'}"
         preopen.manual_pause = value
         try:
@@ -10924,6 +10926,12 @@ class LiveBot(core.Bot):
         """Predict's positions, each against the bot's records on its outcome token (1.118.2): the records holding it
         and their shares against Predict's, or ⚠️ 无记录 — then the orders on that outcome that ended without a fill in
         the last two days, the way a fill that landed as the cancel did can go unread."""
+        # 1.155.49: the records of the outcomes listed found in one pass — a pass over every record for each position was 0.3–0.6 s of the
+        # event loop at each build of the control page's data (/diag, 12-24: 36 in ten minutes, 11.7 s)
+        by_token: dict[str, list] = {token: [] for r in rows if (token := self.position_token(r))}
+        for tid, t in trades.items() if by_token else ():
+            if isinstance(live := t.get("live"), dict) and (mine := by_token.get(str((live.get("want") or {}).get("token") or ""))) is not None:
+                mine.append((tid, t))
         out = []
         for r in rows:
             token, shares, line = self.position_token(r), self.position_shares(r), self.position_line(r)
@@ -10936,8 +10944,7 @@ class LiveBot(core.Bot):
             if not token:
                 out.append(line + "｜记录？（读不出结果代币，无法对照）")
                 continue
-            mine = [(tid, t) for tid, t in trades.items()
-                    if isinstance(t.get("live"), dict) and str((t["live"].get("want") or {}).get("token") or "") == token]
+            mine = by_token[token]
             held = [(tid, t) for tid, t in mine if float(t.get("shares") or 0) > 1e-9 and t.get("status") in {"filled", "resting", "settled"}]
             tag = lambda tid, t: f"#{t['live']['order_id']}" if t["live"].get("order_id") else tid
             if held:
@@ -11134,7 +11141,7 @@ class LiveBot(core.Bot):
     PREOPEN_ARCHIVE_WALK = 2_000    # an archive of more records than this is never walked record by record on the event loop (preopen.SHARE_LOOP_ROWS)
     PREOPEN_SHARE_DELAY_S = 30.0    # after a start the archive's counts are made ready this long on (the start's own work first; at once when somebody asks)...
     PREOPEN_SHARE_EVERY_S = 60.0    # ...then looked at this often: the records a pass moved into the archive since are counted in...
-    PREOPEN_SHARE_PAUSE = 2.0       # ...a long read a step at a time, the loop's turn after each for this many times the step's length (10 ms at the least)...
+    PREOPEN_SHARE_PAUSE_S = 0.01    # ...a long read a step at a time, in a thread (1.155.49), this long after each...
     PREOPEN_SHARE_CLEAR_S = 2.0     # ...nothing while the rule taker goes first or will within this long...
     PREOPEN_SHARE_RETRY_S = 300.0   # ...and after a failure not again sooner than this
 
@@ -11188,14 +11195,27 @@ class LiveBot(core.Bot):
         date — or None while that is the keeper's (preopen_share_keeper), which is told here that somebody waits. 1.154.53:
         on the event loop only what is little — the rows a pass moved in since the keeper last looked, a small archive
         whole; an archive to be read whole (a start's first call: 187,104 records and twenty seconds on 11-26) or far
-        behind is the keeper's, a step at a time."""
-        from preopen import ShareBehind, archive_share
+        behind is the keeper's, a step at a time.
+
+        1.155.49: nothing asked of the file while the counts in hand are the archive's as the running controller's ledger says it is
+        (preopen_share_stamp; Ledger.rewrites: a row replaced, one come back) — but for the windows listed since, a look-up
+        each. Every call went through the archive's keys and looked every working record's up in them before: 80 ms of the
+        event loop at 45,000 records, 2.5 s after a start."""
+        from preopen import SHARE_LOOP_ROWS, Ledger, ShareBehind, archive_share
         if getattr(self, "preopen_share_away", False):
             return None  # (asked of the keeper and not made yet, or a long round of its under way: the counts are its own meanwhile)
         source = self.preopen.ledger if self.preopen is not None else self.config.preopen.db
-        stamp = self.preopen_share_stamp(source)
+        stamp, kept = self.preopen_share_stamp(source), getattr(self, "preopen_share", None)
+        if (kept is not None and stamp is not None and stamp[0] != ":memory:" and stamp == getattr(self, "preopen_share_seen", None)
+                and kept.rewrites == Ledger.rewrites and source.in_step()):
+            if len(new := source.windows.keys() - kept.known.keys()) <= 200:
+                for window in new:
+                    kept.learn(source.conn, window)
+                return kept
         try:
-            share = archive_share(source, rows, getattr(self, "preopen_share", None), whole=False)
+            if kept is None and isinstance(source, Ledger) and source.path != ":memory:" and (left := source.archived_count - source.purged_count) > SHARE_LOOP_ROWS:
+                raise ShareBehind(f"归档 {source.archived_count} 条里还有 {left} 条没计数", source.archived_count)  # (what archive_share would say, its look over the file spared)
+            share = archive_share(source, rows, kept, whole=False)
         except ShareBehind as behind:
             LOG.info("预挂复盘：%s，交给后台准备", behind)
             self.preopen_share_away = True
@@ -11320,56 +11340,80 @@ class LiveBot(core.Bot):
     async def preopen_share_round(self) -> None:
         """One round of the keeper: the counts in hand — else those kept in the ledger's file (after a start) — brought up to
         date, or the archive read whole where neither is any use; then written back into the file, so the next start has
-        them. What is little (preopen.ShareWork.heavy: an hour's pass, a few hundred rows) in one piece, as a caller would
-        on its own turn. What is not — the archive whole, a start's thousands of windows to look up — preopen.SHARE_STEP
-        rows at a time (a hundredth of a second), the loop's turn after each, and the counts nobody else's meanwhile
-        (preopen_share_away: the review counts the working records alone and says so, preopen_review_build)."""
-        import sqlite3
-        from preopen import SHARE_READ_STEP, SHARE_STEP_S, ShareWork, read_rows, share_load
+        them. What is little (preopen.ShareWork.heavy: an hour's pass, a few hundred rows) in one piece. What is not — the archive
+        whole, a start's thousands of windows to look up — preopen.SHARE_STEP rows at a time, a pause after each (the rule
+        taker's stretch waited out: preopen_share_turn), and the review counts the working records alone meanwhile and says so
+        (preopen_share_away, preopen_review_build).
+
+        1.155.49: all of it in a thread, on a connection of its own (preopen.ShareReader) — the event loop had each step, and each step
+        its waits for the disk. On a copy of the counts in hand, which stay as they are, and in use, until it is done."""
+        from preopen import ShareReader
         began, steps = time.monotonic(), 0
         for _ in range(4):
             await self.preopen_share_turn()
             ledger = self.preopen.ledger if self.preopen is not None else None
             path = ledger.path if ledger is not None else self.config.preopen.db
-            if ledger is None and (path == ":memory:" or not core.Path(path).exists()):
+            if path == ":memory:" or (ledger is None and not core.Path(path).exists()):
                 self.preopen_share_away = False
                 return  # (no file: no archive — a caller's share is the empty one)
-            conn = ledger.conn if ledger is not None else sqlite3.connect(path)
+            base = getattr(self, "preopen_share", None)
+            mark = (base.top, base.count, base.rewrites) if base is not None else None
+            stamp = self.preopen_share_stamp(ledger)
+            reader = ShareReader(path, list(ledger.rows.values()) if ledger is not None else None, base.twin() if base is not None else None)
             try:
-                rows, stamp = list(ledger.rows.values()) if ledger is not None else read_rows(path), self.preopen_share_stamp(ledger)
-                base = getattr(self, "preopen_share", None)
-                work = ShareWork(conn, path, rows, base if base is not None else share_load(conn, path))
-                whole, left = work.fresh, work.rows_left
-                if work.heavy():
-                    self.preopen_share, self.preopen_share_away = None, True  # (changed in place as the steps go: nobody else's meanwhile)
+                work = await core.beside(reader.begin)
+                whole, left, heavy = work.fresh, work.rows_left, work.heavy()
+                if heavy:
+                    self.preopen_share, self.preopen_share_away = None, True
                     while not work.done and not work.stale:
                         await self.preopen_share_turn()
-                        at = time.perf_counter()
-                        work.step(budget_s=SHARE_STEP_S)  # (1.154.66: no longer than that a step, however slow the disk)
+                        await core.beside(reader.step)
                         steps += 1
-                        await asyncio.sleep(max(0.01, (time.perf_counter() - at) * self.PREOPEN_SHARE_PAUSE))
-                    if work.stale:
-                        continue  # a row of the archive was replaced in place meanwhile: begun again, whole
+                        await asyncio.sleep(self.PREOPEN_SHARE_PAUSE_S)
                 else:
-                    while work.step(SHARE_READ_STEP):
-                        pass
-                self.preopen_share, self.preopen_share_away = work.share, False
-                self.preopen_share_mark(ledger if ledger is not None else path, work.share, stamp)
-                if steps or left:
-                    LOG.info("预挂复盘：归档的计数已备好（%d 条，%s，%.0f 秒）", work.share.count,
-                             "整读一遍" if whole else f"接着上次的往后读 {left} 条" if left else "接着上次存下的，只查了工作记录的场次", time.monotonic() - began)
-                return
-            except sqlite3.ProgrammingError:
-                self.preopen_share = None  # (the ledger was closed under the steps — the controller restarted: once more, on the one there is now)
-                await asyncio.sleep(1.0)
+                    await core.beside(reader.rest)
             finally:
-                if ledger is None:
-                    conn.close()
+                reader.close()
+            now = self.preopen.ledger if self.preopen is not None else None
+            if work.stale or (now.path if now is not None else self.config.preopen.db) != path:
+                continue  # a row of the archive was replaced in place meanwhile — or it is another file's that is asked for now: begun again
+            if not heavy and base is not None and (self.preopen_share is not base or (base.top, base.count, base.rewrites) != mark):
+                return  # (a caller brought the counts in hand up to date on its own turn meanwhile, or dropped them)
+            self.preopen_share, self.preopen_share_away = work.share, False
+            self.preopen_share_mark(now if now is not None else path, work.share, stamp)  # (the controller there is now: one restarted under the steps goes on with these)
+            if steps or left:
+                LOG.info("预挂复盘：归档的计数已备好（%d 条，%s，%.0f 秒）", work.share.count,
+                         "整读一遍" if whole else f"接着上次的往后读 {left} 条" if left else "接着上次存下的，只查了工作记录的场次", time.monotonic() - began)
+            return
         raise RuntimeError("账本一直在变，没准备成")
 
     PREOPEN_RETRY_S = 45.0  # 1.155.10 (A R10): a start that failed after a hand-over is tried again this long on (preopen_start_failed)
     PREOPEN_CRASH_RETRY_S = 600.0  # 1.155.43: ...and a mode that ended by itself PREOPEN_RETRY_S on, doubling with each end within the hour up to this (preopen_crash_wait)
     PREOPEN_LEFT_RETRY_S = (60.0, 600.0)  # 1.155.10 (A R02): the mode off and its file unreadable — looked at again this long on, doubling up to the second
+
+    preopen_opened: Any = None  # 1.155.49: the ledger as preopen_open read it, until the controller the start makes takes it (Controller.__init__)
+    preopen_opening = False     # ...from the moment it is begun to be read until then (preopen_pause_now)
+
+    async def preopen_open(self) -> None:
+        """1.155.49: the pre-open ledger opened and read beside the event loop, for the controller a start is about to make (preopen_apply):
+        45,000 working records, 46 s of the loop at the start of 12-24. One that does not open is left to that controller's own try,
+        which says so and tries again (preopen_start_failed)."""
+        want = self.config.preopen
+        if not want.enabled or want.db == ":memory:" or self.preopen_factory is not None or self.preopen is not None:
+            return
+        from preopen import opened_ledger
+        self.preopen_opening, began = True, time.monotonic()
+        try:
+            self.preopen_opened = await core.beside(opened_ledger, want.db, self.market.now_ms())
+            self.start_reads["预挂记录"] = round(time.monotonic() - began, 1)
+        except Exception as error:
+            LOG.warning("启动时在后台读预挂记录没成，启动预挂时再读：%s", core.clean_error(error) or type(error).__name__)
+
+    def preopen_unopened(self) -> None:
+        """...let go where no controller took it (the mode switched off meanwhile, a start that failed, the run over first)."""
+        left, self.preopen_opened, self.preopen_opening = self.preopen_opened, None, False
+        if left is not None:
+            left.close()
 
     async def preopen_apply(self) -> None:
         """The pre-open mode as PREOPEN_15M and the PREOPEN_* settings say now (the environment, the control page's saved
@@ -12289,15 +12333,19 @@ class LiveBot(core.Bot):
         self.start_step("正在读记录")
         try:
             # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages first — they answered HTTP 502 until everything below was done. Their
-            # data waits for the ledger alone (start_read); the review is whole from there on, the rest says what it still waits for
+            # data waits for the records (start_read); the review is whole from there on, the rest says what it still waits for
             self.note_version_start()
             await self.web_open()
             # 1.155.44: Telegram's word on the token first (Bot.telegram_first) — a moment as a rule; out of reach, no longer than this. Nor
             # longer for one it refuses: the last word on that comes ten seconds and more later, and what begins here withdraws at its
             # time meanwhile and places nothing (telegram_doubt: Controller.blocked, live_send_hold, ORDERS_SHUT)
-            await asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S)
+            # 1.155.49: the records read meanwhile, beside the loop: the pre-open ledger, and the model trader's
+            await asyncio.gather(asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S), self.preopen_open(), self.start_trades())
             await self.preopen_apply()  # PREOPEN_15M as the environment and the control page's saved values say at the start
+            self.preopen_unopened()
+            await self.start_snapshots()
             self.start_read.set()
+            self.samples_read()  # ...and the samples, while the account is signed in to: Bot.run waits for them
             self.start_step("正在登录 Predict、核对余额和订单" if self.config.live_mode != "off" else self.START_LAST)
             self.rules_start()
             self.preopen_share_start(self.PREOPEN_SHARE_DELAY_S)  # 1.154.53: the archive's counts ready before the review is first asked for
@@ -12305,6 +12353,9 @@ class LiveBot(core.Bot):
         finally:
             self.start_read.set()  # (whoever waits for it goes on: the run is over)
             check.cancel()  # (the run over before Bot.run took it; nothing once it is done)
+            if self.sample_task is not None:
+                self.sample_task.cancel()  # (...and so)
+            self.preopen_unopened()  # (...and before a controller took it)
             await self.stop_beside()  # (Bot.run's end has run it already — before its pools went — unless the run ended before that)
             await self.web_close()  # (...and closed the pages' server)
 
