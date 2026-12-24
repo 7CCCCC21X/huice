@@ -170,6 +170,11 @@ async def said_once_a_market() -> None:
         await checks(bot, TNOW + (2 + 2 * k) * MIN, 1)
         assert bot.live_murky == {"555": "甲市场 / No：分不出是哪一边（写的是 'NO'）"}, (k, bot.live_murky)
     assert len(said()) == 1, said()
+    for k in range(3):  # (nor an amount that cannot be read and moves from look to look)
+        bot.live.api.positions_rows = [*good, {**odd(1, 1, 555, "Up"), "amount": f"{k}x"}]
+        await checks(bot, TNOW + (20 + 2 * k) * MIN, 1)
+        assert "555" in bot.live_murky and f"'{k}x'" in bot.live_murky["555"], (k, bot.live_murky)
+    assert len(said()) == 1, said()
 
 
 async def money_kept() -> None:

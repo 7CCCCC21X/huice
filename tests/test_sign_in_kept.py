@@ -420,9 +420,7 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
         await asyncio.sleep(0.02)
         self.predict.signing = "ok"  # (the keeper's hangs on)
-        began = time.monotonic()
-        self.assertEqual(await self.cancel(api), "ok")
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertEqual(await asyncio.wait_for(self.cancel(api), 1.0), "ok")
         with self.assertRaises(m.RemoteError) as caught:
             await keeper
         self.assertEqual((str(caught.exception), len(self.predict.asked), api.usable()), ("登录 0.1 秒没有应答", 2, True))
@@ -430,7 +428,8 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
         with self.assertRaises(m.RemoteError):
             await L.signed_ahead(api, api.AUTH_AHEAD_S)
-        self.assertEqual((await self.reads(api), api.auth_error, api.auth_fails, len(self.predict.asked)), (["登录 0.05 秒没有应答"], "登录 0.05 秒没有应答", 1, 3))
+        self.assertEqual((await asyncio.wait_for(self.reads(api), 1.0), api.auth_error, api.auth_fails, len(self.predict.asked)),
+                         (["登录 0.05 秒没有应答"], "登录 0.05 秒没有应答", 1, 3))
 
     async def test_a_keepers_has_its_time_while_the_token_lasts(self):
         """One in hand: nobody waits for the next one, which has as long as the client gives it."""
@@ -438,7 +437,7 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
         keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
         await asyncio.sleep(0.15)
-        self.assertEqual((keeper.done(), await self.cancel(api)), (False, "ok"))
+        self.assertEqual((keeper.done(), await asyncio.wait_for(self.cancel(api), 1.0)), (False, "ok"))
         self.predict.let.set()
         await keeper
         self.assertEqual((api.lasts(80_000), len(self.predict.asked)), (True, 1))
@@ -533,12 +532,16 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_the_clients_made_here(self):
         ctl, api, clock = TP.controller()
+        ctl.own_warmed = -1e9  # (a look is due: the minute after a start is over)
         try:
             ctl.own_keep_warm()
             self.assertIsNone(ctl.own_warm)
             ctl.api = ctl.api_made  # (the cancels' client still the suite's)
             ctl.own_keep_warm()
             self.assertIsNone(ctl.own_warm)
+            ctl.cancel_api = ctl.cancel_made
+            ctl.own_keep_warm()
+            self.assertIsNotNone(ctl.own_warm)
         finally:
             await TP.PreopenTests.finish(self, ctl)
 
