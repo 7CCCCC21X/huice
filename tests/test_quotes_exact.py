@@ -364,6 +364,7 @@ class LatePushTests(unittest.IsolatedAsyncioTestCase):
         # a read asked for three seconds ago, landing now, is later than the push: it replaces it (it was dropped as "asked for before the push")
         self.assertLess(self.feed.book_asked["HSI"], time.monotonic() - 3)
         self.assertGreater(self.feed.book_asked["HSI"], time.monotonic() - 7)
+        self.assertLess(time.monotonic() - self.stream.heard["7"], 0.5, "its topic was heard now, however old what it said")
 
     async def test_a_push_on_time_is_as_ever(self):
         self.read(0.01)

@@ -15,6 +15,7 @@ Offline. Run: python tests/test_start_beside.py
 import asyncio
 import contextlib
 import datetime as dt
+import functools
 import gc
 import inspect
 import json
@@ -120,6 +121,15 @@ class ReaderTests(Folder):
             self.assertEqual(in_thread(self.everything, reader), here)
             store.put("a:011", {"n": "written while it is open"})
             self.assertEqual(in_thread(reader.get, "a:011"), {"n": "written while it is open"})
+            self.assertFalse(in_thread(reader.flush, 0.05), "what waits is not on disk yet: the store's own word on it")
+            came = []  # (never between two changes of what waits: under the store's own lock)
+            with store.lock:
+                thread = threading.Thread(target=lambda: came.append(reader.get("a:011")), daemon=True)
+                thread.start()
+                thread.join(0.1)
+                self.assertEqual(came, [])
+            thread.join(30)
+            self.assertEqual(came, [{"n": "written while it is open"}])
         self.assertTrue(store.flush())
         self.assertEqual((store.pending, in_thread(self.everything, reader)), ({}, self.everything(store)))  # (on disk now: read there)
         self.assertEqual((reader.wrote, reader.flush(1.0)), ([], True))
@@ -217,10 +227,11 @@ class AheadTests(Folder):
             self.assertGreater(len(parts), 20, what)
 
     def test_files_that_are_not_there(self):
-        for store, ledger in ((self.path, self.ledger), (":memory:", ":memory:"), (":memory:", "")):
-            ahead = self.run_ahead(store, ledger)
-            self.assertEqual((ahead.pieces, ahead.fd), (0, -1))
-        self.assertEqual(list(self.folder.iterdir()), [], "nothing made of them")
+        with mock.patch.object(m, "LOG") as log:
+            for store, ledger in ((self.path, self.ledger), (":memory:", ":memory:"), (":memory:", "")):
+                ahead = self.run_ahead(store, ledger)
+                self.assertEqual((ahead.pieces, ahead.fd), (0, -1))
+        self.assertEqual((list(self.folder.iterdir()), log.mock_calls), ([], []), "nothing made of them, nothing said")
 
     def test_new_and_damaged_files(self):
         """A ledger with no archive yet, an empty one, one that is no database: the store is read all the same, and no thread ends in an error."""
@@ -231,11 +242,24 @@ class AheadTests(Folder):
         with mock.patch.object(threading, "excepthook", ended.append), mock.patch.object(m, "LOG") as log:
             P.Ledger(self.ledger).close()
             self.assertEqual(self.run_ahead(self.path, self.ledger).pieces, 1)
-            self.assertTrue(log.info.call_args_list)
-            self.assertTrue(all("启动预读有一路停了" in call.args[0] for call in log.info.call_args_list), log.info.call_args_list)
+            (text, why), = (call.args for call in log.info.call_args_list)  # (no record in it is nothing to say; no archive ends one thread)
+            self.assertIn("启动预读有一路停了", text)
+            self.assertIn("no such table: archive", why)
             pathlib.Path(self.ledger).write_bytes(b"not a database " * 1000)
             self.assertEqual(self.run_ahead(self.path, self.ledger).pieces, 1)
         self.assertEqual(ended, [])
+
+    def test_its_connections_are_closed(self):
+        self.built()
+        closed = []
+
+        class Seen(sqlite3.Connection):
+            def close(self):
+                closed.append(threading.current_thread().name)
+                super().close()
+        with mock.patch.object(m.sqlite3, "connect", functools.partial(sqlite3.connect, factory=Seen)):
+            ahead = self.run_ahead(self.path, self.ledger)
+        self.assertEqual(sorted(closed), sorted(f"read-ahead-{i}" for i in range(ahead.THREADS)), "each thread's own, before the last one is done")
 
     def test_a_store_past_the_size_is_left_to_the_start(self):
         self.built()
@@ -271,7 +295,7 @@ class BesideTests(unittest.IsolatedAsyncioTestCase):
         def fails():
             raise ValueError("no")
         with self.assertRaisesRegex(ValueError, "^no$"):
-            await m.beside(fails)
+            await asyncio.wait_for(m.beside(fails), 10)
         gate = threading.Event()  # the loop's turns meanwhile
         task = asyncio.ensure_future(m.beside(gate.wait, 30))
         for _ in range(50):
@@ -329,8 +353,16 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual((watch.holders, gc.isenabled()), (0, True))
         watch.hold(), watch.hold(), watch.release()
         self.assertFalse(gc.isenabled(), "one still holds it")
-        watch.release()
-        self.assertEqual((watch.holders, watch.held, gc.isenabled()), (0, 2, True))
+        for change, holders in ((watch.hold, 2), (watch.release, 1), (watch.release, 0)):  # (each waits for the one another thread is in the middle of)
+            before = watch.holders
+            with watch.lock:
+                thread = threading.Thread(target=change)
+                thread.start()
+                thread.join(0.05)
+                self.assertEqual(watch.holders, before)
+            thread.join(30)
+            self.assertEqual(watch.holders, holders)
+        self.assertEqual((watch.holders, watch.held, gc.isenabled()), (0, 3, True))
 
 
 class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
@@ -390,13 +422,29 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
             gate.set()
             await task
             self.assertEqual((calls, bot.store is store), ([False], True))
-        with mock.patch.object(m.Store, "items", side_effect=AssertionError("read again")):
+        with mock.patch.object(m.Store, "items", side_effect=AssertionError("read again")), mock.patch.object(m.TradeIndex, "__init__", side_effect=AssertionError("indexed again")):
             self.assertEqual(self.index_of(bot), expect)
             self.assertEqual(bot.sim_trades().taken, (1, store.touched["sim"]))
         bot.sim_save([("new", {**self.TRADES[0][1], "opened": 5})])  # (kept current from here on, as ever)
         self.assertEqual((len(bot.sim_trades()), bot.sim_built, store.get("sim:new")["opened"]), (5, 1, 5))
-        await bot.start_trades()
+        with mock.patch.object(m, "beside", side_effect=AssertionError("in memory already")):
+            await bot.start_trades()
         self.assertEqual((bot.sim_built, bot.start_reads["交易记录"] >= 0, self.warned), (1, True, []))
+
+    async def test_the_readers_connection_is_closed(self):
+        store, made, real = self.trades(), [], m.Store.reader
+
+        def reader(own):
+            made.append(real(own))
+            return made[-1]
+        with mock.patch.object(m.Store, "reader", reader):
+            await SL.make_bot(store).start_trades()
+            with mock.patch.object(m.StoreReader, "items", side_effect=ValueError("odd")):
+                await SL.make_bot(store).start_trades()
+        self.assertEqual((len(made), len(self.warned)), (2, 1))
+        for one in made:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                one.conn.execute("SELECT 1")
 
     async def test_the_trades_when_something_happens_meanwhile(self):
         # a record written while they are read: not what was read before it
@@ -457,6 +505,15 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(bot.start_reads["校准快照"], float)
         with mock.patch.object(m.Bot, "measure_snapshots", side_effect=AssertionError("once more")):
             await bot.start_snapshots()
+        # measured, but not handed over yet: a card priced at that moment goes by nothing of it
+        bot, real, came, gate = CG.bot_at(now, store), m.Bot.measure_snapshots, threading.Event(), threading.Event()
+        with mock.patch.object(m.Bot, "measure_snapshots", lambda twin: (real(twin), came.set(), gate.wait(30))):
+            task = asyncio.ensure_future(bot.start_snapshots())
+            await until(came.is_set)
+            self.assertEqual((bot.clocks, bot.vols.calib), ({}, {}))
+            gate.set()
+            await task
+        self.assertEqual((bot.clocks, bot.vols.calib), (plain.clocks, plain.vols.calib))
         # a read that fails: on the event loop, before a card is priced by them
         bot = CG.bot_at(now, store)
         with mock.patch.object(m.Store, "reader", side_effect=sqlite3.OperationalError("unable to open database file")):
@@ -526,6 +583,19 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
             gate.set()
             await task
         self.assertTrue(mine is bot.sigma_moves and mine)
+        # ...and where that one had nothing to settle, so wrote no sample
+        store = self.store(str(self.folder / "n.sqlite3"))
+        SL.fill(store, ends=False)
+        store.flush()
+        bot, written = SL.make_bot(store), store.touched["wsample"]
+        with self.gated(m.Bot, "sigma_moves_of") as (gate, calls):
+            task = bot.samples_read()
+            await until(lambda: calls)
+            bot.sigma_measure()
+            mine = bot.sigma_moves
+            gate.set()
+            await task
+        self.assertEqual((store.touched["wsample"], mine is bot.sigma_moves, bool(mine)), (written, True, True))
         # a read that fails
         bot = SL.make_bot(self.samples("f"))
         with mock.patch.object(m.Bot, "sigma_moves_of", side_effect=[ValueError("odd")]):
@@ -590,6 +660,13 @@ class LedgerTests(Folder):
         self.assertGreater(len(ctl.ledger.rows), 100)
         with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
             opened.conn.execute("SELECT 1")
+        # none made to take it (switched off meanwhile, a start that failed): closed too
+        opened = owner.preopen_opened = in_thread(P.opened_ledger, self.ledger, clock.ms)
+        L.LiveBot.preopen_unopened(owner)
+        self.assertEqual((owner.preopen_opened, owner.preopen_opening), (None, False))
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            opened.conn.execute("SELECT 1")
+        L.LiveBot.preopen_unopened(owner)  # (nothing left: nothing done)
 
     def test_a_pass_that_fails_in_the_thread_is_the_controllers(self):
         self.built()
@@ -612,6 +689,8 @@ class LedgerTests(Folder):
     def test_the_log_is_folded_in_a_little_at_a_time(self):
         led = P.Ledger(self.ledger)
         self.addCleanup(led.close)
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "thread"):  # (the event loop's alone, as ever: only one read for it beside is handed over)
+            in_thread(led.conn.execute, "SELECT 1")
         most = 0
         for i in range(400):
             led.save(TS.pair(0, TS.NOW + i * 300_000, 0, "open", "active", False))
@@ -813,6 +892,112 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((run.opened, run.bot.start_reads, os.path.exists(self.ledger)), ([], {}, False))
 
 
+class OrderTests(Folder, unittest.IsolatedAsyncioTestCase):
+    """By when a start has read what: a whole run on a database on file, as main leaves it to the bot."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(L.orders_shut, "")
+        self.addCleanup(m.GC_WATCH.stop)
+        self.filled = self.store()
+        self.filled.put_many((f"sim:{tid}", trade) for tid, trade in FactorTests.TRADES)
+        SL.fill(self.filled)
+        self.filled.flush()
+        self.filled.ahead = m.ReadAhead(":memory:")
+        self.config = m.Config.from_env({**SP.ENV, **SP.QUIET, "WEB_PORT": str(SP.free())})
+
+    @staticmethod
+    def read(bot) -> dict:
+        return {"trades": bot.sim_cache is not None, "snapshots": not bot.unmeasured, "samples": bot.sigma_moves is not None}
+
+    async def test_before_the_account_is_signed_in_to(self):
+        bot, seen = SP.S.bot_of(self.config, self.filled, chat=SP.Chat()), {}
+        bot.market = SP.Market(self.config)
+        self.assertEqual(self.read(bot), {"trades": False, "snapshots": False, "samples": False})
+        real, came, gate = m.Bot.sigma_moves_of, threading.Event(), threading.Event()
+
+        def slow(*a, **kw):
+            came.set()
+            gate.wait(30)
+            return real(*a, **kw)
+
+        async def loops():
+            seen.update(self.read(bot), pages=bot.start_read.is_set(), begun=bot.sample_task is not None)
+            await until(came.is_set)
+            return 0
+        bot._run_live = loops
+        with mock.patch.object(m.Bot, "sigma_moves_of", slow):
+            try:
+                self.assertEqual(await asyncio.wait_for(bot.run(), 30), 0)
+                self.assertEqual(seen, {"trades": True, "snapshots": True, "samples": False, "pages": True, "begun": True})
+                await asyncio.sleep(0)
+                self.assertTrue(bot.sample_task.cancelled(), "a run that is over waits for no read")
+            finally:
+                gate.set()
+            await until(lambda: not [t for t in threading.enumerate() if t.name == "beside"], 20)
+
+    async def test_before_the_loops_begin(self):
+        """Bot.run itself, which has no start of its own before it where no key is configured."""
+        bot, seen = m.Bot(self.config, self.filled, SP.Market(self.config), SP.Chat()), []
+        begin = bot.start_reference_tasks
+        bot.start_reference_tasks = lambda: (seen.append(self.read(bot)), begin())
+        task = asyncio.ensure_future(bot.run())
+        self.addCleanup(task.cancel)
+        await until(lambda: not bot.starting and bot.web is not None or task.done(), 20)
+        self.assertFalse(task.done(), task)
+        self.assertEqual((seen, sorted(bot.start_reads)), ([{"trades": True, "snapshots": True, "samples": True}], sorted(["交易记录", "校准快照", "校准样本"])))
+        bot.stopping.set()
+        self.assertEqual(await asyncio.wait_for(task, 30), 0)
+
+
+class MainTests(Folder):
+    def test_the_process_itself(self):
+        """main: the read-ahead begun before the database is opened, waited for by nothing, stopped before the database is closed; the steps before
+        there is a bot are the bot's."""
+        self.store().put("a:1", 1)
+        P.Ledger(self.ledger).close()
+        seen, gate = [], threading.Event()
+        opened, closed = m.Store.__init__, m.Store.close
+
+        class Ahead(m.ReadAhead):
+            def start(self):
+                seen.append(("ahead", self.store, self.ledger))
+                return super().start()
+
+            def split(self, what, conn):
+                gate.wait(30)
+                return super().split(what, conn)
+
+            def stop(self):
+                seen.append("ahead stopped")
+                super().stop()
+
+        def store(self, *a, **kw):
+            seen.append("database")
+            opened(self, *a, **kw)
+
+        def close(self):
+            seen.append("database closed")
+            closed(self)
+
+        async def run(bot):
+            seen.append(("bot", bot.store.ahead.done.is_set(), [name for name, _ in bot.start_steps], [at for _, at in bot.start_steps] == sorted(at for _, at in bot.start_steps), bot.unmeasured))
+            return 0
+        for key, ledger in ((SP.ENV["PREDICT_PRIVATE_KEY"], self.ledger), ("", "")):  # (no key: the pre-open mode is the real trader's)
+            seen.clear()
+            env = {**SP.ENV, **SP.QUIET, "WEB_PORT": str(SP.free()), "STATE_DB": self.path, "PREOPEN_DB": self.ledger, "PREDICT_PRIVATE_KEY": key}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(m, "ReadAhead", Ahead), mock.patch.object(m.Store, "__init__", store), mock.patch.object(m.Store, "close", close), \
+                    mock.patch.object(m.Bot, "run", run), mock.patch.object(L.LiveBot, "run", run), mock.patch.object(sys, "argv", ["main.py"]), mock.patch.object(os, "umask"):
+                began = time.monotonic()
+                try:
+                    self.assertEqual(m.main(), 0)
+                finally:
+                    gate.set()
+                self.assertLess(time.monotonic() - began, 8, "nothing waits for it")
+            self.assertEqual(seen, [("ahead", self.path, ledger), "database", ("bot", False, ["载入程序", "打开数据库"], True, True), "ahead stopped", "database closed"])
+            gate.clear()
+
+
 class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
     """The archive's counts brought up to date in a thread, on a copy of those in use."""
 
@@ -863,6 +1048,8 @@ class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
         on = self.through(P.ShareReader(self.ledger, self.rows(), share.twin()))
         self.assertEqual((on.fresh, self.figures(on.share)), (False, self.whole()))
         self.assertEqual(self.figures(share), before)
+        with mock.patch.object(P.ArchiveShare, "learn", side_effect=AssertionError("looked up again")):  # (nothing new since: no window asked of the file)
+            self.assertEqual(self.figures(self.through(P.ShareReader(self.ledger, self.rows(), on.share.twin())).share), self.whole())
         # ...and in one go, where it is little
         reader = P.ShareReader(self.ledger, self.rows(), share.twin())
         work = in_thread(reader.begin)
@@ -870,6 +1057,19 @@ class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
         in_thread(reader.rest)
         reader.close()
         self.assertEqual((work.done, self.figures(work.share)), (True, self.whole()))
+
+    def test_a_little_at_a_time_and_nothing_held_between(self):
+        reader = P.ShareReader(self.ledger, self.rows(), None)
+        self.addCleanup(reader.close)
+        self.assertTrue(reader.conn.in_transaction, "the archive as it is now")
+        work = in_thread(reader.begin)
+        self.assertFalse(reader.conn.in_transaction, "that look over: a read left open holds the ledger's log back from being folded in")
+        with mock.patch.object(P, "SHARE_STEP_S", 0.0):  # (a disk that takes a step's time for one row)
+            for n in (1, 2, 3):
+                self.assertTrue(in_thread(reader.step))
+                self.assertEqual(work.added, n)
+        self.assertTrue(in_thread(reader.step))
+        self.assertGreater(work.added, 3)
 
     def test_the_archive_as_it_was_when_the_reader_was_made(self):
         """A pass between the two — on the event loop, the thread not begun yet: the records it moved are among the working ones the reader has, and
@@ -949,6 +1149,23 @@ class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
         bot.preopen_share_now(self.rows())
         self.assertGreater(len(asked), 3)
         self.assertEqual(self.figures(bot.preopen_share), self.whole())
+        # ...put in by hand, past the ledger's own ways of saving
+        by_hand = next(p for p in self.saved if p["slug"] in led.moved[0] and p["slug"] != old["slug"])
+        led.rows[by_hand["slug"]] = by_hand
+        self.assertEqual(self.figures(bot.preopen_share_now(self.rows())), self.whole())
+
+    async def test_many_new_windows_at_once_are_the_keepers(self):
+        """A few new windows are looked up on the event loop, a look-up each; hundreds at once are a round's, like any long piece of it."""
+        bot, led = self.bot, self.led
+        await bot.preopen_share_round()
+        kept = bot.preopen_share
+        led.save_many([TS.pair(0, TS.NOW + (9 + i) * 300_000, 0, "open", "active", False) for i in range(200)])
+        with mock.patch.object(P, "SHARE_LOOP_WINDOWS", 50), mock.patch.object(L.LiveBot, "preopen_share_start") as start:
+            self.assertIs(bot.preopen_share_now(self.rows()), kept)
+            self.assertEqual((start.call_count, self.figures(kept)), (0, self.whole()))
+            led.save_many([TS.pair(1, TS.NOW + 2 * TS.DAY + i * 900_000, 0, "open", "active", False) for i in range(201)])
+            self.assertIsNone(bot.preopen_share_now(self.rows()))
+        self.assertEqual((start.call_count, bot.preopen_share_away), (1, True))
 
     async def test_a_large_archive_after_a_start_is_not_looked_over_on_the_loop(self):
         """No counts in hand and more than a call may read: the keeper's at once — the look over the archive's keys that said so was the loop's."""
@@ -984,6 +1201,40 @@ class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
         self.assertIs(bot.preopen_share, kept)
         self.assertEqual(self.figures(kept), self.whole())
         self.assertFalse(bot.preopen_share_due())
+
+    async def test_no_part_of_a_round_is_the_event_loops(self):
+        real, here = P.ShareReader.turn, []
+
+        def turn(reader, what):
+            here.append(threading.current_thread() is threading.main_thread())
+            return real(reader, what)
+        for rows in (100, P.SHARE_LOOP_ROWS):  # (a long round: begun, then step by step; a short one: begun, then the rest)
+            self.bot.preopen_share = None
+            here.clear()
+            self.led.conn.execute("DELETE FROM settings")  # (no counts kept in the file)
+            self.led.conn.commit()
+            with mock.patch.object(P, "SHARE_LOOP_ROWS", rows), mock.patch.object(P.ShareReader, "turn", turn):
+                await self.bot.preopen_share_round()
+            self.assertEqual((set(here), len(here) > 2, self.figures(self.bot.preopen_share)), ({False}, rows == 100, self.whole()))
+
+    async def test_another_files_ledger_meanwhile(self):
+        """PREOPEN_DB changed while a round reads: the counts are those of the ledger there is now."""
+        other, _, _ = TS.build(str(self.folder / "o.sqlite3"), windows=20)
+        self.addCleanup(other.close)
+        real, came, gate = P.ShareReader.begin, threading.Event(), threading.Event()
+
+        def begin(reader):
+            came.set()
+            gate.wait(30)
+            return real(reader)
+        with mock.patch.object(P.ShareReader, "begin", begin):
+            task = asyncio.ensure_future(self.bot.preopen_share_round())
+            await until(came.is_set)
+            self.bot.preopen = types.SimpleNamespace(ledger=other)
+            gate.set()
+            await task
+        self.assertEqual((self.bot.preopen_share.path, self.bot.preopen_share.count), (other.path, other.archived_count))
+        self.assertFalse(self.bot.preopen_share_due())
 
     async def test_a_round_cut_short(self):
         """The keeper cancelled in the middle of a thread's read (a stop): at once, nothing left behind once that read is over."""

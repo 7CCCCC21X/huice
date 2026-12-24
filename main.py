@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.48"
+VERSION = "1.155.49"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -467,7 +467,7 @@ def parse_quote_jump(text: str) -> tuple[float, float]:
         values = [float(w) for w in words]
     except ValueError:
         values = []
-    if len(values) not in (1, 2) or not all(math.isfinite(v) and 0 <= v <= QUOTE_JUMP_MAX for v in values):
+    if len(values) not in (1, 2) or not all(0 <= v <= QUOTE_JUMP_MAX for v in values):
         raise ValueError(f"QUOTE_JUMP_PERCENT（行情一下跳多少就先核对）写成 指数,个股 两个百分数，例如 {DEFAULT_QUOTE_JUMP}；每个 0～{QUOTE_JUMP_MAX:g}，0 或 off = 不核对")
     return values[0], values[-1]
 
@@ -5064,9 +5064,8 @@ class StockMarket:
         current = {symbol for symbol in held if self.jumps is not None and self.live_quote(symbol, now_ms)[0] is not None}
 
         def measured(symbol: str, q: IndexQuote) -> tuple[D | None, D | None]:
-            """What q is measured by: the price in hand while a card would still use it; else yesterday's close, where another
-            source can be asked about it (a Korean stock has Naver alone)."""
-            return held[symbol].last if symbol in current else None, None if due[symbol].market == "kr" else q.prev_close
+            """What q is measured by: the price in hand while a card would still use it; else yesterday's close."""
+            return held[symbol].last if symbol in current else None, q.prev_close
 
         def put_back(symbol: str) -> None:
             if symbol in held:
@@ -5159,15 +5158,15 @@ class StockMarket:
         return f"{NAMES.get(symbol) or next((w.coin for w in WINDOW_UPDOWN_MARKETS if w.symbol == symbol), symbol)}现货"
 
     async def second_word(self, symbol: str, ticker: StockTicker, used: str, now_ms: int) -> list[IndexQuote]:
-        """1.155.49: the stock's print of a source other than ``used``, for JumpGuard ([] = none: a Korean stock has Naver alone) —
-        today's and current; the opening's placeholder, still yesterday's close, says nothing about a jump."""
+        """1.155.49: the stock's current print of a source other than ``used``, for JumpGuard ([] = none: a Korean stock has Naver
+        alone); the opening's placeholder, still yesterday's close, says nothing about a jump."""
         if ticker.market == "kr":
             return []
         window = stock_live_window(ticker.market, now_ms, self.config.holidays.get(ticker.market, frozenset()))
 
         def problem(q: IndexQuote) -> str:
-            if not window or q.quoted_ms < window[0] - 30 * 60_000 or opening_print_pending(q.last, q.prev_close, now_ms, window[0]):
-                return "不是今天的成交"
+            if window and opening_print_pending(q.last, q.prev_close, now_ms, window[0]):
+                return "还没有今天的成交"
             return "太旧" if now_ms - q.quoted_ms > self.LIVE_STALE_MS else ""
         return await other_quotes(self.live_batch_sources([ticker]), used, lambda name, raw: parse_stock_record(
             name, ticker.market, split_quote_records(name, raw).get(self.live_code(name, ticker), ""), now_ms), problem)
@@ -30427,7 +30426,7 @@ class Bot:
         kr200 = f"KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}%"
         # 1.155.31: the close priced is the ex-dividend day's (KOSPI_EXDIV_DAYS) — held as an outlier KR200 is (below): the estimate
         # shown with the reason, nothing suggested, resting orders withdrawn (stale); in the session the index carries the drop itself
-        remark, hold = "", self.kospi_exdiv_hold(target, holidays) or self.kospi_stale(now_ms)  # (1.155.49: a quote three minutes old)
+        remark, hold = "", self.kospi_exdiv_hold(target, holidays) or self.kospi_stale(hl, now_ms)  # (1.155.49: a quote three minutes old)
         if parts:
             pct = lambda x: (math.exp(x) - 1) * 100
             proxy_note = (f"HL 三合约中间值 {pct(move):+.3f}%（{kr200}｜{'｜'.join(p.text() for p in parts)}）"
@@ -30460,12 +30459,11 @@ class Bot:
         return dataclasses.replace(odds, remark=remark, warn=hold or odds.warn, stale=hold or odds.stale,
                                    parts=(("KR200", own), *((p.name, p.move) for p in parts)))
 
-    def kospi_stale(self, now_ms: int) -> str:
-        """1.155.49 (audit P2-020): why KR200's quote is too old to trade the KOSPI card on after hours ("" while it is not):
+    def kospi_stale(self, hl: HlQuote, now_ms: int) -> str:
+        """1.155.49 (audit P2-020): why KR200's quote ``hl`` is too old to trade the KOSPI card on after hours ("" while it is not):
         neither read nor pushed for HL_HOLD_MS (fetched_ms is the bot's own clock at its arrival: a market that merely stands
         still is read afresh every HL_REFRESH_SECONDS all the same)."""
-        hl = self.hl.quotes.get("KR200")
-        if hl is None or now_ms - hl.fetched_ms <= self.HL_HOLD_MS:
+        if now_ms - hl.fetched_ms <= self.HL_HOLD_MS:
             return ""
         return f"HL KR200 报价停在 {stamp(hl.fetched_ms, seconds=False)}，已超 {self.HL_HOLD_MS // 60_000} 分钟未更新"
 
@@ -32637,15 +32635,13 @@ class Bot:
     def sim_own_book(self, mk: SimMarket) -> list[tuple[str, float, float]]:
         """Our own real orders ``mk``'s book shows, (side, price, shares), for market_view to take out (1.154.82, an outside audit,
         11-28), at the unfilled shares the book can show (own_on_book: none while an order is on its way, nor on a book read
-        before Predict's answer). [] on paper: a paper order is on no book.
+        before Predict's answer). A paper order is on no book: it has no real order's record.
 
         1.155.49 (audit P2-014): every one of them. Until now each side's one resting order, or the one last cancelled
         (sim_own_order: the order maker_level takes out of the level it joins) — not what a taker left unfilled, which rests at its
         limit for LIVE_TAKER_WAIT_SECONDS and is the best bid there once it has eaten the asks up to it; nor an order whose cancel
         is still on its way to Predict; nor, beside a new order, the one just cancelled in the levels of before. Each was read as
         somebody's price, and four fifths of 上证's fair price is the market's: our own bid said what it was worth to bid."""
-        if self.sim_paper():
-            return []
         out, taken = [], book_content_ms(mk.book)
         for t in trades_of_market(self.sim_trades(), mk.market):
             st = t.get("live")
