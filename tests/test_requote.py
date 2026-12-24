@@ -268,20 +268,21 @@ async def the_late_reads_give_way() -> None:
 
 async def a_re_read_never_holds_the_probes() -> None:
     """A known window's re-read that gets no answer within REREAD_WAIT_S ends the pass — said, no error of the mode's — and
-    the next pass probes the listings all the same: the new one is found and queued while the re-read still hangs."""
+    the next pass probes the listings all the same: the new one is found and queued while the re-read still hangs. 1.155.47: and it
+    leaves that window to a read beside it, the ones behind it read again (each pass ended there, for as long as it hung)."""
     rows = [market(at=NOW + n * 15 * MIN, mid=n) for n in range(1, 5)]
     ctl, api, clock = controller(rows, PREOPEN_AHEAD_MINUTES="240", PREOPEN_MARKETS="btc")
     ctl.listed_by_card["BTC-15M"] = NOW + 3 * 15 * MIN  # three known listed, none quoted: to re-read; the fourth is the next listing
     api.unlisted = {rows[3]["categorySlug"]}
     hung = rows[0]["categorySlug"]  # the soonest: the first re-read
-    state = {"asked": 0, "given_up": 0}
+    state, there = {"asked": 0, "given_up": 0}, asyncio.Event()
     real = api.call
 
     async def call(method, path, **kw):
         if path.endswith(hung):
             state["asked"] += 1
             try:
-                await asyncio.Event().wait()  # (a token that never comes)
+                await there.wait()  # (a token that does not come)
             except asyncio.CancelledError:
                 state["given_up"] += 1
                 raise
@@ -297,17 +298,21 @@ async def a_re_read_never_holds_the_probes() -> None:
         assert took < 2.0 and state == {"asked": 1, "given_up": 1}, (took, dict(state))
         assert ctl.scan_note.endswith(f"；停在 {hung.rsplit('-', 1)[-1]}：0.05 秒没等到（请求额度紧），下次再读") and not ctl.error, (ctl.scan_note, ctl.error)
         assert ctl.queue.qsize() == 0 and not ctl.queued, "nothing found: nothing queued, nothing marked"
-        # the next listing appears; the re-read hangs again — the pass before it has found and queued the listing
+        # the next listing appears; the re-read hangs again, beside the pass — which finds and queues the listing, then what is behind the hung one
         api.unlisted = set()
         clock.ms += 6_000
         ctl.account_at = clock.ms
         await ctl.discover()
         await asyncio.sleep(0)
         queued = [ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())]
-        assert [(c["slug"], c["fresh"]) for c in queued] == [(rows[3]["categorySlug"], True)] and state == {"asked": 2, "given_up": 2}, (queued, dict(state))
+        assert [(c["slug"], c["fresh"]) for c in queued] == [(rows[3]["categorySlug"], True), (rows[1]["categorySlug"], False), (rows[2]["categorySlug"], False)], queued
+        assert state == {"asked": 2, "given_up": 1} and list(ctl.reads_apart) == [hung] and "停在" not in ctl.scan_note, (dict(state), ctl.scan_note)
         assert ctl.listed_by_card["BTC-15M"] == NOW + 4 * 15 * MIN
         # the key's pace back: the re-reads as ever
         api.call = real
+        there.set()
+        await asyncio.wait(ctl.reads_apart.values(), timeout=5)
+        assert ctl.queue.get_nowait()[2]["slug"] == hung and ctl.queue.empty() and not ctl.read_faults, "the hung one answered: queued at once"
         ctl.queued.clear()
         clock.ms += 6_000
         ctl.account_at = clock.ms

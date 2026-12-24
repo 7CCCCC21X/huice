@@ -204,6 +204,8 @@ LOSS_STOP_KEY = "loss_stop"  # 1.155.12: the ledger's settings row holding the d
 CARD_STOP_KEY = "card_stops"  # 1.155.24: ...and the one holding the cards whose own loss line tripped today (Controller.keep_card_stops)
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
+READ_APART_TRIES = 10    # 1.155.47: a window whose reads fail while others' are answered is asked at each pass so many times (Controller.read_failed)...
+READ_APART_MS = 2_000    # ...then this long after, twice as long each time, SKIP_RETRY_MS at the most
 FULL_SCAN_MS = 60_000  # a full scan (up to MISS_STOP unlisted per card) this often; between them each card's first unlisted window alone is asked every poll
 ARCHIVE_AFTER_MS = 2 * core.DAY_MS  # a finished quote that filled nothing leaves the working records this long after its window's end (archivable, Ledger.archive_old)
 ARCHIVE_EVERY_MS = 3_600_000        # ...looked for at a start and then this often (Controller.archive; LiveBot.preopen_tidy while the mode is off)
@@ -4613,6 +4615,12 @@ class Controller:
         self.queued: set[str] = set()
         self.skipped: dict[str, str] = {}  # slug -> why a listed window was not placed (the status line)
         self.skipped_at: dict[str, int] = {}  # slug -> when it was last judged so (asked again SKIP_RETRY_MS on)
+        # 1.155.47 (the read-only audit, P2-032): the windows whose reads failed and have not been answered since (read_failed) — how many of
+        # those failures were the window's own, when it is asked again; the discovery's reads answered so far; the reads of such windows
+        # under way beside the passes (read_apart)
+        self.read_faults: dict[str, dict] = {}
+        self.reads_answered = 0
+        self.reads_apart: dict[str, asyncio.Task] = {}
         self.scan_note = ""  # what the last discovery pass did (the status line): windows read, levels found, what waits, what stopped it
         self.scan_state: dict = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}  # ...its counts
         self.rescan_ms = 0  # when the known-listed windows were last re-read (reread_known: at the poll's pace, between listings)
@@ -6912,7 +6920,8 @@ class Controller:
             self.scan_note = f"{hms(self.now())} 没扫：{why}"
             return
         st = self.scan_state
-        st.update(reads=0, asked=0, found=0, deferred=0, pending=0, stopped="", probed=0)
+        st.update(reads=0, asked=0, found=0, deferred=0, pending=0, stopped="", probed=0, answered=0, failed="")
+        self.faults_over()
         known_before = dict(self.listed_by_card)  # the latest windows known listed as this pass starts: a window beyond them is a listing seen now
         # record (a window's level) -> the attempt after its last record, the superseded ones included: an attempt that left no
         # record is not reused (its salt would be the first attempt's). 1.154.20: asked of the ledger's index as a candidate is
@@ -6991,14 +7000,16 @@ class Controller:
         leaders: dict[str, list[str]] = {}  # sentinel -> the cards that follow it (a full scan, once a minute, reads every card itself)
         for keys in groups.values():
             keys.sort()
-            leader = keys[self.probe_turn % len(keys)]
+            # (1.155.47: a card whose next window could not be read the last time is no sentinel while another of its group can be)
+            able = [k for k in keys if window_slug(*per_card[k][0]) not in self.read_faults] or keys
+            leader = able[self.probe_turn % len(able)]
             if full:
                 leaders.update({k: [] for k in keys})
             else:
                 leaders[leader] = [k for k in keys if k != leader]
 
         async def one_card(items: list[tuple[Any, int]]) -> None:
-            misses, first = 0, True
+            misses, first, doubts = 0, True, [MISS_STOP if full else 1]
             for rolling, start in items:
                 if misses >= (MISS_STOP if full else 1) or st["stopped"]:
                     return
@@ -7008,21 +7019,22 @@ class Controller:
                 wanted = self.wanted_levels(slug, start, strikes, st, rolling.key)
                 if not wanted:
                     continue
+                if self.passed_over(rolling, start, slug, True, doubts):  # 1.155.47: its last read failed: asked beside this pass, the card's next one here
+                    first = first and self.faulty(slug)  # (a single failure: what the card waits for — awaiting — is this window still)
+                    continue
                 st["asked"] += 1
                 asked_ms = self.now()  # (1.154.90: a probe answered "not listed" — the listing came after this moment: miss_ms)
                 try:
                     # (1.154.21: a listing's probe ahead of the mode's low traffic on its key — first — or on the borrowed key)
                     market = await self.through(self.first(), lambda api: category_market(api, slug))
                 except Exception as error:
-                    st["stopped"] = f"{slug.rsplit('-', 1)[-1]}：{core.clean_error(error) or type(error).__name__}"
-                    self.error = f"扫描 {st['stopped']}"
+                    said = self.read_failed(rolling, start, slug, error, st)
+                    st["failed"] = st.get("failed") or said
                     return  # this card's pass ends here (a 429, the cooldown, a timeout): what was found is queued, the rest read next time
+                self.read_answered(slug, st)
                 self.scanned_ms = self.now()
                 if market is None:
-                    self.listing_miss.pop(slug, None)
-                    self.listing_miss[slug] = asked_ms  # (the latest last: the oldest let go past LISTING_MISS_KEPT)
-                    while len(self.listing_miss) > LISTING_MISS_KEPT:
-                        self.listing_miss.pop(next(iter(self.listing_miss)))
+                    self.listing_missed(slug, asked_ms)
                     if first:  # the card's next window is in the range and not listed yet: Predict lists it about a minute on — the sprint (poll_wait)
                         self.awaiting[rolling.key] = start - self.settings.timing(rolling.key).ahead_minutes * 60_000
                     first = False
@@ -7030,25 +7042,148 @@ class Controller:
                     continue
                 first = False
                 misses = 0
-                entered = start - self.settings.timing(rolling.key).ahead_minutes * 60_000
-                if self.awaiting.get(rolling.key) == entered and 0 <= self.now() - entered <= 600_000:
-                    self.listing_lags.append(self.now() - entered)  # how long after its entry Predict listed it (sprint_lead_ms)
-                self.awaiting.pop(rolling.key, None)
-                self.note_listing(rolling, start, known_before)
-                self.enqueue(market, slug, wanted, attempts, st, fresh=True,  # beyond the known listing: a new one, ahead of the backlog
-                             miss_ms=self.listing_miss.pop(slug, 0))
+                self.listing_found(rolling, start, slug, market, wanted, known_before, attempts, st)
 
         async def lead(leader: str, followers: list[str]) -> None:
             await one_card(per_card[leader])
             if followers and self.listed_by_card.get(leader, 0) >= per_card[leader][0][1]:  # the sentinel's window listed: the others now
                 await asyncio.gather(*(one_card(per_card[k]) for k in followers))
         await asyncio.gather(*(lead(leader, followers) for leader, followers in leaders.items()))
+        if st.get("failed") and not st.get("answered"):
+            st["stopped"] = st["stopped"] or st["failed"]  # nothing was answered: Predict's trouble, not a window's — the known windows are not asked either
+
+    def listing_missed(self, slug: str, asked_ms: int) -> None:
+        """A probe answered "not listed", asked at ``asked_ms`` (miss_ms)."""
+        self.listing_miss.pop(slug, None)
+        self.listing_miss[slug] = asked_ms  # (the latest last: the oldest let go past LISTING_MISS_KEPT)
+        while len(self.listing_miss) > LISTING_MISS_KEPT:
+            self.listing_miss.pop(next(iter(self.listing_miss)))
+
+    def listing_found(self, rolling: Any, start: int, slug: str, market: dict, wanted: list, known_before: dict, attempts: Any, st: dict) -> None:
+        """A window beyond its card's known listing read listed: how long it took, the rhythm, its levels queued ahead of the backlog."""
+        entered = start - self.settings.timing(rolling.key).ahead_minutes * 60_000
+        if self.awaiting.get(rolling.key) == entered and 0 <= self.now() - entered <= 600_000:
+            self.listing_lags.append(self.now() - entered)  # how long after its entry Predict listed it (sprint_lead_ms)
+        if self.awaiting.get(rolling.key, 0) <= entered:  # (a later window awaited — this one's answer came beside the passes — is awaited still)
+            self.awaiting.pop(rolling.key, None)
+        self.note_listing(rolling, start, known_before)
+        self.enqueue(market, slug, wanted, attempts, st, fresh=True,  # beyond the known listing: a new one, ahead of the backlog
+                     miss_ms=self.listing_miss.pop(slug, 0))
+
+    def faulty(self, slug: str) -> bool:
+        """Whether this window's reads fail on their own: others' were answered between two of its failures (read_failed)."""
+        return bool(self.read_faults.get(slug, {}).get("own"))
+
+    def read_answered(self, slug: str, st: dict) -> None:
+        """A window's read answered, listed or not: its failures are over — and whoever fails before and after this fails on its own."""
+        self.reads_answered += 1
+        st["answered"] = st.get("answered", 0) + 1
+        self.read_faults.pop(slug, None)
+
+    def read_failed(self, rolling: Any, start: int, slug: str, error: BaseException | None, st: dict) -> str:
+        """A window's read that failed (``error``; None: no answer within the pass's time, which a key short of requests gives as well)
+        — said back for the scan's note. 1.155.47 (the read-only audit, P2-032): it ended the whole pass — the card's later windows
+        unasked, the other cards' passes cut short, no known window read again — and the next pass came to it first again: one
+        window that Predict could not answer kept what was behind it off the book until it had begun.
+
+        A rate limit is the key's: the pass ends there, as it did. Any other failure is noted on the window, as its own once
+        another window's read has been answered since it last failed. One of those is passed over by the passes and asked beside them
+        (passed_over, read_apart), so nothing waits for it: at each pass READ_APART_TRIES times — a listing Predict is still putting
+        together is found no later than before — then less and less often, SKIP_RETRY_MS at the most. While nobody is answered nothing
+        is put off."""
+        import live
+        why = "没有应答" if error is None else core.clean_error(error) or type(error).__name__
+        said = f"{slug.rsplit('-', 1)[-1]}：{why}"
+        if error is not None and (self.cooldown() or getattr(error, "retry_after", 0) or live.http_status(error) == 429):
+            st["stopped"] = st["stopped"] or said
+            self.error = f"扫描 {said}"
+            return said
+        fault = self.read_faults.setdefault(slug, {"own": 0, "answered": self.reads_answered, "until": 0})
+        if error is not None and self.reads_answered > fault["answered"]:
+            fault["own"] += 1
+        fault.update(answered=self.reads_answered, at=self.now(), start=start, why=why, name=f"{card_words(rolling.key)} {when(start, self.now())}")
+        if (more := fault["own"] - READ_APART_TRIES) > 0:
+            fault["until"] = self.now() + min(SKIP_RETRY_MS, READ_APART_MS << min(more - 1, 16))
+        if error is not None and fault["own"] <= 1:  # (said as it begins, not at every try: the status names it for as long as it lasts — faults_line)
+            self.error = f"扫描 {said}" + ("（别的场次读得到，只有这一场不行：单独重试，别的场次照常）" if fault["own"] else "")
+        return said
+
+    def faults_over(self) -> None:
+        """The failures of the windows nobody asks for any more — begun, or no level of theirs wanted — let go."""
+        now = self.now()
+        for slug in [k for k, f in self.read_faults.items() if (f["start"] <= now or now - f["at"] > 5 * SKIP_RETRY_MS) and k not in self.reads_apart]:
+            del self.read_faults[slug]
+
+    def faults_line(self) -> str:
+        """/preopen's line on the windows whose reads fail on their own ("": none)."""
+        own = sorted((f for f in self.read_faults.values() if f["own"]), key=lambda f: f["start"])
+        if not own:
+            return ""
+        return (f"\n⚠️ 单独读不到的场次：{len(own)} 场（" + "；".join(f"{f['name']}：{f['why']}" for f in own[:3]) + ("；…" if len(own) > 3 else "")
+                + f"）——单独重试，最长每 {SKIP_RETRY_MS // 1000} 秒一次，读到就挂；别的场次照常")
+
+    def passed_over(self, rolling: Any, start: int, slug: str, probe: bool, doubts: list[int]) -> bool:
+        """Whether a pass goes past this window, its last read having failed (read_failed), and leaves it to a read beside it. Always one
+        that fails on its own. One that may as well be Predict's trouble, or the key's: as many as ``doubts`` says (counted down
+        here) — so a window that never answers is found out where no other is asked before it, and with Predict down a card is
+        asked for one window more, not for all of its day."""
+        if slug not in self.read_faults:
+            return False
+        if not self.faulty(slug) and slug not in self.reads_apart:
+            if doubts[0] <= 0 or (not probe and self.apart_full()):
+                return False
+            doubts[0] -= 1
+        self.read_apart(rolling, start, slug, probe)
+        return True
+
+    def apart_full(self) -> bool:
+        """Whether half the reads a client has in flight (fast_reads) are such windows' already: the passes' own do not queue behind more."""
+        return len(self.reads_apart) >= max(1, self.fast_reads() // 2)
+
+    def read_apart(self, rolling: Any, start: int, slug: str, probe: bool) -> None:
+        """A window whose last read failed, asked beside the passes (passed_over): none waits for its answer, however long that takes.
+        ``probe``: one beyond its card's known listing, judged as probe_listings does; else a known one, as reread_known does."""
+        if slug in self.reads_apart or self.now() < self.read_faults[slug]["until"] or (self.faulty(slug) and self.apart_full()):
+            return
+        st = self.scan_state
+        st["asked"] += 1
+
+        async def ask() -> None:
+            asked_ms = self.now()
+            try:
+                market = await self.through(self.first() if probe else self.api, lambda api: category_market(api, slug))
+            except Exception as error:
+                self.read_failed(rolling, start, slug, error, st)
+                return
+            self.read_answered(slug, st)
+            if probe:
+                self.scanned_ms = self.now()
+            if market is None:
+                return self.listing_missed(slug, asked_ms) if probe else self.note_skipped(slug, "已发布的场次读不到（404）")
+            if not (wanted := self.wanted_levels(slug, start, self.ledger.strikes(), st, rolling.key)):
+                return
+            if probe:
+                self.listing_found(rolling, start, slug, market, wanted, dict(self.listed_by_card), Attempts(self.ledger), st)
+            else:
+                self.enqueue(market, slug, wanted, Attempts(self.ledger), st)
+
+        async def asked() -> None:
+            try:
+                await ask()
+            except Exception as error:  # (what the answer sets going — the ledger's write as a record steps aside — as in discovery_loop)
+                self.error = core.clean_error(error) or type(error).__name__
+                LOG.warning("开盘前市场扫描 %s：%s", slug, self.error)
+            finally:
+                self.reads_apart.pop(slug, None)
+        self.reads_apart[slug] = asyncio.create_task(asked(), name="preopen-read-apart")
 
     async def reread_known(self, known_before: dict, attempts: dict, strikes: dict, st: dict) -> None:
         """The known-listed windows with a level still to quote (a withdrawn pair's, a level the cap held back, a deeper
-        level now near its start), the soonest first, DISCOVER_READS a pass: the rest the next pass."""
+        level now near its start), the soonest first, DISCOVER_READS a pass: the rest the next pass. 1.155.47 (P2-032): a read that
+        fails is that window's (read_failed) and the next one is asked; two in a row are Predict's, and end the pass as one did."""
         if self.fast():
             return await self.reread_known_fast(known_before, strikes, attempts, st)
+        failed, doubts = False, [1]
         for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             if start > known_before.get(rolling.key, 0) or (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
                 continue
@@ -7057,6 +7192,8 @@ class Controller:
                 continue
             wanted = self.wanted_levels(slug, start, strikes, st, rolling.key)
             if not wanted:
+                continue
+            if self.passed_over(rolling, start, slug, False, doubts):
                 continue
             if st["reads"] >= DISCOVER_READS:
                 st["deferred"] += 1  # the next pass's (1.132.2: every such window was read again every poll)
@@ -7075,13 +7212,20 @@ class Controller:
                     asked.cancel()
             if not done:
                 st["stopped"] = f"{slug.rsplit('-', 1)[-1]}：{REREAD_WAIT_S:g} 秒没等到（请求额度紧），下次再读"
+                self.read_failed(rolling, start, slug, None, st)
                 return
             try:
                 market = asked.result()
             except Exception as error:
-                st["stopped"] = f"{slug.rsplit('-', 1)[-1]}：{core.clean_error(error) or type(error).__name__}"
-                self.error = f"扫描 {st['stopped']}"
-                return
+                said = self.read_failed(rolling, start, slug, error, st)
+                if failed:
+                    st["stopped"] = st["stopped"] or said
+                if st["stopped"]:
+                    return
+                failed = True
+                continue
+            failed = False
+            self.read_answered(slug, st)
             if market is None:  # a window known listed answers 404: not asked again for a minute
                 self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
                 continue
@@ -7092,9 +7236,10 @@ class Controller:
         pace gives (reread_batch), FAST_REREAD_SIDE of them asked at a time — eight a pass, one after the other, were 96
         windows a minute: a day's 1,400 took a quarter of an hour to come back into the queue however fast the orders went.
         The same windows in the same order, each judged as reread_known judges it; a group that has no answer in
-        REREAD_WAIT_S, or a read that fails, ends the pass as there (what was answered before it is queued)."""
-        todo: list[tuple[str, list]] = []
-        batch = self.reread_batch()
+        REREAD_WAIT_S ends the pass as there (what was answered before it is queued). 1.155.47 (P2-032): a read that fails is
+        that window's own affair (read_failed) while another of its group is answered; none answered ends the pass."""
+        todo: list[tuple[Any, int, str, list]] = []
+        batch, doubts = self.reread_batch(), [1]
         for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             if start > known_before.get(rolling.key, 0) or (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
                 continue
@@ -7104,13 +7249,15 @@ class Controller:
             wanted = self.wanted_levels(slug, start, strikes, st, rolling.key)
             if not wanted:
                 continue
+            if self.passed_over(rolling, start, slug, False, doubts):
+                continue
             if len(todo) >= batch:
                 st["deferred"] += 1
                 continue
-            todo.append((slug, wanted))
+            todo.append((rolling, start, slug, wanted))
         for at in range(0, len(todo), FAST_REREAD_SIDE):
             group = todo[at:at + FAST_REREAD_SIDE]
-            asked = [asyncio.ensure_future(self.through(self.api, lambda api, slug=slug: category_market(api, slug))) for slug, _ in group]
+            asked = [asyncio.ensure_future(self.through(self.api, lambda api, slug=slug: category_market(api, slug))) for _, _, slug, _ in group]
             st["reads"] += len(group)
             st["asked"] += len(group)
             self.rereading = True
@@ -7121,20 +7268,25 @@ class Controller:
                 for task in asked:
                     if not task.done():
                         task.cancel()
-            for (slug, wanted), task in zip(group, asked):
+            answered, failed = False, ""
+            for (rolling, start, slug, wanted), task in zip(group, asked):
                 if not task.done() or task.cancelled():
                     st["stopped"] = st["stopped"] or f"{slug.rsplit('-', 1)[-1]}：{REREAD_WAIT_S:g} 秒没等到（请求额度紧），下次再读"
+                    self.read_failed(rolling, start, slug, None, st)
                     continue
-                if task.exception() is not None:
-                    if not st["stopped"]:
-                        st["stopped"] = f"{slug.rsplit('-', 1)[-1]}：{core.clean_error(task.exception()) or type(task.exception()).__name__}"
-                        self.error = f"扫描 {st['stopped']}"
+                if (error := task.exception()) is not None:
+                    said = self.read_failed(rolling, start, slug, error, st)
+                    failed = failed or said
                     continue
+                answered = True
+                self.read_answered(slug, st)
                 market = task.result()
                 if market is None:  # a window known listed answers 404: not asked again for a minute
                     self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
                     continue
                 self.enqueue(market, slug, wanted, attempts, st)
+            if failed and not answered:
+                st["stopped"] = st["stopped"] or failed
             if st["stopped"]:
                 return
 
@@ -9597,7 +9749,7 @@ class Controller:
                     if job.done() and not job.cancelled() and job.exception():
                         raise job.exception()
             finally:
-                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.own_warm, self.speed_task, self.auto_task, *self.extra_workers,
+                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.own_warm, *self.reads_apart.values(), self.speed_task, self.auto_task, *self.extra_workers,
                                           *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks, self.more_warm,
                                           *self.allowance_tasks)
                         if task is not None]  # (1.155.18, the sixth outside audit, P2-12: the further keys' sign-ins too — more_warm ran on past the pools)  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)
@@ -9837,6 +9989,7 @@ class Controller:
                 + ("分类应答自带下单字段，发现即下单" if self.category_full else "分类应答不带下单字段，每场多读一次详情" if self.category_full is False else "还没读过发布")
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
+                + self.faults_line()
                 + f"\n最近问题：{self.error or '无'}"
                 + self.protocol_line()
                 + (f"\n{self.allowance_note}" if self.allowance_note else "")

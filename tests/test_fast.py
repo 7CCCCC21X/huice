@@ -302,7 +302,7 @@ class Fast(unittest.IsolatedAsyncioTestCase):
         st = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}
         await ctl.reread_known(dict(ctl.listed_by_card), p.Attempts(ctl.ledger), ctl.ledger.strikes(), st)
         self.assertEqual((st["reads"], st["deferred"]), (12, 24))
-        # a read that fails ends the pass, what was answered before it queued; a window Predict no longer lists is left for a minute
+        # a read that fails is that window's own affair (1.155.47: it ended the pass); a window Predict no longer lists is left for a minute
         ctl.queued.clear()
         while not ctl.queue.empty():
             ctl.queue.get_nowait()
@@ -317,10 +317,10 @@ class Fast(unittest.IsolatedAsyncioTestCase):
         api.call = failing
         st = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}
         await ctl.reread_known(dict(ctl.listed_by_card), p.Attempts(ctl.ledger), ctl.ledger.strikes(), st)
-        self.assertIn("HTTP 500: boom", st["stopped"])
-        self.assertEqual(st["reads"], 32, "the group the failing read was in is the last asked")
+        self.assertEqual((st["stopped"], "HTTP 500: boom" in ctl.error), ("", True))
+        self.assertEqual(st["reads"], 36)
         self.assertEqual(ctl.skipped.get(gone), "已发布的场次读不到（404）")
-        self.assertEqual(len(ctl.queued), (32 - 2) * len(ctl.settings.levels), "every window answered is queued; the one gone and the one that failed are not")
+        self.assertEqual(len(ctl.queued), (36 - 2) * len(ctl.settings.levels), "every window answered is queued; the one gone and the one that failed are not")
         await self.finish(ctl)
 
     async def test_one_read_of_a_markets_details_for_the_levels_that_ask_together(self):
