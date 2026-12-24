@@ -42,13 +42,15 @@ class OffHoursTests(unittest.IsolatedAsyncioTestCase):
                                      ("22:00-24:00", ((1320, 1440),), "22:00-24:00"), ("22:00-00:00", ((1320, 1440),), "22:00-24:00"),
                                      ("off", (), "off"), ("关", (), "off"), ("", (), "off")):
             self.assertEqual((settings(PREOPEN_OFF_HOURS=written).off_hours, shown(PREOPEN_OFF_HOURS=written)), (spans, back), written)
-        for bad in ("夜里", "00:00", "06:00-06:00", "25:00-26:00", "00:70-06:00", "0:00-6:00-7:00"):
+        self.assertEqual(settings(PREOPEN_OFF_HOURS="00:00-24:00").off_hours, ((0, 1440),), "the whole day, written out")
+        # (00:00-00:00 read as the whole day too: every quote off the book for a span that looks like none)
+        for bad in ("夜里", "00:00", "06:00-06:00", "00:00-00:00", "0-0", "01:00-02:00,00:00-00:00", "25:00-26:00", "00:70-06:00", "0:00-6:00-7:00"):
             with self.assertRaisesRegex(ValueError, "PREOPEN_OFF_HOURS（预挂每天不挂的时间段）", msg=bad):
                 m.PreopenSettings.from_env({"PREOPEN_15M": "on", "PREOPEN_OFF_HOURS": bad})
         with self.assertRaisesRegex(ValueError, r"off = 每天都挂），现在是“夜里”"):
             m.PreopenSettings.from_env({"PREOPEN_15M": "on", "PREOPEN_OFF_HOURS": "夜里"})
         # the rule taker's hours are written and refused in their own words, as before
-        self.assertEqual(m.day_spans("01:00-07:00"), ((60, 420),))
+        self.assertEqual([m.day_spans(x) for x in ("01:00-07:00", "00:00-00:00", "00:00-24:00")], [((60, 420),), ((0, 1440),), ((0, 1440),)])
         with self.assertRaisesRegex(ValueError, r"RULE_FAST_HOURS 写成 .*off = 不做），现在是“夜里”"):
             m.day_spans("夜里")
 
@@ -72,7 +74,8 @@ class OffHoursTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys.index("PREOPEN_OFF_HOURS"), keys.index("PREOPEN_MARKETS") + 1, "right under 预挂哪几张卡")
         label, hint = next((l, h) for k, l, h in m.CONTROL_KEYS if k == "PREOPEN_OFF_HOURS")
         self.assertEqual(label, "每天哪些时间段不挂（北京时间）")
-        for want in ("按场次的开始时间算", "06:00 开始的照挂", "已经挂着的单会撤掉", "不算再报价次数", "预挂按开始小时"):
+        for want in ("按场次的开始时间算", "06:00 开始的照挂", "已经挂着的单会撤掉", "不算再报价次数", "预挂按开始小时",
+                     "已经成交了一边的，另一边也撤、之后不再补挂", "BTC 日、ETH 日、BNB 日每天只有一场，北京时间 01:00（美国夏令时 00:00）开始"):
             self.assertIn(want, hint)
         form = m.CONTROL_FORMS["PREOPEN_OFF_HOURS"]
         self.assertEqual((form["kind"], form["group"], form["captions"]), ("text", "预挂", {"off": "每天都挂"}))
@@ -88,10 +91,11 @@ class OffHoursTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(value(), "off")
             self.assertTrue(bot.control_set({"PREOPEN_OFF_HOURS": "0:00-6:00"})["ok"])
             self.assertEqual((bot.config.preopen.off_hours, value()), (((0, 360),), "00:00-06:00"))
-            refused = bot.control_set({"PREOPEN_OFF_HOURS": "6:00-6:00"})
-            self.assertFalse(refused["ok"])
-            self.assertIn("开始和结束不能相同", str(refused))
-            self.assertEqual(value(), "00:00-06:00", "a refused one changes nothing")
+            for same in ("6:00-6:00", "0:00-0:00"):
+                refused = bot.control_set({"PREOPEN_OFF_HOURS": same})
+                self.assertFalse(refused["ok"], same)
+                self.assertIn("开始和结束不能相同", str(refused))
+                self.assertEqual(value(), "00:00-06:00", "a refused one changes nothing")
             self.assertTrue(bot.control_set({"PREOPEN_OFF_HOURS": None})["ok"])
             self.assertEqual((bot.config.preopen.off_hours, value()), ((), "off"))
             bot.store.close()
@@ -158,6 +162,77 @@ class OffHoursTests(unittest.IsolatedAsyncioTestCase):
                 again.keep_on_stop = True
                 await again.on_stop()
                 again.ledger.close()
+
+
+    async def test_a_level_filled_before_the_hours_is_not_said_to_wait(self):
+        """The hours set and lifted again: a level withdrawn with one side filled is that position's, not quoted again — and not counted
+        as listed and not placed (已发布未挂…补挂中) to its window's start; one withdrawn unfilled is, until it is back."""
+        filled, bare = tp.market(at=AT(1, 0, 7), mid=331), tp.market(at=AT(2, 0, 7), mid=332)
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"STATE_DB": str(Path(folder) / "state.sqlite3"), "PREOPEN_MARKETS": "btc", "PREOPEN_AHEAD_MINUTES": "1440"}
+
+            async def left(ctl):
+                ctl.keep_on_stop = True
+                await ctl.on_stop()
+                ctl.ledger.close()
+
+            ctl, api, clock = tp.controller([filled, bare], **env)
+            slugs = []
+            for market in (filled, bare):
+                c = p.candidate(market, tp.NOW, ctl.owner.config, ctl.settings)
+                await ctl.place_pair(c)
+                slugs.append(c["slug"])
+            pair, up = ctl.ledger.rows[slugs[0]], ctl.ledger.rows[slugs[0]]["orders"]["up"]
+            ctl.apply_fill(up, {"id": up["id"], "status": "FILLED", "amount": "30000000000000000000", "amountFilled": "30000000000000000000"}, pair)
+            up["state"] = "final"
+            api.rows[up["hash"]].update(status="FILLED", amountFilled="30000000000000000000")
+            ctl.ledger.save(pair)
+            await left(ctl)
+            closed, _, clock = tp.controller([filled, bare], PREOPEN_OFF_HOURS="00:00-06:00", **env)
+            closed.api = closed.cancel_api = api
+            api.ctl = closed
+            closed.adopt()
+            for slug in slugs:
+                self.assertEqual(closed.ledger.rows[slug]["phase"], "closing", slug)
+                await closed.cancel_pair(closed.ledger.rows[slug], closed.ledger.rows[slug]["reason"])
+            await asyncio.gather(*list(closed.settling.values()), return_exceptions=True)
+            closed.listed_by_card["BTC-15M"] = AT(2, 0, 7)
+            self.assertEqual(closed.unplaced()[1] - sum(1 for r, s in p.window_starts(tp.NOW, closed.owner.config, closed.settings) if s <= AT(2, 0, 7)), 0,
+                             "in the hours: neither is among the windows looked at")
+            await left(closed)
+            again, _, clock = tp.controller([filled, bare], **env)
+            again.api = again.cancel_api = api
+            api.ctl = again
+            again.adopt()
+            again.listed_by_card["BTC-15M"] = AT(2, 0, 7)
+            self.assertTrue(p.has_fill(again.ledger.rows[slugs[0]]) and not p.has_fill(again.ledger.rows[slugs[1]]))
+            self.assertEqual([again.ledger.rows[s]["phase"] == "active" for s in slugs], [False, False])
+            listed = sum(1 for r, s in p.window_starts(tp.NOW, again.owner.config, again.settings) if s <= AT(2, 0, 7))
+            self.assertEqual(again.unplaced()[:2], (listed - 1, listed - 1), "all the listed windows but the filled one's")
+            held = again.ledger.rows[slugs[0]]
+            again.ledger.rows[slugs[0]] = {**held, "orders": {side: {**o, "filled": 0} for side, o in held["orders"].items()}}
+            self.assertEqual(again.unplaced()[1], listed, "(with nothing filled it would wait like the other)")
+            again.ledger.rows[slugs[0]] = held
+            await left(again)
+
+    async def test_the_probe_and_the_listing_time_after_the_hours(self):
+        """/preopen probe says the hours when they leave nothing to look at; the first listing seen after them is no measure of how
+        well the listing time is foreseen (the windows were not looked for meanwhile: it came six hours "late")."""
+        for hours, words in (("", "2 小时内没有要看的场次（不在交易时段）"), ("08:00-24:00", "2 小时内没有要看的场次（不在交易时段，或在每天不挂的 08:00-24:00 里）")):
+            ctl, api, clock = tp.controller(PREOPEN_MARKETS="unitree" if not hours else "btc", **({"PREOPEN_OFF_HOURS": hours} if hours else {}))
+            at = tp.NOW + (24 * HOUR if not hours else 0)  # Saturday 09:00 (no 宇树 session), today 09:00
+            self.assertIn(words, "\n".join(await p.probe(api, ctl.owner.config, ctl.settings, at)))
+            ctl.ledger.close()
+        ctl, api, clock = tp.controller(PREOPEN_MARKETS="btc")
+        card = next(r for r in m.preopen_cards() if r.key == "BTC-15M")
+        seen = AT(0, 0, 7)
+        for came, kept in ((3_000, [3_000]), (-2_000, [3_000, -2_000]), (card.cycle_ms - 1, [3_000, -2_000, card.cycle_ms - 1]),
+                           (card.cycle_ms, [3_000, -2_000, card.cycle_ms - 1]), (6 * HOUR, [3_000, -2_000, card.cycle_ms - 1])):
+            ctl.listed_at[card.key] = seen
+            clock.ms = seen + card.cycle_ms + came
+            ctl.note_listing(card, clock.ms + 24 * HOUR, {card.key: seen})
+            self.assertEqual((list(ctl.listing_deltas), ctl.listed_at[card.key]), (kept, clock.ms), "the rhythm's anchor moves in any case")
+        ctl.ledger.close()
 
 
 if __name__ == "__main__":

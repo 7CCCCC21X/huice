@@ -1843,8 +1843,8 @@ async def no_odds_withdraw():
     await step(bot, held_at + 30 * 60_000, priced(held_at + 30 * 60_000, hold="数据有疑问"))
     t = bot.sim_trades()
     assert tid not in t and "卡片暂不建议已超过 30 分钟（数据有疑问），撤单" in t[f"{tid}#2"]["note"], t.get(f"{tid}#2")
-    # 0 = never: the order stands through hours without odds
-    zbot = m.Bot(m.Config.from_env({**env, "SIM_NO_ODDS_WITHDRAW_MINUTES": "0"}), m.Store(":memory:"), FM(NOW), None)
+    # 0 = never: the order stands through hours without odds (1.155.48: 恒生's last hour, 15:00 on, has a bar of its own — off here, tests/test_late_edge.py)
+    zbot = m.Bot(m.Config.from_env({**env, "SIM_NO_ODDS_WITHDRAW_MINUTES": "0", "SIM_LATE_EDGE_CENTS": "0"}), m.Store(":memory:"), FM(NOW), None)
     zbot.sim_markets = lambda now: world["markets"]
     await step(zbot, NOW, priced(NOW))
     world["markets"] = []

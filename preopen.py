@@ -4122,7 +4122,8 @@ async def probe(api: Any, config: Any, settings: Settings, now_ms: int, hours: f
             per_card[rolling.key] = per_card.get(rolling.key, 0) + 1
             picked.append((rolling, start))
     if not picked:
-        lines.append(f"{hours:g} 小时内没有要看的场次（不在交易时段）")
+        lines.append(f"{hours:g} 小时内没有要看的场次（不在交易时段"
+                     + (f"，或在每天不挂的 {core.day_spans_text(settings.off_hours)} 里" if settings.off_hours else "") + "）")  # (1.155.48)
     gate = asyncio.Semaphore(2)
     deadline = time.monotonic() + PROBE_BUDGET_S
     failures: dict[str, int] = {}
@@ -7429,7 +7430,9 @@ class Controller:
         self.listed_until_ms = max(self.listed_until_ms, start)
         if known_before.get(rolling.key) and start > known_before[rolling.key]:
             if self.listed_at.get(rolling.key):
-                self.listing_deltas.append(self.now() - (self.listed_at[rolling.key] + rolling.cycle_ms))
+                off = self.now() - (self.listed_at[rolling.key] + rolling.cycle_ms)
+                if off < rolling.cycle_ms:  # 1.155.48: not one a whole cycle or more behind — the card's windows were not looked for meanwhile
+                    self.listing_deltas.append(off)  # (PREOPEN_OFF_HOURS, a weekend): the first after six hours off read 最晚 +21596 秒
             self.listed_at[rolling.key] = self.now()
         self.listed_by_card[rolling.key] = max(self.listed_by_card.get(rolling.key, 0), start)
 
@@ -9997,7 +10000,9 @@ class Controller:
     def unplaced(self) -> tuple[int, int, float]:
         """The listed windows' levels not quoted now — (windows, level-pairs, the reservation they would take): what the cap
         keeps back, so the status can say what PREOPEN_MAX_OPEN_USD would need to be for all of them (1.132.1). A card's
-        windows up to the latest one seen listed count as listed; a level with its failures at the cap does not count."""
+        windows up to the latest one seen listed count as listed; a level with its failures at the cap does not count, nor (1.155.48) one
+        withdrawn with a fill: its position is that level's, it is not quoted again (supersedable) — after PREOPEN_OFF_HOURS was set and lifted
+        it was counted as 补挂中 to its window's start."""
         now = self.now()
         active = {record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"}
         strikes = self.ledger.strikes()
@@ -10017,7 +10022,7 @@ class Controller:
                 key = slug if level == 0 else f"{slug}#{level}"
                 if key in active or strikes.get(key, 0) >= MAX_ATTEMPTS:
                     continue
-                if key in self.ledger.rows and refused_pair(self.ledger.rows[key]) and start - now < REFUSED_RETRY_AHEAD_MS:
+                if (held := self.ledger.rows.get(key)) is not None and (has_fill(held) or refused_pair(held) and start - now < REFUSED_RETRY_AHEAD_MS):
                     continue  # (1.154.65: refused, and not to be quoted again — it was counted here as waiting for a placement that never came)
                 windows.add(slug)
                 pairs += 1

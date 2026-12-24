@@ -4690,10 +4690,18 @@ class LiveBot(core.Bot):
             # 1.110.0: a resting order decided a while ago (held by a cooldown, a sign-in) is judged on the book now, as a
             # taker is — the rules that would withdraw or re-quote it resting apply before it goes out
             why = self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
+            if not why and self.sim_late(mk):
+                # 1.155.48 (an independent read of it): not on the book yet, it is a new order, and in the last stretch before the close a new
+                # one goes out with the bar's edge or not at all: the cent under it is for one already resting (sim_maker_line)
+                edge, bar = self.sim_fair(mk, str(trade.get("side") or "up"), now_ms)[0] - float(trade.get("price") or 0), self.config.sim_late_edge
+                if edge < bar - 1e-9:
+                    why = f"收盘前 {self.config.sim_late_minutes} 分钟只挂净优势 ≥ {core.cents(bar)} 的，现 {core.cents(edge)}"
             return (f"盘口变了：{why}，{age // 1000} 秒前的挂单决定作废", False) if why else ("", False)
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
-        # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower
-        cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK), self.live_unit_cap(trade)
+        # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower. 1.155.48: none in
+        # the last stretch before the close (sim_late): one decided at 30¢ and held back five seconds went out at 28.4¢
+        slack = 0.0 if self.sim_late(mk) else self.LIVE_TAKER_REST_SLACK
+        cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=slack), self.live_unit_cap(trade)
         if cap <= 0 or limit > cap + 1e-9:
             return f"公平价变了：限价 {core.cents(limit)} 已高于现在的封顶价 {core.cents(cap)}，{age // 1000} 秒前的吃单决定作废", False
         return "", False
@@ -7171,18 +7179,19 @@ class LiveBot(core.Bot):
     def live_taker_stale(self, trade: dict, mk: Any, now_ms: int) -> str:
         """Why a taker's unfilled rest should not go on waiting: its limit is over the cap the fair price allows now
         with LIVE_TAKER_REST_SLACK off the bar (the rest is not re-placed, so it keeps a little room: a wobble of a few
-        tenths of a cent is not a move), or the card holds its suggestion. "" while it may rest (a stale book decides
-        nothing: the timer does)."""
+        tenths of a cent is not a move; 1.155.48: a cent, as every resting order's, in the last stretch before the close: sim_late), or the
+        card holds its suggestion. "" while it may rest (a stale book decides nothing: the timer does)."""
         if mk.book.stale(now_ms):
             return ""
         if mk.hold:
             return f"卡片暂不建议（{mk.hold}），剩余吃单撤掉"
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
-        cap = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK)
+        slack = min(core.SIM_MAKER_MODE_SLACK, self.LIVE_TAKER_REST_SLACK) if self.sim_late(mk) else self.LIVE_TAKER_REST_SLACK
+        cap = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=slack)
         limit = self.live_unit_cap(trade)
         if cap <= 0 or limit > cap + 1e-9:
             return (f"公平价变了：限价 {core.cents(limit)} 已高于现在的封顶价 {core.cents(cap)}"
-                    f"（按门槛低 {core.cents(self.LIVE_TAKER_REST_SLACK)} 的撤单线算），剩余吃单撤掉")
+                    f"（按门槛低 {core.cents(slack)} 的撤单线算），剩余吃单撤掉")
         return ""
 
     async def live_cancel(self, tid: str, trade: dict, by_id: dict, mk: Any, now_ms: int) -> None:

@@ -1276,7 +1276,7 @@ class PreopenSettings:
         if weekend_pick is not None:
             only = weekend_pick if only is None else only & weekend_pick
         weekend = weekend_mode != "off" and (only is None or bool(only))  # (none picked, or btc and no BTC card picked: no card on the weekend)
-        off_hours = day_spans(e.get("PREOPEN_OFF_HOURS", ""), "PREOPEN_OFF_HOURS（预挂每天不挂的时间段）", "每天都挂")  # 1.155.48
+        off_hours = day_spans(e.get("PREOPEN_OFF_HOURS", ""), "PREOPEN_OFF_HOURS（预挂每天不挂的时间段）", "每天都挂", midnights=False)  # 1.155.48
         weekend_only = only if weekend and only is not None else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
         # 1.155.4; 1.155.10 (outside audits, 12-04: B P3-02): on / 1 / true / yes, as the other switches read "on" (LIVE_TRADING_ALLOWED) —
@@ -1405,10 +1405,11 @@ RULE_LIVE_KEYS = {"gold_shut": "RULE_GOLD_SHUT_LIVE_CENTS", "gold_open": "RULE_G
 RULE_FAST_DEFAULT = "01:00-07:00"  # 1.154.12: RULE_FAST_HOURS — the Beijing hours in which the rule taker looks at every listed window each second
 
 
-def day_spans(text: str, name: str = "RULE_FAST_HOURS", none: str = "不做") -> tuple[tuple[int, int], ...]:
+def day_spans(text: str, name: str = "RULE_FAST_HOURS", none: str = "不做", midnights: bool = True) -> tuple[tuple[int, int], ...]:
     """Spans of the Beijing day, as minutes after midnight: "01:00-07:00" → ((60, 420),); several, comma-separated; one whose end
     is before its beginning runs over midnight ("23:00-02:00"); "off" (or nothing): none — ``none`` is what that means for the
-    setting ``name``, for the refusal's words. ValueError says what is wrong."""
+    setting ``name``, for the refusal's words. ``midnights``: "00:00-00:00" is the whole day (RULE_FAST_HOURS, as ever), else refused like
+    any span that ends where it begins — PREOPEN_OFF_HOURS, where it took every quote off the book. ValueError says what is wrong."""
     text = str(text or "").strip().lower()
     if text in {"", "off", "0", "关"}:
         return ()
@@ -1420,7 +1421,7 @@ def day_spans(text: str, name: str = "RULE_FAST_HOURS", none: str = "不做") ->
         if not got:
             raise ValueError(f"{name} 写成 01:00-07:00 这样（北京时间，可写多段用逗号分开；off = {none}），现在是“{part}”")
         a, b = int(got.group(1)) * 60 + int(got.group(2) or 0), int(got.group(3)) * 60 + int(got.group(4) or 0)
-        b = b or 1440  # an end at 00:00 is the day's end
+        b = b or (1440 if a or midnights else 0)  # an end at 00:00 is the day's end
         if not (0 <= a < 1440 and 0 < b <= 1440 and int(got.group(2) or 0) < 60 and int(got.group(4) or 0) < 60) or a == b:
             raise ValueError(f"{name} 的时间要在 00:00～24:00 之间，开始和结束不能相同，现在是“{part}”")
         out.append((a, b))
@@ -1688,7 +1689,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "按机器人自己的算法回放，填 0.1 拦 195 笔（赢 11 笔，亏 $1,106），0.25 拦 129 笔（亏 $327），0.5 只拦 19 笔；"
      "其中指数卡的 96 笔还要打开上面的“逆势不买也管指数”才拦。"
      "同样的单在 11-09 之前是赚的（83 笔赢 31 笔，+$2,319），所以默认不开；开了以后被拦下的会记进复盘页“被拦下的机会”，可以回头看拦得对不对（1.155.42）"),
-    ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等"),
+    ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等。收盘前最后一段（“收盘前最后一段的门槛”）里不等：净优势不够那个门槛的当场撤"),
     ("SIM_MAX_FAIR_CENTS", "公平价最多按多少计（¢）", "50～100：这一边的公平价高于这个数时按这个数算净优势——模型再自信也只信到这里（出事时 95¢ 也能归零），接近必然的一边只在价格低到上限之下仍留足门槛时才吃、才挂：公平价 99.6¢、卖1 85¢，按 95 − 85.3 = 9.7¢ 判；100 = 按模型的公平价"),
     ("PROB_BIG_MOVE_SIGMAS", "大波动日放宽 σ（倍日 σ）", "0～10：指数 / 个股日涨跌卡片，今日相对参考收盘的涨跌幅超过这么多倍日 σ 时，剩余时段的 σ 按超出的比例放大（最多 2 倍，连续变化）：日 σ 来自 40 根日收盘，对当天的波动没有反应，大跌日里“跌 99.6¢”这种过度自信的公平价会被压回 90–97¢；0 = 关"),
     ("SIM_TAKER_SWEEP_SHARES", "吃单一次最多吃光多少份", "0～10000000：封顶价之下的卖单不止一档时一张单全吃掉（公平价 50¢，20¢ 和 30¢ 的卖单都够优势就一起吃），最多这么多份、不少于每次的份数；组上限或真实交易风控容不下这么多时退回按每次份数买；0 = 只按每次份数买"),
@@ -1711,7 +1712,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("SIM_AFTER_HOURS_MAX_PRICE_CENTS", "盘后只买这个价以下的（¢）", "1～99：指数/个股日涨跌开盘前、收盘后，吃单只买这个价以下的卖单、挂单只挂这个价以下的，挂着的高于它就撤；默认 60；0 = 不限"),
     ("SIM_QUIET_MINUTES", "结束前多少分钟不交易", "0～1440：从标的收盘 / 市场截止前这么多分钟起不开新单，未成交的挂单撤掉；0 = 不限"),
     ("SIM_LATE_EDGE_CENTS", "收盘前最后一段的门槛（¢/份）", "0～50：指数、个股日涨跌的卡（上证、恒生、KOSPI、宇树、长鑫、海力士、希音、智谱……）在收盘前最后一段时间里（多长看下一项，默认 60 分钟），"
-     "净优势不低于这个数才挂、才吃；已经挂着的，净优势比它低 1¢ 以上就撤。默认 30（1.155.48）；0 = 不另设。平时的门槛、低价挂单的门槛更高时按更高的。在这张卡片里展开详细选项，可以只选几个市场"),
+     "净优势不低于这个数才挂、才吃；已经挂着的，净优势比它低 1¢ 以上就撤。默认 30（1.155.48）；0 = 不另设。平时的门槛、低价挂单的门槛更高时按更高的。在这张卡片里展开详细选项，可以只选几个市场。"
+     "净优势按交易判断用的公平价算：上证默认八成按市场价（“估值往市场价靠”是 SSE:0.8），和盘口差不出 30¢，这段时间基本不会吃；想让它按模型自己的概率算，把那一项里的上证调小或去掉（整天都跟着变）"),
     ("SIM_LATE_MINUTES", "收盘前最后一段是多少分钟", "0～1440：上一项管收盘前多长时间，默认 60。从连续交易结束往前数：上证、沪深个股 15:00，港股 16:00（一直管到 16:10 收盘竞价结束），韩国北京时间 14:30；"
      "60 就是上证 14:00、港股 15:00、韩国 13:30 起。半日市按当天提前收市的时间数。0 = 不另设。上面“结束前多少分钟不交易”设了的话，那几分钟照旧完全不交易"),
     ("SIM_LATE_MARKETS", "收盘前最后一段的门槛只管这些市场（详细选项）", "逗号分隔的市场代码；在“收盘前最后一段的门槛”卡片展开详细选项点选，空 = 所有指数/个股日涨跌市场；没选的市场最后一段照平时的门槛"),
@@ -1767,7 +1769,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_EXCLUSIVE", "预挂时原策略暂停开新仓", "开 = 本模式真实运行时普通模型策略不开新仓（原策略也在交易同一批 15 分钟市场时建议开）；关 = 两边同时跑，额度和日亏损合并计算"),
     ("PREOPEN_MARKETS", "预挂哪几张卡", "点亮要挂的卡，可多选，全选 = all（默认只挂 BTC）；BTC 5分、ETH 5分、BNB 5分 是每 5 分钟一场的卡（1.137.0，只给预挂用）；BTC 小时、ETH 小时、BNB 小时 是每小时一场（bitcoin-up-or-down-<日期>-<几点>-et，那一小时开始前撤单），BTC 日、ETH 日、BNB 日 是每天一场（<币>-up-or-down-on-<日期>，前一天 12:00 ET 开始，开始前撤单）（1.142.0，只给预挂用）；“一键全关”= none：一张都不挂、已挂的预挂单撤掉，本模式仍开着，再点亮一张就恢复；和“做哪些市场”互不影响：那边排除 15 分钟卡只管原策略，预挂只认这里"),
     ("PREOPEN_OFF_HOURS", "每天哪些时间段不挂（北京时间）", "写成 00:00-06:00（可写多段，用逗号分开；结束早于开始 = 跨过半夜，比如 23:00-02:00；off = 每天都挂，默认）。按场次的开始时间算，含开头、不含结尾："
-     "00:00-06:00 = 00:00 到 05:59 开始的场次一张都不挂，06:00 开始的照挂。每天都生效，管预挂的全部卡（15 分钟、5 分钟、小时、日卡都按各自的开始时间）；这段时间里已经挂着的单会撤掉（不算再报价次数）。"
+     "00:00-06:00 = 00:00 到 05:59 开始的场次一张都不挂，06:00 开始的照挂。每天都生效，管预挂的全部卡（15 分钟、5 分钟、小时、日卡都按各自的开始时间）；这段时间里已经挂着的单会撤掉（不算再报价次数）；"
+     "已经成交了一边的，另一边也撤、之后不再补挂。BTC 日、ETH 日、BNB 日每天只有一场，北京时间 01:00（美国夏令时 00:00）开始：时间段盖住那一刻，日卡就一场都不挂。"
      "改了时间段，不在新时间段里的场次按平时的规则自动挂回来。哪几个小时赚、哪几个小时亏，看复盘页的“预挂按开始小时”（1.155.48）"),
     ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂（只挂下面“周末挂哪几张卡”点亮的，默认全部）；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
@@ -2217,6 +2220,20 @@ class Config:
             if len(keys) > 200 or any(len(k) > 40 for k in keys):
                 raise ValueError(f"{name} 应是逗号分隔的市场代码（最多 200 个，每个不超过 40 字符）")
             return keys
+        def late_markets() -> frozenset:
+            """SIM_LATE_MARKETS (1.155.48): a bar a slip must not lift. Read as the other lists are, "all", names after a full-width comma or the
+            cards' Chinese ones matched no card, and the last stretch's 30¢ were asked for nowhere, nothing said (an independent read of it).
+            "all" is every daily card, as nothing written; a code that is no daily card's — an index's, or a contract's (SYMBOLS' or one with a
+            ticker: taken off SYMBOLS later, the list still reads) — is refused."""
+            keys = frozenset(k.strip().upper() for k in re.split(r"[,，;；、\s]+", e.get("SIM_LATE_MARKETS") or "") if k.strip())
+            if "ALL" in keys:
+                return frozenset()
+            known = [*(key for key, _, _ in PREDICT_ITEMS), *dict.fromkeys([*symbols, *(part.partition("=")[0] for part in DEFAULT_TICKERS.split(","))])]
+            own = {part.partition("=")[0].strip().upper() for part in (e.get("EXCHANGE_TICKERS") or "").split(",") if "=" in part}
+            if unknown := sorted(keys - {k.upper() for k in known} - own):
+                raise ValueError("SIM_LATE_MARKETS（收盘前最后一段的门槛只管哪些市场）只认 " + "、".join(known) + "，逗号分开；空或 all = 全部（"
+                                 + (f"不认识：{'、'.join(unknown)}" if len(unknown) <= 3 and max(map(len, unknown)) <= 20 else f"有 {len(unknown)} 个不认识") + "）")
+            return keys
         sim_skip = market_keys("SIM_SKIP") if "SIM_SKIP" in e else frozenset(DEFAULT_SIM_SKIP)  # unset: the cards the model trader does not trade by default (1.135.0); set, even empty: as given
         sources_off = frozenset(t.strip().lower() for t in e.get("SOURCES_OFF", "").split(",") if t.strip())
         if unknown := sorted(sources_off - set(SourceHealth.NAMES)):
@@ -2357,7 +2374,7 @@ class Config:
             sim_quiet_minutes=bounded_int(e, "SIM_QUIET_MINUTES", 0, 0, 1440),
             sim_late_edge=parse_bounded(e, "SIM_LATE_EDGE_CENTS", "30", 0, 50) / 100,  # 1.155.48
             sim_late_minutes=bounded_int(e, "SIM_LATE_MINUTES", 60, 0, 1440),
-            sim_late_markets=market_keys("SIM_LATE_MARKETS"),
+            sim_late_markets=late_markets(),
             sim_crypto_day_shares=parse_bounded(e, "SIM_CRYPTO_DAY_SHARES", "10", 0, 1_000_000),
             sim_crypto_day_max_shares=parse_bounded(e, "SIM_CRYPTO_DAY_MAX_SHARES", "100", 0, 10_000_000),
             sim_crypto_day_quiet=bounded_int(e, "SIM_CRYPTO_DAY_QUIET_MINUTES", 30, 0, 1440),
@@ -25845,6 +25862,7 @@ class Bot:
         # already taken of the asks the book still shows (sim_paper_book)
         self.sim_paper_used: dict[str, dict] = {}
         self.sim_unpriced_since: dict[str, int] = {}  # market -> when (ms) a step first found it unpriced with an order resting (sim_unpriced_reason)
+        self.sim_edge_seen: dict[tuple, float] = {}  # a resting order (sim_order_mark) -> its edge as last judged (sim_requote_reason); what sim_late_unjudged goes by
         self.sim_step_ms: dict[str, int] = {}  # the last decision phase, by part (for /diag)
         self.sim_step_info: dict[str, int] = {}  # ...and its size: markets judged, records held
         self.sim_checked: dict[str, float] = {}  # market id -> monotonic time Predict was last asked for its result
@@ -32053,7 +32071,8 @@ class Bot:
         """1.155.48 (the owner, 12-24: "上证 恒生 长鑫 宇树等这些最后一小时 30个点优势挂 买"): whether this market is under the bar of the last stretch
         before the close now — a daily index / stock card in the last SIM_LATE_MINUTES of its day (SimMarket.late), SIM_LATE_EDGE_CENTS set, and one
         of the chosen markets when SIM_LATE_MARKETS names them. The bar holds for a taker (sim_taker_bar: its cap, and a real one's rest) and
-        for a resting order of any kind (sim_maker_mode: one resting under it is withdrawn), never under the others in force."""
+        for a resting order of any kind (sim_maker_mode: one resting under it is withdrawn; one no look can judge now: sim_late_unjudged), never
+        under the others in force."""
         c = self.config
         return mk.late and c.sim_late_edge > 0 and self.sim_mode_market(mk, c.sim_late_markets)
 
@@ -32233,9 +32252,14 @@ class Bot:
         new order goes on such a market, but one placed on Friday's view stood through the weekend, a free option for
         whoever has a newer one) or its suggestion held that long (``mk.hold``). The clock starts at the first step that
         finds the market unpriced with the order resting (sim_unpriced_since; a priced step clears it; a restart starts
-        it again). "" while the order stands, always with the setting at 0."""
+        it again). "" while the order stands, always with the setting at 0 — but for one that may not rest in the last stretch
+        before the close (sim_late_unjudged, 1.155.48): that one goes at once."""
         minutes = self.config.sim_no_odds_withdraw
-        if not minutes or not trade.get("maker") or (mk is not None and not mk.hold):
+        if not trade.get("maker") or (mk is not None and not mk.hold):
+            return ""
+        if late := self.sim_late_unjudged(trade, now_ms):
+            return late
+        if not minutes:
             return ""
         since = self.sim_unpriced_since.setdefault(trade["market"], now_ms)
         if now_ms - since < minutes * 60_000:
@@ -32244,6 +32268,33 @@ class Bot:
             return f"卡片暂不建议已超过 {minutes} 分钟（{brief_error(mk.hold, 80)}），撤单"
         why = self.sim_missing_why(trade, now_ms)
         return f"概率暂缺已超过 {minutes} 分钟" + (f"（{why}）" if why else "") + "，撤单"
+
+    @staticmethod
+    def sim_order_mark(trade: dict) -> tuple:
+        """What tells a resting order from the others, its record's id not at hand (sim_edge_seen)."""
+        return trade.get("market"), trade.get("side"), trade.get("opened"), trade.get("price")
+
+    def sim_late_unjudged(self, trade: dict, now_ms: int) -> str:
+        """Why an order resting on a daily card no look can judge now (its odds missing, its suggestion held: sim_requote_reason lets it
+        stand) is withdrawn all the same once the last stretch before the close has begun (sim_late): its edge as last judged — after a
+        restart as it was placed — is under that stretch's line. 1.155.48 (an independent read of it): it waited for
+        SIM_NO_ODDS_WITHDRAW_MINUTES like any other, so a 恒生 bid with 15¢ of edge whose card lost its odds at 14:58 stood until 15:28 in the
+        hour that asks for 30¢, and with the setting at 0 to the close. One last seen over the line waits as ever. The stretch is worked
+        out from the record (its card may be gone): its exchange, its target day and the settings as they are now."""
+        c, key = self.config, str(trade.get("key") or "")
+        if trade.get("kind") != "close" or c.sim_late_edge <= 0 or c.sim_late_minutes <= 0 or (c.sim_late_markets and key.upper() not in c.sim_late_markets):
+            return ""
+        market = self.sim_exchange(key)
+        try:
+            day = dt.date.fromisoformat(str((trade.get("settle") or {}).get("target") or ""))
+        except ValueError:
+            return ""  # a record without its day: the ordinary clock
+        if not market or now_ms < self.session_end_ms(market, day) - c.sim_late_minutes * 60_000:
+            return ""
+        edge = self.sim_edge_seen.get(self.sim_order_mark(trade), float(trade.get("edge") or 0))
+        if edge >= c.sim_late_edge - SIM_MAKER_MODE_SLACK - 1e-9:
+            return ""
+        return f"收盘前 {c.sim_late_minutes} 分钟只挂净优势 ≥ {cents(c.sim_late_edge)} 的，这张最近一次算的是 {cents(edge)}，卡片现在判断不了，撤单"
 
     def sim_missing_why(self, trade: dict, now_ms: int) -> str:
         """What a daily card says in place of its odds (概率暂缺：…) for the record's market; "" for the other kinds or
@@ -32325,6 +32376,8 @@ class Bot:
         # frozen above the model held up a bid the model's fall had put under the exit line
         fair, _ = self.sim_fair(mk, side, now_ms)
         edge = fair - price
+        if trade.get("kind") == "close":
+            self.sim_edge_seen[self.sim_order_mark(trade)] = edge  # (1.155.48: what sim_late_unjudged goes by, should the next look have no odds)
         exit_edge = self.sim_maker_exit(mk)
         if exit_edge > 0 and edge < exit_edge - 1e-9:
             # 1.150.0 (audit SIM-STALE-BOOK-REQUOTE): judged before the book's freshness — the exit line reads no book. The card's
@@ -33139,6 +33192,9 @@ class Bot:
                                    or any(t.get("status") == "resting" for t in trades_of_market(trades, market))}
         t3 = time.monotonic()
         self.sim_unpriced_since = {market: since for market, since in self.sim_unpriced_since.items() if market in unpriced}
+        if self.sim_edge_seen:  # (1.155.48: the orders still resting alone)
+            resting = {self.sim_order_mark(t) for _, t in trades_open(trades) if t.get("status") == "resting"}
+            self.sim_edge_seen = {mark: edge for mark, edge in self.sim_edge_seen.items() if mark in resting}
         for tid in rekeys:
             with self.card_guard("记录", tid, str(trades[tid].get("item") or tid)):  # (1.155.43: not moved, it holds its slot until the next quote moves it — sim_spent)
                 new_tid = self.sim_rekey(tid, trades[tid])
@@ -36075,8 +36131,12 @@ class Bot:
     def target_session_end(self, title: str, target: dt.date) -> int:
         """1.155.48: epoch ms of the end of the target day's continuous trading — 15:00 in Shanghai and Shenzhen, 16:00 in Hong Kong (12:00
         on a half day; its closing auction runs ten minutes more, to target_close), 15:30 in Seoul: what 最后一小时 is counted back from."""
-        market = self.target_market(title)
-        end = dt.datetime.combine(target, CALENDAR.sessions(market, target)[-1][1], dt.timezone(dt.timedelta(hours=STOCK_MARKETS[market].utc_offset)))
+        return self.session_end_ms(self.target_market(title), target)
+
+    @staticmethod
+    def session_end_ms(market: str, day: dt.date) -> int:
+        """target_session_end's moment for an exchange and a day (sim_late_unjudged knows a record's, not its card's title)."""
+        end = dt.datetime.combine(day, CALENDAR.sessions(market, day)[-1][1], dt.timezone(dt.timedelta(hours=STOCK_MARKETS[market].utc_offset)))
         return int(end.timestamp() * 1000)
 
     def target_close(self, title: str, target: dt.date) -> tuple[int, str]:
