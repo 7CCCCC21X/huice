@@ -237,11 +237,11 @@ async def two_stops_side_by_side() -> None:
     first_write = asyncio.Event()
     real = bot.control_durable
 
-    async def durable(mark):
+    async def durable(mark, *keys):
         if not first_write.is_set():
             first_write.set()
             await asyncio.sleep(0.05)  # (the disk slow for the first stop's pause)
-        return await real(mark)
+        return await real(mark, *keys)
     bot.control_durable = durable
 
     async def second():

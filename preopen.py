@@ -91,7 +91,7 @@ LEND_SNAPSHOT_MIN_S = 40.0    # ...and one begun there is given up once it has t
 #                               least): read on this mode's own key instead — where its pages go ahead of the mode's other reads (snap_api) —
 #                               and no snapshot on that key for LEND_OFF_S
 LEND_WARM_S = 60.0            # the sign-in on that key is kept fresh this often while it may be borrowed
-FIRST_WARM_S = 60.0           # ...and the fresh listings' client's (first_keep_warm, 1.154.33)
+FIRST_WARM_S = 60.0           # ...and the fresh listings' client's (first_keep_warm, 1.154.33), the mode's other clients' (own_keep_warm, 1.155.47)
 GIVE_WAY_MAX_S = 20.0     # 1.154.23: what waits for the rule taker's seconds (Controller.yielding) waits no longer than this
 HOLD_RETRY_MS = 5_000     # a held candidate (hold(): a stale snapshot, the cooldown, the pause; or the budget) waits this long on the side, then is placed again — never read again meanwhile
 FRESH_FIRST_MS = 10 ** 13  # 1.154.8: a window found at its listing is queued this far ahead of any start — placed before the backlog (queue_rank)
@@ -4780,6 +4780,8 @@ class Controller:
         self.lent_warm_error = ""  # why this mode's sign-in on that key last failed (tried again LEND_WARM_S on; the orderbook feed needs none and borrows on)
         self.first_warm: asyncio.Task | None = None  # the fresh listings' client's sign-in, kept fresh (first_keep_warm, 1.154.33)
         self.first_warmed = -1e9
+        self.own_warm: asyncio.Task | None = None  # ...and the sign-ins of the mode's other clients on its key (own_keep_warm, 1.155.47)
+        self.own_warmed = -1e9
         for client in (self.api, self.cancel_api, self.snap_api, self.first_api, self.lent_api, self.lent_snap_api):
             if client is not None:
                 client.ORDERS_PAGE = int(getattr(owner.config, "live_orders_page", 50) or 50)  # LIVE_ORDERS_PAGE: fewer pages a snapshot (1.136.1)
@@ -5863,6 +5865,7 @@ class Controller:
         """The further keys' clients signed in, and their tokens renewed before they expire, beside the loop (as the fresh
         listings' client: first_keep_warm) — the lane takes a key only once it is signed in, so no order waits for a sign-in.
         Every FIRST_WARM_S; a sign-in that fails is said in the status and tried again then."""
+        import live
         if not self.more or time.monotonic() - self.more_warmed < FIRST_WARM_S or (self.more_warm is not None and not self.more_warm.done()):
             return
         if self.api is not getattr(self, "api_made", None) and all(any(client is made for made in self.more_made) for client in self.more):
@@ -5874,7 +5877,7 @@ class Controller:
             failed = ""
             for client in clients:
                 try:
-                    await client.ensure_auth()
+                    await live.signed_ahead(client, live.PredictApi.AUTH_AHEAD_S)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # (tried again FIRST_WARM_S on; until then the lane passes that key by)
@@ -5912,6 +5915,7 @@ class Controller:
     def lent_keep_warm(self) -> None:
         """The sign-in on the borrowed key made, and renewed every LEND_WARM_S, while that key may be borrowed — beside the loop:
         the first request sent there never waits for it (lender asks for the sign-in)."""
+        import live
         lent = self.lent_api
         if lent is None or not callable(getattr(lent, "ensure_auth", None)) or time.monotonic() - self.lent_warmed < LEND_WARM_S:
             return
@@ -5925,7 +5929,7 @@ class Controller:
         async def warm() -> None:
             try:
                 for client in clients:
-                    await client.ensure_auth()
+                    await live.signed_ahead(client, live.PredictApi.AUTH_AHEAD_S)
                 self.lent_warm_error = ""
             except asyncio.CancelledError:
                 raise
@@ -5934,11 +5938,12 @@ class Controller:
         self.lent_warm = asyncio.create_task(warm(), name="preopen-lent-warm")
 
     def first_keep_warm(self) -> None:
-        """The fresh listings' client signed in, and its token renewed before it expires (ensure_auth: five minutes ahead), beside
+        """The fresh listings' client signed in, and its token renewed before it expires (AUTH_AHEAD_S: a quarter of an hour), beside
         the loop — 1.154.33 (an outside review, CR-10): its first order after a start, or after the token's end, went out behind a
         sign-in of its own (GET /auth/message, POST /auth: half a second, on the request that is about the queue position). Only
         the made client (first: the tests' own api is used instead) and once every FIRST_WARM_S; a sign-in that fails is tried
         again then (the order signs in itself, as before)."""
+        import live
         client = self.first()
         if self.winding or client is not getattr(self, "first_api", None) or not callable(getattr(client, "ensure_auth", None)):
             return  # (winding down: nothing more is placed)
@@ -5948,12 +5953,40 @@ class Controller:
 
         async def warm() -> None:
             try:
-                await client.ensure_auth()
+                await live.signed_ahead(client, live.PredictApi.AUTH_AHEAD_S)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # (the order signs in itself: nothing waits on this one; said in /preopen check, not announced)
                 self.errors.append((self.now(), f"新盘专用客户端登录失败：{core.clean_error(error) or type(error).__name__}"))
         self.first_warm = asyncio.create_task(warm(), name="preopen-first-warm")
+
+    def own_keep_warm(self) -> None:
+        """The mode's other clients on its key — the cancels', the batch withdrawals', the placements', the snapshot's — signed in and
+        renewed ahead of their tokens' end as the fresh listings' client is (first_keep_warm), a client after the other, once
+        every FIRST_WARM_S. 1.155.47 (the read-only audit, P2-005): each signed in inside the request that found its token at its
+        end — for the cancel client a window's withdrawal at its cancel time, two requests ahead of the one that counts, and failing
+        with them. Winding down too: the withdrawals are what is left to send then. Only the clients made here (the tests' own
+        api and cancel client stand for the others); one that fails is noted, its request signs in itself, and it is tried again."""
+        import live
+        if self.api is not getattr(self, "api_made", None) or self.cancel_api is not self.cancel_made:
+            return
+        if time.monotonic() - self.own_warmed < FIRST_WARM_S or (self.own_warm is not None and not self.own_warm.done()):
+            return
+        self.own_warmed = time.monotonic()
+        clients = [("撤单", self.cancel_api), ("批量撤单", self.bulk_api), ("挂单", self.api), ("账户快照", self.snap_api)]
+
+        async def warm() -> None:
+            failed: dict[tuple[bool, str], list[str]] = {}  # (its token still good, why) -> the clients': one line for all of them
+            for name, client in clients:
+                try:
+                    await live.signed_ahead(client, live.PredictApi.AUTH_AHEAD_S)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    failed.setdefault((client.usable(), core.clean_error(error) or type(error).__name__), []).append(name)
+            for (good, why), names in failed.items():
+                self.errors.append((self.now(), f"{'、'.join(names)}用的登录" + ("续期没成功（旧登录还能用，每分钟再试）" if good else "没成功（每分钟再试）") + f"：{why}"))
+        self.own_warm = asyncio.create_task(warm(), name="preopen-own-warm")
 
     def snapshot_lane(self) -> Any:
         """The client the next account snapshot is read through (1.154.21): the borrowed key's while that key may be borrowed
@@ -9409,6 +9442,7 @@ class Controller:
                                                                         self.lent_api, self.lent_snap_api, *self.more, *self.more_cancel.values()) if x is not None}.values())
             self.lent_keep_warm()
             self.first_keep_warm()
+            self.own_keep_warm()
             self.more_keep_warm()
             if not self.rate_samples or now - self.rate_samples[-1][0] >= 500:
                 self.rate_samples.append((now, calls))
@@ -9563,7 +9597,7 @@ class Controller:
                     if job.done() and not job.cancelled() and job.exception():
                         raise job.exception()
             finally:
-                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.speed_task, self.auto_task, *self.extra_workers,
+                bulk = [task for task in (self.bulk_task, self.lent_warm, self.first_warm, self.own_warm, self.speed_task, self.auto_task, *self.extra_workers,
                                           *self.queue_looks.values(), *self.open_looks.values(), *self.sniff_tasks, self.more_warm,
                                           *self.allowance_tasks)
                         if task is not None]  # (1.155.18, the sixth outside audit, P2-12: the further keys' sign-ins too — more_warm ran on past the pools)  # (first_warm: 1.154.33; the speed test: 1.154.58; the limits' wait and the workers it started: 1.154.64; the book reads: 1.154.90)

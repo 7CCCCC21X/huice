@@ -2832,7 +2832,8 @@ class RuleTaker:
         # for; the flush only where there is no such file (a store in memory)
         # (1.154.23: a store with no writer of its own — one in memory — has nothing queued to wait for: no thread asked, so the
         # request is made in this very turn there too)
-        if not self.journal(rec, order) and not (getattr(self.store, "writer", True) is None or await asyncio.to_thread(self.store.flush)):
+        if not self.journal(rec, order) and not (getattr(self.store, "writer", True) is None or await asyncio.to_thread(
+                self.store.flush, core.Store.FLUSH_SECONDS, (PREFIX + rid(rec["slug"], rec["mode"]),))):
             order.update(state="not_sent", error="数据库写入未完成，没有发单")
             self.decided.pop(order["hash"], None)
             self.save(rec)

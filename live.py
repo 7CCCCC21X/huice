@@ -48,7 +48,7 @@ import random
 import re
 import time
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 import main as core
 
@@ -923,6 +923,13 @@ def cancel_cooling(api: Any) -> float:
     return float(getattr(api, "blocked_until", 0.0) or 0.0) - time.monotonic()
 
 
+async def signed_ahead(client: Any, ahead: float) -> None:
+    """A keeper's look at a client's sign-in (ReadRelief.warm, the pre-open mode's clients): renewed once it has less than ``ahead``
+    seconds to go, waited for, raising when that fails (PredictApi.sign_ahead, 1.155.47); a stand-in without that: its ensure_auth."""
+    keep = getattr(client, "sign_ahead", None)
+    await (keep(ahead) if callable(keep) else client.ensure_auth())
+
+
 async def remove_in_batches(api: Any, ids: list, limit: RemoveLimit, *, workers: int = 4, patient: bool = True,
                             deadline: float | None = None, stop: Any = None, on_answer: Any = None,
                             progress: dict | None = None, now_ms: Any = None, remover: Any = None, answer_s: Any = None) -> dict:
@@ -1194,7 +1201,11 @@ class SendRefused(core.RemoteError):
 class PredictApi:
     """Signed-in requests to Predict's REST API. The API key goes in x-api-key on every request; the JWT from the
     sign-in flow (GET /v1/auth/message → sign → POST /v1/auth) in Authorization, renewed before it expires or after a
-    401. A 429 pauses every request for its retry-after — but a cancel, when only a General answer began the pause (cooling)."""
+    401. A 429 pauses every request for its retry-after — but a cancel, when only a General answer began the pause (cooling).
+
+    1.155.47 (the read-only audit, P2-005): a token is used until it runs out (usable), its successor asked for beside the
+    requests (renew_beside). In its last five minutes every request stood behind a sign-in of its own and failed with it, the
+    token in hand still good: Predict's sign-in down for those minutes held a window's cancel at its cancel time as well."""
     PARALLEL = 5           # requests in flight at most (1.112.1: 4, was 3 — a cancel and its re-quote go side by side; 1.138.2: 5)
     READ_PARALLEL = 3      # ...of which the reads may hold this many: two slots always stay free for an order or a cancel (1.138.2: 3 — the
     #                        sync's per-order reads, six a step, two at a time, were half its second)
@@ -1205,11 +1216,21 @@ class PredictApi:
     #                        the pre-open mode's placements and re-reads, behind its account snapshot's pages
     leave = 0.0            # 1.154.21: ...and this many tokens more: the pre-open mode's snapshot on a borrowed key, behind what else is borrowed there
     relief: Any = None     # 1.154.45: the bot's own client's alone (ReadRelief) — another key for its reads while its own has no token for them
+    AUTH_EDGE_S = 5        # a token with less than this to go is not used any more: the next request signs in first (usable)
+    AUTH_FRESH_S = 300     # ...with less than this it is renewed beside the requests, which go on with it (fresh, ensure_auth)
+    AUTH_AHEAD_S = 900     # ...and whoever keeps a client's sign-in (sign_ahead) has it renewed from this long before its end on
+    AUTH_RENEW_S = 60.0    # a renewal beside the requests is not tried again before this long after the last one
+    AUTH_HOLD_S = 2.0      # no token to use and the sign-in failed: what can wait (ensure_auth: patient) asks for no other this long, doubling...
+    AUTH_HOLD_MAX_S = 30.0  # ...up to this
+    RENEWALS: ClassVar[set] = set()  # every client's renewal under way (renew_beside): ended with the process's other loose tasks (LiveBot.loose_tasks)
 
     def __init__(self, base: str, api_key: str, wallet: Wallet | None):
         self.base, self.api_key, self.wallet = base.rstrip("/"), api_key, wallet
         self.jwt, self.jwt_exp, self.jwt_at = "", 0, 0.0
         self.auth_error = ""
+        self.auth_fails, self.auth_hold = 0, -1e9  # sign-ins failed in a row, and until when (monotonic) what can wait asks for no other
+        self.renewing: asyncio.Task | None = None  # the renewal under way beside the requests (renew_beside)
+        self.renew_at = -1e9                       # monotonic: the next one not before this
         self._auth_lock: tuple[Any, asyncio.Lock] | None = None  # (loop, lock): the sign-in runs once at a time (see auth_lock)
         self.gate = asyncio.Semaphore(self.PARALLEL)
         self.read_gate = asyncio.Semaphore(max(1, min(self.READ_PARALLEL, self.PARALLEL - 1)))  # the reads leave slots: an order or a cancel never queues behind them
@@ -1347,9 +1368,10 @@ class PredictApi:
             raise
 
     async def authed(self, method: str, path: str, payload: dict | None = None, timeout: int = API_TIMEOUT, priority: bool = False) -> Any:
-        """A request that needs the sign-in: signs in first when the token is missing or about to expire, once more
-        after a 401."""
-        await self.ensure_auth()
+        """A request that needs the sign-in: signs in first when there is no token to use, once more after a 401."""
+        # (what an order or a cancel is, and a read an order waits on — READ_URGENT — is not held after a sign-in that failed)
+        patient = {} if priority and not self.patient or READ_URGENT.get() else {"patient": True}
+        await self.ensure_auth(**patient)
         used = self.jwt  # the token this request goes out with (a renewal while it waits for its slot is fine: it then carries the newer one)
         try:
             return await self.call(method, path, payload, timeout, priority)
@@ -1363,12 +1385,20 @@ class PredictApi:
             # under auth_lock, and the others retry with its token.
             if self.jwt == used:
                 self.jwt = ""
-            await self.ensure_auth()
+            await self.ensure_auth(**patient)
             return await self.call(method, path, payload, timeout, priority)
+
+    def lasts(self, seconds: float) -> bool:
+        """A token that is there, with at least ``seconds`` to go (one that does not say when it ends: until a 401)."""
+        return bool(self.jwt) and (not self.jwt_exp or time.time() < self.jwt_exp - seconds)
+
+    def usable(self) -> bool:
+        """A token that is there and has not run out: a request can go out with it."""
+        return self.lasts(self.AUTH_EDGE_S)
 
     def fresh(self) -> bool:
         """A token that is there and not about to expire (five minutes' margin)."""
-        return bool(self.jwt) and (not self.jwt_exp or time.time() < self.jwt_exp - 300)
+        return self.lasts(self.AUTH_FRESH_S)
 
     @property
     def auth_lock(self) -> asyncio.Lock:
@@ -1379,12 +1409,22 @@ class PredictApi:
             self._auth_lock = (loop, asyncio.Lock())
         return self._auth_lock[1]
 
-    async def ensure_auth(self) -> None:
-        if self.fresh():
+    async def ensure_auth(self, patient: bool = False) -> None:
+        """A token to send a request with. One that has not run out does (usable): about to, its successor is asked for beside the
+        request (renew_beside), which goes out with the one in hand. None: signed in first, one sign-in at a time.
+
+        ``patient``: a request that can wait (authed: a read, a placement made hours ahead). After a sign-in that failed it
+        fails with the same words for AUTH_HOLD_S, doubling up to AUTH_HOLD_MAX_S, and asks for no other: with Predict's sign-in
+        down each of them made its own, one after the other, on the key's budget — hanging, twelve seconds and more apiece. An
+        order that cannot wait, a cancel or a check somebody asked for tries for itself, as ever."""
+        if self.usable():
+            self.renew_beside(self.AUTH_FRESH_S)
             return
         async with self.auth_lock:
-            if self.fresh():  # 1.150.0: signed in by the caller ahead in the queue — its token serves this one too
+            if self.usable():  # 1.150.0: signed in by the caller ahead in the queue — its token serves this one too
                 return
+            if patient and self.auth_error and time.monotonic() < self.auth_hold:
+                raise core.RemoteError(self.auth_error)
             tries = SIGN_IN_TRIES.get()
             if tries is not None and tries["error"] is not None and time.monotonic() >= tries["until"]:
                 raise tries["error"]  # (1.155.44: this command has had its time for it — its other requests do not ask again)
@@ -1396,14 +1436,46 @@ class PredictApi:
                 raise
 
     async def authenticate(self) -> str:
-        """A sign-in now (the background renewal, /control): single-flight with ensure_auth's — it waits for one already
-        running, then signs in itself (the caller asked for a new token, not just a fresh one)."""
+        """A sign-in now: single-flight with ensure_auth's — it waits for one already running, then signs in itself (the caller
+        asked for a new token, not just a fresh one)."""
         async with self.auth_lock:
             return await self._sign_in()
 
+    async def sign_ahead(self, ahead: float) -> None:
+        """For whoever keeps this client's sign-in (signed_ahead, renew_beside): a token with ``ahead`` seconds to go — asked for now,
+        and waited for, unless the one in hand has them. Raises when that fails; the one in hand is used until it runs out
+        (usable). 1.155.47."""
+        if not self.lasts(ahead):
+            async with self.auth_lock:
+                if not self.lasts(ahead):  # (signed in meanwhile, by the one ahead in the queue)
+                    await self._sign_in()
+
+    def renew_beside(self, ahead: float) -> None:
+        """The token in hand with less than ``ahead`` seconds to go: its successor asked for in a task beside the requests, once every
+        AUTH_RENEW_S at the most. No request waits for it or fails with it; why it failed is kept for the status (auth_error,
+        auth_note). 1.155.47 — by the bot's own client between the steps before (live_renew_auth): the step stood for a sign-in that
+        hung, half a minute, its orders and cancels with it."""
+        if self.lasts(ahead) or not self.jwt or time.monotonic() < self.renew_at or (self.renewing is not None and not self.renewing.done()):
+            return
+        self.renew_at = time.monotonic() + self.AUTH_RENEW_S
+
+        async def renew() -> None:
+            try:
+                await self.sign_ahead(ahead)
+            except Exception as error:
+                LOG.warning("Predict 登录续期没成功（旧登录用到 %s，每 %d 秒再试）：%s", core.stamp(self.jwt_exp * 1000),
+                            int(self.AUTH_RENEW_S), core.clean_error(error) or type(error).__name__)
+        self.renewing = asyncio.create_task(renew(), name="predict-renew")
+        self.RENEWALS.add(self.renewing)
+        self.renewing.add_done_callback(self.RENEWALS.discard)
+
+    def auth_note(self) -> str:
+        """Beside "已登录" while the last sign-in failed and the token before it is still used (1.155.47); "" otherwise."""
+        return f"（续期没成功，先用这个旧登录，到期前每分钟再试：{core.brief_error(self.auth_error, 80)}）" if self.auth_error and self.jwt_exp and self.usable() else ""
+
     async def _sign_in(self) -> str:
         """The sign-in flow: a message to sign, its signature, a JWT. Raises (and records why) when it fails. Callers hold
-        auth_lock (ensure_auth, authenticate)."""
+        auth_lock (ensure_auth, authenticate, sign_ahead)."""
         if self.wallet is None:
             raise core.RemoteError("没有签名钱包，无法登录 Predict")
         try:
@@ -1425,8 +1497,11 @@ class PredictApi:
                 raise core.RemoteError("登录未返回 token（应答字段：" + answer_shape(answer) + "）")  # never the answer itself: a token under another name would be logged
         except core.RemoteError as error:
             self.auth_error = core.clean_error(error)
+            self.auth_fails += 1
+            self.auth_hold = time.monotonic() + min(self.AUTH_HOLD_S * 2 ** min(self.auth_fails - 1, 10), self.AUTH_HOLD_MAX_S)
             raise
         self.jwt, self.jwt_exp, self.jwt_at, self.auth_error = token, jwt_expiry(token), time.time(), ""
+        self.auth_fails, self.auth_hold = 0, -1e9
         return token
 
     @staticmethod
@@ -1717,7 +1792,7 @@ async def relieved(api: Any, path: str, via: Any = None, signed: bool = True) ->
         if relief.home_token():
             return await ask(api), None
         if signed:
-            await api.ensure_auth()  # (outside the wait below: a sign-in is not given up for a token)
+            await api.ensure_auth(patient=True)  # (outside the wait below: a sign-in is not given up for a token)
         token = TOKEN_WAIT.set(relief.URGENT_S if READ_URGENT.get() else relief.WAIT_S)
         try:
             return await ask(api), None
@@ -1901,7 +1976,7 @@ class ReadRelief:
 
         async def sign() -> None:
             try:
-                await client.ensure_auth()
+                await signed_ahead(client, PredictApi.AUTH_FRESH_S)
                 self.warm_error = ""
             except asyncio.CancelledError:
                 raise
@@ -2792,12 +2867,17 @@ class LiveTrader:
         RDM-CHECK-UNREADIES) — the ✓ no longer sits silently above /live check's 账户校验失败 note."""
         return f"（最近一次重读没读到：{self.account_reread}，沿用本次运行早先的核对）" if self.account_reread and self.account_checked else ""
 
+    def auth_note(self) -> str:
+        """What the API line adds while the sign-in's renewal fails (PredictApi.auth_note, 1.155.47); "" for a stand-in without one."""
+        note = getattr(self.api, "auth_note", None)
+        return note() if callable(note) else ""
+
     def summary_lines(self) -> list[str]:
         c = self.config
         lines = [f"钱包：{self.wallet.kind}｜下单账户 {short_addr(self.wallet.maker)}"
                  + (f"｜签名钱包 {short_addr(self.wallet.signer)}" if self.wallet.predict_account else "")
                  + f"｜{CHAIN_NAMES.get(c.live_chain, c.live_chain)}",
-                 ("API：已登录" + (f"（token 至 {core.stamp(self.api.jwt_exp * 1000, seconds=False)}）" if self.api.jwt_exp else "")
+                 ("API：已登录" + (f"（token 至 {core.stamp(self.api.jwt_exp * 1000, seconds=False)}）" if self.api.jwt_exp else "") + self.auth_note()
                   if not self.ready_error else f"API：未就绪：{self.ready_error}")
                  + ("" if c.predict_api_key else "｜未设置 PREDICT_API_KEY")]
         if self.wallet.predict_account:
@@ -2836,8 +2916,8 @@ class LiveTrader:
         if self.ready_error:
             rows.append({"k": "API", "v": f"未就绪：{self.ready_error}", "tone": "bad"})
         else:
-            rows.append({"k": "API", "v": "已登录" + (f"，token 至 {core.stamp(self.api.jwt_exp * 1000, seconds=False)}" if self.api.jwt_exp else "")
-                         + ("" if c.predict_api_key else "，未设置 PREDICT_API_KEY"), "tone": "ok" if c.predict_api_key else "warn"})
+            rows.append({"k": "API", "v": "已登录" + (f"，token 至 {core.stamp(self.api.jwt_exp * 1000, seconds=False)}" if self.api.jwt_exp else "") + self.auth_note()
+                         + ("" if c.predict_api_key else "，未设置 PREDICT_API_KEY"), "tone": "ok" if c.predict_api_key and not self.auth_note() else "warn"})
         if self.wallet.predict_account:
             rows.append({"k": "账户校验", "v": f"✗ {self.account_error}" if self.account_error else "✓ 私钥是这个 Predict 账户的控制钥匙" + self.account_reread_note(),
                          "tone": "bad" if self.account_error else "ok"})
@@ -3112,6 +3192,7 @@ class LiveBot(core.Bot):
         self.stall_noted: dict[str, float] = {}  # ...when its standing still was last told (monotonic)...
         self.stall_told: dict[str, int] = {}  # ...told and not said to go on again yet -> since when it stood still (bot clock, ms)...
         self.stall_cards: dict[tuple[str, str], float] = {}  # ...and the failing cards told (CardGuard's part and key) -> when (monotonic)
+        self.stall_rows: set[str] = set()  # ...and (1.155.47) the records told that the database does not take (Store.aside)
         self.preopen_began = 0.0  # when the pre-open mode's controller was last started (monotonic: preopen_start)
         self.live_wanted: set[str] = set()  # market ids a decision waited for (details read next step, whatever the edge)
         self.live_market_retry: dict[str, float] = {}  # market id -> monotonic time its details are asked for again after a failure
@@ -3153,7 +3234,6 @@ class LiveBot(core.Bot):
         # (1.155.14, a second re-check) the records whose read failed in this pass although the handler caught the error itself
         # (live_reconcile, live_cancel past the grace; live_recheck before the expiry backstop) or left the order to another
         # path (live_cancel): not looked at, for the hold above (live_sync_orders' one). 1.155.18: live_unread_now, each pass's own
-        self.live_auth_tried = -1e9  # monotonic time of the last sign-in renewal tried ahead of the token's expiry
         self.live_place_ms = 0       # the last step's placement time (sim_after_decide), for the phases
         self.preopen = None  # the pre-open quoting mode's controller while it runs (preopen_apply: PREOPEN_15M, on the page or in the environment)
         self.preopen_task: asyncio.Task | None = None
@@ -4219,13 +4299,14 @@ class LiveBot(core.Bot):
     # looking. The watchdog looks twice a minute; a part not in order for this long is told in the private chat whatever LIVE_NOTIFY
     # says ("stall" in LIVE_NOTE_MUST), each kind once an hour at the most, and once more when it goes on again; what was said to go on
     # and then stands still for STALL_RETOLD_S is told within the hour too: the last word on a part is not a wrong "恢复了" for long
-    STALL_AFTER_S = {"login": 300.0, "sync": 180.0, "step": 300.0, "card": 300.0, "ledger": 60.0, "snapshot": 180.0, "scan": 300.0}
+    STALL_AFTER_S = {"store": 30.0, "rows": 30.0, "login": 300.0, "sync": 180.0, "step": 300.0, "card": 300.0, "ledger": 60.0, "snapshot": 180.0, "scan": 300.0}
     STALL_FIRST_SNAPSHOT_S = 600.0   # ...a start's first account snapshot: minutes of pages with thousands of orders open
     STALL_NOTE_S = 3600.0            # a kind is told again this long after it was last told, at the soonest...
     STALL_RETOLD_S = 900.0           # ...or once it has stood still this long again after it was said to go on...
     STALL_CARD_AGAIN_S = 6 * 3600.0  # ...and the same failing cards after this long: a defect stays until the next version
     STALL_STEADY_S = 120.0           # the pre-open mode started again by itself: said once it has run this long, twice as long for each end before it within the hour
-    STALL_BACK = {"login": "Predict 登录恢复了", "sync": "原策略的订单核对恢复了", "step": "原策略的定时检查恢复了", "card": "之前反复出错的卡已 5 分钟没再出错",
+    STALL_BACK = {"store": "机器人的数据库又写得进了，之前没写进的都已补写", "rows": "之前写不进数据库的记录都写进去了",
+                  "login": "Predict 登录恢复了", "sync": "原策略的订单核对恢复了", "step": "原策略的定时检查恢复了", "card": "之前反复出错的卡已 5 分钟没再出错",
                   "ledger": "预挂的记录写入恢复了", "snapshot": "预挂的账户读取恢复了", "scan": "预挂的新场次读取恢复了"}  # what is said when it goes on again
 
     @staticmethod
@@ -4250,6 +4331,18 @@ class LiveBot(core.Bot):
     def stall_faults(self) -> list[dict]:
         """The cards that have failed for long enough to be told (Bot.card_faults)."""
         return [row for row in self.card_faults() if row["last"] - row["since"] >= self.STALL_AFTER_S["card"]]
+
+    def stall_store(self, now_ms: int) -> list[tuple[str, float, bool, str]]:
+        """The main database (1.155.47, the read-only audit's P2-012): nothing of it written any more, and the records no database takes
+        (Store.aside) — /diag alone said either: the owner learnt of it by a restart that knew nothing of the last hours."""
+        behind, aside, why = self.store.behind_s(), self.store.aside_rows(), self.stall_why
+        store = self.stall_look("store", now_ms, True, int(now_ms - behind * 1000), lambda span: (
+            f"⚠️ 机器人的数据库已经 {span}写不进{why(self.store.fault())}。成交、挂单的记录和改过的设置现在只在内存里，重启或重新部署会丢；"
+            "原策略先不下新单，挂着的单照常核对、照常撤。写得进去后自动补写，好了会告诉你。多半是数据盘满了：看 /diag 的“数据盘”一行，在 Railway 给这个服务的 Volume 扩容"))
+        rows = self.stall_look("rows", now_ms, True, int(now_ms - max((s for _, s in aside.values()), default=0.0) * 1000), lambda span: (
+            f"⚠️ 有 {len(aside)} 条记录写不进数据库，已单独放着，别的照常写入：{'、'.join(map(self.store.shown, list(aside)[:3]))}{' 等' if len(aside) > 3 else ''}"
+            f"{why(next(iter(aside.values()))[0])}。机器人运行时照常用它，重启后会没有"))
+        return [store, rows]
 
     def stall_trader(self, now_ms: int) -> list[tuple[str, float, bool, str]]:
         """The sign-in, and the original strategy's three: its orders read back, its step, its cards. Real trading paused, off or
@@ -4297,7 +4390,7 @@ class LiveBot(core.Bot):
         if self.stopping.is_set():
             return
         looks: list[tuple[str, float, bool, str]] = []
-        for part in (self.stall_trader, self.stall_preopen):
+        for part in (self.stall_store, self.stall_trader, self.stall_preopen):
             try:
                 looks += part(now_ms)
             except Exception as error:  # (its own: the other parts are looked at all the same)
@@ -4312,6 +4405,8 @@ class LiveBot(core.Bot):
                     continue
                 if kind == "card" and all(mono - self.stall_cards.get(card, -1e9) < self.STALL_CARD_AGAIN_S for card in cards):
                     continue  # the same cards, told some hours ago
+                if kind == "rows" and self.stall_rows >= set(self.store.aside_rows()):
+                    continue  # the same records, told already: they stay so until the restart
                 said.append((kind, words, int(now_ms - age * 1000)))
             elif (since := self.stall_told.get(kind)) is not None:
                 if now_ms - age * 1000 <= since + 1000:
@@ -4344,12 +4439,16 @@ class LiveBot(core.Bot):
                 cards = set()
             self.stall_noted.update(dict.fromkeys(told, mono))
             self.stall_cards.update(dict.fromkeys(cards, mono))
+            rows_before = self.stall_rows
+            if "rows" in told:
+                self.stall_rows = set(self.store.aside_rows())
             self.stall_told = told | self.stall_told  # (told before and still so: since when it was then)
 
             def undo() -> None:  # no chat took it: said again at the next look
                 for held, keys in ((self.stall_noted, told), (self.stall_told, told), (self.stall_cards, cards)):
                     for key in keys:
                         held.pop(key, None)
+                self.stall_rows = rows_before
             self.live_note_given_back("stall", undo)
 
     def stall_mode_down(self, key: str) -> None:
@@ -4746,9 +4845,9 @@ class LiveBot(core.Bot):
             # half a second at the worst, against 8 ms and 13 for its own write) — and on a thread kept for these waits
             # (core.store_wait), not one of the sixteen the Binance and Telegram requests share (asyncio.to_thread: with
             # every one of those held by a request at its timeout, the order stood in their queue)
-            mark = self.store.mark()
+            mark, own = self.store.mark(), (f"sim:{tid}",)  # (1.155.47: this record's write — not held back by another's that no database takes)
             flushing = time.monotonic()
-            flushed = await core.store_wait(self.store.reached, mark)  # the hash on disk before the request goes out: a crash in between is reconciled by it
+            flushed = await core.store_wait(self.store.reached, mark, self.store.FLUSH_SECONDS, own)  # the hash on disk before the request goes out: a crash in between is reconciled by it
             st["flush_ms"] = int((time.monotonic() - flushing) * 1000)  # the wait for the writer (live_latency, /diag: 落盘等待)
             # 1.122.0: the flush may have waited seconds — LIVE=off, a pause, the loss stop, a withdrawal by the express lane (the
             # record is "cancelling" then) may have come meanwhile: judged once more, as a pending order is, right before the request
@@ -4756,7 +4855,7 @@ class LiveBot(core.Bot):
                 return  # 1.138.0: finished where the withdrawal moved it, no backoff (1.138.1: before the flush's own failure is judged —
             #                 that reset it to pending and saved it back at the slot, its side's way blocked for good)
             if not flushed:
-                return self.live_unsend(tid, trade, f"数据库写入未完成（{self.store.write_error or '超时'}），暂不发单", now_ms)
+                return self.live_unsend(tid, trade, f"数据库写入未完成（{self.store.fault(own) or '超时'}），暂不发单", now_ms)
             st["state"] = "pending"
             gated_at = self.market.now_ms()  # (the price judged by the gate below: a taker's re-check inside the slot counts from here)
             if not self.live_send_gate(tid, trade, self.sim_trades(), now_ms, gated_at):
@@ -5118,7 +5217,7 @@ class LiveBot(core.Bot):
             await self.live_ensure_ready()  # real orders are followed to their end whatever the mode (LIVE=off included)
         if not self.live.signed_in:
             return  # 1.150.0: the sign-in is enough (LiveTrader.signed_in): the on-chain account check holds new orders, never these reads and cancels
-        await self.live_renew_auth()
+        self.live_renew_auth()
         self.live_test_sweep(now_ms)  # (1.155.18, P3-07: a test's order left resting, looked up beside the sync)
         # 1.155.18 (the sixth outside audit, P2-02): ...and the ones whose confirmed cancel's fills are still to read (fills_pending: read
         # beside the step, live_fills_reread). Only the records on their way were taken: a start that found the downtime's cancels
@@ -5178,21 +5277,12 @@ class LiveBot(core.Bot):
             self.live_late_last = {"s": time.monotonic() - started, "pages": pages}
         self.live_redeem_tick(now_ms)  # also on its own timer (live_redeem_loop): the step is not the only way a round starts
 
-    LIVE_AUTH_RENEW_S = 900  # the sign-in token is renewed this long before it expires, in the background
-
-    async def live_renew_auth(self) -> None:
-        """A token about to expire is renewed here, between the steps, rather than by the order that finds it expired
-        (that order then waited for two sign-in requests first). Tried once a minute at most; a failure is the next
-        request's to report."""
-        api = self.live.api
-        exp = float(getattr(api, "jwt_exp", 0) or 0)
-        if not getattr(api, "jwt", "") or not exp or not 0 < exp - time.time() < self.LIVE_AUTH_RENEW_S:
-            return
-        if time.monotonic() - self.live_auth_tried < 60:
-            return
-        self.live_auth_tried = time.monotonic()
-        with contextlib.suppress(Exception):
-            await api.authenticate()
+    def live_renew_auth(self) -> None:
+        """A token about to expire is renewed ahead, rather than by the order that finds it expired (that order then waited for two
+        sign-in requests first): once a minute at most, beside the step (PredictApi.renew_beside, 1.155.47 — awaited here before,
+        a sign-in that hung held the step, its orders and cancels, for its whole timeout)."""
+        if callable(renew := getattr(self.live.api, "renew_beside", None)):
+            renew(PredictApi.AUTH_AHEAD_S)
 
     def live_latency(self, last: int = 30) -> dict | None:
         """The order path of the last ``last`` real orders sent, in seconds (median and longest): 盘口→决策 (the book's
@@ -8487,8 +8577,8 @@ class LiveBot(core.Bot):
                 self.store.put(sent_key, {"at": now_ms, "tx": str(tx_hash), "amount": str(amount), "title": title, "outcome": name,
                                           "neg_risk": neg, "yield_bearing": yb, "maker": self.live.wallet.maker, **({"predict": True} if predict else {}),
                                           **({"gas_price": int(signed)} if isinstance(signed, int) else {})})
-                if not await asyncio.to_thread(self.store.flush):
-                    raise TxNotSent(f"领取记录没写进数据库（{self.store.write_error or '超时'}），交易没发出")
+                if not await asyncio.to_thread(self.store.flush, self.store.FLUSH_SECONDS, (sent_key,)):
+                    raise TxNotSent(f"领取记录没写进数据库（{self.store.fault((sent_key,)) or '超时'}），交易没发出")
             tried.add(key)
             try:
                 # (a stand-in chain without the note: its redeem as before)
@@ -9131,7 +9221,7 @@ class LiveBot(core.Bot):
         if action == "pause":
             why = " ".join(a for a in args if a).strip() or "手动暂停"
             # (1.154.26: the pause is the store's record alone — queued, not yet written, a restart forgets it: control_durable)
-            unkept = await self.control_durable(self.live_pause_write(why, now_ms))
+            unkept = await self.control_durable(self.live_pause_write(why, now_ms), ("live:paused",))
             # 1.155.10 (outside audits, 12-04: A §4 4a): what the pause does to each order path's resting orders — "已有挂单保留"
             # was the model trader's alone: the pre-open mode withdraws its pairs on a pause (Controller.withdrawing, PREOPEN.md),
             # and the rule taker sends nothing new (its orders' unfilled rest is withdrawn within seconds of their answer anyway)
@@ -9663,9 +9753,9 @@ class LiveBot(core.Bot):
             self.store.put(self.LIVE_TEST_OPEN, {**kept, str(digest).lower(): {k: record.get(k) for k in ("at", "market", "order_id", "shares", "expires_ms")}})
             # 1.154.76 (an outside audit, P2-5): ...and waited for. The store on disk queues a put and never raises a write that fails
             # later (a full disk): the guard above caught nothing there. On disk before the request, as a live order's hash is
-            mark = self.store.mark()
-            if not await core.store_wait(self.store.reached, mark):
-                raise core.RemoteError(self.store.write_error or "写入超时")
+            mark, noted = self.store.mark(), ("live:test", self.LIVE_TEST_OPEN)
+            if not await core.store_wait(self.store.reached, mark, self.store.FLUSH_SECONDS, noted):
+                raise core.RemoteError(self.store.fault(noted) or "写入超时")
         except Exception as error:
             # 1.154.72 (an outside audit, P1-4): not written — not sent: an order resting ten minutes that no record knows of
             # after a restart is what writing it first is for (it used to be sent all the same)
@@ -9855,9 +9945,9 @@ class LiveBot(core.Bot):
         try:  # (as /live test: its hash on disk before the request — an answer lost is found again by it)
             self.store.put("live:test", {**test, "text": lines[0] + "\n（发送中，结果未知）"})
             self.store.put(self.LIVE_TEST_OPEN, {**kept, digest: {k: test.get(k) for k in ("at", "market", "order_id", "shares", "expires_ms", "protocol")}})
-            mark = self.store.mark()
-            if not await core.store_wait(self.store.reached, mark):
-                raise core.RemoteError(self.store.write_error or "写入超时")
+            mark, noted = self.store.mark(), ("live:test", self.LIVE_TEST_OPEN)
+            if not await core.store_wait(self.store.reached, mark, self.store.FLUSH_SECONDS, noted):
+                raise core.RemoteError(self.store.fault(noted) or "写入超时")
         except Exception as error:
             with contextlib.suppress(Exception):
                 self.store.put(self.LIVE_TEST_OPEN, kept)
@@ -10068,7 +10158,7 @@ class LiveBot(core.Bot):
             # (1.154.76, an outside audit, P0-3: the pre-open book is withdrawn by that command — live_cancel_others — once; the stop
             # withdrew it a second time after it, the same removals sent again and a big book's wait doubled)
             second = await self.live_cancel_command(["all"], now_ms)
-            unkept = await self.control_durable(mark)  # not in the database yet: said, and no green toast
+            unkept = await self.control_durable(mark, ("live:paused",))  # not in the database yet: said, and no green toast
             if unkept:
                 first += "\n" + self.control_unkept(unkept, self.PAUSE_BACK)
             text = f"{first}\n{second}"
@@ -12129,8 +12219,10 @@ class LiveBot(core.Bot):
     def loose_tasks(self) -> list[asyncio.Task]:
         """Bot.loose_tasks, and the real trader's own (1.155.18, the sixth outside audit, P2-12): the account's chain reads
         (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
-        none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end."""
+        none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end. 1.155.47:
+        and any client's sign-in renewed beside its requests (PredictApi.renew_beside)."""
         own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping")]
+        own += [task for task in PredictApi.RENEWALS if task.get_loop() is asyncio.get_running_loop()]
         return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
     # --- 规则吃单 (rules.py, 1.153.0) ------------------------------------------------------------------------------------------

@@ -2583,7 +2583,7 @@ async def flush_rechecks():
         for case in ("off", "withdrawn", "clear"):
             bot = make_bot(SIM_WAYS="taker")
             await bot.live_prepare(); await bot.live_prefetch(NOW)
-            def flush(mark=0, timeout=10.0, bot=bot, case=case):
+            def flush(mark=0, timeout=10.0, keys=None, bot=bot, case=case):
                 if case == "off":
                     bot.control_set({"LIVE": "off"})
                 elif case == "withdrawn":
