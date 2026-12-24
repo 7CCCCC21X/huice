@@ -5,14 +5,16 @@ asked, the other cards' passes were cut short, no known window was read again �
 market Predict could not answer for so kept its card's later windows, and every level waiting to be quoted again, off the book until
 it had begun.
 
-Here: a failure is the window's own once another window's read has been answered between two of its failures; the passes then go
-past it and it is asked beside them — at every pass at first, then up to once a minute; nothing waits for its answer, however long
-it hangs. While nobody is answered it is Predict that is down: nothing is put off, no known window is read again, as before. A rate
-limit ends the pass, as before. Entirely offline.
+Here: a pass goes past a window whose last read failed, which is asked beside the passes — 0.4 s after a failure at first, then after a
+twentieth of the time it has failed for, a minute at the most; nothing waits for its answer, however long it hangs. It is the window's
+own trouble once another window's read has been answered between two of its failures. While nobody is answered it is Predict's: the
+passes ask for the first window and end there, as before, but for one every half minute that goes past what failed; no known window is
+read again. A rate limit ends the pass, as before. Entirely offline.
 
 Run: python tests/test_scan_faults.py
 """
 import asyncio
+import collections
 import pathlib
 import sys
 import time
@@ -68,6 +70,12 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.api.call = call
         return ctl
 
+    def fault(self, n: int, stem: str = "btc", **more) -> dict:
+        """What read_faults holds of a window that failed on its own (asked beside the passes at once, unless said otherwise)."""
+        rolling = next(r for r, _ in p.window_starts(self.clock.ms, self.ctl.owner.config, self.ctl.settings) if r.key == f"{stem.upper()}-15M")
+        return {"own": 1, "answered": 0, "since": self.clock.ms, "rolling": rolling, "start": NOW + n * QUARTER, "probe": True, "met": 0, "until": 0,
+                "at": self.clock.ms, "why": "w", "name": "n", **more}
+
     async def asyncTearDown(self):
         if self.ctl is not None:
             for task in list(self.ctl.reads_apart.values()):
@@ -81,12 +89,17 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.ctl.account_at = self.clock.ms
         self.asked.clear()
         await self.ctl.discover(probe_only=probe_only)
+        self.assertIsNone(self.ctl.apart_task, "over with the pass")
         await self.beside()
         return list(self.asked)
 
     async def beside(self) -> None:
         if self.ctl.reads_apart:
             await asyncio.wait(self.ctl.reads_apart.values(), timeout=0.05)
+
+    def levels(self) -> list[str]:
+        """The levels waiting to be placed, one by one."""
+        return [key for _, key, _ in self.ctl.queue._queue] + list(self.ctl.parked)
 
     def queued(self) -> set[str]:
         return {key for key in self.ctl.queued if "#" not in key}
@@ -121,8 +134,8 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ctl.faulty(slug(1)))
 
     async def test_several_bad_ones_in_a_row(self):
-        """Three bad windows one after the other. With another card answered each pass gets one further; a card alone, where a pass goes
-        past one on a doubt and no more, gets beyond them with the minute's full scans."""
+        """Three bad windows one after the other. With another card answered each pass gets one further. A card alone, where two failures
+        in a row are Predict's trouble for all it knows, gets one further every half minute — and then to the day's end at once."""
         ctl = self.scan(stems=("btc", "eth"))
         self.bad.update({slug(n): BOOM for n in (1, 2, 3)})
         self.api.unlisted |= {slug(n, "eth") for n in range(3, 25)}  # (its next listing awaited: a "not listed" at every pass is an answer)
@@ -132,16 +145,123 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         await self.asyncTearDown()
         ctl = self.scan()
         self.bad.update({slug(n): BOOM for n in (1, 2, 3)})
-        for _ in range(3):
-            self.assertLessEqual(len(await self.step(500)), 2, "nobody answered: two windows a card and pass, no more")
-        self.assertEqual(self.queued(), set())
-        for _ in range(2):
-            ctl.full_scan_ms = 0
-            await self.step(500)
+        began, passes = self.clock.ms, []
+        while not self.queued() and self.clock.ms - began < 5 * p.READ_DOUBT_MS:
+            passes.append(await self.step(500))
         self.assertEqual(self.queued(), {slug(n) for n in range(4, 25)})
+        self.assertLessEqual(self.clock.ms - began, 2 * p.READ_DOUBT_MS + 2_000)
+        self.assertEqual([len(asked) for asked in passes[2:-1]], [1] * (len(passes) - 3), "nobody answered: a window a pass, no more")
+        self.assertEqual([asked[0] for asked in passes[2:-1] if asked[0] != slug(1)], [slug(3)], "...the first one, but for the pass that goes past it")
         for _ in range(4):
             await self.step(6_000)
         self.assertEqual([ctl.faulty(slug(n)) for n in (1, 2, 3)], [True] * 3)
+
+    async def test_one_failure_at_a_start(self):
+        """A day of every card to read is minutes of one pass, and one failure ends its card's part of it: the card is taken up again while
+        the others are read for, the window itself asked again beside them — neither left to the pass after this one."""
+        ctl = self.scan(stems=("btc", "eth"))
+        ctl.full_scan_ms = 0  # (every card read for by itself)
+        tries = []
+
+        async def once():
+            tries.append(1)
+            if len(tries) == 1:
+                raise BOOM
+
+        async def slow():
+            self.clock.ms += 100
+            await asyncio.sleep(0.02)
+        self.bad.update({slug(1): once, **{slug(n, "eth"): slow for n in range(1, 25)}})
+        was, (p.READ_AGAIN_S, p.READ_APART_S) = (p.READ_AGAIN_S, p.READ_APART_S), (0.06, 0.03)
+        try:
+            asked = await self.step(500)
+        finally:
+            p.READ_AGAIN_S, p.READ_APART_S = was
+        self.assertEqual((len(self.queued()), asked.count(slug(1)), len(asked)), (48, 2, 49))
+        others = asked.index(slug(18, "eth"))
+        self.assertLess(asked.index(slug(24)), others)
+        self.assertLess(len(asked) - 1 - asked[::-1].index(slug(1)), others)
+
+    async def test_a_pass_is_over_when_nobody_else_is_read_for(self):
+        """...but with no other card left to read for, the pass is over at once — the next one begins with that card —, whether the sentinel's
+        read failed or a card's that follows it."""
+        went = set()
+        for turn in (0, 1):
+            ctl = self.scan(1, stems=("btc", "eth"))
+            ctl.probe_turn = turn
+            self.bad[slug(1)] = BOOM
+            began = time.monotonic()
+            went.add(tuple(await self.step(500, probe_only=True)))
+            self.assertLess(time.monotonic() - began, p.READ_AGAIN_S / 2)
+            await self.asyncTearDown()
+        self.ctl = None
+        self.assertEqual(went, {(slug(1),), (slug(1, "eth"), slug(2, "eth"), slug(1))})
+
+    async def test_a_listing_that_failed_is_asked_for_with_the_listings(self):
+        """Later ones of its card found since, it is no window beyond the card's known listing any more. It is asked for with the listings
+        all the same — the known windows are not read while a long queue waits, or a listing is expected —, and is one when answered."""
+        ctl = self.scan(stems=("btc", "eth"))
+        self.bad[slug(2)] = BOOM
+        for _ in range(4):
+            await self.step(500)
+        self.assertEqual((ctl.listed_by_card["BTC-15M"], self.queued() >= {slug(1), slug(24)}), (NOW + 24 * QUARTER, True))
+        self.assertEqual(await self.step(500, probe_only=True), [slug(2)])
+        self.assertTrue(ctl.read_faults[slug(2)]["probe"])
+        # not while its card is held near the start, nor for a day the card is stopped
+        for held in (ctl.card_holds, ctl.card_stop_until):
+            held["BTC-15M"] = "x" if held is ctl.card_holds else NOW + 24 * 60 * MIN
+            near, p.CARD_HOLD_NEAR_MS = p.CARD_HOLD_NEAR_MS, 60 * MIN
+            try:
+                self.assertEqual(await self.step(500, probe_only=True), [])
+            finally:
+                p.CARD_HOLD_NEAR_MS = near
+                del held["BTC-15M"]
+        self.bad.clear()
+        self.assertEqual(await self.step(500, probe_only=True), [slug(2)])
+        self.assertTrue(next(c for _, key, c in ctl.queue._queue if key == slug(2))["fresh"])
+        self.assertEqual(await self.step(500, probe_only=True), [])
+
+    async def test_it_is_not_queued_twice(self):
+        """Nobody answered: the pass asks for the window itself. Somebody is, meanwhile, and it is asked for beside the pass at once as well:
+        the two answers queue its levels once, whichever comes first."""
+        for known, env, (n, k) in ((0, {}, (1, 9)), (24, {}, (2, 1)), (24, FAST, (2, 1))):
+            for waits in ([0.25, 0.02], [0.12, 0.25]):
+                with self.subTest(known=known, fast=bool(env), waits=waits):
+                    ctl = self.scan(stems=("btc", "eth"), known=known, **env)
+                    ctl.full_scan_ms = 0
+                    first, other, left = slug(n), slug(k, "eth"), list(waits)
+                    if known:  # (nothing left to quote but these two; the other one, sooner, begun beside the pass before it comes to the first)
+                        ctl.queued |= {slug(i, s) for i in range(1, 25) for s in ("btc", "eth")} - {first, other}
+
+                    async def slow():
+                        await asyncio.sleep(left.pop(0))
+                    self.bad.update({first: slow})
+                    ctl.reads_unanswered, ctl.read_doubt_ms = 2, NOW + 60 * MIN
+                    ctl.read_faults.update({first: self.fault(n, own=0, probe=not known, until=NOW + MIN), other: self.fault(k, "eth", probe=not known)})
+                    ctl.fast_reads = lambda: 8  # (room for the two beside the pass)
+                    was, p.READ_APART_S = p.READ_APART_S, 0.02
+                    try:
+                        await self.step(6_000)
+                        await asyncio.sleep(0.2)
+                    finally:
+                        p.READ_APART_S = was
+                    self.assertEqual((self.asked.count(first), left), (2, []))
+                    keys = [k for k in self.levels() if k.split("#")[0] == first]
+                    self.assertEqual((len(keys), len(set(keys))), (len(set(keys)), len(keys)))
+                    self.assertIn(first, keys)
+                    await self.asyncTearDown()
+                    self.ctl = None
+
+    async def test_many_that_failed_in_an_outage_are_read_by_the_passes(self):
+        """Predict back: what failed meanwhile, a window or a hundred, is read by the passes at their pace again, not one after the other
+        beside them."""
+        ctl = self.scan(stems=("btc", "eth"))
+        for n in range(1, 25):
+            ctl.read_faults[slug(n)] = self.fault(n, own=0, until=NOW + MIN)
+        ctl.reads_unanswered, ctl.read_doubt_ms = 60, NOW + 60 * MIN
+        await self.step(500)
+        await self.step(500)
+        self.assertEqual((len(self.queued()), ctl.read_faults), (48, {}))
 
     async def test_the_known_windows_are_read_again_beside_a_bad_listing(self):
         """The levels waiting to be quoted again (known windows) came last in a pass: a bad listing kept every one of them waiting."""
@@ -156,18 +276,56 @@ class Scan(unittest.IsolatedAsyncioTestCase):
                 self.ctl = None
 
     async def test_how_often_it_is_asked(self):
-        """At every pass at first — a listing Predict is still putting together is found no later than before — then two seconds after
-        a failure, twice as long each time, a minute at the most."""
-        ctl = self.scan(1, stems=("btc", "eth"))
-        self.bad[slug(1)] = BOOM
+        """At every pass at first — a listing Predict is still putting together is found no later than before — then after a twentieth of
+        the time it has failed for, a minute at the most: found that much late at the worst."""
+        ctl = self.scan(1, 2, 3, 4, stems=("btc", "eth"), known=3)
+        self.bad[slug(4)] = BOOM
         times = []
-        for _ in range(700):
-            if slug(1) in await self.step(500, probe_only=True):
+        for pace, many in ((500, 60), (5_000, 540)):
+            for _ in range(many):
+                if slug(4) in await self.step(pace, probe_only=True):
+                    times.append((self.clock.ms, pace))
+        began, gaps = times[0][0], [(a, b - a, pace) for (a, _), (b, pace) in zip(times, times[1:])]
+        for at, gap, pace in gaps:
+            wait = min(p.SKIP_RETRY_MS, max(p.READ_APART_MS, (at - began) // 20))
+            self.assertTrue(wait <= gap < wait + pace, (at - began, wait, gap))
+        self.assertEqual([gap for _, gap, _ in gaps[:19]], [500] * 19)
+        self.assertGreaterEqual([gap for _, gap, _ in gaps].count(p.SKIP_RETRY_MS), 5)
+        self.assertTrue(ctl.faulty(slug(4)))
+
+    async def test_an_outage_is_no_failing_of_its_own(self):
+        """The time nobody was answered counts for nobody: what failed then is asked for at once, and as often as at first."""
+        ctl = self.scan(1, 2, 3, 4, stems=("btc", "eth"), known=3)
+        self.bad["*"] = BOOM
+        for _ in range(100):
+            await self.step(2_000)
+        self.bad.clear()
+        self.bad[slug(4)] = BOOM
+        times = []
+        for _ in range(20):
+            if slug(4) in await self.step(500):
                 times.append(self.clock.ms)
-        gaps = [b - a for a, b in zip(times, times[1:])]
-        self.assertEqual((gaps[:11], gaps[11:]), ([500] * 11, [2_000, 4_000, 8_000, 16_000, 32_000] + [60_000] * (len(gaps) - 16)), "ten tries as its own, the one before told nothing")
-        self.assertGreaterEqual(gaps.count(60_000), 3)
-        self.assertTrue(ctl.faulty(slug(1)))
+        self.assertEqual([b - a for a, b in zip(times, times[1:])], [500] * (len(times) - 1))
+        self.assertGreaterEqual(len(times), 19)
+        self.assertEqual((ctl.silent(), ctl.faulty(slug(4))), (False, True))
+
+    async def test_one_that_failed_through_an_outage(self):
+        """One known to fail on its own before the outage: its wait goes on growing in it, and it is asked for at once when that is over."""
+        ctl = self.scan(1, 2, 3, 4, stems=("btc", "eth"), known=3)
+        self.bad[slug(4)] = BOOM
+        for _ in range(4):
+            await self.step(500)
+        self.bad["*"] = m.RemoteError("HTTP 502: Bad Gateway")
+        for _ in range(300):
+            await self.step(2_000)
+        fault = ctl.read_faults[slug(4)]
+        self.assertGreater(fault["until"] - fault["at"], 25_000)
+        fault["until"] = self.clock.ms + 60_000
+        self.bad.clear()
+        await self.step(500)
+        self.assertEqual(ctl.read_faults.get(slug(4), {"until": 0})["until"], 0, "asked for again as the first answer is there")
+        await self.step(500)
+        self.assertIn(slug(4), self.queued())
 
     async def test_a_listing_half_made_is_found_as_soon_as_it_answers(self):
         """The first seconds of a listing, Predict answering an error for it: found by the first pass after they are over."""
@@ -207,7 +365,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
     async def alone(self, how, **env):
         """A card with one window in the range, that one known to fail on its own, and what its read does now."""
         ctl = self.scan(1, PREOPEN_AHEAD_MINUTES="20", **env)
-        ctl.read_faults[slug(1)] = {"own": 1, "answered": 0, "until": 0, "at": NOW, "start": NOW + QUARTER, "why": "w", "name": "n"}
+        ctl.read_faults[slug(1)] = self.fault(1)
         if how is not None:
             self.bad[slug(1)] = how
         return ctl
@@ -253,6 +411,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             await self.step(500)
         self.bad[slug(1)] = hangs
+        ctl.read_faults[slug(1)]["until"] = 0  # (due: the test's clock stands still while the mode runs)
         run = asyncio.create_task(ctl.run())
         try:
             for _ in range(500):
@@ -343,25 +502,52 @@ class Scan(unittest.IsolatedAsyncioTestCase):
 
     # --- Predict down, or the key held back -------------------------------------------------------------------------------------
     async def test_predict_down_puts_nothing_off(self):
-        """No read answered at all: the sentinel's next window and the one after it asked at every pass — in the minute's full scan every
-        card's, up to MISS_STOP windows further — no known window read again, and all of it is found by the first passes answered."""
+        """No read answered at all: a pass asks for the first window alone — in the minute's full scan for every card's — and ends there, as it
+        did; once every half minute one goes past what failed and asks for the next. No known window is read again, one trouble is said
+        once, and all of it is found by the first passes answered."""
         cards = ("btc", "eth", "bnb")
         ctl = self.scan(stems=cards, known=4)
         self.bad["*"] = m.RemoteError("HTTP 502: Bad Gateway")
-        most = 0
-        for _ in range(120):
+        past = collections.Counter()
+        for turn in range(120):
             full = self.clock.ms + 2_000 - ctl.full_scan_ms >= p.FULL_SCAN_MS
             asked = await self.step(2_000)
-            self.assertLessEqual(len(asked), len(cards) * (p.MISS_STOP + 1) if full else 2, asked)
-            most = max(most, len(asked))
+            self.assertEqual(len(asked), len(cards) if full else 1, (turn, asked))
             self.assertFalse(set(asked) & {slug(k, s) for s in cards for k in range(1, 5)}, "a known window read while nothing is answered")
             self.assertIn("；停在 ", ctl.scan_note)
-        self.assertGreater(most, 2)
-        self.assertEqual((set(f["until"] for f in ctl.read_faults.values()), ctl.faults_line()), ({0}, ""))
+            past.update(s for s in asked if s not in {slug(5, c) for c in cards})
+        self.assertTrue(240_000 // p.READ_DOUBT_MS - 2 <= sum(past.values()) <= 240_000 // p.READ_DOUBT_MS + 2, past)
+        self.assertEqual(max(past.values()), 1, "a further one each time")
+        self.assertEqual((ctl.faults_line(), len(ctl.errors)), ("", 1))
         self.bad.clear()
         await self.step(2_000)
         await self.step(2_000)
         self.assertLessEqual({slug(k, s) for s in cards for k in range(1, 25)}, self.queued())
+
+    async def test_another_trouble_in_an_outage_is_said(self):
+        ctl = self.scan()
+        for error, many in ((BOOM, 3), (m.RemoteError("HTTP 502: Bad Gateway"), 3), (BOOM, 3)):
+            self.bad["*"] = error
+            for _ in range(many):
+                await self.step(500)
+        tail = slug(1).rsplit("-", 1)[-1]
+        self.assertEqual([text for _, text in ctl.errors], [f"扫描 {tail}：HTTP 500: boom", f"扫描 {tail}：HTTP 502: Bad Gateway", f"扫描 {tail}：HTTP 500: boom"])
+
+    async def test_an_outage_without_an_answer(self):
+        """Each read hanging until the client gives it up: the discovery's own mark (scanned_ms) stays where the last answer left it — with
+        every window left to a read beside the pass too — for the owner is told by it that no new window can be read."""
+        ctl = self.scan(1, 2, PREOPEN_AHEAD_MINUTES="30")
+        await self.step(500)
+        self.api.unlisted |= {slug(1), slug(2)}
+        ctl.listed_by_card.clear()
+        ctl.queued.clear()
+        while not ctl.queue.empty():
+            ctl.queue.get_nowait()
+        mark = ctl.scanned_ms
+        self.bad["*"] = m.RemoteError("timeout: 12 s")
+        for _ in range(60):
+            await self.step(12_000)
+        self.assertEqual((ctl.scanned_ms, ctl.silent()), (mark, True))
 
     async def test_predict_down_between_two_answered_passes(self):
         """Down after a pass that was answered: judged by the pass itself — the known windows are left alone, the note says where it stopped."""
@@ -375,8 +561,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.assertIn("；停在 ", ctl.scan_note)
 
     async def test_predict_down_says_nothing_more_of_a_bad_one(self):
-        """A window that failed on its own, then nobody answered: its failures count no further — it is not put off for them, and is found
-        by the first pass answered."""
+        """A window that failed on its own, then nobody answered: its failures count no further, and it is found once somebody is."""
         ctl = self.scan(1, stems=("btc", "eth"))
         self.bad[slug(1)] = BOOM
         for _ in range(3):
@@ -384,11 +569,12 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.bad["*"] = m.RemoteError("HTTP 502: Bad Gateway")
         await self.step(500)
         own = ctl.read_faults[slug(1)]["own"]
-        for _ in range(3 * p.READ_APART_TRIES):
-            self.assertIn(slug(1), await self.step(500))
-        self.assertEqual((ctl.read_faults[slug(1)]["own"], ctl.read_faults[slug(1)]["until"]), (own, 0))
+        for _ in range(30):
+            await self.step(500)
+        self.assertEqual(ctl.read_faults[slug(1)]["own"], own)
         self.bad.clear()
-        await self.step(500)
+        for _ in range(2):
+            await self.step(500)
         self.assertIn(slug(1), self.queued())
 
     async def test_a_rate_limit_ends_the_pass(self):
@@ -414,7 +600,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         try:
             ctl.read_faults.clear()
             st = dict(ctl.scan_state, stopped="")
-            ctl.read_failed(next(r for r, _ in p.window_starts(NOW, ctl.owner.config, ctl.settings)), NOW + 7 * QUARTER, slug(7), BOOM, st)
+            ctl.read_failed(self.fault(7)["rolling"], NOW + 7 * QUARTER, slug(7), BOOM, st)
             self.assertEqual((bool(st["stopped"]), ctl.read_faults), (True, {}))
         finally:
             ctl.api.blocked_until = 0.0
@@ -438,21 +624,27 @@ class Scan(unittest.IsolatedAsyncioTestCase):
                 self.ctl = None
 
     async def test_no_known_window_answered_ends_the_pass(self):
-        """Two failures in a row one after the other, a whole group's side by side: Predict's trouble, the rest left for the next pass."""
+        """Two failures in a row one after the other, a whole group's side by side: Predict's trouble, the rest left for the next pass —
+        and the one after that asks for the first alone, until somebody is answered."""
         for env, first in (({}, 2), (FAST, p.FAST_REREAD_SIDE)):
             with self.subTest(fast=bool(env)):
                 ctl = self.scan(known=24, **env)
                 self.bad.update({slug(n): BOOM for n in range(1, 25)})
-                asked = await self.step(6_000)
-                self.assertEqual(asked, [slug(n) for n in range(1, first + 1)])
+                self.assertEqual(await self.step(6_000), [slug(n) for n in range(1, first + 1)])
                 self.assertIn("；停在 ", ctl.scan_note)
-                # one answered between two failures: neither ends it
+                self.assertEqual(await self.step(6_000), [slug(n) for n in range(1, 2 if not env else first + 1)])
+                self.assertEqual((ctl.faults_line(), len(ctl.errors)), ("", 1))
                 self.bad.clear()
+                for _ in range(8):
+                    await self.step(6_000)
+                self.assertEqual(self.queued(), {slug(n) for n in range(1, 25)})
+                await self.asyncTearDown()
+                # one answered between two failures: neither ends it
+                ctl = self.scan(known=24, **env)
                 self.bad.update({slug(1): BOOM, slug(3): BOOM})
-                ctl.read_faults.clear()
                 await self.step(6_000)
                 self.assertNotIn("停在", ctl.scan_note)
-                self.assertEqual(len(self.queued()), 6 if not env else 22)
+                self.assertEqual(len(self.queued()), p.DISCOVER_READS - 2 if not env else 22)
                 await self.asyncTearDown()
                 self.ctl = None
 
@@ -556,7 +748,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         line = f"\n⚠️ 单独读不到的场次：1 场（BTC 15分 {p.when(NOW + QUARTER, NOW)}：HTTP 500: boom）——单独重试，最长每 60 秒一次，读到就挂；别的场次照常\n最近问题："
         self.assertIn(line, ctl.status())
         for n in (2, 3, 4):
-            ctl.read_faults[slug(n)] = {"own": 1, "answered": 0, "until": 0, "at": self.clock.ms, "start": NOW + n * QUARTER, "why": f"w{n}", "name": f"n{n}"}
+            ctl.read_faults[slug(n)] = self.fault(n, why=f"w{n}", name=f"n{n}")
         self.assertTrue(ctl.faults_line().startswith("\n⚠️ 单独读不到的场次：4 场（BTC 15分 ") and "；n2：w2；n3：w3；…）" in ctl.faults_line(), ctl.faults_line())
 
     async def test_two_of_them_are_said_once_each(self):
@@ -582,12 +774,12 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.clock.ms += 5 * p.SKIP_RETRY_MS + 1_000
         ctl.faults_over()
         self.assertEqual(ctl.read_faults, {}, "nobody asked for five minutes")
-        ctl.read_faults[slug(1)] = {"own": 1, "answered": 0, "until": 0, "at": self.clock.ms, "start": NOW + QUARTER, "why": "w", "name": "n"}
+        ctl.read_faults[slug(1)] = {"start": NOW + QUARTER, "at": self.clock.ms}
         ctl.faults_over()
         self.assertIn(slug(1), ctl.read_faults)
         ctl.read_faults[slug(1)]["at"] = NOW + QUARTER
         await self.step(NOW + QUARTER - self.clock.ms)
-        self.assertEqual(ctl.read_faults, {}, "begun: the first pass after that forgets it")
+        self.assertNotIn(slug(1), ctl.read_faults, "begun: the first pass after that forgets it")
 
     async def test_a_trouble_after_the_answer_is_noted(self):
         """The answer beside the passes sets a write going that is refused: noted as the discovery's own trouble, nothing left hanging."""

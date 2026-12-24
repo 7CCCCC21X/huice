@@ -6,7 +6,8 @@ Predict, a BNB node or Telegram).
   trimmed, on any market; the look for an order that cannot be found (live_unexplained); /live fills; the review page's list.
 - The row is left out and said (/live's errors once as it changes, /diag, /live fills, the review page); its market's records are not
   trimmed or re-priced on what the other rows say; every other market goes on as usual.
-- An order that cannot be found on that very market is not ended "filled nothing": the row may be its fill.
+- An order that cannot be found on that very market is not ended "filled nothing": the row may be its fill; and the money kept for a
+  cancelled order whose fills were never read back stays kept until its market's rows can be read.
 
 Run: python tests/test_bad_position.py
 """
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
 import live as L
+import main as m
 
 _src = (ROOT / "tests" / "test_audit7_c.py").read_text(encoding="utf-8").split("\nasync def run() -> None:")[0]
 A: dict = {"__file__": str(ROOT / "tests" / "test_audit7_c.py"), "__name__": "test_audit7_c_head"}
@@ -155,6 +157,46 @@ async def said_once() -> None:
     assert not bot.live_murky and len(said()) == 2, (bot.live_murky, said())
 
 
+async def said_once_a_market() -> None:
+    """The same market's rows in another order, or one's amount moving, is no news: a word about it was one a minute."""
+    bot, t = await taker()
+    ended(bot, t, 50)
+    positions(bot, up=50)
+    said = lambda: [x for x in bot.live_errors if "读不懂" in x]
+    good = list(bot.live.api.positions_rows)
+    for k in range(6):
+        two = [odd("YES", 7 + k), odd("NO", 2, 555, "No")]
+        bot.live.api.positions_rows = [*good, *(two if k % 2 else two[::-1])]
+        await checks(bot, TNOW + (2 + 2 * k) * MIN, 1)
+        assert bot.live_murky == {"555": "甲市场 / No：分不出是哪一边（写的是 'NO'）"}, (k, bot.live_murky)
+    assert len(said()) == 1, said()
+
+
+async def money_kept() -> None:
+    """A cancelled order whose fills were never read back: the money kept for what it may have filled is let go of once a check has
+    looked at its market — not by one that passed over a row there. Another market's odd row holds nothing."""
+    for market, before in ((101, 50.0), (555, 0.0)):
+        bot, t = await taker()
+        fake, now, oid = bot.live.api, TNOW + 15 * MIN, t["live"]["order_id"]
+        bot.market.now = now
+        fake.fill(oid, 100, price=0.5)
+        fake.open.pop(oid)["status"] = "CANCELLED"
+        stale = int(time.time() * 1000) - m.FILLS_PENDING_MAX_MS - MIN
+        t["live"].update(state="done", final="cancelled", fills_unread=stale, fills_unread_at=now)
+        t.update(status="cancelled", shares=0.0, unfilled=100.0)
+        bot.sim_save([(TID, t)])
+        fake.order = lambda o, h="": asyncio.sleep(0, None)  # (Predict knows it no more)
+        assert abs(bot.live_reserved(t) - 50.0) < 1e-9, bot.live_reserved(t)
+        good = list(fake.positions_rows)
+        fake.positions_rows = [*good, odd("YES", 100, market, "Up", "恒生指数" if market == 101 else "甲市场")]
+        await checks(bot, now + 30_000, 1)
+        assert abs(bot.live_reserved(t) - before) < 1e-9, (market, bot.live_reserved(t))
+        assert bool(t["live"].get("fills_unread_checked")) == (not before), (market, t["live"])
+        fake.positions_rows = good
+        await checks(bot, now + 2 * MIN, 1)
+        assert not bot.live_reserved(t) and bot.store.get(f"sim:{TID}")["live"].get("fills_unread_checked"), (market, bot.live_reserved(t))
+
+
 async def whole_step() -> None:
     """Through the step's own sync: no failure noted, the late fill booked."""
     bot, t = await taker()
@@ -198,7 +240,8 @@ async def unknown_other_side() -> None:
 
 async def unknown_here() -> None:
     """A row of its own market that does not say what it holds: the record waits, reserved, and says why — never "filled nothing"."""
-    for row in (odd("YES", 40, 101, "Up", "恒生指数"), odd(None, 40, 101, "Up", "恒生指数"), {**odd(1, 40, 101, "Up", "恒生指数"), "amount": "4e19"}):
+    for row in (odd("YES", 40, 101, "Up", "恒生指数"), odd(None, 40, 101, "Up", "恒生指数"),
+                *({**odd(1, 40, 101, "Up", "恒生指数"), "amount": amount} for amount in ("4e19", "", None))):
         bot, t = await taker()
         ended(bot, t, 0)
         now = TNOW + 15 * MIN
@@ -281,12 +324,14 @@ def the_row() -> None:
         assert side(row) == ("101", 0) and unread(row).startswith("分不出是哪一边"), (bad, side(row), unread(row))
     for none in ({}, {"indexSet": None}, {"indexSet": ""}, {"indexSet": 0}, None, "Up"):
         assert side({**good, "outcome": none})[1] == 0 and unread({**good, "outcome": none}) == "没写是哪一边", none
-    assert side({"marketId": 7, "outcome": {"indexSet": 1}}) == ("7", 1) and side({}) == ("", 0) and unread({}) == ""
+    assert side({"marketId": 7, "outcome": {"indexSet": 1}}) == ("7", 1) and side({}) == ("", 0)
     for amount in ("abc", "1.5", "4e19", "9" * 400, [1]):
         assert unread({**good, "amount": amount}).startswith("份数读不懂"), amount
         assert L.LiveBot.position_shares({**good, "amount": amount}) == 0.0, amount
-    for amount in ("0", 0, "", None):  # emptied: nothing to say, whichever outcome it was
+    for amount in ("0", 0):  # emptied: nothing to say, whichever outcome it was
         assert unread({**good, "amount": amount, "outcome": {"indexSet": "YES"}}) == "", amount
+    for row in ({}, {**good, "amount": None}, {**good, "amount": ""}, {k: v for k, v in good.items() if k != "amount"}):
+        assert unread(row) == L.amount_unread(row) == "没写份数", row  # (Predict states one in every row: without it nothing is known of what is held)
 
 
 async def the_list() -> None:
@@ -299,11 +344,17 @@ async def the_list() -> None:
         row = {**odd(bad), "market": {"id": 101, "title": "恒生指数"}, "outcome": {"name": "Up", "indexSet": bad}}
         text = bot.positions_text([*bot.live.api.positions_rows, row], TNOW)
         assert "记录？（读不出结果代币，无法对照）" in text and len(text.splitlines()) == len(before.splitlines()) + 1, (bad, text)
+        assert "持仓 2 个：1 个与记录一致，0 个份数不符，0 个无记录，1 个无法核对\n" in text, text  # (counted among the matches before)
+    for amount, why in (("abc", "份数读不懂（'abc'）"), (None, "没写份数")):  # (it was listed as dust: nothing held)
+        text = bot.positions_text([*bot.live.api.positions_rows, {**odd(1, 1, 101, "Up", "恒生指数"), "amount": amount}], TNOW)
+        assert f"｜记录？（{why}，无法对照）" in text.splitlines()[-1] and "零头" not in text and "：1 个与记录一致，0 个份数不符，0 个无记录，1 个无法核对\n" in text, text
+    assert "无法核对" not in before, before
 
 
 async def run() -> None:
     the_row()
-    for part in (late_fill_beside, late_fill_own_row, trim_beside, price_held, said_once, whole_step, unknown_beside, unknown_other_side, unknown_here, unknown_second_read,
+    for part in (late_fill_beside, late_fill_own_row, trim_beside, price_held, said_once, said_once_a_market, money_kept, whole_step,
+                 unknown_beside, unknown_other_side, unknown_here, unknown_second_read,
                  fills_report, review_page, the_list):
         try:
             await part()

@@ -1222,6 +1222,7 @@ class PredictApi:
     AUTH_RENEW_S = 60.0    # a renewal beside the requests is not tried again before this long after the last one
     AUTH_HOLD_S = 2.0      # no token to use and the sign-in failed: what can wait (ensure_auth: patient) asks for no other this long, doubling...
     AUTH_HOLD_MAX_S = 30.0  # ...up to this
+    AUTH_KEEP_S = 4.0      # a keeper's sign-in (sign_ahead) while there is no token to use: given up after this — a request that needs one now waits for it
     RENEWALS: ClassVar[set] = set()  # every client's renewal under way (renew_beside): ended with the process's other loose tasks (LiveBot.loose_tasks)
 
     def __init__(self, base: str, api_key: str, wallet: Wallet | None):
@@ -1444,11 +1445,19 @@ class PredictApi:
     async def sign_ahead(self, ahead: float) -> None:
         """For whoever keeps this client's sign-in (signed_ahead, renew_beside): a token with ``ahead`` seconds to go — asked for now,
         and waited for, unless the one in hand has them. Raises when that fails; the one in hand is used until it runs out
-        (usable). 1.155.47."""
-        if not self.lasts(ahead):
-            async with self.auth_lock:
-                if not self.lasts(ahead):  # (signed in meanwhile, by the one ahead in the queue)
-                    await self._sign_in()
+        (usable). 1.155.47. With none to use a request that comes meanwhile waits behind this (auth_lock): one that hangs is given up
+        after AUTH_KEEP_S, and the request signs in itself — a withdrawal at its cancel time stood behind it for the client's twelve."""
+        if self.lasts(ahead):
+            return
+        async with self.auth_lock:
+            if self.lasts(ahead):
+                return  # (signed in meanwhile, by the one ahead in the queue)
+            try:
+                await asyncio.wait_for(self._sign_in(), None if self.usable() else self.AUTH_KEEP_S)
+            except asyncio.TimeoutError:
+                error = core.RemoteError(f"登录 {self.AUTH_KEEP_S:g} 秒没有应答")
+                self.sign_in_failed(error)
+                raise error from None
 
     def renew_beside(self, ahead: float) -> None:
         """The token in hand with less than ``ahead`` seconds to go: its successor asked for in a task beside the requests, once every
@@ -1496,13 +1505,17 @@ class PredictApi:
             if not token:
                 raise core.RemoteError("登录未返回 token（应答字段：" + answer_shape(answer) + "）")  # never the answer itself: a token under another name would be logged
         except core.RemoteError as error:
-            self.auth_error = core.clean_error(error)
-            self.auth_fails += 1
-            self.auth_hold = time.monotonic() + min(self.AUTH_HOLD_S * 2 ** min(self.auth_fails - 1, 10), self.AUTH_HOLD_MAX_S)
+            self.sign_in_failed(error)
             raise
         self.jwt, self.jwt_exp, self.jwt_at, self.auth_error = token, jwt_expiry(token), time.time(), ""
         self.auth_fails, self.auth_hold = 0, -1e9
         return token
+
+    def sign_in_failed(self, error: BaseException) -> None:
+        """A sign-in that failed: why, for the status, and how long what can wait asks for no other (ensure_auth: patient)."""
+        self.auth_error = core.clean_error(error)
+        self.auth_fails += 1
+        self.auth_hold = time.monotonic() + min(self.AUTH_HOLD_S * 2 ** min(self.auth_fails - 1, 10), self.AUTH_HOLD_MAX_S)
 
     @staticmethod
     def rows(data: Any) -> list[dict]:
@@ -1765,6 +1778,16 @@ TOKEN_WAIT: contextvars.ContextVar = contextvars.ContextVar("predict_token_wait"
 READ_URGENT: contextvars.ContextVar = contextvars.ContextVar("predict_read_urgent", default=False)  # the read under way is one an order waits on (relieved: ReadRelief.URGENT_S)
 
 
+@contextlib.contextmanager
+def read_urgent() -> Any:
+    """The reads made inside are ones an order or a withdrawal waits on (READ_URGENT)."""
+    mark = READ_URGENT.set(True)
+    try:
+        yield
+    finally:
+        READ_URGENT.reset(mark)
+
+
 class NoToken(core.RemoteError):
     """A read given up before it was sent: its key had no token for it within the time it was given (PredictApi.call under
     TOKEN_WAIT) — the orders and cancels ahead of it took them. Nothing went out."""
@@ -1792,7 +1815,7 @@ async def relieved(api: Any, path: str, via: Any = None, signed: bool = True) ->
         if relief.home_token():
             return await ask(api), None
         if signed:
-            await api.ensure_auth(patient=True)  # (outside the wait below: a sign-in is not given up for a token)
+            await api.ensure_auth(patient=not READ_URGENT.get())  # (outside the wait below: a sign-in is not given up for a token)
         token = TOKEN_WAIT.set(relief.URGENT_S if READ_URGENT.get() else relief.WAIT_S)
         try:
             return await ask(api), None
@@ -2021,13 +2044,23 @@ def position_side(row: dict) -> tuple[str, int]:
     return str(market.get("id") or row.get("marketId") or ""), index_set
 
 
+def amount_unread(row: dict) -> str:
+    """What is wrong with a position row's amount, in words ("": it can be read). Predict states one in every row, a whole number in
+    text: a row without one says nothing of what is held — it counted as holding nothing."""
+    if row.get("amount") in (None, ""):
+        return "没写份数"
+    try:
+        from_wei(int(str(row["amount"])))
+    except (ValueError, OverflowError):
+        return f"份数读不懂（{core.brief_error(repr(row['amount']), 40)}）"
+    return ""
+
+
 def position_unread(row: dict) -> str:
     """What a position row leaves unsaid, in words: how many shares it holds, or of which outcome ("": neither, or it holds nothing)."""
-    try:
-        shares = from_wei(int(str(row.get("amount") or "0")))
-    except (ValueError, OverflowError):
-        return f"份数读不懂（{core.brief_error(repr(row.get('amount')), 40)}）"
-    if shares <= 0 or position_side(row)[1]:
+    if gap := amount_unread(row):
+        return gap
+    if int(str(row["amount"])) <= 0 or position_side(row)[1]:
         return ""
     stated = row["outcome"].get("indexSet") if isinstance(row.get("outcome"), dict) else None
     return "没写是哪一边" if stated in (None, "", 0, "0") else f"分不出是哪一边（写的是 {core.brief_error(repr(stated), 40)}）"
@@ -6424,17 +6457,6 @@ class LiveBot(core.Bot):
         self.live_positions = (rows, time.time())
         if not getattr(self.live.api, "positions_complete", True):
             return  # cut at the page cap: a position missing from it says nothing
-        # 1.155.18 (the sixth outside audit, P2-09): the cancels whose fills ran out unread (fills_unread) are looked at by this check
-        # now — what the account holds of them is booked onto them below (a), as before; the reservation kept for them until a check
-        # had looked (core.fills_pending) goes with this one
-        looked = [(tid, t) for tid, t in live if t["live"].get("fills_unread") and not t["live"].get("fills_unread_checked")]
-        for tid, t in looked:
-            t["live"]["fills_unread_checked"] = now_ms
-        if looked:
-            self.sim_save([(tid, t) for tid, t in looked if t["live"].get("rekeyed") in (None, "", tid)])
-            for tid, t in looked:
-                if t["live"].get("rekeyed") not in (None, "", tid):
-                    self.live_save(tid, t)
         held: dict[tuple[str, int], float] = {}
         priced: dict[tuple[str, int], tuple[float, float]] = {}  # outcome -> (Σ price × shares, Σ shares) of the rows stating a price
         pos_time: dict[tuple[str, int], int] = {}
@@ -6442,7 +6464,7 @@ class LiveBot(core.Bot):
         for row in rows:
             k = position_side(row)
             if gap := position_unread(row):
-                murky[k[0]] = f"{position_name(row)}：{gap}"
+                murky[k[0]] = min(murky.get(k[0], said := f"{position_name(row)}：{gap}"), said)  # (of two rows the same one, whatever their order)
                 continue
             shares = self.position_shares(row)
             held[k] = held.get(k, 0.0) + shares
@@ -6450,9 +6472,21 @@ class LiveBot(core.Bot):
             if price is not None and shares > 0:
                 priced[k] = (priced.get(k, (0.0, 0.0))[0] + price * shares, priced.get(k, (0.0, 0.0))[1] + shares)
             pos_time[k] = max(pos_time.get(k, 0), self.position_time(row))
-        if fresh := [why for m_id, why in murky.items() if self.live_murky.get(m_id) != why]:  # said once, not every minute (/live, the log)
+        if fresh := [why for m_id, why in murky.items() if m_id not in self.live_murky]:  # said once, not every minute (/live, the log)
             self.live_note_error(f"持仓核对跳过 {len(murky)} 个市场里读不懂的行（{'；'.join(fresh[:3])}）：这些市场先不按持仓校正份数，别的市场照常")
         self.live_murky = murky
+        # 1.155.18 (the sixth outside audit, P2-09): the cancels whose fills ran out unread (fills_unread) are looked at by this check
+        # now — what the account holds of them is booked onto them below (a), as before; the reservation kept for them until a check
+        # had looked (core.fills_pending) goes with this one. 1.155.47: not one on a market whose rows cannot all be read — what the
+        # order filled may be in the one passed over: its money was let go of with nothing looked at (fills_pending has its end)
+        looked = [(tid, t) for tid, t in live if t["live"].get("fills_unread") and not t["live"].get("fills_unread_checked") and key_of(t)[0] not in murky]
+        for tid, t in looked:
+            t["live"]["fills_unread_checked"] = now_ms
+        if looked:
+            self.sim_save([(tid, t) for tid, t in looked if t["live"].get("rekeyed") in (None, "", tid)])
+            for tid, t in looked:
+                if t["live"].get("rekeyed") not in (None, "", tid):
+                    self.live_save(tid, t)
         pos_price = {k: round(v / n, 6) for k, (v, n) in priced.items() if n > 0}
         recorded: dict[tuple[str, int], float] = {}
         for tid, t in live:
@@ -6467,6 +6501,7 @@ class LiveBot(core.Bot):
         # beyond its record (1.120.3: a KOSPI fill at 21¢ and an SK Hynix one at 10¢ had each been put on a 1¢ sweep order placed
         # after them, the newest to end) — else the order the position's price or time names, else, once the records have had
         # LIVE_ADOPT_WAIT_MS to catch up, the newest as a guess, checked against the other orders' records for LIVE_ADOPT_RECHECK_MS
+        # (1.155.47: on a market with a row passed over as well — what its other rows hold is held, whatever that one says)
         ended.sort(key=lambda kv: self.live_updated(*kv), reverse=True)
         by_out: dict[tuple[str, int], list[tuple[str, dict]]] = {}
         for tid, t in ended:
@@ -10645,7 +10680,8 @@ class LiveBot(core.Bot):
         rows, unread = [], ""
         try:
             async with asyncio.timeout(within):
-                rows = list(await self.live.api.orders("OPEN"))
+                with read_urgent():  # (1.155.47: withdrawals wait on this list — not refused it for a sign-in that failed seconds ago)
+                    rows = list(await self.live.api.orders("OPEN"))
                 whole = getattr(self.live.api, "orders_complete", True)  # (this read's own word, taken before anything else runs)
         except Exception as error:
             # 1.155.44: raised out of the command, with nothing withdrawn; now what can be known without this list is still done —
@@ -10660,7 +10696,8 @@ class LiveBot(core.Bot):
             from preopen import v2_row
             try:
                 async with asyncio.timeout(within):
-                    listed = await read_v2("OPEN")
+                    with read_urgent():
+                        listed = await read_v2("OPEN")
                     v2_whole = getattr(self.live.api, "predict_orders_complete", True)
                 new = [v2_row(r) for r in listed if isinstance(r, dict)]
                 out["read"] = True
@@ -10878,6 +10915,9 @@ class LiveBot(core.Bot):
         out = []
         for r in rows:
             token, shares, line = self.position_token(r), self.position_shares(r), self.position_line(r)
+            if gap := amount_unread(r):
+                out.append(line + f"｜记录？（{gap}，无法对照）")  # (1.155.47: listed as dust, nothing held)
+                continue
             if shares < self.LIVE_DUST_SHARES:
                 out.append(line + "｜零头（不到 0.1 份），不计")
                 continue
@@ -10906,12 +10946,13 @@ class LiveBot(core.Bot):
         if not lines:
             return "Predict 上的持仓：无"
         missing, differ, dust = sum("⚠️ 无记录" in l for l in lines), sum("比记录" in l for l in lines), sum("｜零头（" in l for l in lines)
+        unsure = sum("，无法对照）" in l for l in lines)  # (1.155.47: they were counted among those that match)
         # 1.150.0 (audit RDM-CHECK-VERDICT): the head counted the lines listed (30 at most), so an account of 48 read 持仓 30 个
         whole = "" if getattr(self.live.api, "positions_complete", True) else "以上（列表没读全）"
         head = (f"Predict 上的持仓共 {len(rows)} 个{whole}，只列出并核对前 {len(lines)} 个" if len(rows) > len(lines)
                 else f"Predict 上的持仓 {len(lines)} 个")
-        return (f"{head}：{len(lines) - missing - differ - dust} 个与记录一致，{differ} 个份数不符，{missing} 个无记录"
-                + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join(lines))
+        return (f"{head}：{len(lines) - missing - differ - dust - unsure} 个与记录一致，{differ} 个份数不符，{missing} 个无记录"
+                + (f"，{unsure} 个无法核对" if unsure else "") + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join(lines))
 
     def live_text(self, now_ms: int) -> str:
         trades = self.sim_trades()

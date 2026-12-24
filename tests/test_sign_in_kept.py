@@ -401,6 +401,48 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         await relief.warm_task
         self.assertEqual((relief.warm_error, relief.lane(), lent.lasts(80_000)), ("", lent, True))
 
+        # ...but not a read an order waits on: it asks for itself (its tokens at home, or on its way to the lent key)
+        self.predict.signing = "down"
+        api.auth_hold, asked = time.monotonic() + 60, len(self.predict.asked)
+        with L.read_urgent(), self.assertRaises(m.RemoteError):
+            await L.relieved(api, "/orders?status=OPEN")
+        self.assertEqual((self.predict.asked[asked:], L.READ_URGENT.get()), (["main-key"], False))
+        with self.assertRaises(m.RemoteError):
+            await L.relieved(api, "/orders?status=OPEN")
+        self.assertEqual(len(self.predict.asked), asked + 1)
+
+    # --- whoever keeps a client's sign-in ----------------------------------------------------------------------------------------
+    async def test_nobody_stands_behind_a_keepers_that_hangs(self):
+        """No token in hand: a withdrawal that comes while a keeper asks for one waits for it (one sign-in at a time) — AUTH_KEEP_S and no
+        longer, then it asks for itself. What can wait takes it for the failure it is."""
+        api = self.client()
+        api.AUTH_KEEP_S, self.predict.signing = 0.1, "hangs"
+        keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+        await asyncio.sleep(0.02)
+        self.predict.signing = "ok"  # (the keeper's hangs on)
+        began = time.monotonic()
+        self.assertEqual(await self.cancel(api), "ok")
+        self.assertLess(time.monotonic() - began, 1.0)
+        with self.assertRaises(m.RemoteError) as caught:
+            await keeper
+        self.assertEqual((str(caught.exception), len(self.predict.asked), api.usable()), ("登录 0.1 秒没有应答", 2, True))
+        api = self.client(key="k2")
+        api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
+        with self.assertRaises(m.RemoteError):
+            await L.signed_ahead(api, api.AUTH_AHEAD_S)
+        self.assertEqual((await self.reads(api), api.auth_error, api.auth_fails, len(self.predict.asked)), (["登录 0.05 秒没有应答"], "登录 0.05 秒没有应答", 1, 3))
+
+    async def test_a_keepers_has_its_time_while_the_token_lasts(self):
+        """One in hand: nobody waits for the next one, which has as long as the client gives it."""
+        api = self.client(600)
+        api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
+        keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+        await asyncio.sleep(0.15)
+        self.assertEqual((keeper.done(), await self.cancel(api)), (False, "ok"))
+        self.predict.let.set()
+        await keeper
+        self.assertEqual((api.lasts(80_000), len(self.predict.asked)), (True, 1))
+
     # --- the pre-open mode's clients ---------------------------------------------------------------------------------------------
     async def controller(self, **env):
         """A controller with the clients it makes (the suite's own api put aside)."""
@@ -409,6 +451,7 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
             client.wallet = WALLET
         m.predict_pacer("pre-key").tokens = 1e6
         ctl.api, ctl.cancel_api = ctl.api_made, ctl.cancel_made
+        ctl.own_warmed = -1e9  # (the first look a minute after a start is behind it: test_the_first_look_a_minute_after_a_start)
         return ctl
 
     def own(self, ctl) -> list:
@@ -437,6 +480,22 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
             await ctl.own_warm
             self.assertEqual((len(self.predict.asked), [c.lasts(80_000) for c in self.own(ctl)]), (7, [True] * 4))
             self.assertFalse(ctl.errors)
+        finally:
+            await TP.PreopenTests.finish(self, ctl)
+
+    async def test_the_first_look_a_minute_after_a_start(self):
+        """A start's requests — the listings, the account — go ahead of eight more on the key."""
+        ctl = await self.controller()
+        ctl.own_warmed = None
+        try:
+            ctl.own_keep_warm()
+            self.clock.ahead += p.FIRST_WARM_S - 1
+            ctl.own_keep_warm()
+            self.assertEqual((ctl.own_warm, self.predict.asked), (None, []))
+            self.clock.ahead += 1.5
+            ctl.own_keep_warm()
+            await ctl.own_warm
+            self.assertEqual(len(self.predict.asked), 4)
         finally:
             await TP.PreopenTests.finish(self, ctl)
 

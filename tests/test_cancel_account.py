@@ -665,6 +665,27 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(L.SIGN_IN_TRIES.get(), "the command's own")
         self.assertEqual([await request(), await request()], ["timed out 5", "timed out 6"], "nobody else's")
 
+    async def test_its_lists_are_reads_a_withdrawal_waits_on(self):
+        """1.155.47: after a sign-in that failed, what can wait asks for no other for some seconds. Not the account's two lists: the orders
+        on them are withdrawn once they are read (READ_URGENT), so they ask for a sign-in themselves."""
+        bot = await self.bot(order=False)
+        self.new_protocol("7310000000000000123")
+        self.api.open = {"900": stray("900")}
+        asked = []
+
+        def spied(name):
+            real = getattr(self.api, name)
+
+            async def read(status="OPEN", *args, **params):
+                asked.append((name, L.READ_URGENT.get()))
+                return await real(status, *args, **params)
+            setattr(self.api, name, read)
+        spied("orders")
+        spied("predict_orders")
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual((sorted(asked)[:2], self.resting, self.api.open), ([("orders", True), ("predict_orders", True)], {}, {}), text)
+        self.assertEqual((all(urgent for _, urgent in asked), L.READ_URGENT.get()), (True, False), asked)
+
     # --- whatever the command: by the ids first (1.155.46, the tenth outside review, P1-003) ------------------------------------
     def list_hangs(self) -> asyncio.Event:
         """The account's open list does not answer until the event is set (then it times out)."""
