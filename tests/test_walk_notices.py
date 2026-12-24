@@ -670,6 +670,34 @@ class Pages(Case):
             self.assertEqual(L.row_without(odd, ("signature",)), odd)
 
 
+class Overspent(Case):
+    """(the second walkthrough) The balance is read once a snapshot — minutes, with thousands of orders open — and the fills learned
+    since are taken off it: past what it read, 可用USDT -30.25U and 超过余额 $-30 were said."""
+
+    async def test_never_below_zero_in_words(self):
+        ctl, api, _ = tp.controller()
+        ctl.balance, ctl.balance_wall = 602.37, time.time() * 1000 - 5_000
+        ctl.spent_log.append((time.time() * 1000, 500.0))
+        self.assertEqual(ctl.budget_problem(pair_usd=128.0), "可用USDT 102.37U 不够一场双边（128U）")
+        c = P.candidate(tp.market(), tp.NOW, ctl.owner.config, ctl.settings)
+        self.assertEqual(ctl.room_problem(c, 180.0), "这一场挂单合计会到 $180，超过余额 $102")
+        ctl.spent_log.append((time.time() * 1000, 132.62))
+        self.assertAlmostEqual(ctl.usable_balance(), -30.25)
+        self.assertEqual(ctl.budget_problem(pair_usd=128.0), "可用USDT 0.00U（上次读到 602.37U，之后的成交又用掉 632.62U，读到新余额再挂） 不够一场双边（128U）")
+        self.assertEqual(ctl.room_problem(c, 180.0), "这一场挂单合计会到 $180，超过余额 $0（上次读到 $602，之后的成交又用掉 $633，读到新余额再挂）")
+        # ...and at the send, the fills learned while the requests waited their turn
+        ctl.balance, ctl.balance_wall = 10_000.0, time.time() * 1000 - 5_000
+        ctl.spent_log.clear()
+
+        async def spent_meanwhile():
+            ctl.spent_log.append((time.time() * 1000, 10_020.0))
+        api.before = spent_meanwhile
+        self.assertEqual(await ctl.place_pair({**c, "market": tp.market(), "read_ms": tp.NOW}), "")
+        self.assertEqual(api.sent, [])
+        self.assertIn("可用USDT 0.00U（上次读到 10000.00U，之后的成交又用掉 10020.00U，读到新余额再挂） 不够一场双边（", ctl.error)
+        await tp.PreopenTests.finish(None, ctl)
+
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))

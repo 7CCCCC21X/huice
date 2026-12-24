@@ -5237,7 +5237,7 @@ class Controller:
             return ""
         bids, usable = self.market_bids(c, pending=True), self.usable_balance()  # (1.155.18, P2-10: less the fills since the balance's read)
         if bids + pair_usd > usable + 1e-9:
-            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${usable:,.0f}"
+            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 {self.usable_words(usable, '${:,.0f}')}"
         return ""
 
     def weekend_line(self) -> str:
@@ -6323,7 +6323,7 @@ class Controller:
         if limit and (reserved := self.risk()) + pair_usd > limit + 1e-9:  # (1.155.46, OPT-002: a walk of every record not accounted — one, not another for the words)
             return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:.12g}U，限额 {limit:.12g}U（PREOPEN_MAX_OPEN_USD）"
         if (usable := self.usable_balance()) < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
-            return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:.12g}U）"
+            return f"可用USDT {self.usable_words(usable, '{:.2f}U')} 不够一场双边（{pair_usd:.12g}U）"
         if side_usd > self.owner.config.live_max_order_usd:
             return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:.12g}U"
         return ""
@@ -6483,7 +6483,7 @@ class Controller:
         # then); a side already out is withdrawn, as at any of these gates
         price, shares = pair_quote(pair)
         if price and shares and (usable := self.usable_balance()) < 2 * price * shares - 1e-9:
-            return f"可用USDT {usable:.2f}U 不够一场双边（{2 * price * shares:g}U），不再发送"
+            return f"可用USDT {self.usable_words(usable, '{:.2f}U')} 不够一场双边（{2 * price * shares:g}U），不再发送"
         # 1.155.18 (the sixth outside audit, P2-10): ...and the per-order cap and the market's bids against the balance, as the queue judged
         # them (budget_problem, room_problem) — LIVE_MAX_ORDER_USD lowered, or a snapshot with a smaller balance applied, while the
         # requests waited their turn: sent all the same, past the cap, or into Predict's invalidation of the market's bids past the balance
@@ -6508,6 +6508,15 @@ class Controller:
             with contextlib.suppress(Exception):
                 spent += float(besides("preopen", at))
         return balance - spent
+
+    def usable_words(self, usable: float, form: str) -> str:
+        """usable_balance as a hold's reason words it (``form``: an amount's own). 1.155.50 (the second walkthrough): with the fills
+        learned since the balance was read past what it read — the read is minutes old with thousands of orders open, and what the
+        wins paid out since is not in it — it said 可用USDT -30.25U, 超过余额 $-30."""
+        if usable >= 0:
+            return form.format(usable)
+        balance = float(self.balance)
+        return f"{form.format(0)}（上次读到 {form.format(balance)}，之后的成交又用掉 {form.format(balance - usable)}，读到新余额再挂）"
 
     def spent_since(self, since_wall_ms: float) -> float:
         """USDT this mode's fills learned after ``since_wall_ms`` (the wall clock's ms) took — apply_fill's log, newest first."""
