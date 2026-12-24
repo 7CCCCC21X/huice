@@ -1252,6 +1252,8 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
             return why
         if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
             return weekend_words(settings) + f"（{weekend_knob(settings)}）"  # (1.154.87: the cards picked)
+        if off_hour(settings, start):  # 1.155.48
+            return f"每天 {core.day_spans_text(settings.off_hours)} 开始的场次不挂（PREOPEN_OFF_HOURS，北京时间）"
         if not rolling.on_grid(start):
             return "链接里的时间不在场次边界上"
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
@@ -1453,6 +1455,12 @@ def weekend_ok(settings: Any, key: str, start_ms: int) -> bool:
     return not only or key in only
 
 
+def off_hour(settings: Any, start_ms: int) -> bool:
+    """1.155.48 (the owner, 12-24: "预挂指定时间段关闭的"): whether a window starting at ``start_ms`` falls in the hours of the Beijing day that are
+    not quoted (PREOPEN_OFF_HOURS) — any card's, by its start alone: the spans' beginning in, their end out."""
+    return core.in_day_spans(getattr(settings, "off_hours", ()), start_ms)
+
+
 def weekend_cards(settings: Any) -> list[str] | None:
     """The cards quoted on the weekend by name (core.tally_name: BTC 15分, BTC 5分…), those PREOPEN_MARKETS has on, in the control
     page's order — None when the weekend holds no card back (1.154.87)."""
@@ -1518,7 +1526,8 @@ def window_starts(now_ms: int, config: Any, settings: Settings, kept: dict | Non
             if good is None:
                 good = bool(rolling.exists(start, holidays) and not market_shut(rolling, start, settings)
                             and not session_opening(rolling, start, holidays, quiet_ms, settings)
-                            and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start))  # (1.154.86: btc)
+                            and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)  # (1.154.86: btc)
+                            and not off_hour(settings, start))  # (1.155.48)
                 if ok is not None:
                     ok[(rolling.key, start)] = good
             if good:
@@ -5075,6 +5084,10 @@ class Controller:
             return f"；周末一张都不挂（{span}：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮）"
         return f"；周末只挂 {'、'.join(names)}（{span}只挂这几张卡）"
 
+    def off_hours_line(self) -> str:
+        """1.155.48: the status's clause of the hours not quoted (PREOPEN_OFF_HOURS); "" with none."""
+        return f"；每天北京时间 {core.day_spans_text(spans)} 开始的场次不挂" if (spans := self.settings.off_hours) else ""
+
     def weekend_now(self) -> str:
         """The status's line while it is the weekend and the weekend holds cards back ("" else)."""
         if not on_weekend(self.now()):
@@ -6600,6 +6613,8 @@ class Controller:
             return None  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
         if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
             return None  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
+        if off_hour(self.settings, int(pair["start_ms"])):
+            return None  # 1.155.48: in the hours not quoted, set (or widened) since: withdrawn
         expires = int(pair.get("expires") or 0)
         if not expires:
             return None
@@ -10072,7 +10087,7 @@ class Controller:
                 + "".join(f"；{rules_of(key).name} 那一场不挂（结果偏{rules_of(key).word}）" for card, keys in LEANING_RULES.items()
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}{us_hours_words(self.settings, quiet)}" if shut_cards["us"] else "")  # the end's date only when not the start's
-                + self.weekend_line() + "\n"
+                + self.weekend_line() + self.off_hours_line() + "\n"
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")

@@ -334,8 +334,8 @@ async def run():
     # ...the page says why (the 503's own words — in every one of its loaders), marks data that is old, asks every 5 minutes
     # instead of every one, and not at all while it is not looked at
     # (1.154.78: a busy answer marked as such — the export's alert then points to 强制刷新, tests/test_force_refresh.py)
-    assert 'async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||"HTTP 503");if(j.busy)e.busy=true;return e}' in m.JOURNAL_PAGE
-    assert 'return new Error("HTTP "+r.status)}' in m.JOURNAL_PAGE
+    # (1.155.48: with every page's own words for an answer that is not the bot's — PAGE_FAILS, driven in test_start_page.py)
+    assert 'const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}' in m.JOURNAL_PAGE
     # (1.154.80: 周末数据's own loader the eighth — tests/test_weekend.py)
     # (1.155.10: six of them through readJ, under fetchTimed's deadline — the list's own read and the export's keep theirs)
     assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE

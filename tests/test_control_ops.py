@@ -627,7 +627,8 @@ async def browser_check() -> None:
     assert t["cls"] == "bad" and t["role"] == "alert" and t["ws"] == "pre-wrap" and t["close"] and t["timer"] is None and t["width"] >= 360 and t["bottom"] >= 16, t
     assert r["closed"] is True
     # UI-P0-04
-    assert r["failed"][0].startswith("读取失败：HTTP 503｜下面是 ") and r["failed"][1] is True and r["failed"][2] == "sticky", r["failed"]
+    # (1.155.48: a 503 that is not the bot's own JSON is the proxy's in front of it: said in words)
+    assert r["failed"][0].startswith("读取失败：机器人没有应答（HTTP 503）：多半是刚部署、正在重启，一般一两分钟就好｜下面是 ") and r["failed"][1] is True and r["failed"][2] == "sticky", r["failed"]
     assert r["recovered"] is False and r["old"].startswith("数据已过期 ") and "最近一次读取还没有返回" in r["old"], (r["recovered"], r["old"])
     assert r["shown"] >= 1, "a tab shown again reads at once"
     sl = result["slow"]

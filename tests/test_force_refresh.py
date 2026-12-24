@@ -356,7 +356,7 @@ async def telegram() -> None:
 def page_script() -> None:
     page = m.JOURNAL_PAGE
     for want in ('b.id="forcebtn"', 'b.textContent="强制刷新"', "forceUntil=Date.now()+60000", 'u+=(u.indexOf("?")>=0?"&":"?")+"force=1"',
-                 '["csv","scsv","json","mcsv"]', "if(j.busy)e.busy=true", "load.keyBad=false"):
+                 '["csv","scsv","json","mcsv"]', "e.busy=!!j.busy", "load.keyBad=false"):
         assert want in page, want
     load = page[page.index("async function load(){"):page.index('["csv","scsv","json","mcsv"]')]
     assert load.count("showForce()") == 2, "the button with the line, whether the read worked or not"
