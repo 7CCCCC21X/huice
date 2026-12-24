@@ -19878,7 +19878,8 @@ def sim_blocks_went(blocks: list[dict], trades: list[dict]) -> list[bool]:
     """Per refused buy, whether it was made after all within BLOCK_WENT_MS of its refusal: a taker's — one on the same market and side that
     filled; a resting bid's — one placed there, whatever became of it. (1.155.50: a refusal noted while the order before it was being
     withdrawn, or for the 30 seconds an edge has to hold, and the same buy made seconds later, stood among the missed ones with the P&L
-    it "would have" made — 5 of 104 in the owner's export of 11-27.)"""
+    it "would have" made — 5 of 104 in the owner's export of 11-27.) Said on the refusal itself ("went") by sim_prune, once the empty
+    attempt that showed it is deleted."""
     made: dict[tuple, list[int]] = {}
     wanted = {str(b.get("market") or "") for b in blocks}
     for t in trades:
@@ -19890,7 +19891,7 @@ def sim_blocks_went(blocks: list[dict], trades: list[dict]) -> list[bool]:
     out = []
     for b in blocks:
         at = int(b.get("at") or 0)
-        out.append(any(at <= x <= at + BLOCK_WENT_MS for x in made.get((str(b.get("market") or ""), str(b.get("label") or "")[1:], sim_block_maker(b)), ())))
+        out.append(bool(b.get("went")) or any(at <= x <= at + BLOCK_WENT_MS for x in made.get((str(b.get("market") or ""), str(b.get("label") or "")[1:], sim_block_maker(b)), ())))
     return out
 
 
@@ -26126,11 +26127,11 @@ COMMANDS: tuple[Command, ...] = (
     Command("cooldown", "持续超标每 300 秒提醒（0=关闭周期提醒）", "300", "不带数字则弹出档位按钮卡片，点选即可"),
     Command("mode", "daily=币安上一 UTC 日日 K 收盘；exchange=币安合约在证券交易所收盘时刻的价格；manual=手动参考价",
             "daily|exchange|manual", "不带参数则弹出模式按钮卡片，点选即可"),
-    Command("setclose", "设置手动参考价，可一次发多条", "UNITREE 75 09-17 16:00",
-            "示例：75 是基准，09-17 16:00 是它的收盘时间（北京，可省略）\n"
+    Command("setclose", "设置手动参考价，可一次发多条", "UNITREE 75 MM-DD 16:00",
+            "示例：75 是基准，MM-DD 16:00 是它的收盘时间（北京，可省略），MM-DD 换成收盘那天\n"
             "  末尾再写 YYYY-MM-DD 可指定适用日（默认今天）；批量：每行一组，首行可写统一适用日"),
-    Command("setexchange", "手填证券交易所收盘价（通常不用填）：当天这张卡的概率按它当昨收算，下单跟着变", "SKHYNIX 258000 KRW 09-17 14:30",
-            "货币和收盘时间都要写（没写时间的不用来算，这张卡当天还可能没有概率）"),
+    Command("setexchange", "手填证券交易所收盘价（通常不用填）：当天这张卡的概率按它当昨收算，下单跟着变", "SKHYNIX 258000 KRW MM-DD 14:30",
+            "货币和收盘时间（北京，MM-DD 换成收盘那天）都要写（没写时间的不用来算，这张卡当天还可能没有概率）"),
     Command("pause", "暂停当前订阅的提醒（不影响下单；停止下单是 /live pause）"),
     Command("resume", "恢复当前订阅"),
     Command("prob", "查看各标的下个收盘涨跌概率及计算过程", "恒指", "不写名字就全列；可以写几个，如 /prob 恒指 宇树"),
@@ -26300,16 +26301,19 @@ SAME_UNIT = {"", "USD", "USDT", "USDC"}  # Currencies comparable with the USDT-q
 
 
 CLOSE_TIME_DAYS = 14  # a typed close is at most this many days old (1.155.50): the longest holiday is shorter
+CLOSE_TIME_DAYS_YEAR = 366  # ...one typed with its year: a stock not traded for weeks, its last close meant
 
 
 def parse_close_time(date_token: str, time_token: str, now_ms: int) -> str:
-    """'2026-09-17 16:00' or '09-17 16:00' (Beijing) -> 'YYYY-MM-DDTHH:MM'; must not be in the future, nor older than CLOSE_TIME_DAYS.
+    """'2026-09-17 16:00' or '09-17 16:00' (Beijing) -> 'YYYY-MM-DDTHH:MM'; must not be in the future, nor older than CLOSE_TIME_DAYS
+    (CLOSE_TIME_DAYS_YEAR with the year typed: that is no slip).
     1.155.50: a day without its year that had yet to come was taken for last year's, whatever the distance — "12-25 16:00" typed on
     12-24 was kept as the close of a year before and answered 收盘 12-25 16:00; and the example's 09-17 passed in December."""
     now = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
-    oldest = now.date() - dt.timedelta(days=CLOSE_TIME_DAYS)
+    dated = DATE_RE.fullmatch(date_token) is not None
+    oldest = now.date() - dt.timedelta(days=CLOSE_TIME_DAYS_YEAR if dated else CLOSE_TIME_DAYS)
     try:
-        if DATE_RE.fullmatch(date_token):
+        if dated:
             day = dt.date.fromisoformat(date_token)
         else:
             month, dom = (int(p) for p in date_token.split("-"))
@@ -26323,7 +26327,8 @@ def parse_close_time(date_token: str, time_token: str, now_ms: int) -> str:
     if moment > now + dt.timedelta(minutes=5):
         raise ValueError(f"收盘时间不能晚于当前时间：{date_token} {time_token}")
     if day < oldest:
-        raise ValueError(f"收盘时间太早了：{date_token} {time_token}，离现在 {(now.date() - day).days} 天；只收最近 {CLOSE_TIME_DAYS} 天内的收盘")
+        raise ValueError(f"收盘时间太早了：{date_token} {time_token}，离现在 {(now.date() - day).days} 天；"
+                         + ("最多收一年内的收盘" if dated else f"不写年份只收最近 {CLOSE_TIME_DAYS} 天内的收盘（停牌很久的，写上年份再发：{day} {time_token}）"))
     return moment.strftime("%Y-%m-%dT%H:%M")
 
 
@@ -26363,10 +26368,10 @@ def parse_close_entries(raw: str, now_ms: int, command: str = "/setclose") -> li
     Nothing is stored here, so a bad line rejects the whole batch.
     """
     raw = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", raw)  # 258,000 is one price, not two entries
-    today = beijing_day(now_ms / 1000)
+    today, was = beijing_day(now_ms / 1000), beijing_day((now_ms - DAY_MS) / 1000)[5:]  # (the example's closes: yesterday's — taken as typed)
     usage = (f"用法：{command} UNITREE 75 [货币 如 HKD] [收盘时间 MM-DD HH:MM] [适用日期 YYYY-MM-DD]\n"
              "批量：每行（或用逗号分隔）一组「合约 价格 [货币] [收盘时间]」，最前面可写统一适用日/收盘时间/货币，例如\n"
-             f"{command} {today}\nUNITREE 75 09-17 16:00\nSHEIN 40 09-17 16:00\n"
+             f"{command} {today}\nUNITREE 75 {was} 16:00\nSHEIN 40 {was} 16:00\n"
              "不带货币时价格须与币安显示值同口径；不自动换汇")
     entries = [e.split() for e in re.split(r"[\n\r,，;；]+", raw) if e.strip()]
     default = Tail(today)
@@ -33635,8 +33640,9 @@ class Bot:
             gone = [trades[tid] for tid in doomed]
             counted = sim_pruned_count(self.store.get(SIM_PRUNED_KEY), gone)
             today = sim_pruned_day(self.store.get(SIM_PRUNED_DAY_KEY), gone, beijing_day(now_ms / 1000))
+            late = self.sim_blocks_kept(gone)  # 1.155.50: ...nor the refusals these attempts show to have been made after all counted as missed again
             # one transaction (Store.replace): an attempt is never deleted uncounted, nor counted and still there to be counted again
-            self.store.replace([f"sim:{tid}" for tid in doomed], [(SIM_PRUNED_KEY, counted), (SIM_PRUNED_DAY_KEY, today)])
+            self.store.replace([f"sim:{tid}" for tid in doomed], [(SIM_PRUNED_KEY, counted), (SIM_PRUNED_DAY_KEY, today), *late])
             if self.sim_cache is not None:
                 index = self.__dict__.get("sim_index")
                 for tid in doomed:
@@ -34711,6 +34717,20 @@ class Bot:
             for key in sorted(blocked, key=lambda k: int(blocked[k].get("at") or 0))[:len(blocked) - 20]:
                 del blocked[key]
         self.store.put(f"simblock:{driver}", {"name": name, "blocked": blocked})
+
+    def sim_blocks_kept(self, gone: list[dict]) -> list[tuple[str, dict]]:
+        """1.155.50 (the review of 12-24): the records of refused buys (simblock:<driver>) to save as sim_prune deletes the attempts ``gone``:
+        those a deleted attempt shows to have been made after all, marked "went". A resting bid's is any order placed there within ten
+        minutes, mostly an empty one: found in the records until the hourly pruning, and among the missed ones again from then on."""
+        out = []
+        for key, record in self.store.items("simblock:"):
+            if not isinstance(record, dict):
+                continue
+            blocked = {tid: b for tid, b in (record.get("blocked") or {}).items() if isinstance(b, dict)}
+            went = [tid for (tid, b), late in zip(blocked.items(), sim_blocks_went(list(blocked.values()), gone)) if late and not b.get("went")]
+            if went:
+                out.append((key, {**record, "blocked": {**blocked, **{tid: {**blocked[tid], "went": True} for tid in went}}}))
+        return out
 
     def sim_blocks(self) -> list[dict]:
         """Every paper buy the group cap refused in the last week, newest first."""
@@ -37059,8 +37079,8 @@ class Bot:
         (nothing, why) when a word names none. A name is a card's key, an alias (恒指, 海力士) or part of its title, spaces and case
         aside; the words together first (SK 海力士), then each on its own. 1.155.50 (the walkthrough of 1.155.49, 31: the name was not
         read — /prob 恒指 printed all of them)."""
-        words = [w for w in (str(w).strip("，,、 ") for w in words) if w]
-        if not words:
+        words = [w for word in words for w in re.split(r"[，,、\s]+", str(word)) if w]
+        if all(w.lower() in {"all", "全部", "所有"} for w in words):  # (no word at all: every card too)
             return None, ""
         plain = lambda s: re.sub(r"\s+", "", str(s)).casefold()
         titles = [title for _, title, _ in PREDICT_ITEMS] + [f"{NAMES.get(s, s)}｜{s}" for s in self.config.symbols]

@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import sys
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -324,8 +325,41 @@ async def browser_part(bot) -> None:
     print("browser ok")
 
 
+def kept_through_the_pruning() -> None:
+    """The review of 12-24: a refused resting bid placed two minutes later and quoted again thirty times — the empty attempt that shows it was
+    only late goes with the hourly pruning (the newest twenty stay): it stays known, on the refusal itself."""
+    now = [1_798_000_000_000]
+    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off"})
+    bot = m.Bot(cfg, m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: now[0], book={}, quotes={}), None)
+    at, tid = now[0] - 50 * 60_000, "777|up|挂"
+    note = {"at": at, "market": "777", "item": "BTC", "label": "挂涨", "price": 0.4, "why": "超过组上限 $300", "first": at, "kind": "updown", "key": "BTC1D"}
+    card = types.SimpleNamespace(kind="updown", key="BTC1D", settle={}, item="BTC", market="777")
+    driver, name = m.market_driver(card.kind, card.key, card.settle, card.item)
+    bot.store.put(f"simblock:{driver}", {"name": name, "blocked": {tid: note, "888|up|挂": {**note, "market": "888"}}})
+    attempt = lambda opened: {"market": "777", "item": "BTC", "label": "挂涨", "side": "up", "maker": True, "price": 0.4, "order": 100, "shares": 0.0, "status": "cancelled",
+                              "opened": opened, "kind": "updown", "key": "BTC1D", "fair": .5, "edge": .1, "settle": {"end": now[0] + 3_600_000}}
+    bot.store.put_many((f"sim:{tid}" + (f"#{i}" if i < 31 else ""), attempt(at + 120_000 + i * 90_000)) for i in range(1, 32))
+
+    def counted() -> tuple[int, int]:
+        out = m.sim_blocked_outcomes(bot.sim_blocks(), list(bot.sim_trades().values()), 100.0)
+        return out["n"], out["went"]
+    before = bot.store.touched.get("simblock", 0)
+    assert counted() == (1, 1) and [b["market"] for b in bot.sim_report()["blocks"]] == ["888"]
+    assert bot.sim_prune() == 10 and len(bot.sim_trades()) == 21
+    assert counted() == (1, 1) and [b["market"] for b in bot.sim_report()["blocks"]] == ["888"], counted()
+    kept = bot.store.get(f"simblock:{driver}")
+    assert kept["name"] == name and kept["blocked"][tid] == {**note, "went": True} and "went" not in kept["blocked"]["888|up|挂"], kept
+    written = bot.store.touched.get("simblock", 0)
+    assert written > before and bot.sim_blocks_kept([attempt(at + 60_000)]) == [], "said once"
+    # refused anew: a refusal of its own
+    bot.sim_note_block(tid, card, "挂涨", 0.41, "超过组上限 $300", now[0])
+    assert counted() == (2, 0), counted()
+    bot.store.close()
+
+
 def main() -> None:
     the_outcomes()
+    kept_through_the_pruning()
     the_kinds()
     asyncio.run(the_note())
     the_code()

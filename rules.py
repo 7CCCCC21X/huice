@@ -3212,7 +3212,7 @@ class RuleTaker:
 
     def cost_open(self, order: dict) -> bool:
         """1.155.50 (the walk-through of 12-24, item 7): a real legacy order that is over and whose fills are booked at its limit — Predict's
-        record of a legacy order states no price: its matches do (fills_avg)."""
+        record of a legacy order states no price: its matches do (window_costs)."""
         return (not is_v2(order) and not order.get("paper") and order.get("state") == "final" and not order.get("avg_stated")
                 and float(order.get("filled") or 0) > DUST and bool(order.get("api_hash") or order.get("hash"))
                 and callable(getattr(self.api, "order_matches", None)))
@@ -3235,22 +3235,30 @@ class RuleTaker:
         order.update(avg=avg, avg_stated=True, fills_read=shares)
         return True
 
-    async def fills_avg(self, order: dict, shares: float) -> None:
-        """An order's real average price read from its matches before its window is settled, on either protocol — nothing when it is known
-        already, or cannot be read now (booked at the limit then, what it cost at the most; true_costs reads a legacy one again)."""
-        if order.get("paper") or shares <= DUST:
-            return
-        if is_v2(order):
-            if abs(float(order.get("fills_read") or 0) - shares) > DUST and (avg := await self.v2_fills(order, shares)) is not None:
+    async def window_costs(self, orders: list[dict]) -> None:
+        """A window's orders' real average prices read from their matches before it is settled, on either protocol — nothing for one known
+        already, or that cannot be read now (booked at the limit then, what it cost at the most; true_costs reads a legacy one again).
+        The legacy ones in one read, and in the per-second hours in none: the tick waits for it, and a book pushed meanwhile waits for the
+        tick (pushed_now) — a settlement's figure can be made exact later (true_costs), an offer cannot be bought later."""
+        for order in orders:
+            shares = float(order.get("filled") or 0)
+            if (is_v2(order) and not order.get("paper") and shares > DUST and abs(float(order.get("fills_read") or 0) - shares) > DUST
+                    and (avg := await self.v2_fills(order, shares)) is not None):
                 order.update(avg=float(avg), avg_stated=True)
-        elif self.cost_open(order):
-            try:
-                self.reads += 1
-                self.book_avg(order, await self.api.order_matches([order.get("api_hash") or order["hash"]]), shares)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
+        legacy = [o for o in orders if self.cost_open(o)][-25:]  # (an ask names 25 orders at the most: PredictApi.order_matches)
+        if not legacy or self.fast:
+            return
+        try:
+            self.reads += 1
+            events = await self.api.order_matches([o.get("api_hash") or o["hash"] for o in legacy])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            for order in legacy:
                 order["fills_error"] = core.clean_error(error) or type(error).__name__
+            return
+        for order in legacy:
+            self.book_avg(order, events, float(order.get("filled") or 0))
 
     async def true_costs(self) -> None:
         """1.155.50 (item 7): the real windows whose legacy fills are still booked at their limit — bought before this version, or their
@@ -3665,10 +3673,9 @@ class RuleTaker:
                 self.save(rec)
                 continue
             pay = up if rec["side"] == "up" else 1 - up
-            for o in rec.get("orders") or []:
-                # (1.155.39: a new-protocol order whose fills' prices and fee were not read while it was followed — read now, else
-                # booked at its limit and the fee worked out at it: what they cost at the most. 1.155.50: a legacy one's prices as well)
-                await self.fills_avg(o, float(o.get("filled") or 0))
+            # (1.155.39: a new-protocol order whose fills' prices and fee were not read while it was followed — read now, else booked at its
+            # limit and the fee worked out at it: what they cost at the most. 1.155.50: a legacy one's prices as well)
+            await self.window_costs(rec.get("orders") or [])
             pnl = net(rec) * pay - cost(rec)  # the shares held (the fee taken in shares) paid out, less the USDT spent (1.153.3)
             rec.update(result="split" if up == 0.5 else "up" if up == 1.0 else "down", pnl=round(pnl, 6), settled_ms=now, settled_day=day_of(now))
             self.save(rec)
@@ -3687,7 +3694,7 @@ class RuleTaker:
             rule = RULE_OF.get(rec.get("rule"))
             self.notify(f"{'✅' if pnl > DUST else '❌' if pnl < -DUST else '➖'} 规则吃单结算{'（只记录）' if rec.get('mode') == 'paper' else ''}："
                         f"{rec['name']} 买{rule.word if rule else rec['side']} {filled(rec):g} 份，结果{'涨' if up == 1.0 else '跌' if up == 0.0 else '平'}，"
-                        f"{word} {money(pnl)}")
+                        f"{word} {money(pnl)}" + ("（成本先按限价算，读到真实成交价后自动改准）" if any(map(self.cost_open, rec.get("orders") or [])) else ""))
             if rec.get("mode") == "on" and pay > 0 and callable(soon := getattr(self.owner, "live_redeem_soon", None)):
                 with contextlib.suppress(Exception):
                     soon(rec["market_id"])

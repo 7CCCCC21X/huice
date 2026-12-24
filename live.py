@@ -4071,6 +4071,14 @@ class LiveBot(core.Bot):
             st["state"], st["cancel_why"] = "cancelling", "市场已出结果"
             st["events"].append({"at": now_ms, "what": "撤单：市场已出结果"})
 
+    def live_trim_afresh(self, trade: dict) -> None:
+        """1.155.50 (the review of 12-24): the fee's shares just taken off this record — a shortfall of its outcome noted before
+        (live_late_fills (b): it has to stand a minute) held them: noted afresh. The check adds the records up right after its positions read
+        and then waits for other orders' reads; a cost read (live_true_cost) or a settlement (live_fee_trim) booked meanwhile had the
+        shares taken off once here and once more by the scale worked out on the count before: 98 held, 96.04 recorded, for good."""
+        want = trade["live"].get("want") or {}
+        self.live_trim_seen.pop((str(want.get("market_id") or trade.get("market_id") or ""), int(want.get("index_set") or 0)), None)
+
     def live_fee_trim(self, trade: dict, now_ms: int) -> None:
         """1.154.82 (an outside audit, 11-28): a real taker's record at its first settlement still untrimmed — the shares its
         order bought, at the average plus the fee a share (live_apply) — booked as the account holds it: Predict takes the fee
@@ -4099,6 +4107,7 @@ class LiveBot(core.Bot):
         held = round(bought - cut, 6)
         trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)  # (unrounded: price × shares is the money spent)
         trade["fee_calc"] = {"avg": avg, "shares": bought, "cut": round(bought - held, 6)}  # 1.155.10 (A R13): at this average (live_fee_recut)
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"结算时按手续费以份额扣除校正份数：{bought:g} → {held:g}（持仓校正之前已结算），"
                                                                   f"成本按均价 {core.cents(avg)} × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
 
@@ -4123,6 +4132,7 @@ class LiveBot(core.Bot):
         trade.update(shares=after, fee_shares=round(bought - after, 6), price=avg * bought / after)  # (unrounded, as live_fee_trim's)
         calc = trade.get("fee_calc") or {}  # 1.155.10 (A R13): what this computed, with live_fee_trim's (live_fee_recut)
         trade["fee_calc"] = {"avg": avg, "shares": round(float(calc.get("shares") or 0) + min(new, held), 6), "cut": round(float(calc.get("cut") or 0) + held - after, 6)}
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"按手续费以份额扣除校正份数：{held:g} → {after:g}（"
                                                                   + ("挂出时直接吃单成交的" if trade.get("maker") else "份数校正之后又成交的") + f" {new:g} 份，"
                                                                   f"手续费还在里面），成本按均价 {core.cents(avg)} × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
@@ -4149,6 +4159,7 @@ class LiveBot(core.Bot):
             return
         trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)  # (unrounded, as live_fee_trim's)
         trade["fee_calc"] = {"avg": avg, "shares": part, "cut": round(cut_now, 6)}
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"订单记录读到均价 {core.cents(avg)}，结算时按 {core.cents(was)} 算的手续费份额重算：份数 {before:g} → {held:g}，"
                                                                   f"成本按均价 × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
 
@@ -4193,14 +4204,16 @@ class LiveBot(core.Bot):
             trade.update(shares=held, fee_shares=cut)
             trade["fee_calc"] = {"avg": avg, "shares": bought, "cut": cut}
             trade.pop("fee_untrimmed", None)
+            self.live_trim_afresh(trade)
         if cut > 1e-9:
             trade["price"] = avg * bought / held  # (unrounded, as live_fee_trim's: price × shares is the money spent)
         trade["cost_read"] = {"at": now_ms, "avg_was": was, "cost_was": round(cost, 6)}
         if booked is not None:
-            if self.live_settled_pnl(trade) < booked - 1e-9:
-                self.live_note_late(trade, booked, now_ms)  # (a loss learned today counts today; not seen — a real price is never over the limit)
-            else:
-                self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # live_pnl_rows, RuleTaker.pnl_mark: summed afresh
+            # Never a loss of today's (live_note_late). A real price is at the limit or under it, so all that can fall is a winner settled
+            # before 1.154.82, paid out on the shares bought, the fee's among them (100 @ 50¢, 98 held: +$49, really +$48) — history. Counted
+            # today, the first reads after a start booked a dollar or three for every such record, tens or hundreds of them, as lost in ten
+            # minutes: the day's stop tripped with nothing lost. (One settled today counts whole at what it is now: live_daily_pnl)
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # live_pnl_rows, RuleTaker.pnl_mark: summed afresh
         return True
 
     def live_cost_tick(self, now_ms: int) -> None:
@@ -4226,8 +4239,12 @@ class LiveBot(core.Bot):
         elif not due and not told.get("told"):
             self.store.put(self.LIVE_COST_KEY, {**told, "told": True})
             if int(told.get("n") or 0) > 0:
-                self.live_notify(f"ℹ️ 过去 {int(told['n']):,} 笔吃单的成本已改成 Predict 成交记录里的真实成交价（之前按限价记），合计少 {money(float(told.get('less') or 0)).lstrip('+')}，"
-                                 "复盘页的累计盈亏相应多这么多。以后的吃单成交后一两分钟内自动改准。", key="live:cost")
+                fees, change = int(told.get("fees") or 0), float(told.get("pnl") or 0)
+                self.live_notify(f"ℹ️ 过去 {int(told['n']):,} 笔吃单的成本已改成 Predict 成交记录里的真实成交价（之前按限价记），合计少 {money(float(told.get('less') or 0)).lstrip('+')}。"
+                                 + (f"其中 {fees:,} 笔早期的单没扣过手续费的那几份，这次一起扣了。" if fees else "")
+                                 + (f"复盘页的累计盈亏因此{'多' if change > 0 else '少'}了 {money(abs(change)).lstrip('+')}（" if abs(change) >= 0.005 else "复盘页的累计盈亏合计不变（各笔有增有减，")
+                                 + "算在各笔自己的日子里，不算今天的盈亏）。以后的吃单成交后一两分钟内自动改准。",
+                                 key="live:cost")
         if due:
             batch = [(tid, digest) for _, tid, digest in sorted(due)[-self.LIVE_COST_BATCH:]]  # (after a start the records stand in the store's order)
             self.live_cost_task = asyncio.create_task(self.live_cost_round(batch), name="live-cost")
@@ -4245,12 +4262,12 @@ class LiveBot(core.Bot):
             return
         self.live_cost_error = ""
         now_ms, trades = self.market.now_ms(), self.sim_trades()
-        less, done = 0.0, 0
+        less, pnl, done, fees = 0.0, 0.0, 0, 0
         for tid, digest in batch:
             trade = trades.get(tid)
             if trade is None or self.live_cost_hash(trade) != digest:
                 continue  # (moved, removed or costed while the read was on its way)
-            cost = float(trade["price"]) * float(trade["shares"])
+            cost, booked, cut = float(trade["price"]) * float(trade["shares"]), self.live_settled_pnl(trade), float(trade.get("fee_shares") or 0)
             try:
                 fits = self.live_true_cost(trade, *legacy_fills(events, digest), now_ms)
             except core.RemoteError as error:
@@ -4263,11 +4280,15 @@ class LiveBot(core.Bot):
             self.live_save(tid, trade)
             done += 1
             less += cost - float(trade["price"]) * float(trade["shares"])
+            if booked is not None:
+                pnl += self.live_settled_pnl(trade) - booked
+                fees += cut <= 1e-9 < float(trade.get("fee_shares") or 0)
         self.live_cost_open_n = max(self.live_cost_open_n - done, 0)
         if done:
             kept = self.store.get(self.LIVE_COST_KEY)
             kept = kept if isinstance(kept, dict) else {"told": True}
-            self.store.put(self.LIVE_COST_KEY, {**kept, "n": int(kept.get("n") or 0) + done, "less": round(float(kept.get("less") or 0) + less, 6)})
+            self.store.put(self.LIVE_COST_KEY, {**kept, "n": int(kept.get("n") or 0) + done, "less": round(float(kept.get("less") or 0) + less, 6),
+                                                "pnl": round(float(kept.get("pnl") or 0) + pnl, 6), "fees": int(kept.get("fees") or 0) + fees})
 
     def live_cost_line(self) -> str:
         """/diag: how the takers' real costs stand ("" with nothing read and nothing to read)."""

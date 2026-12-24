@@ -601,6 +601,26 @@ class Pages(Case):
         self.assertNotIn("快到一次能读完的", ctl.status())
         ctl.ledger.close()
 
+    async def test_the_new_protocols_list_too(self):
+        """Its open orders are a list of their own (GET /v2/orders), read whole or not at all as the legacy one is."""
+        for v1, v2, near in ((690, 1000, "新协议的"), (1000, 10, ""), (1000, 1000, "新协议的"), (690, 690, None)):
+            client, other = Listed(v1), Listed(v2)
+
+            async def predict_orders(status, client=client, other=other):
+                rows, client.predict_orders_complete = await other.paged("/v2/orders", {"status": status})
+                client.paged_stats = {**client.paged_stats, **other.paged_stats}
+                return [{**r["order"], **{k: r[k] for k in ("id", "status", "amount", "amountFilled")}, "hash": "0xf" + r["order"]["hash"][3:], "side": "BID"} for r in rows]
+            client.predict_orders = predict_orders
+            ctl, _, _ = tp.controller()
+            ctl.snapshot_lane = ctl.snapshot_client = lambda c=client: c
+            ctl.v2_reads = lambda: True
+            notes: list[str] = []
+            ctl.notify = lambda text, key="": notes.append(text)
+            await ctl.account()
+            self.assertEqual(ctl.pages_near, 0 if near is None else 10, (v1, v2))
+            self.assertEqual([n.partition("挂单已有")[0] for n in notes], [] if near is None else ["⚠️ 开盘前预挂：账户"] * (v1 >= 800) + [f"⚠️ 开盘前预挂：账户{near}"] * (near != ""))
+            ctl.ledger.close()
+
     async def test_past_it(self):
         ctl, notes, error = await self.reading(Listed(1001))
         self.assertEqual(error, "挂单太多，一次读不完，先不挂新单：读了 1,000 张、10 页（最多 10 页）还没到底。把 Railway 的 LIVE_ORDERS_PAGE 从 100 改成 150，或者少开几张卡、少几档")

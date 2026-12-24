@@ -305,6 +305,93 @@ async def both_sides() -> None:
     print("BOTH_SIDES_OK")
 
 
+async def settled_long_ago() -> None:
+    """Won before 1.154.82, the fee's shares never taken off: 100 bought at 50¢, paid out on 100 where 98 were held. The read takes them off —
+    in the record's own day: the day's loss stop is not told of it (sixty such winners were −$60 "lost today", and tripped it)."""
+    day = 86_400_000
+
+    async def world(payout_of, price: float):
+        bot, t, _ = await bought(100, limit="0.50", fair=0.70, LIVE_MAX_DAILY_LOSS_USD="50")
+        notes: list = []
+        bot.live_notify = lambda text, key="", **kw: notes.append(text)
+        pairs = []
+        for i in range(120):
+            one = m.json.loads(m.json.dumps(t))
+            one["live"]["hash"], one["opened"] = f"0x{i:03d}", t["opened"] + i
+            m.Bot.sim_settle(bot, one, payout_of(i), "收盘", TNOW + 60_000 + i, "Predict 最终结果")  # (as 1.154.81 settled: no fee taken off)
+            pairs.append((f"{TID}#{i + 1}", one))
+        bot.store.delete_keys([f"sim:{TID}"])
+        bot.sim_cache = None
+        bot.sim_save(pairs)
+        matched(bot, *(event(leg(f"0x{i:03d}", 100, price, 2.0)) for i in range(120)))
+        total = lambda: round(sum(pnl(x) for x in bot.sim_trades().values()), 2)
+        now, was = TNOW + 25 * day, total()
+        assert bot.live_daily_pnl(bot.sim_trades(), now) == 0.0
+        for _ in range(8):
+            now += 60_001
+            bot.live_cost_next_ms = now
+            await read(bot, now)
+        trades = bot.sim_trades()
+        assert all(x["cost_confirmed"] is True and x["shares"] == 98.0 and not x.get("late") for x in trades.values())
+        assert bot.live_daily_pnl(trades, now) == 0.0, "nothing was lost today"
+        bot.live_check_kill(trades, now)
+        assert not bot.live_killed() and len(notes) == 1, notes
+        return bot, round(total() - was, 2), notes[0]
+    _, change, said = await world(lambda i: float(i % 2 == 0), 0.50)  # half won, half lost, all bought at the limit
+    assert change == 0.0 and "合计少 $120.00。其中 120 笔早期的单没扣过手续费的那几份，这次一起扣了。复盘页的累计盈亏合计不变（各笔有增有减，算在各笔自己的日子里，不算今天的盈亏）" in said, (change, said)
+    _, change, said = await world(lambda i: 1.0, 0.50)
+    assert change == -120.0 and "复盘页的累计盈亏因此少了 $120.00（算在各笔自己的日子里，不算今天的盈亏）" in said, (change, said)
+    _, change, said = await world(lambda i: 1.0, 0.45)
+    assert change == 480.0 and "合计少 $720.00" in said and "复盘页的累计盈亏因此多了 $480.00（" in said, (change, said)
+    # one settled today counts whole, at what it is now
+    bot, t, digest = await bought(100, limit="0.50", fair=0.70, LIVE_MAX_DAILY_LOSS_USD="50")
+    bot.sim_settle(t, 0.0, "收盘", TNOW + 60_000, "Predict 最终结果")
+    bot.live_save(TID, t)
+    first = bot.live_daily_pnl(bot.sim_trades(), TNOW + 120_000)
+    matched(bot, event(leg(digest, 100, 0.45, 2.0)))
+    await read(bot, TNOW + 200_000)
+    assert (round(first, 6), round(bot.live_daily_pnl(bot.sim_trades(), TNOW + 200_000), 6)) == (-50.0, -45.0)
+    print("SETTLED_LONG_AGO_OK")
+
+
+async def cut_once() -> None:
+    """The cost read lands while the minute's positions check waits for another order's record: the fee's shares go once. The check had added
+    the records up before (100), and scaled the 98 left by 98/100 again: 96.04 for good."""
+    for by in ("the cost", "a settlement"):
+        bot, t, digest = await bought(100)
+        other = m.json.loads(m.json.dumps(t))  # another outcome's order, ended with nothing filled as far as its record says
+        other.update(market_id="202", shares=0.0, status="cancelled", unfilled=100.0, fills=[], filled=None, maker=True, cost_confirmed=None)
+        other["live"].update(hash="0xother", order_id="777")
+        other["live"]["want"].update(market_id="202", index_set=1, token="tok202")
+        bot.sim_save([("other|up|挂", other)])
+        want = t["live"]["want"]
+        rows = [{"id": "p1", "market": {"id": 101, "title": "恒生指数"}, "outcome": {"name": want["outcome"], "indexSet": want["index_set"], "onChainId": want["token"]}, "amount": wei(98)}]
+        bot.live.api.positions_rows = list(rows)
+        at = TNOW + 200_000
+        bot.live_late_checked = 0
+        await bot.live_late_fills(at)
+        assert t["shares"] == 100.0 and len(bot.live_trim_seen) == 1, "two shares short: noted, not cut yet"
+        # the account holds 10 on the other outcome: its order's own record is read — and the first one's is booked meanwhile
+        bot.live.api.positions_rows = rows + [{"id": "p2", "market": {"id": 202, "title": "别的"}, "outcome": {"name": "Yes", "indexSet": 1, "onChainId": "tok202"}, "amount": wei(10)}]
+        matched(bot, event(leg(digest, 100, 0.46, 2.0)))
+
+        async def order(oid, h=""):
+            if str(oid) == "777":
+                bot.market.now = at + 61_000
+                if by == "the cost":
+                    await bot.live_cost_round([(TID, digest)])
+                else:
+                    bot.sim_settle(t, 1.0, "收盘", at + 61_000, "本地预结算")
+            return {"id": oid, "status": "CANCELLED", "amount": wei(100), "amountFilled": "0"}
+        bot.live.api.order = order
+        for k in range(1, 6):
+            bot.live_late_checked = 0
+            await bot.live_late_fills(at + k * 61_000)
+        t = bot.sim_trades()[TID]
+        assert (t["shares"], t["fee_shares"]) == (98.0, 2.0), (by, t["shares"], t.get("fee_shares"))
+    print("CUT_ONCE_OK")
+
+
 async def pace_and_backlog() -> None:
     """The first look 150 s after the start, 25 orders a read, the newest first, ten seconds apart while more are due, a minute once none is left; a
     backlog told once, when it is done."""
@@ -341,7 +428,7 @@ async def pace_and_backlog() -> None:
     assert [len(x) for x in asked] == [25, 25, 10] and asked[0][-1] == "0x059" and asked[0][0] == "0x035" and asked[2][0] == "0x000", asked
     told = [text for key, text in notes if key == "live:cost"]
     assert len(told) == 1 and "过去 60 笔吃单" in told[0] and "合计少 $360.00" in told[0].replace("$ ", "$"), notes  # $51.00 → $45.00 each
-    assert bot.store.get(bot.LIVE_COST_KEY) == {"n": 60, "less": 360.0, "told": True}, bot.store.get(bot.LIVE_COST_KEY)
+    assert bot.store.get(bot.LIVE_COST_KEY) == {"n": 60, "less": 360.0, "pnl": 0.0, "fees": 0, "told": True}, bot.store.get(bot.LIVE_COST_KEY)  # (none settled)
     # a handful at the first look ever is the day's own: never told
     bot, t, digest = await bought(100)
     notes = []
@@ -423,6 +510,19 @@ async def rule_taker() -> None:
         o = rec["orders"][0]
         assert asked == [["0xW1"]] and o["avg_stated"] is True and abs(o["avg"] - 0.41) < 1e-9 and o["fills_read"] == 100.0, o
         assert abs(rec["pnl"] - (98 - 41)) < 1e-6, rec["pnl"]  # +$53.00 at the limit
+        assert "按限价算" not in x.notes[-1], x.notes
+        # three orders of a window: one read — and in the per-second hours none, an offer pushed meanwhile would wait for it: said, made exact after
+        for fast in (False, True):
+            asked.clear()
+            events[:] = [event(leg(f"0xf{i}", 100, 0.40 + i / 100, 2.0)) for i in range(3)]
+            rec = window(t, f"three{fast}", *(rule_order(t, f"0xf{i}") for i in range(3)))
+            t.fast = fast
+            await t.settle()
+            assert asked == ([] if fast else [["0xf0", "0xf1", "0xf2"]]) and abs(rec["pnl"] - (3 * 98 - (135 if fast else 123))) < 1e-6, (asked, rec["pnl"])
+            assert ("（成本先按限价算，读到真实成交价后自动改准）" in x.notes[-1]) is fast, x.notes[-1]
+        t.fast, t.cost_next_ms = False, 0
+        await t.true_costs()
+        assert len(asked) == 1 and abs(rec["pnl"] - (3 * 98 - 123)) < 1e-6, (asked, rec["pnl"])
         # not listed yet: booked at the limit, what it cost at the most — and costed anew once the matches are there
         events[:] = []
         rec = window(t, "w2", rule_order(t, "0xw2"))
@@ -526,9 +626,19 @@ async def preopen_counts() -> None:
     rows = [p for p in ctl.ledger.rows.values()]
     assert len(rows) == 12
     # taken over at a start; quoted again
-    ctl.resumed, ctl.resumed_windows, ctl.requoted, ctl.requoted_rounds = 12, set(slugs), 5, 2
+    ctl.resumed, ctl.resumed_windows, ctl.requoted, ctl.requoted_windows = 12, set(slugs), 5, set(slugs[:2])
     status = ctl.status()
     assert "本次启动接管 3 场 12 档；重新报价 2 场 5 档" in status, status
+    # ...a round whose levels are quoted again one by one, or twice over, is one
+    moved, ctl.requoted_windows, ctl.requoted = ctl.move, set(), 0
+    ctl.move = lambda aside: None
+    for key in (rows[0]["slug"], rows[1]["slug"], rows[0]["slug"]):
+        assert P.window_of(ctl.ledger.rows[key]) == slugs[0]
+        ctl.enqueue(tp.market(at=start, mid=700), slugs[0], [(key, 0, P.D("0.48"), P.D("20"))], {}, {"found": 0})
+    assert "重新报价 1 场 3 档" in ctl.status(), ctl.status()
+    ctl.move = moved
+    while not ctl.queue.empty():
+        ctl.queue.get_nowait()
     # what the last windows measured: rounds, every level of theirs
     clock.ms = start + 1_900_000
     for k, p in enumerate(rows):
@@ -715,6 +825,8 @@ async def run() -> None:
     await not_booked()
     await not_asked()
     await both_sides()
+    await settled_long_ago()
+    await cut_once()
     await pace_and_backlog()
     await from_the_sync()
     await rule_taker()

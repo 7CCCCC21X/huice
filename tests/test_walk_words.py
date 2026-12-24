@@ -329,7 +329,11 @@ class ByName(Case):
         for words, symbol in (("宇树", "UNITREEUSDT"), ("unitree", "UNITREEUSDT"), ("长鑫", "CXMTUSDT"), ("海力士", "SKHYNIXUSDT"), ("SK 海力士", "SKHYNIXUSDT"), ("希音", "HK0625USDT")):
             self.assertEqual([t.rpartition("｜")[2] for t in bot.daily_named(words.split())[0]], [symbol], words)
         self.assertEqual(len(bot.daily_named(["恒指", "宇树"])[0]), 2)
-        self.assertEqual(len(bot.daily_named(["恒指，", "上证、宇树"])[0] if bot.daily_named(["恒指，", "上证、宇树"])[0] else ()), 0, "(joined by 、 inside a word: no name)")
+        for words in (["恒指，", "上证、宇树"], ["恒指,上证,宇树"], ["恒指，上证，宇树"]):  # (the review of 12-24: joined with no space between)
+            self.assertEqual(bot.daily_named(words)[0], bot.daily_named(["恒指", "上证", "宇树"])[0], words)
+            self.assertEqual(len(bot.daily_named(words)[0]), 3, words)
+        for word in ("all", "ALL", "全部", "所有"):
+            self.assertEqual(bot.daily_named([word]), (None, ""), word)
         got, why = bot.daily_named(["恒指", "茅台"])
         self.assertEqual(got, frozenset())
         self.assertTrue(why.startswith("没有叫“茅台”的日涨跌卡。有这些：") and "宇树" in why and "恒生" in why, why)
@@ -386,12 +390,15 @@ class TypedCloses(Case):
         self.assertEqual(m.parse_close_time("12-24", "20:04", now), "2026-12-24T20:04", "(a clock five minutes off)")
         for day, hour, why in (("12-25", "16:00", "收盘时间不能晚于当前时间：12-25 16:00"), ("12-31", "15:00", "收盘时间不能晚于当前时间：12-31 15:00"),
                                ("12-24", "20:06", "收盘时间不能晚于当前时间：12-24 20:06"), ("2027-01-04", "15:00", "收盘时间不能晚于当前时间：2027-01-04 15:00"),
-                               ("09-17", "15:00", "收盘时间太早了：09-17 15:00，离现在 98 天；只收最近 14 天内的收盘"),
-                               ("2026-12-09", "15:00", "收盘时间太早了：2026-12-09 15:00，离现在 15 天；只收最近 14 天内的收盘"),
+                               ("09-17", "15:00", "收盘时间太早了：09-17 15:00，离现在 98 天；不写年份只收最近 14 天内的收盘（停牌很久的，写上年份再发：2026-09-17 15:00）"),
+                               ("12-09", "15:00", "收盘时间太早了：12-09 15:00，离现在 15 天；"),
+                               ("2025-12-22", "15:00", "收盘时间太早了：2025-12-22 15:00，离现在 367 天；最多收一年内的收盘"),
                                ("12-32", "15:00", "收盘时间格式应为"), ("02-30", "15:00", "收盘时间格式应为"), ("12-24", "25:00", "收盘时间格式应为")):
             with self.assertRaises(ValueError) as got:
                 m.parse_close_time(day, hour, now)
             self.assertTrue(str(got.exception).startswith(why), (day, str(got.exception)))
+        self.assertEqual(m.parse_close_time("2026-09-17", "15:00", now), "2026-09-17T15:00", "a stock not traded for months: meant, with its year")
+        self.assertEqual(m.parse_close_time("2025-12-23", "15:00", now), "2025-12-23T15:00")
         early = bj(2027, 1, 4, 8)  # early January: last year's days, without the year
         self.assertEqual(m.parse_close_time("12-31", "15:00", early), "2026-12-31T15:00")
         self.assertEqual(m.parse_close_time("12-21", "15:00", early), "2026-12-21T15:00")
@@ -399,6 +406,18 @@ class TypedCloses(Case):
             m.parse_close_time("12-19", "15:00", early)
         with self.assertRaisesRegex(ValueError, "收盘时间不能晚于当前时间：12-01"):
             m.parse_close_time("12-01", "15:00", early)
+
+    async def test_the_example_is_taken_as_it_stands(self):
+        """The usage's own example, copied: its closes were 09-17's, refused as too old since a typed close has an age."""
+        bot = await sw.ready(SYMBOLS="UNITREEUSDT,HK0625USDT")
+        said = await ask(bot, "/setclose")
+        example = said.partition("例如\n")[2].split("\n不带货币")[0]
+        self.assertEqual(example.count("16:00"), 2, said)
+        answer = await ask(bot, example)
+        self.assertEqual(answer.count("✅"), 2, answer)
+        for name in ("setclose", "setexchange"):
+            line = next(c for c in m.COMMANDS if c.name == name)
+            self.assertTrue("MM-DD" in line.example and "换成收盘那天" in line.note and "09-17" not in line.example + line.note)
 
     async def test_what_the_answer_says(self):
         bot = await sw.ready(SYMBOLS="UNITREEUSDT")

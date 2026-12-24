@@ -4839,7 +4839,7 @@ class Controller:
         self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
         self.resumed = self.requoted = 0  # the levels taken over at this start; those quoted again (superseded records) since
         self.resumed_windows: set[str] = set()  # 1.155.50: ...of which rounds
-        self.requoted_rounds = 0                # ...and how many rounds those were
+        self.requoted_windows: set[str] = set()  # ...and which rounds those were
         # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
         # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
         # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
@@ -6271,13 +6271,15 @@ class Controller:
         return (f"{which}挂单太多，一次读不完，先不挂新单：读了 {rows:,} 张、{pages:,} 页（最多 {int(getattr(client, 'ORDERS_PAGES_MAX', 0) or 0):,} 页）还没到底。"
                 + self.pages_remedy(client))
 
-    def pages_watch(self, client: Any, rows: int, pages: int) -> None:
+    def pages_watch(self, client: Any, rows: int, pages: int, which: str = "") -> None:
         """1.155.50: the open orders near what one read takes (PAGES_NEAR of its pages): told ahead — past it every placement stops, and
-        nothing said so before it did (12-18: 506 pages of the 600 there were)."""
+        nothing said so before it did (12-18: 506 pages of the 600 there were). ``which``: "新协议的", the new protocol's own list, read
+        right after the legacy one (whose word stands unless this one is near its end too)."""
         most = int(getattr(client, "ORDERS_PAGES_MAX", 0) or 0)
-        self.pages_near = most if most and pages >= PAGES_NEAR * most else 0
-        if self.pages_near:
-            self.notify(f"⚠️ 开盘前预挂：账户挂单已有 {rows:,} 张、{pages:,} 页，快到一次能读完的 {most:,} 页了。超过以后读不完账户，就不再挂新单（挂着的照样到点撤）。"
+        near = most if most and pages >= PAGES_NEAR * most else 0
+        self.pages_near = near or (self.pages_near if which else 0)
+        if near:
+            self.notify(f"⚠️ 开盘前预挂：账户{which}挂单已有 {rows:,} 张、{pages:,} 页，快到一次能读完的 {most:,} 页了。超过以后读不完账户，就不再挂新单（挂着的照样到点撤）。"
                         f"现在就能做的：{self.pages_remedy(client)}", key="preopen:pages")
 
     def account_interval_s(self) -> float:
@@ -6683,8 +6685,10 @@ class Controller:
                 # to the records by hash, its fills applied, as the legacy rows are
                 own = self.snapshot_client()
                 listed = await own.predict_orders("OPEN")
+                pages_v2 = int((getattr(own, "paged_stats", None) or {}).get("/v2/orders", (0, 0))[0] or 0)
                 if not getattr(own, "predict_orders_complete", True):
-                    raise core.RemoteError(self.pages_cut(own, len(listed), int((getattr(own, "paged_stats", None) or {}).get("/v2/orders", (0, 0))[0] or 0), "新协议的"))
+                    raise core.RemoteError(self.pages_cut(own, len(listed), pages_v2, "新协议的"))
+                self.pages_watch(own, len(listed), pages_v2, "新协议的")
                 rows = [*rows, *(v2_row(r) for r in listed if isinstance(r, dict))]
             await self.give_way()  # 1.154.23: the digest below holds the loop a tenth of a second and more — after the rule taker's seconds
             other = self.unmanaged_rows(rows)
@@ -7697,7 +7701,8 @@ class Controller:
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
         self.move(aside)
         self.requoted += len(aside)
-        self.requoted_rounds += bool(aside)
+        if aside:
+            self.requoted_windows.add(slug)
         for key, level, price, shares in wanted:
             self.queued.add(key)
             st["found"] += 1
@@ -10348,7 +10353,7 @@ class Controller:
                 + (f"（{len(self.parked) - len(held)} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > len(held) else "") + f"；{listed}"
                 + (f"；本次启动接管 {count_text(len(self.resumed_windows), self.resumed)}" if self.resumed else "")
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
-                + (f"；重新报价 {count_text(self.requoted_rounds, self.requoted)}" if self.requoted else "") + "\n"
+                + (f"；重新报价 {count_text(len(self.requoted_windows), self.requoted)}" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
                 + self.card_loss_text()

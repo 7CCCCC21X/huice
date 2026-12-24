@@ -38,7 +38,7 @@ async def run():
     r = await ask("/start", uid=5); assert "ADMIN_USER_ID" in r and "用户 ID：5" in r, r
     assert await ask("/help", uid=6) and await ask("/subscribe", uid=7) is None and await ask("/status", uid=8) is None
     # admin flows
-    assert (await ask("/help")).startswith("📡"); assert "/setclose UNITREE 75 09-17 16:00" in await ask("/start")
+    assert (await ask("/help")).startswith("📡"); assert "/setclose UNITREE 75 MM-DD 16:00" in await ask("/start")
     assert await ask("/id") == "你的用户 ID：42\n聊天 ID：-100\n话题 ID：7"
     assert await ask("/subscribe@TestBot") and bot.subscriptions()["-100:7"]["active"]
     assert await ask("/subscribe@OtherBot") is None
