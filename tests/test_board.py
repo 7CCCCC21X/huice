@@ -220,7 +220,8 @@ async def browser_check():
         await page2.route("**/data.json", lambda route: route.fulfill(status=503, body="down"))
         await page2.goto(url)
         await page2.wait_for_selector("#stale:not([hidden])")
-        assert "刷新失败：HTTP 503" in await page2.inner_text("#meta") and "还没取到数据" in await page2.inner_text("#stalemsg")
+        # (1.155.48: a 503 that is not the bot's own JSON is the proxy's in front of it: said in words)
+        assert "刷新失败：机器人没有应答（HTTP 503）：多半是刚部署、正在重启，一般一两分钟就好，稍后自动重试" in await page2.inner_text("#meta") and "还没取到数据" in await page2.inner_text("#stalemsg")
         await page2.close()
         assert not errors, errors
         if os.environ.get("WEB_SCREENSHOT"):

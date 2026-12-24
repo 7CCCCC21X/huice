@@ -1252,6 +1252,8 @@ def candidate_problem(market: dict, now_ms: int, config: Any, settings: Settings
             return why
         if not weekend_ok(settings, rolling.key, start):  # 1.154.86: the listings the category answer brings, as window_starts
             return weekend_words(settings) + f"（{weekend_knob(settings)}）"  # (1.154.87: the cards picked)
+        if off_hour(settings, start):  # 1.155.48
+            return f"每天 {core.day_spans_text(settings.off_hours)} 开始的场次不挂（PREOPEN_OFF_HOURS，北京时间）"
         if not rolling.on_grid(start):
             return "链接里的时间不在场次边界上"
         timed = settings.timing(rolling.key)  # 1.152.0: BTC 5-minute's own entry cut-off and horizon
@@ -1453,6 +1455,12 @@ def weekend_ok(settings: Any, key: str, start_ms: int) -> bool:
     return not only or key in only
 
 
+def off_hour(settings: Any, start_ms: int) -> bool:
+    """1.155.48 (the owner, 12-24: "预挂指定时间段关闭的"): whether a window starting at ``start_ms`` falls in the hours of the Beijing day that are
+    not quoted (PREOPEN_OFF_HOURS) — any card's, by its start alone: the spans' beginning in, their end out."""
+    return core.in_day_spans(getattr(settings, "off_hours", ()), start_ms)
+
+
 def weekend_cards(settings: Any) -> list[str] | None:
     """The cards quoted on the weekend by name (core.tally_name: BTC 15分, BTC 5分…), those PREOPEN_MARKETS has on, in the control
     page's order — None when the weekend holds no card back (1.154.87)."""
@@ -1518,7 +1526,8 @@ def window_starts(now_ms: int, config: Any, settings: Settings, kept: dict | Non
             if good is None:
                 good = bool(rolling.exists(start, holidays) and not market_shut(rolling, start, settings)
                             and not session_opening(rolling, start, holidays, quiet_ms, settings)
-                            and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start))  # (1.154.86: btc)
+                            and not leaning_window(rolling, start) and weekend_ok(settings, rolling.key, start)  # (1.154.86: btc)
+                            and not off_hour(settings, start))  # (1.155.48)
                 if ok is not None:
                     ok[(rolling.key, start)] = good
             if good:
@@ -4113,7 +4122,8 @@ async def probe(api: Any, config: Any, settings: Settings, now_ms: int, hours: f
             per_card[rolling.key] = per_card.get(rolling.key, 0) + 1
             picked.append((rolling, start))
     if not picked:
-        lines.append(f"{hours:g} 小时内没有要看的场次（不在交易时段）")
+        lines.append(f"{hours:g} 小时内没有要看的场次（不在交易时段"
+                     + (f"，或在每天不挂的 {core.day_spans_text(settings.off_hours)} 里" if settings.off_hours else "") + "）")  # (1.155.48)
     gate = asyncio.Semaphore(2)
     deadline = time.monotonic() + PROBE_BUDGET_S
     failures: dict[str, int] = {}
@@ -5074,6 +5084,10 @@ class Controller:
         if not names:
             return f"；周末一张都不挂（{span}：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮）"
         return f"；周末只挂 {'、'.join(names)}（{span}只挂这几张卡）"
+
+    def off_hours_line(self) -> str:
+        """1.155.48: the status's clause of the hours not quoted (PREOPEN_OFF_HOURS); "" with none."""
+        return f"；每天北京时间 {core.day_spans_text(spans)} 开始的场次不挂" if (spans := self.settings.off_hours) else ""
 
     def weekend_now(self) -> str:
         """The status's line while it is the weekend and the weekend holds cards back ("" else)."""
@@ -6625,6 +6639,8 @@ class Controller:
             return None  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
         if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
             return None  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
+        if off_hour(self.settings, int(pair["start_ms"])):
+            return None  # 1.155.48: in the hours not quoted, set (or widened) since: withdrawn
         expires = int(pair.get("expires") or 0)
         if not expires:
             return None
@@ -7439,7 +7455,9 @@ class Controller:
         self.listed_until_ms = max(self.listed_until_ms, start)
         if known_before.get(rolling.key) and start > known_before[rolling.key]:
             if self.listed_at.get(rolling.key):
-                self.listing_deltas.append(self.now() - (self.listed_at[rolling.key] + rolling.cycle_ms))
+                off = self.now() - (self.listed_at[rolling.key] + rolling.cycle_ms)
+                if off < rolling.cycle_ms:  # 1.155.48: not one a whole cycle or more behind — the card's windows were not looked for meanwhile
+                    self.listing_deltas.append(off)  # (PREOPEN_OFF_HOURS, a weekend): the first after six hours off read 最晚 +21596 秒
             self.listed_at[rolling.key] = self.now()
         self.listed_by_card[rolling.key] = max(self.listed_by_card.get(rolling.key, 0), start)
 
@@ -10007,7 +10025,9 @@ class Controller:
     def unplaced(self) -> tuple[int, int, float]:
         """The listed windows' levels not quoted now — (windows, level-pairs, the reservation they would take): what the cap
         keeps back, so the status can say what PREOPEN_MAX_OPEN_USD would need to be for all of them (1.132.1). A card's
-        windows up to the latest one seen listed count as listed; a level with its failures at the cap does not count."""
+        windows up to the latest one seen listed count as listed; a level with its failures at the cap does not count, nor (1.155.48) one
+        withdrawn with a fill: its position is that level's, it is not quoted again (supersedable) — after PREOPEN_OFF_HOURS was set and lifted
+        it was counted as 补挂中 to its window's start."""
         now = self.now()
         active = {record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"}
         strikes = self.ledger.strikes()
@@ -10027,7 +10047,7 @@ class Controller:
                 key = slug if level == 0 else f"{slug}#{level}"
                 if key in active or strikes.get(key, 0) >= MAX_ATTEMPTS:
                     continue
-                if key in self.ledger.rows and refused_pair(self.ledger.rows[key]) and start - now < REFUSED_RETRY_AHEAD_MS:
+                if (held := self.ledger.rows.get(key)) is not None and (has_fill(held) or refused_pair(held) and start - now < REFUSED_RETRY_AHEAD_MS):
                     continue  # (1.154.65: refused, and not to be quoted again — it was counted here as waiting for a placement that never came)
                 windows.add(slug)
                 pairs += 1
@@ -10097,7 +10117,7 @@ class Controller:
                 + "".join(f"；{rules_of(key).name} 那一场不挂（结果偏{rules_of(key).word}）" for card, keys in LEANING_RULES.items()
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}{us_hours_words(self.settings, quiet)}" if shut_cards["us"] else "")  # the end's date only when not the start's
-                + self.weekend_line() + "\n"
+                + self.weekend_line() + self.off_hours_line() + "\n"
                 + own_lines(self.settings) +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")

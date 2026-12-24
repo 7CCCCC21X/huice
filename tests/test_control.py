@@ -180,7 +180,7 @@ async def run():
     withkey = {**base, "PREDICT_PRIVATE_KEY": "a" * 64}
     for key, form in m.CONTROL_FORMS.items():
         if form["kind"] == "detail":  # SIM_SKIP: drawn inside the SIM_MARKETS card from the catalog, no presets or options of its own
-            assert "presets" not in form and "options" not in form and key in {"SIM_SKIP", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_FLOOR_MARKETS"}, key
+            assert "presets" not in form and "options" not in form and key in {"SIM_SKIP", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_FLOOR_MARKETS", "SIM_LATE_MARKETS"}, key
             continue
         # (1.129.0: text, PREOPEN_LEVELS; 1.155.25: cardline, a card's own daily loss line — a row of the table under every card's, its presets the list's choices)
         assert form["kind"] in {"choice", "multi", "number", "text", "cardline"} and (form["kind"] in {"number", "text", "cardline"}) == ("presets" in form) and (form["kind"] not in {"number", "text", "cardline"}) == ("options" in form), key
@@ -465,7 +465,7 @@ async def run():
     ebot = m.Bot(m.Config.from_env(env), estore, FM(NOW), None)
     assert ebot.config.sim_maker_deep_markets == {"HSI"} and ebot.config.sim_skip == {"BNB"} and ebot.config.sources_off == {"eastmoney"}
     # (1.155.10, B P1-15: and the pre-open ladders whose "" preset means 跟所有卡一样 / none — saved as "", not the environment's back)
-    assert m.CONTROL_CLEARABLE == {"SIM_SKIP", "SOURCES_OFF", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_MAKER_FLOOR_MARKETS",
+    assert m.CONTROL_CLEARABLE == {"SIM_SKIP", "SOURCES_OFF", "SIM_TAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_AFTER_HOURS_MARKETS", "SIM_MAKER_DEEP_MARKETS", "SIM_MAKER_DEEP_ONLY_MARKETS", "SIM_MAKER_FLOOR_MARKETS", "SIM_LATE_MARKETS",
                                    "PREOPEN_LEVELS", "PREOPEN_BTC5_LEVELS", *(f"PREOPEN_{s}_DEEP_LEVELS" for _, s, _, _ in m.preopen_own_table())}  # (1.155.17: every card's)
     assert ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "sse"})["ok"] and ebot.config.sim_maker_deep_markets == {"SSE"}
     r = ebot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": "", "SOURCES_OFF": ""})

@@ -4690,10 +4690,18 @@ class LiveBot(core.Bot):
             # 1.110.0: a resting order decided a while ago (held by a cooldown, a sign-in) is judged on the book now, as a
             # taker is — the rules that would withdraw or re-quote it resting apply before it goes out
             why = self.sim_withdraw_reason(trade, mk, now_ms) or self.sim_requote_reason(trade, mk, now_ms)
+            if not why and self.sim_late(mk):
+                # 1.155.48 (an independent read of it): not on the book yet, it is a new order, and in the last stretch before the close a new
+                # one goes out with the bar's edge or not at all: the cent under it is for one already resting (sim_maker_line)
+                edge, bar = self.sim_fair(mk, str(trade.get("side") or "up"), now_ms)[0] - float(trade.get("price") or 0), self.config.sim_late_edge
+                if edge < bar - 1e-9:
+                    why = f"收盘前 {self.config.sim_late_minutes} 分钟只挂净优势 ≥ {core.cents(bar)} 的，现 {core.cents(edge)}"
             return (f"盘口变了：{why}，{age // 1000} 秒前的挂单决定作废", False) if why else ("", False)
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
-        # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower
-        cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK), self.live_unit_cap(trade)
+        # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower. 1.155.48: none in
+        # the last stretch before the close (sim_late): one decided at 30¢ and held back five seconds went out at 28.4¢
+        slack = 0.0 if self.sim_late(mk) else self.LIVE_TAKER_REST_SLACK
+        cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=slack), self.live_unit_cap(trade)
         if cap <= 0 or limit > cap + 1e-9:
             return f"公平价变了：限价 {core.cents(limit)} 已高于现在的封顶价 {core.cents(cap)}，{age // 1000} 秒前的吃单决定作废", False
         return "", False
@@ -7171,18 +7179,19 @@ class LiveBot(core.Bot):
     def live_taker_stale(self, trade: dict, mk: Any, now_ms: int) -> str:
         """Why a taker's unfilled rest should not go on waiting: its limit is over the cap the fair price allows now
         with LIVE_TAKER_REST_SLACK off the bar (the rest is not re-placed, so it keeps a little room: a wobble of a few
-        tenths of a cent is not a move), or the card holds its suggestion. "" while it may rest (a stale book decides
-        nothing: the timer does)."""
+        tenths of a cent is not a move; 1.155.48: a cent, as every resting order's, in the last stretch before the close: sim_late), or the
+        card holds its suggestion. "" while it may rest (a stale book decides nothing: the timer does)."""
         if mk.book.stale(now_ms):
             return ""
         if mk.hold:
             return f"卡片暂不建议（{mk.hold}），剩余吃单撤掉"
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
-        cap = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=self.LIVE_TAKER_REST_SLACK)
+        slack = min(core.SIM_MAKER_MODE_SLACK, self.LIVE_TAKER_REST_SLACK) if self.sim_late(mk) else self.LIVE_TAKER_REST_SLACK
+        cap = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=slack)
         limit = self.live_unit_cap(trade)
         if cap <= 0 or limit > cap + 1e-9:
             return (f"公平价变了：限价 {core.cents(limit)} 已高于现在的封顶价 {core.cents(cap)}"
-                    f"（按门槛低 {core.cents(self.LIVE_TAKER_REST_SLACK)} 的撤单线算），剩余吃单撤掉")
+                    f"（按门槛低 {core.cents(slack)} 的撤单线算），剩余吃单撤掉")
         return ""
 
     async def live_cancel(self, tid: str, trade: dict, by_id: dict, mk: Any, now_ms: int) -> None:
@@ -12273,18 +12282,28 @@ class LiveBot(core.Bot):
     async def run(self) -> int:
         core.GC_WATCH.start()  # (1.154.43: before the pre-open ledger is read — its records are set aside from the collector as they come: GcWatch.set_aside)
         check = self.telegram_check()
+        self.start_read = asyncio.Event()
+        self.start_step("正在读记录")
         try:
+            # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages first — they answered HTTP 502 until everything below was done. Their
+            # data waits for the ledger alone (start_read); the review is whole from there on, the rest says what it still waits for
+            self.note_version_start()
+            await self.web_open()
             # 1.155.44: Telegram's word on the token first (Bot.telegram_first) — a moment as a rule; out of reach, no longer than this. Nor
             # longer for one it refuses: the last word on that comes ten seconds and more later, and what begins here withdraws at its
             # time meanwhile and places nothing (telegram_doubt: Controller.blocked, live_send_hold, ORDERS_SHUT)
             await asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S)
             await self.preopen_apply()  # PREOPEN_15M as the environment and the control page's saved values say at the start
+            self.start_read.set()
+            self.start_step("正在登录 Predict、核对余额和订单" if self.config.live_mode != "off" else self.START_LAST)
             self.rules_start()
             self.preopen_share_start(self.PREOPEN_SHARE_DELAY_S)  # 1.154.53: the archive's counts ready before the review is first asked for
             return await self._run_live()
         finally:
+            self.start_read.set()  # (whoever waits for it goes on: the run is over)
             check.cancel()  # (the run over before Bot.run took it; nothing once it is done)
             await self.stop_beside()  # (Bot.run's end has run it already — before its pools went — unless the run ended before that)
+            await self.web_close()  # (...and closed the pages' server)
 
     async def stop_beside(self, until: float | None = None) -> None:
         """What runs beside the loops, stopped: the lent key's sign-in, the archive's counts, the rule taker, the pre-open mode

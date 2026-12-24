@@ -240,7 +240,7 @@ class KeptKeys(unittest.IsolatedAsyncioTestCase):
             self.assertIn('function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}', page)
             self.assertNotIn('"X-Control-Key":k}:{}', page)
             self.assertNotIn('"X-Control-Key":key}:{}', page)
-        self.assertEqual(m.CONTROL_PAGE.count("});keepTrust(r);"), 2)
+        self.assertEqual(m.CONTROL_PAGE.count(";keepTrust(r);"), 2)  # (1.155.48: the read's fetch has its words for no network before it)
 
 
 if __name__ == "__main__":

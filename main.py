@@ -61,11 +61,12 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.47"
+VERSION = "1.155.48"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
     sys.modules.setdefault("main", sys.modules[__name__])
+PROCESS_BEGAN, PROCESS_BEGAN_MS = time.monotonic(), int(time.time() * 1000)  # 1.155.48: what a start's times are counted from (Bot.start_step)
 LOG = logging.getLogger("close-alert")
 NAMES = {"UNITREEUSDT": "宇树 UNITREE", "HK0625USDT": "SHEIN 希音",
          "CXMTUSDT": "长鑫 CXMT", "SKHYNIXUSDT": "SK 海力士"}
@@ -1137,6 +1138,9 @@ class PreopenSettings:
     # them, no narrowing; empty = none) — weekend_only is BTC's (btc) and the picked, those in both
     weekend_mode: str = "on"
     weekend_pick: frozenset | None = None
+    # 1.155.48 (the owner, 12-24: "预挂指定时间段关闭的"): PREOPEN_OFF_HOURS — hours of the Beijing day, as minutes after midnight (day_spans): no
+    # window starting in them is quoted, whatever the card, and what rests in one is withdrawn (preopen.off_hour); empty = none
+    off_hours: tuple = ()
     balance_cap: bool = True   # PREOPEN_BALANCE_CAP (1.154.83): a market's bids kept within the USDT balance — a level past it held back, placed once there is room (preopen.room_problem)
     # 1.155.4 (the owner: "可以选择新的市场才生效，旧的保持原样的 这样就不用全部重新挂了"): on = a resting pair that differs from the settings only in
     # what is signed into its orders — its price, its size, its place in the ladder, an expiry later than they say now — is not withdrawn
@@ -1272,6 +1276,7 @@ class PreopenSettings:
         if weekend_pick is not None:
             only = weekend_pick if only is None else only & weekend_pick
         weekend = weekend_mode != "off" and (only is None or bool(only))  # (none picked, or btc and no BTC card picked: no card on the weekend)
+        off_hours = day_spans(e.get("PREOPEN_OFF_HOURS", ""), "PREOPEN_OFF_HOURS（预挂每天不挂的时间段）", "每天都挂", midnights=False)  # 1.155.48
         weekend_only = only if weekend and only is not None else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
         # 1.155.4; 1.155.10 (outside audits, 12-04: B P3-02): on / 1 / true / yes, as the other switches read "on" (LIVE_TRADING_ALLOWED) —
@@ -1374,7 +1379,7 @@ class PreopenSettings:
                     raise ValueError(f"美股盘前场次的撤单时间（PREOPEN_US_PRE_CANCEL_SECONDS，0 = 跟各卡一样）按{who}的签名到期和新挂截止算：{why}")
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
-                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, us_pre_cancel_seconds=us_pre, db=cls.db_of(e),
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, off_hours=off_hours, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, us_pre_cancel_seconds=us_pre, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked)
 
@@ -1400,9 +1405,11 @@ RULE_LIVE_KEYS = {"gold_shut": "RULE_GOLD_SHUT_LIVE_CENTS", "gold_open": "RULE_G
 RULE_FAST_DEFAULT = "01:00-07:00"  # 1.154.12: RULE_FAST_HOURS — the Beijing hours in which the rule taker looks at every listed window each second
 
 
-def day_spans(text: str, name: str = "RULE_FAST_HOURS") -> tuple[tuple[int, int], ...]:
+def day_spans(text: str, name: str = "RULE_FAST_HOURS", none: str = "不做", midnights: bool = True) -> tuple[tuple[int, int], ...]:
     """Spans of the Beijing day, as minutes after midnight: "01:00-07:00" → ((60, 420),); several, comma-separated; one whose end
-    is before its beginning runs over midnight ("23:00-02:00"); "off" (or nothing): none. ValueError says what is wrong."""
+    is before its beginning runs over midnight ("23:00-02:00"); "off" (or nothing): none — ``none`` is what that means for the
+    setting ``name``, for the refusal's words. ``midnights``: "00:00-00:00" is the whole day (RULE_FAST_HOURS, as ever), else refused like
+    any span that ends where it begins — PREOPEN_OFF_HOURS, where it took every quote off the book. ValueError says what is wrong."""
     text = str(text or "").strip().lower()
     if text in {"", "off", "0", "关"}:
         return ()
@@ -1412,13 +1419,19 @@ def day_spans(text: str, name: str = "RULE_FAST_HOURS") -> tuple[tuple[int, int]
             continue
         got = re.fullmatch(r"(\d{1,2})(?:[:：](\d{2}))?\s*(?:-|–|—|~|～|至|到)\s*(\d{1,2})(?:[:：](\d{2}))?", part)
         if not got:
-            raise ValueError(f"{name} 写成 01:00-07:00 这样（北京时间，可写多段用逗号分开；off = 不做），现在是“{part}”")
+            raise ValueError(f"{name} 写成 01:00-07:00 这样（北京时间，可写多段用逗号分开；off = {none}），现在是“{part}”")
         a, b = int(got.group(1)) * 60 + int(got.group(2) or 0), int(got.group(3)) * 60 + int(got.group(4) or 0)
-        b = b or 1440  # an end at 00:00 is the day's end
+        b = b or (1440 if a or midnights else 0)  # an end at 00:00 is the day's end
         if not (0 <= a < 1440 and 0 < b <= 1440 and int(got.group(2) or 0) < 60 and int(got.group(4) or 0) < 60) or a == b:
             raise ValueError(f"{name} 的时间要在 00:00～24:00 之间，开始和结束不能相同，现在是“{part}”")
         out.append((a, b))
     return tuple(out)
+
+
+def in_day_spans(spans: tuple, at_ms: int) -> bool:
+    """Whether a moment falls in one of the spans of the Beijing day (day_spans): its beginning in, its end out; over midnight too."""
+    tod = (at_ms + 8 * 3_600_000) % DAY_MS
+    return any((a * 60_000 <= tod < b * 60_000) if a < b else (tod >= a * 60_000 or tod < b * 60_000) for a, b in spans)
 
 
 def day_spans_text(spans: tuple) -> str:
@@ -1454,8 +1467,7 @@ class RuleSettings:
 
     def fast_at(self, now_ms: int) -> bool:
         """Whether ``now_ms`` falls in the per-second hours (Beijing time; a span whose end is before its beginning runs over midnight)."""
-        tod = (now_ms + 8 * 3_600_000) % DAY_MS
-        return any((a * 60_000 <= tod < b * 60_000) if a < b else (tod >= a * 60_000 or tod < b * 60_000) for a, b in self.fast)
+        return in_day_spans(self.fast, now_ms)
 
     def fast_in(self, now_ms: int) -> int | None:
         """The ms until the per-second hours next begin: 0 inside them, None when there are none."""
@@ -1677,7 +1689,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "按机器人自己的算法回放，填 0.1 拦 195 笔（赢 11 笔，亏 $1,106），0.25 拦 129 笔（亏 $327），0.5 只拦 19 笔；"
      "其中指数卡的 96 笔还要打开上面的“逆势不买也管指数”才拦。"
      "同样的单在 11-09 之前是赚的（83 笔赢 31 笔，+$2,319），所以默认不开；开了以后被拦下的会记进复盘页“被拦下的机会”，可以回头看拦得对不对（1.155.42）"),
-    ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等"),
+    ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等。收盘前最后一段（“收盘前最后一段的门槛”）里不等：净优势不够那个门槛的当场撤"),
     ("SIM_MAX_FAIR_CENTS", "公平价最多按多少计（¢）", "50～100：这一边的公平价高于这个数时按这个数算净优势——模型再自信也只信到这里（出事时 95¢ 也能归零），接近必然的一边只在价格低到上限之下仍留足门槛时才吃、才挂：公平价 99.6¢、卖1 85¢，按 95 − 85.3 = 9.7¢ 判；100 = 按模型的公平价"),
     ("PROB_BIG_MOVE_SIGMAS", "大波动日放宽 σ（倍日 σ）", "0～10：指数 / 个股日涨跌卡片，今日相对参考收盘的涨跌幅超过这么多倍日 σ 时，剩余时段的 σ 按超出的比例放大（最多 2 倍，连续变化）：日 σ 来自 40 根日收盘，对当天的波动没有反应，大跌日里“跌 99.6¢”这种过度自信的公平价会被压回 90–97¢；0 = 关"),
     ("SIM_TAKER_SWEEP_SHARES", "吃单一次最多吃光多少份", "0～10000000：封顶价之下的卖单不止一档时一张单全吃掉（公平价 50¢，20¢ 和 30¢ 的卖单都够优势就一起吃），最多这么多份、不少于每次的份数；组上限或真实交易风控容不下这么多时退回按每次份数买；0 = 只按每次份数买"),
@@ -1699,6 +1711,12 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("SIM_TAKER_AFTER_HOURS_MARKETS", "盘后吃单只做这些市场（详细选项）", "逗号分隔的市场代码；在“盘后吃单模式”卡片展开详细选项点选，空 = 所有指数/个股日涨跌市场；没选的市场开盘前、收盘后一律不吃单（“只在标的开盘时段吃单”开不开都一样），开盘时段照常"),
     ("SIM_AFTER_HOURS_MAX_PRICE_CENTS", "盘后只买这个价以下的（¢）", "1～99：指数/个股日涨跌开盘前、收盘后，吃单只买这个价以下的卖单、挂单只挂这个价以下的，挂着的高于它就撤；默认 60；0 = 不限"),
     ("SIM_QUIET_MINUTES", "结束前多少分钟不交易", "0～1440：从标的收盘 / 市场截止前这么多分钟起不开新单，未成交的挂单撤掉；0 = 不限"),
+    ("SIM_LATE_EDGE_CENTS", "收盘前最后一段的门槛（¢/份）", "0～50：指数、个股日涨跌的卡（上证、恒生、KOSPI、宇树、长鑫、海力士、希音、智谱……）在收盘前最后一段时间里（多长看下一项，默认 60 分钟），"
+     "净优势不低于这个数才挂、才吃；已经挂着的，净优势比它低 1¢ 以上就撤。默认 30（1.155.48）；0 = 不另设。平时的门槛、低价挂单的门槛更高时按更高的。在这张卡片里展开详细选项，可以只选几个市场。"
+     "净优势按交易判断用的公平价算：上证默认八成按市场价（“估值往市场价靠”是 SSE:0.8），和盘口差不出 30¢，这段时间基本不会吃；想让它按模型自己的概率算，把那一项里的上证调小或去掉（整天都跟着变）"),
+    ("SIM_LATE_MINUTES", "收盘前最后一段是多少分钟", "0～1440：上一项管收盘前多长时间，默认 60。从连续交易结束往前数：上证、沪深个股 15:00，港股 16:00（一直管到 16:10 收盘竞价结束），韩国北京时间 14:30；"
+     "60 就是上证 14:00、港股 15:00、韩国 13:30 起。半日市按当天提前收市的时间数。0 = 不另设。上面“结束前多少分钟不交易”设了的话，那几分钟照旧完全不交易"),
+    ("SIM_LATE_MARKETS", "收盘前最后一段的门槛只管这些市场（详细选项）", "逗号分隔的市场代码；在“收盘前最后一段的门槛”卡片展开详细选项点选，空 = 所有指数/个股日涨跌市场；没选的市场最后一段照平时的门槛"),
     ("SIM_CRYPTO_DAY_SHARES", "加密日涨跌每次最多买多少份（内测）", "0～1000000：BTC / ETH / BNB 每日涨跌市场（每天 12:00 ET 结算）的吃单、挂单每次最多这么多份，上面的份数设置更小时按更小的；0 = 不另设"),
     ("SIM_CRYPTO_DAY_MAX_SHARES", "加密日涨跌每个市场每边最多持有多少份（内测）", "0～10000000：每日涨跌市场的涨、跌两边各自的持仓加挂单（含发送中、撤单待确认、低价挂单）不超过这个数，两边各算各的，SIM_SHARES_NET=on（默认）时按净头寸、另一边已成交的持仓抵掉（Predict 会把同一市场两边的份额合并成 USDT，账户上只剩净头寸）；超出的部分不买、只买剩下的额度；0 = 不另设"),
     ("SIM_CRYPTO_DAY_EDGE_CENTS", "加密日涨跌触发买入的净优势（¢/份，内测）", "0～50：每日涨跌市场单独的买入门槛，吃单、挂单都按它（模型误差更大时按模型误差），挂单撤单线随之不高于它减 0.5¢；0 = 同“触发买入的净优势”。怎么定：看 /calib 里的“加密日涨跌吃单门槛回测”"),
@@ -1750,6 +1768,10 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "每分钟最多 1000 次，不低于原来的 220；关 = 都按每分钟 220 次。11-26 主 Key 报的是 5000、规则吃单 Key 2000，却都按 220 跑：盘口读取在规则吃单 Key 上排队，一分钟里等了 182 秒"),
     ("PREOPEN_EXCLUSIVE", "预挂时原策略暂停开新仓", "开 = 本模式真实运行时普通模型策略不开新仓（原策略也在交易同一批 15 分钟市场时建议开）；关 = 两边同时跑，额度和日亏损合并计算"),
     ("PREOPEN_MARKETS", "预挂哪几张卡", "点亮要挂的卡，可多选，全选 = all（默认只挂 BTC）；BTC 5分、ETH 5分、BNB 5分 是每 5 分钟一场的卡（1.137.0，只给预挂用）；BTC 小时、ETH 小时、BNB 小时 是每小时一场（bitcoin-up-or-down-<日期>-<几点>-et，那一小时开始前撤单），BTC 日、ETH 日、BNB 日 是每天一场（<币>-up-or-down-on-<日期>，前一天 12:00 ET 开始，开始前撤单）（1.142.0，只给预挂用）；“一键全关”= none：一张都不挂、已挂的预挂单撤掉，本模式仍开着，再点亮一张就恢复；和“做哪些市场”互不影响：那边排除 15 分钟卡只管原策略，预挂只认这里"),
+    ("PREOPEN_OFF_HOURS", "每天哪些时间段不挂（北京时间）", "写成 00:00-06:00（可写多段，用逗号分开；结束早于开始 = 跨过半夜，比如 23:00-02:00；off = 每天都挂，默认）。按场次的开始时间算，含开头、不含结尾："
+     "00:00-06:00 = 00:00 到 05:59 开始的场次一张都不挂，06:00 开始的照挂。每天都生效，管预挂的全部卡（15 分钟、5 分钟、小时、日卡都按各自的开始时间）；这段时间里已经挂着的单会撤掉（不算再报价次数）；"
+     "已经成交了一边的，另一边也撤、之后不再补挂。BTC 日、ETH 日、BNB 日每天只有一场，北京时间 01:00（美国夏令时 00:00）开始：时间段盖住那一刻，日卡就一场都不挂。"
+     "改了时间段，不在新时间段里的场次按平时的规则自动挂回来。哪几个小时赚、哪几个小时亏，看复盘页的“预挂按开始小时”（1.155.48）"),
     ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂（只挂下面“周末挂哪几张卡”点亮的，默认全部）；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
     ("PREOPEN_WEEKEND_MARKETS", "周末挂哪几张卡", "北京时间周六 00:00 到周一 08:00 开始的场次只挂这里点亮的卡，可多选，全选 = all（默认：周末跟平时挂一样的卡）；“一键全关”= none：周末一张都不挂。"
@@ -2044,6 +2066,12 @@ class Config:
     sim_taker_session: bool = False  # SIM_TAKER_SESSION: a daily card is taken only while its underlying trades (priced from the spot); makers always
     sim_quiet_minutes: int = 0        # SIM_QUIET_MINUTES: from this many minutes before a market's end (the underlying's close, a deadline) no new
     # paper order; a resting one is withdrawn (the real one cancelled). 0 = off
+    # 1.155.48 (the owner, 12-24: "上证 恒生 长鑫 宇树等这些最后一小时 30个点优势挂 买"): the last stretch of a daily index / stock card's session
+    # has an entry bar of its own, taker and maker (Bot.sim_late) — the odds move fastest there, and a print a few seconds late is worth the
+    # most to whoever trades against the bot
+    sim_late_edge: float = 0.30       # SIM_LATE_EDGE_CENTS / 100: ...only orders with this much net edge then (never under the bars in force); 0 = off
+    sim_late_minutes: int = 60        # SIM_LATE_MINUTES: ...from this many minutes before the end of the day's continuous trading to its close; 0 = off
+    sim_late_markets: frozenset = frozenset()  # SIM_LATE_MARKETS: ...only these daily cards (the control page's detail chips); empty = every one
     sim_crypto_day_shares: float = 10.0       # SIM_CRYPTO_DAY_SHARES: on a daily crypto up/down market (BTC / ETH / BNB, in beta) one buy, taker or
     # maker, asks for at most this many shares (a smaller general count wins); 0 = the general counts alone
     sim_crypto_day_max_shares: float = 100.0  # SIM_CRYPTO_DAY_MAX_SHARES: ...each side of one such market holds at most this many shares, its
@@ -2192,6 +2220,20 @@ class Config:
             if len(keys) > 200 or any(len(k) > 40 for k in keys):
                 raise ValueError(f"{name} 应是逗号分隔的市场代码（最多 200 个，每个不超过 40 字符）")
             return keys
+        def late_markets() -> frozenset:
+            """SIM_LATE_MARKETS (1.155.48): a bar a slip must not lift. Read as the other lists are, "all", names after a full-width comma or the
+            cards' Chinese ones matched no card, and the last stretch's 30¢ were asked for nowhere, nothing said (an independent read of it).
+            "all" is every daily card, as nothing written; a code that is no daily card's — an index's, or a contract's (SYMBOLS' or one with a
+            ticker: taken off SYMBOLS later, the list still reads) — is refused."""
+            keys = frozenset(k.strip().upper() for k in re.split(r"[,，;；、\s]+", e.get("SIM_LATE_MARKETS") or "") if k.strip())
+            if "ALL" in keys:
+                return frozenset()
+            known = [*(key for key, _, _ in PREDICT_ITEMS), *dict.fromkeys([*symbols, *(part.partition("=")[0] for part in DEFAULT_TICKERS.split(","))])]
+            own = {part.partition("=")[0].strip().upper() for part in (e.get("EXCHANGE_TICKERS") or "").split(",") if "=" in part}
+            if unknown := sorted(keys - {k.upper() for k in known} - own):
+                raise ValueError("SIM_LATE_MARKETS（收盘前最后一段的门槛只管哪些市场）只认 " + "、".join(known) + "，逗号分开；空或 all = 全部（"
+                                 + (f"不认识：{'、'.join(unknown)}" if len(unknown) <= 3 and max(map(len, unknown)) <= 20 else f"有 {len(unknown)} 个不认识") + "）")
+            return keys
         sim_skip = market_keys("SIM_SKIP") if "SIM_SKIP" in e else frozenset(DEFAULT_SIM_SKIP)  # unset: the cards the model trader does not trade by default (1.135.0); set, even empty: as given
         sources_off = frozenset(t.strip().lower() for t in e.get("SOURCES_OFF", "").split(",") if t.strip())
         if unknown := sorted(sources_off - set(SourceHealth.NAMES)):
@@ -2330,6 +2372,9 @@ class Config:
             sim_taker_after_hours=parse_bounded(e, "SIM_TAKER_AFTER_HOURS_CENTS", "0", 0, 50) / 100,
             sim_after_hours_max_price=parse_bounded(e, "SIM_AFTER_HOURS_MAX_PRICE_CENTS", "60", 0, 99) / 100,
             sim_quiet_minutes=bounded_int(e, "SIM_QUIET_MINUTES", 0, 0, 1440),
+            sim_late_edge=parse_bounded(e, "SIM_LATE_EDGE_CENTS", "30", 0, 50) / 100,  # 1.155.48
+            sim_late_minutes=bounded_int(e, "SIM_LATE_MINUTES", 60, 0, 1440),
+            sim_late_markets=late_markets(),
             sim_crypto_day_shares=parse_bounded(e, "SIM_CRYPTO_DAY_SHARES", "10", 0, 1_000_000),
             sim_crypto_day_max_shares=parse_bounded(e, "SIM_CRYPTO_DAY_MAX_SHARES", "100", 0, 10_000_000),
             sim_crypto_day_quiet=bounded_int(e, "SIM_CRYPTO_DAY_QUIET_MINUTES", 30, 0, 1440),
@@ -16645,6 +16690,7 @@ class SimMarket:
     maker_note: str = ""     # why a price-ladder maker suggestion is unavailable
     in_session: bool | None = None  # a daily card: its underlying trades now (the odds come from the spot); None = not a session market
     lunch: bool = False      # a daily card: its underlying is in its lunch break (in_session is False then: the after-hours rules apply)
+    late: bool = False       # a daily card: its close is near — the last SIM_LATE_MINUTES of the day's continuous trading, to the close (1.155.48: sim_late)
     move: float | None = None  # a daily card: ln(effective / reference), the day's move so far — the proxy's after hours (1.120.0)
     sigma_day: float = 0.0   # ...and the whole day's σ it is measured against (sim_against_move)
     price_problem: str = ""  # an up/down card: why its price is too old to trade on now (UpDownMarket.price_problem; "" = fresh enough) —
@@ -16787,6 +16833,9 @@ CONTROL_FORMS: dict[str, dict] = {
     "SIM_TAKER_AFTER_HOURS_MARKETS": {"kind": "detail", "group": "策略"},  # drawn inside the SIM_TAKER_AFTER_HOURS_CENTS card
     "SIM_AFTER_HOURS_MAX_PRICE_CENTS": {"kind": "number", "group": "策略", "presets": ["0", "40", "50", "60", "70", "80"], "unit": "¢", "zero": "不限"},
     "SIM_QUIET_MINUTES": {"kind": "number", "group": "策略", "presets": ["0", "5", "10", "15", "30", "60"], "unit": "分钟", "zero": "不限"},
+    "SIM_LATE_EDGE_CENTS": {"kind": "number", "group": "策略", "presets": ["0", "15", "20", "25", "30", "40"], "unit": "¢", "zero": "不另设"},  # 1.155.48
+    "SIM_LATE_MINUTES": {"kind": "number", "group": "策略", "presets": ["0", "30", "45", "60", "90", "120"], "unit": "分钟", "zero": "不另设"},
+    "SIM_LATE_MARKETS": {"kind": "detail", "group": "策略"},  # drawn inside the SIM_LATE_EDGE_CENTS card
     "SIM_CRYPTO_DAY_SHARES": {"kind": "number", "group": "策略", "presets": ["0", "5", "10", "20", "50", "100"], "unit": "份", "zero": "不另设"},
     "SIM_CRYPTO_DAY_MAX_SHARES": {"kind": "number", "group": "策略", "presets": ["0", "50", "100", "200", "300", "500"], "unit": "份", "zero": "不另设"},
     "SIM_CRYPTO_DAY_EDGE_CENTS": {"kind": "number", "group": "策略", "presets": ["0", "5", "6", "8", "10", "15"], "unit": "¢", "zero": "同触发门槛"},
@@ -16845,6 +16894,9 @@ CONTROL_FORMS: dict[str, dict] = {
 CONTROL_FORMS["PREOPEN_WEEKEND_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
                                            "nonecap": "无（周末一张都不挂）",
                                            "offask": "一键全关：北京时间周六 00:00 到周一 08:00 开始的场次一张都不挂，周末里已挂的撤掉（再点亮一张卡就恢复）。继续？"}
+# 1.155.48: the hours no window is quoted in, written as RULE_FAST_HOURS is
+CONTROL_FORMS["PREOPEN_OFF_HOURS"] = {"kind": "text", "group": "预挂", "presets": ["off", "00:00-06:00", "00:00-08:00", "05:00-08:00"], "unit": "",
+                                     "captions": {"off": "每天都挂"}}
 # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards with settings of their own, picked as PREOPEN_MARKETS's (the same chips);
 # its 一键全关 and its "none" in its own words. Then every other card's own seven (preopen_own_table: the six's are above), a group each,
 # labelled, hinted and preset as the six's are — CONTROL_KEYS takes them here, once the cards are defined
@@ -18810,6 +18862,9 @@ VERSION_KNOBS: dict[str, tuple[str, str, Any]] = {
     "lead_quote": ("LEAD_QUOTE", "", VERSION_UNRECORDED),
     "sim_taker_session": ("SIM_TAKER_SESSION", "", False),
     "sim_quiet_minutes": ("SIM_QUIET_MINUTES", "", 0.0),
+    "sim_late_edge": ("SIM_LATE_EDGE_CENTS", "¢", 0.0),  # 1.155.48: the three written while the last stretch has a bar of its own
+    "sim_late_minutes": ("SIM_LATE_MINUTES", "", 0.0),
+    "sim_late_markets": ("SIM_LATE_MARKETS", "", ()),
     "sim_maker_min_bid": ("SIM_MAKER_MIN_BID", "", 0.0),
     "sim_maker_follow_settle": ("SIM_MAKER_FOLLOW_SETTLE_SECONDS", "", VERSION_UNRECORDED),
     "sim_maker_sweep_settle": ("SIM_MAKER_SWEEP_SETTLE_SECONDS", "", VERSION_UNRECORDED),
@@ -19862,6 +19917,22 @@ def sim_state(trade: dict) -> str:
 
 
 # --- read-only probability web page -------------------------------------------------------------
+# 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): what a read that failed says, one text put into the script of each page (PAGE_FAILS_AT)
+PAGE_FAILS_AT = "/*PAGE_FAILS*/"
+PAGE_FAILS = r"""// 1.155.48: this bot's own answers are taken at their word (its 503s are JSON — busy, starting; the 404 of a dead link is the text "not
+// found"). 502, 503, 504 and a 404 not its own are the proxy's in front of it, while it restarts: said in words, asked again soon (down),
+// never taken for a dead link — the page stood on 「HTTP 502」, its next try two minutes on
+async function oops(r){let t="",j=null;try{t=await r.text();j=JSON.parse(t)}catch(e){}
+  const s=r.status,own=!!j&&typeof j.message==="string"&&!("code" in j);
+  if(!own&&(s===502||s===503||s===504||s===404&&t.trim()!=="not found"))return noAnswer("机器人没有应答（HTTP "+s+"）：多半是刚部署、正在重启，一般一两分钟就好");
+  const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}
+function noAnswer(why,off){const e=new Error(why);e.down=true;e.off=!!off;return e}
+function noNet(e){  // (fetch itself failed: no answer at all)
+  throw e&&e.name==="AbortError"?e:navigator.onLine===false?noAnswer("这台设备现在没有网络",true):noAnswer("连不上机器人：多半是正在重启，也可能是这台设备的网络不通")}
+let downAt=0,downLast=0;
+function downFor(e){if(!e||!e.down||e.off){downAt=0;return""}  // (since when nothing has answered: of the time the page went on asking)
+  if(Date.now()-downLast>90000)downAt=0;downLast=Date.now();  // (the phone put away over a deploy: nothing is known of the hours between)
+  downAt=downAt||Date.now();const m=Math.floor((Date.now()-downAt)/60000);return m>=5?"；已经 "+m+" 分钟没有应答，到 Railway 看看这次部署是不是失败了":""}"""
 WEB_PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -20244,7 +20315,7 @@ function sortSection(items,g){  // cards without the number go last, ties keep t
 const FILTERS=[["sug","有建议","只看现在有建议的卡片"],["no","仅 No/跌","只看建议买 No（或 跌、后一个结果）的"],["maker","仅挂单","只看建议挂单的"],
   ["taker","仅吃单","只看建议吃单的"],["soon","3 小时内收盘","只看 3 小时内收盘或截止的"]];
 const SOON_MS=3*3600e3,STALE_MS=60e3;  // no successful refresh for a minute: every highlight comes off
-let openChip={},okAt=0,failMsg="",hots=[];  // hots: this render's red-framed suggestions, for the strip on top
+let openChip={},okAt=0,failMsg="",failSoft=false,hots=[];  // hots: this render's red-framed suggestions, for the strip on top
 function takerFill(levels,notional){  // [average price, shares, short?] buying `notional` USD across [[price, size]], best first
   // (1.154.89, F02: a level whose price or size is not a number above 0 buys nothing — at a price of 0 or no shares the average was NaN¢)
   const lv=levels.filter(l=>Array.isArray(l)&&fin(l[0])&&fin(l[1])&&l[0]>0&&l[1]>0);
@@ -20354,7 +20425,7 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
   if(!t||t.state==="off")return null;
   const d=$("div","tk "+t.state),icon=t.state==="ready"?"✅ ":t.state==="near"?"📏 ":t.state==="blocked"?"⛔ ":"⏸ ";
   if(t.state==="near"){const i=t.text.indexOf("：");d.append(icon+"距吃单 ",$("b","",cent(t.gap)),i>=0?t.text.slice(i):"")}else d.append(icon+t.text);
-  if(t.after)d.append($("span","tkm","盘后"));
+  if(t.after)d.append($("span","tkm","盘后"));if(t.late)d.append($("span","tkm","收盘前 "+t.late+" 分钟"));  // (1.155.48: SIM_LATE_EDGE_CENTS in force)
   d.title=(t.detail||t.text)+(t.bar!=null?"；机器人的吃单门槛：净优势 ≥"+cent(t.bar)+"，按它自己的份数、封顶价和手续费算，不是上面按试算金额算的四个方向":"");return d}
 // 为什么挂 / 不挂单: what the trader rests or takes on this book and why not, each side apart (why.json). Read when a row is
 // opened and every few seconds while one is; it holds an account's orders, so with real trading set up it asks for the
@@ -20398,7 +20469,7 @@ async function loadWhy(force){
   try{const[st,body]=await whyFetch(),j=body&&typeof body==="object"?body:{};
     if(st===403||st===429){whyNoKey=st===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(st===403&&await whyAsk(j.message||"需要控制口令"))again=true;
       throw new Error(j.message||("HTTP "+st))}
-    if(st<200||st>=300)throw new Error("HTTP "+st);if(j!==body)throw new Error("数据格式不对");
+    if(st<200||st>=300)throw new Error(st===503&&j.starting?j.message:"HTTP "+st);if(j!==body)throw new Error("数据格式不对");
     const sig=JSON.stringify({...j,server_ms:0,generated_at:""});same=!!whyData&&!whyErr&&sig===whySig;
     whyData=j;whyAt=Date.now();whyErr="";whySig=sig}
   catch(e){whyErr="读取失败："+(e.name==="AbortError"?"超过 "+WHY_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误"))}
@@ -20438,7 +20509,7 @@ function simCard(c,it){
   c.append($("div","small mut","净优势 ≥"+cents+"¢ 时按卡片建议买 "+s.shares+" 份，只记账不下单。"+(s.scope?"范围："+s.scope+"；"+s.ways+"。":"")+how.join("；")+"。先预结算，再以 Predict 结果确认。"));
   const jl=$("a","simj","完整复盘（每笔证据、导出）↗");jl.href=location.pathname.replace(/\\/$/,"")+"/journal";c.append(jl);
   if(it.near&&it.near.length){const nd=$("div","simnear");nd.append($("span","mut","距吃单最近（机器人自己的门槛、份数与封顶价）："));
-    it.near.forEach(g=>{const s=$("div","tk "+g.state);s.append($("span","it",g.item)," ",g.short);if(g.after)s.append($("span","tkm","盘后"));s.title=g.text;nd.append(s)});c.append(nd)}
+    it.near.forEach(g=>{const s=$("div","tk "+g.state);s.append($("span","it",g.item)," ",g.short);if(g.after)s.append($("span","tkm","盘后"));if(g.late)s.append($("span","tkm","收盘前"));s.title=g.text;nd.append(s)});c.append(nd)}
   if(!t.trades){c.append($("p","","还没有触发过：等有卡片的净优势达到 "+cents+"¢ 就开始记录。"));return c}
   const top=$("div","simtop"),big=$("b","simpnl",money(t.pnl));big.style.color=col(t.pnl);
   top.append($("span","mut","已结算盈亏"),big);if(t.cost&&fin(t.roi))top.append($("span","mut",(t.roi>=0?"+":"")+(t.roi*100).toFixed(1)+"%"));c.append(top);
@@ -20713,10 +20784,11 @@ function tick(){
 // 1.155.10 (outside audits, 12-04: B P2-13): the last good refresh in Beijing time, as the review page's (it was the device's)
 const BJT=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});
 function drawStale(){  // a failed refresh says the cards are old; past STALE_MS their suggestions stop being highlighted
-  const el=document.getElementById("stale"),gone=okAt?Date.now()-okAt:Infinity,old=gone>STALE_MS,bad=!!failMsg||old&&!!okAt;
+  const el=document.getElementById("stale"),gone=okAt?Date.now()-okAt:Infinity,old=gone>STALE_MS,doing=!failMsg&&!old&&last&&last.starting||"",bad=!!failMsg||old&&!!okAt||!!doing;
   document.body.classList.toggle("olddata",old&&(!!okAt||!!failMsg));el.hidden=!bad;if(!bad)return;
+  if(doing){document.getElementById("stalemsg").textContent="⏳ "+doing+"：行情和下单情况要等它启动完才齐";return}  // 1.155.48: open while the bot still starts
   const hms=okAt?BJT.format(new Date(okAt)):"";
-  document.getElementById("stalemsg").textContent="⚠️ "+(failMsg?"刷新失败（"+failMsg+"），":"")+(okAt?"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）":"还没取到数据")+
+  document.getElementById("stalemsg").textContent=(failSoft?"⏳ ":"⚠️ ")+(failMsg?(failSoft?failMsg+"；":"刷新失败（"+failMsg+"），"):"")+(okAt?"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）":"还没取到数据")+
     (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮")}
 let plan={};  // section -> the card keys it shows, for the ◀ ▶ buttons while a render is being built
 function keysOrder(g){return plan[g]||[]}
@@ -20870,6 +20942,7 @@ document.getElementById("reset").addEventListener("click",e=>{const b=e.currentT
   order={};hidden=[];hideSec=["sim","levels"];secOrder=[...SECTIONS];peek=null;hotCents=10;HOT=.1;oppOff=[];oppMakers=oppTakers=oppPoints=true;folded=[];oneRow=[];secSort={};hotMap={};
   ["order","hidden","secs","hot","oppOff","oppTaker","oppMakers","oppTakers","oppPoints","folded","oneRow","secsort","hotmap"].forEach(k=>{try{localStorage.removeItem(k)}catch(e){}});keep("hideSec",hideSec);
   drawPanel();drawLegend();if(last)render(last)});
+/*PAGE_FAILS*/
 let loading=null,lastSig="",dead=false,behind=false;  // the fetch in flight: a slow answer never piles up behind the next tick, and a hung one is cut off
 // (behind: something came in while the tab was hidden and was not drawn — its next answer is drawn whatever it is: 1.154.89, P04)
 const LOAD_TIMEOUT_MS=8000;
@@ -20877,8 +20950,8 @@ function load(){
   if(loading||dead)return loading;
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),LOAD_TIMEOUT_MS);
   loading=(async()=>{try{
-    const r=await fetch(location.pathname.replace(/\\/$/,"")+"/data.json",{cache:"no-store",signal:ctl.signal});
-    if(!r.ok)throw new Error("HTTP "+r.status);
+    const r=await fetch(location.pathname.replace(/\\/$/,"")+"/data.json",{cache:"no-store",signal:ctl.signal}).catch(noNet);
+    if(!r.ok)throw await oops(r);
     const d=await r.json();
     if(!d||typeof d!=="object"||!Array.isArray(d.items))throw new Error("数据格式不对");
     if(fin(d.server_ms))skew=d.server_ms-Date.now();
@@ -20890,14 +20963,14 @@ function load(){
     const sig=shownSig(d.items),same=!!last&&sig===lastSig&&!behind,was=last,wasStyle=style;  // books move every 15 s, crypto quotes every 30 s: a repeat
     style=d.color_style||"cn";last=d;                                                                    // rebuilds nothing (a drag still notes it); the stream patches the daily cards between answers
     if(!same||drag){try{show(d)}catch(err){last=was;style=wasStyle;throw new Error("数据不完整（"+((err&&err.message)||err)+"）")}}
-    lastSig=sig;behind=false;fetchedAt=okAt=Date.now();failMsg="";
+    lastSig=sig;behind=false;fetchedAt=okAt=Date.now();failMsg="";failSoft=false;downAt=0;
     pruneOpen(d);drawMeta(d);
     if([...open].some(k=>k.startsWith("why#")))loadWhy(false);  // an open 为什么挂 / 不挂单 row follows the refreshes (at most every 5 s)
     if(!same)drawLegend();
     document.getElementById("foot").textContent=d.note;tick();
-  }catch(e){failMsg=e.name==="AbortError"?"超过 "+LOAD_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误");
+  }catch(e){failMsg=(e.name==="AbortError"?"超过 "+LOAD_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误"))+downFor(e);failSoft=!!e.starting;  // (1.155.48: the bot has just restarted)
     if(e.message==="HTTP 404"){dead=true;failMsg="这个链接已失效（令牌已更换或网页已关闭）：请在 Telegram 重新发送 /web 取得新链接；本页不再自动刷新"}
-    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn","刷新失败："+failMsg+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove())}drawStale()}
+    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn",(failSoft?"⏳ ":"刷新失败：")+failMsg+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove())}drawStale()}
   finally{clearTimeout(timer);loading=null}})();
   return loading}
 function pruneOpen(d){  // 1.154.89 (an outside audit, 11-29: UI-P1-11): what is open (details, a 为什么挂 / 不挂单 row, an edge chip) of cards and markets that are gone
@@ -21222,7 +21295,7 @@ const LABELS={fair_up:"模型 涨/Yes 公平价",ref:"参考线",ref_note:"参�
   supply:"供应量",sigma_kind:"σ 类型",window_high:"窗口最高",high_at:"最高时间",coverage:"历史覆盖",
   proxy:"代理",family:"合约来源",contract:"合约",quoted_ms:"报价时间",fetched_ms:"抓取时间",anchor:"锚点价格",anchor_ms:"锚点时间",
   anchor_note:"锚点说明",anchor_family:"锚点合约来源",approx:"锚点是近似值",parts:"另两个合约",remark:"备注",expiry_day:"A50 到期换月日",exchange_contract:"交易所合约",
-  session:"时段",maps:"映射",code:"代码版本",sim_edge:"买入门槛",sim_shares:"每笔份数",sim_ways:"方式",sim_markets:"范围",sim_group_usd:"组上限（$，最坏单一事件）",sim_quiet_minutes:"结束前不交易（分钟）",sim_crypto_day_shares:"加密日涨跌每笔份数",sim_crypto_day_max_shares:"加密日涨跌每边上限",sim_crypto_day_edge:"加密日涨跌买入门槛",sim_crypto_day_quiet:"加密日涨跌结束前不买（分钟）",sim_maker_min_bid:"买1 最少份数",sim_maker_floor_shares:"托底单份数",sim_maker_floor:"托底单价格",sim_maker_floor_markets:"托底单只做",sim_maker_follow_settle:"买1 变了多久才改跟（秒）",sim_maker_sweep_settle:"击穿单多久才往上改挂（秒）",sigma_calib:"σ 自动校准",lead_quote:"交易所现价先行",sigma_raw:"σ（校准前）",sigma_factor:"σ 校准系数",sim_maker_exit:"挂单撤单线",sim_maker_session:"只在开盘时段挂单",sim_maker_deeper:"买1 不够跟买2",sim_taker_session:"只在开盘时段吃单",sim_maker_after_hours:"盘后挂单门槛",sim_taker_after_hours:"盘后吃单门槛",sim_after_hours_max_price:"盘后最高买价",sim_taker_after_hours_markets:"盘后吃单只做",sim_maker_after_hours_markets:"盘后挂单只做",sim_maker_spread:"挂单价差上限",sim_maker_deep:"低价挂单门槛",sim_maker_deep_only:"只挂低价挂单",sim_maker_deep_only_markets:"只挂低价只在",sim_maker_deep_markets:"低价挂单只做",deep:"低价挂单",sim_maker_points:"只挂积分已激活的",sim_shares_net:"份数上限按净头寸",sim_skip:"详细选项排除的市场",
+  session:"时段",maps:"映射",code:"代码版本",sim_edge:"买入门槛",sim_shares:"每笔份数",sim_ways:"方式",sim_markets:"范围",sim_group_usd:"组上限（$，最坏单一事件）",sim_quiet_minutes:"结束前不交易（分钟）",sim_late_edge:"收盘前最后一段的门槛",sim_late_minutes:"收盘前最后一段（分钟）",sim_late_markets:"收盘前门槛只管",sim_crypto_day_shares:"加密日涨跌每笔份数",sim_crypto_day_max_shares:"加密日涨跌每边上限",sim_crypto_day_edge:"加密日涨跌买入门槛",sim_crypto_day_quiet:"加密日涨跌结束前不买（分钟）",sim_maker_min_bid:"买1 最少份数",sim_maker_floor_shares:"托底单份数",sim_maker_floor:"托底单价格",sim_maker_floor_markets:"托底单只做",sim_maker_follow_settle:"买1 变了多久才改跟（秒）",sim_maker_sweep_settle:"击穿单多久才往上改挂（秒）",sigma_calib:"σ 自动校准",lead_quote:"交易所现价先行",sigma_raw:"σ（校准前）",sigma_factor:"σ 校准系数",sim_maker_exit:"挂单撤单线",sim_maker_session:"只在开盘时段挂单",sim_maker_deeper:"买1 不够跟买2",sim_taker_session:"只在开盘时段吃单",sim_maker_after_hours:"盘后挂单门槛",sim_taker_after_hours:"盘后吃单门槛",sim_after_hours_max_price:"盘后最高买价",sim_taker_after_hours_markets:"盘后吃单只做",sim_maker_after_hours_markets:"盘后挂单只做",sim_maker_spread:"挂单价差上限",sim_maker_deep:"低价挂单门槛",sim_maker_deep_only:"只挂低价挂单",sim_maker_deep_only_markets:"只挂低价只在",sim_maker_deep_markets:"低价挂单只做",deep:"低价挂单",sim_maker_points:"只挂积分已激活的",sim_shares_net:"份数上限按净头寸",sim_skip:"详细选项排除的市场",
   sim_against_move_sigmas:"逆势不买（今日已动几个日 σ）",sim_against_move_index:"逆势不买也管指数",sim_against_move_taker_session:"逆势不买只管盘中吃单",sim_taker_shares:"盘中吃单份数",sim_taker_after_hours_shares:"盘后吃单份数",sim_taker_max_shares:"每边吃单份数上限",sim_taker_sweep:"一次吃光份数上限",sim_taker_hold:"吃单前优势保持（秒）",sim_taker_hold_range:"价格阶梯吃单前优势保持（秒）",sim_max_fair:"公平价最多按多少计",sim_after_hours_max_shares:"盘后每边持仓上限",sim_open_quiet_minutes:"开盘后不开新单（分钟）",sim_no_odds_withdraw:"概率暂缺撤单（分钟）",live:"真实交易",live_account:"交易账户",live_max_order_usd:"单笔上限（$）",live_max_open_usd:"持仓加挂单上限（$）",
   min_edge:"最低净优势",fee_bps:"默认费率（基点）",trade_usd:"卡片吃单金额",a50_beta:"A50 β",kospi_beta:"KOSPI β",sigma_error:"σ 误差系数",beta_error:"β 误差",big_move:"大波动日放宽 σ（倍日 σ）",sse_sigma_extra:"上证盘中 σ 额外放大（倍）",rule:"规则",close:"收盘",
   source:"来源",day:"日期",history:"核验记录"};
@@ -21230,7 +21303,7 @@ const MS_KEYS=new Set(["close_ms","sigma_ms","deadline_ms","start_ms","quoted_ms
 const CENT_KEYS=new Set(["fair_up"]);
 // 1.154.89 (an outside audit, 11-29: J08): the settings a record keeps in dollars and VERSION_KNOBS shows in cents — 0.005 read 0.005
 const VCENT_KEYS=new Set(["sim_edge","sim_max_fair","min_edge","sim_maker_exit","sim_maker_spread","sim_maker_floor","sim_maker_after_hours","sim_taker_after_hours",
-  "sim_after_hours_max_price","sim_maker_deep","sim_crypto_day_edge","sim_crypto_15m_edge"]);
+  "sim_after_hours_max_price","sim_maker_deep","sim_crypto_day_edge","sim_crypto_15m_edge","sim_late_edge"]);
 const STATES=[["all","全部",t=>true],["open","持仓",t=>t.status==="filled"||(t.status==="resting"&&t.shares>0)],["rest","挂单中",t=>t.status==="resting"],["done","已结算",t=>t.status==="settled"],  // 持仓: a partly filled resting order holds a position too (1.117.1)
   ["bad","结果不一致",t=>t.confirm==="mismatch"],["exp","未成交/撤单",t=>t.status==="expired"||t.status==="cancelled"]];
 const PAGE=50;  // rows shown at a time; the rest on request
@@ -21267,14 +21340,13 @@ function showForce(){const m=document.getElementById("meta");if(!m||dead||docume
   b.addEventListener("click",()=>{forceUntil=Date.now()+60000;b.disabled=true;b.textContent="强制刷新中…";load.keyBad=false;load.asked=true;  // (a key refused or not typed: asked again; 1.155.29: asked — drawn whole)
     if(load.busy)load.again=true;else load()});m.append(b)}
 // 1.154.26: the error of an answer that is not ok — a 503 carries the server's own words (the review data is not rebuilt while the rule taker goes first)
-async function oops(r){if(r.status===503){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||"HTTP 503");if(j.busy)e.busy=true;return e}
-  return new Error("HTTP "+r.status)}
+/*PAGE_FAILS*/
 // 1.155.10 (outside audits, 12-04: B P2-12): the page's other reads under load()'s deadline — 按市场's days, 模型 EV's span, the filter's tables,
 // a record, a panel's rows, 周末数据, 市场涨跌统计 (and an export): a connection that stalled held 读取中… / 重试中… (the read's busy mark)
 // until the page was reloaded. ``read`` takes the answer (its body read under the deadline too); headOnly — an export's file, once it
 // flows, is not cut off however long it takes
 async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
-  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);if(headOnly)clearTimeout(timer);return await read(r)}
+  try{const k=ctlKey(),r=await fetch(url,{cache:"no-store",headers:keyHeads(k),signal:ctl.signal}).catch(noNet);keepTrust(r);if(headOnly)clearTimeout(timer);return await read(r)}
   catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
   finally{clearTimeout(timer)}}
 const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
@@ -21461,7 +21533,7 @@ async function loadDetail(id,fresh){  // one trade's whole record (its snapshots
   const seq=loadDetail.seq=(loadDetail.seq||0)+1,last=()=>{const g=go.get(id);return !!g&&g.seq===seq};
   const p=(async()=>{let rec;
     try{rec=await fetchTimed(base+"/journal.json?id="+encodeURIComponent(id),async r=>{
-        if(!r.ok){let j={};try{j=await r.json()}catch(e){}const e=new Error(j.message||("HTTP "+r.status));e.status=r.status;throw e}
+        if(!r.ok){const e=await oops(r);if(e.said)e.message=e.said;if(!e.down)e.status=r.status;throw e}  // (1.155.48: a 404 of the proxy's is no missing record)
         return (await r.json()).trade})}
     catch(e){rec={id:id,error:e.message||"读取失败",...(e.status===404?{missing:true}:{})}}
     if(last())keepDetail(id,rec);return rec})();
@@ -22230,7 +22302,9 @@ function colorStyle(s){const us=s==="us",r=document.documentElement;  // 1.154.8
 // (RETRY; ten seconds after the server's "busy"; a lock for wrong keys: when it ends). A hidden tab reads nothing; one nobody has
 // touched for a quarter of an hour reads every five minutes as before (each new body is seconds of the bot's work, in slices now);
 // the same body again while nothing is rebuilt (the rule taker's stretch) doubles the wait up to that.
-const RETRY=[1500,5000,15000,30000,60000,120000],FLOOR_MS=15000,SLOW_MS=300000,IDLE_MS=900000,OLD_MS=180000;
+// 1.155.48 (the owner, 12-24): half a minute at the most between two tries (it grew to two minutes: the page came back that much after the
+// bot had) — ten seconds while the bot is not up (down), three while it reads its records (starting)
+const RETRY=[1500,5000,15000,30000],FLOOR_MS=15000,SLOW_MS=300000,IDLE_MS=900000,OLD_MS=180000;
 let freshAt=0,nextT=0,fails=0,same=0,lastMs=0,seenAt=Date.now(),hidAt=0;
 function plan(ms,fresh){clearTimeout(nextT);freshAt=Date.now()+(fresh==null?ms:fresh);  // freshAt: from when a read can bring something new
   nextT=setTimeout(()=>{nextT=0;if(document.visibilityState!=="hidden")load()},ms)}
@@ -22245,7 +22319,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
   const slow=setTimeout(()=>{const m=document.getElementById("meta");if(okAt&&m&&m.append&&!document.getElementById("metabusy")){const s=$("span","mut","更新中…");s.id="metabusy";m.append(s)}},600);
   // (...and soft=1 while nothing is shown yet: what the server has kept comes at once, the new figures made behind it — X-Warming)
   const wantAll=allLoaded||!!load.more,ask=[wantAll?"all=1":"",okAt?"":"soft=1"].filter(Boolean).join("&");
-  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(ask?"?"+ask:""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal});keepTrust(r);
+  try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(ask?"?"+ask:""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal}).catch(noNet);keepTrust(r);
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}load.ctl=null;  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
       if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;
       // (1.155.25: locked for wrong keys — read again when the lock ends, as the answer says; not hammered meanwhile)
@@ -22259,7 +22333,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
     // 按市场, 价格档位, 模型 EV, the filter's tables; the weekend's; an open record's details): each may have moved on while this one was
     // kept. (load.txt: the last body drawn whole)
     const repeat=!!data&&!load.more&&!linkSeek&&!asked&&txt===load.txt;
-    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=j;okAt=Date.now();fails=0;  // (the same: the records the rows on screen hold kept)
+    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=j;okAt=Date.now();fails=0;downAt=0;  // (the same: the records the rows on screen hold kept)
     if(!repeat){prepSearch(data.trades);colorStyle(data.color_style)}if(filterKey())loadAna();  // the filter's tables refreshed with the list
     // (1.155.25: minutes old — why: kept 0 is the server's "nothing rebuilt now, this is the last one"; else its body's own keep)
     const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;
@@ -22279,8 +22353,8 @@ async function load(){  // the list: light rows, the open trades and the last fe
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
     // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
-    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.busy?10000:RETRY[Math.min(fails,RETRY.length)-1]}plan(wait)}
-    document.getElementById("meta").replaceChildren($("span","bad","⚠️ 读取失败："+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+
+    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
+    document.getElementById("meta").replaceChildren($("span",e.starting?"warn":"bad",(e.starting?"⏳ ":"⚠️ 读取失败：")+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+downFor(e)+
       (okAt?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
@@ -22288,7 +22362,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
-  catch(err){toast("导出失败："+err.message+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
+  catch(err){toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -22886,6 +22960,7 @@ const ladderDrafts={};  // (1.155.28) a whole ladder typed in an import box (lad
 let draftSeq=0;  // (1.154.89, C07: each a {v, n} — n numbers every edit, so that a save's answer clears only the value it sent)
 const DETAIL={SIM_MARKETS:{key:"SIM_SKIP",mode:"exclude"},SIM_MAKER_AFTER_HOURS_CENTS:{key:"SIM_MAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
   SIM_TAKER_AFTER_HOURS_CENTS:{key:"SIM_TAKER_AFTER_HOURS_MARKETS",mode:"include",kinds:["close"]},
+  SIM_LATE_EDGE_CENTS:{key:"SIM_LATE_MARKETS",mode:"include",kinds:["close"]},  // 1.155.48
   SIM_MAKER_DEEP_CENTS:{key:"SIM_MAKER_DEEP_MARKETS",mode:"include"},SIM_MAKER_DEEP_ONLY:{key:"SIM_MAKER_DEEP_ONLY_MARKETS",mode:"include"},SIM_MAKER_FLOOR_SHARES:{key:"SIM_MAKER_FLOOR_MARKETS",mode:"include"}};
 const MAKER_MODES=new Set(["SIM_MAKER_AFTER_HOURS_CENTS","SIM_MAKER_DEEP_CENTS"]);  // resting-order modes: nothing happens while 做哪种单 = 只吃单
 // 1.154.89 (an outside audit, 11-29: UI-P0-02): the key the requests carry is the one submitted (Enter, leaving the field: its change),
@@ -22945,23 +23020,25 @@ function lockView(on,msg){document.body.classList.toggle("locked",on);showStale.
 // answer, three of them came back and at 17.6 s the page still said 加载中 — the first answer is taken now. A read asked for meanwhile
 // (after an action, 刷新, the tab shown again: load(true)) follows the one in flight; an answer to a key changed since is dropped; 404 ends
 // the polling (the link is gone), 429 holds it for the seconds the server names; a failure, or no answer for READ.staleS, is said under the bar
-let loading=null,again=false,keyGen=0,actGen=0,ctlRead=null,okMs=0,okFrom=0,okAt="",failMsg="",gone=false,lockUntil=0,lockMsg="",lockShown=false;
+/*PAGE_FAILS*/
+let loading=null,again=false,keyGen=0,actGen=0,ctlRead=null,okMs=0,okFrom=0,okAt="",failMsg="",failSoft=false,gone=false,lockUntil=0,lockMsg="",lockShown=false;
 const READ={ms:15000,staleS:20};  // a read's deadline; figures this old are said to be stale
 function canPoll(){return !keyBad&&!gone&&Date.now()>=lockUntil}
 function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)again=true;return loading}
   loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
 async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
-  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal});keepTrust(r);
+  try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal}).catch(noNet);keepTrust(r);
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
-    if(r.status===404){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
+    if(r.status===404){const e=await oops(r);if(e.down)throw e;if(kg!==keyGen)return false;  // (1.155.48: the proxy's, while the bot restarts)
+      gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
-    if(!r.ok)throw new Error("HTTP "+r.status);
+    if(!r.ok)throw await oops(r);
     const j=await r.json();if(kg!==keyGen)return false;
     if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
-    data=j;keyBad=false;failMsg="";okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
-  catch(e){if(kg!==keyGen)return false;failMsg=e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e);
-    $("meta").textContent="加载失败："+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
+    data=j;keyBad=false;failMsg="";failSoft=false;downAt=0;okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
+  catch(e){if(kg!==keyGen)return false;failMsg=(e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e))+downFor(e);failSoft=!!e.starting;
+    $("meta").textContent=(failSoft?"⏳ ":"加载失败：")+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
   finally{clearTimeout(timer);if(ctlRead===ctl)ctlRead=null}}
 function lockFor(msg){const s=/(\d+)\s*秒后再试/.exec(msg||"");lockUntil=Date.now()+(s?Number(s[1]):60)*1000;lockMsg=(msg||"").split("，")[0]||"口令错误次数过多"}
 function refused(st,msg,k){data=null;if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
@@ -22974,10 +23051,11 @@ function showStale(){const s=$("stale"),b=$("bar"),now=Date.now(),age=okMs?Math.
   if(lockShown&&now>=lockUntil){lockShown=false;$("authnote").textContent="锁定已结束："+(keyBad?"输入正确的口令后按回车再试":"自动刷新已恢复")}
   if(gone)t="页面链接已失效（HTTP 404）：机器人可能换了网页链接。请在 Telegram 重新发 /web，用新的链接打开控制台。已停止自动刷新。";
   else if(now<lockUntil){t=lockMsg+"：还要等 "+Math.ceil((lockUntil-now)/1000)+" 秒才能再试（这期间不自动刷新）";$("authnote").textContent=t;lockShown=true}
-  else if(!data)t=failMsg?"读取失败："+failMsg+"｜还没有读到账户数据，每 5 秒重试":"";
+  else if(!data)t=failMsg?(failSoft?"⏳ ":"读取失败：")+failMsg+"｜还没有读到账户数据，每 5 秒重试":"";
   else if(keyBad)t="口令被拒绝，已停止自动刷新｜下面是 "+okAt+" 的数据：输入正确的口令后按回车";
-  else if(failMsg)t="读取失败："+failMsg+"｜下面是 "+age+" 秒前（"+okAt+"）的数据，可能已过期";
+  else if(failMsg)t=(failSoft?"⏳ ":"读取失败：")+failMsg+"｜下面是 "+age+" 秒前（"+okAt+"）的数据，可能已过期";
   else if(age>=READ.staleS)t="数据已过期 "+age+" 秒"+(document.visibilityState==="visible"?"：最近一次读取还没有返回":"（页面在后台时不刷新）")+"｜下面是 "+okAt+" 的数据";
+  else if(data.starting)t="⏳ "+data.starting+"：紧急停止、暂停、撤单现在就能用，别的操作等它启动完";  // 1.155.48
   // 1.155.10 (outside audits, 12-04: B P2-14): the line and the room under the bar set when they change (the bar drawn anew, the line's
   // text, the window's size) — each second's call measured the bar, a layout, for nothing
   const sig=t+"|"+!!data;if(sig===showStale.sig)return;showStale.sig=sig;
@@ -23022,10 +23100,11 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
   if(!urgent&&SLOW.has(body.action))toast("正在执行“"+name+"”……（最多等 "+ms/1000+" 秒；紧急停止随时可用）","info",true);
   let ok=false,lost="",reload=false;
   try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
-    let j=null;try{j=await r.json()}catch(e){}
+    let j=null,t="";try{t=await r.text();j=JSON.parse(t)}catch(e){}
     if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
-    else if(r.status===404||r.status===405){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
+    else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
+    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次",false);  // (1.155.48: turned away at the door — never sent again by itself)
     else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&o.onOk)o.onOk();toast(j.message||("HTTP "+r.status),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
@@ -23671,7 +23750,7 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   barStop();showStale.sig="";
   document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
-const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15"};
+const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15",SIM_LATE_EDGE_CENTS:"30"};
 function quickChip(label,on,key,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;b.addEventListener("click",fn);return b}
 function renderQuick(){const q=$("quickbtns");q.replaceChildren();if(!data||!data.settings)return;const v={};data.settings.forEach(s=>v[s.key]=s.value);
   const ways=v.SIM_WAYS||"taker";
@@ -23680,7 +23759,7 @@ function renderQuick(){const q=$("quickbtns");q.replaceChildren();if(!data||!dat
   q.append(quickChip("挂单",ways!=="taker","SIM_WAYS:maker",()=>setWays(ways!=="maker",ways==="taker")));
   [["SIM_TAKER_SESSION","只在开盘时段吃单"],["SIM_MAKER_SESSION","只在开盘时段挂单"],["SIM_MAKER_POINTS","只挂积分已激活的"]].forEach(([k,lab])=>{
     const on=v[k]==="on";q.append(quickChip(lab,on,k,()=>act({action:"set",values:{[k]:on?"off":"on"}})))});
-  [["SIM_TAKER_AFTER_HOURS_CENTS","盘后吃单","¢"],["SIM_MAKER_AFTER_HOURS_CENTS","盘后挂单","¢"],["SIM_MAKER_DEEP_CENTS","低价挂单","¢"],["SIM_QUIET_MINUTES","结束前不交易","分钟"]].forEach(([k,lab,unit])=>{
+  [["SIM_TAKER_AFTER_HOURS_CENTS","盘后吃单","¢"],["SIM_MAKER_AFTER_HOURS_CENTS","盘后挂单","¢"],["SIM_MAKER_DEEP_CENTS","低价挂单","¢"],["SIM_LATE_EDGE_CENTS","收盘前门槛","¢"],["SIM_QUIET_MINUTES","结束前不交易","分钟"]].forEach(([k,lab,unit])=>{
     const on=!!v[k]&&v[k]!=="0";let last="";try{last=localStorage.getItem("ctlq_"+k)||""}catch(e){}
     const needsMaker=MAKER_MODES.has(k)&&ways==="taker",needsTaker=k==="SIM_TAKER_AFTER_HOURS_CENTS"&&ways==="maker";  // a mode of a way that is off: say so, turning it on turns the way on too
     q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
@@ -23768,6 +23847,7 @@ def page_scripts(*pages: str) -> str:
     return " ".join(f"'sha256-{h}'" for h in sorted(found)) or "'none'"
 
 
+WEB_PAGE, JOURNAL_PAGE, CONTROL_PAGE = (page.replace(PAGE_FAILS_AT, PAGE_FAILS) for page in (WEB_PAGE, JOURNAL_PAGE, CONTROL_PAGE))  # 1.155.48
 PAGE_SCRIPTS = page_scripts(WEB_PAGE, JOURNAL_PAGE, CONTROL_PAGE)
 
 
@@ -23884,6 +23964,18 @@ def raise_file_limit() -> tuple[int, int] | None:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
         return resource.getrlimit(resource.RLIMIT_NOFILE)
     except Exception:
+        return None
+
+
+def early_port(port: int) -> socket.socket | None:
+    """The pages' port, bound and listening before the database is opened (main, 1.155.48): who asks while the start still reads it
+    waits for the answer — nothing listening, the proxy in front answers HTTP 502 at once. None with no port set, or one that
+    cannot be had now: the server's own start (Bot.web_open) tries it again and says why."""
+    if not port:
+        return None
+    try:
+        return socket.create_server(("0.0.0.0", port), backlog=100)
+    except OSError:
         return None
 
 
@@ -24261,6 +24353,8 @@ class WebServer:
             WEB_KEPT.set(max(0.0, entry[0] - time.monotonic()))
         return entry[1]
 
+    START_KEEP_S = 5.0  # the most a body made while a start is under way is kept (keep)
+
     def keep(self, name: str, body: bytes, took: float, spent: float = 0.0) -> tuple[float, bytes]:
         """A body just made, kept (cached; warm_samples): for its interval (CACHE_SECONDS) — a heavy one's by what it cost: HEAVY_KEEP_FACTOR
         times the seconds its build held the loop (``took``) and WARM_KEEP_FACTOR times its slices' (``spent``), HEAVY_KEEP_MAX_S at
@@ -24268,6 +24362,8 @@ class WebServer:
         keep = self.CACHE_SECONDS.get(name.partition("?")[0], 0.0)
         if keep > 0 and name.partition("?")[0] in self.HEAVY:
             keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * took + self.WARM_KEEP_FACTOR * spent))
+        if self.starting():  # 1.155.48: the account's orders and positions are still being read: made again soon after, not minutes on
+            keep = min(keep, self.START_KEEP_S)
         self.built[name] = time.monotonic()
         entry = self.cache[name] = (time.monotonic() + keep, body)
         self.zips_prune()  # (the body replaced, or trimmed away in cached: its gzip goes with it)
@@ -24343,14 +24439,19 @@ class WebServer:
         self.zips_prune()
         return out
 
-    async def start(self) -> int:
+    async def start(self, sock: socket.socket | None = None) -> int:
+        """Listening from here on, the port returned: on ``sock`` when one is held already (early_port, 1.155.48)."""
         raise_file_limit()  # (1.155.10, B P1-13: the process's file handles as many as the system lets it have)
         # (limit: a request's head is read up to MAX_HEADER_BYTES and refused past it — never 64 KiB held for each connection)
-        self.server = await asyncio.start_server(self.accept, "0.0.0.0", self.port, limit=2 * self.MAX_HEADER_BYTES)
+        where = {"sock": sock} if sock is not None else {"host": "0.0.0.0", "port": self.port}
+        self.server = await asyncio.start_server(self.accept, limit=2 * self.MAX_HEADER_BYTES, **where)
         self.port = self.server.sockets[0].getsockname()[1]
         return self.port
 
-    CONN_BUSY = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    # (1.155.48: with the reason, as every 503 of this server's: a page takes one without for the proxy's — PAGE_FAILS)
+    CONN_BUSY_BODY = json.dumps({"ok": False, "busy": True, "message": "同时打开的网页连接太多，这次没有处理"}, ensure_ascii=False).encode()
+    CONN_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nRetry-After: 5\r\n"
+                 b"Cache-Control: no-store\r\nConnection: close\r\n\r\n" % len(CONN_BUSY_BODY)) + CONN_BUSY_BODY
 
     async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """A connection (start_server): handled while fewer than CONN_MAX are open, else answered 503 and closed at once (1.155.10,
@@ -24382,6 +24483,33 @@ class WebServer:
                 # (1.155.18, P2-12: or what is left of the stop's budget, when less)
                 await asyncio.wait_for(self.server.wait_closed(), self.STOP_SECONDS if seconds is None else min(self.STOP_SECONDS, seconds))
 
+    # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages are open from a start's first moment (Bot.web_open). Until its records
+    # are read (Bot.start_read: the pre-open ledger, seconds of the event loop) their data says so and is asked again in a moment — a
+    # request read that whole file a second time, ahead of the start's own read
+    START_DATA = ("data.json", "events", "control.json", "why.json", *HEAVY)
+    START_STOP_WAIT_S = 10.0  # a stop, a pause or a withdrawal waits this long for those records at the most, then goes ahead without
+
+    def unread(self) -> bool:
+        """Whether a start under way has not read its records yet (never once it has, nor for a bot that is not being started)."""
+        read = getattr(self.bot, "start_read", None)
+        return read is not None and not read.is_set()
+
+    def starting(self) -> str:
+        """What a start under way is still doing, in the pages' words (Bot.starting_text); "" once the loops run."""
+        said = getattr(self.bot, "starting_text", None)
+        return said() if callable(said) else ""
+
+    def started_later(self, path: str) -> tuple[int, str, bytes] | None:
+        """The answer to a request for data the start has not read yet (unread), or None: any other request is answered as ever."""
+        if not self.unread() or not any(self.is_control(path, name) for name in self.START_DATA):
+            return None
+        return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "starting": True, "message": self.starting() + "，几秒后自动显示"})
+
+    def with_start(self, payload: dict) -> dict:
+        """A page's payload with what the start still does (``starting``: shown by the page) — as it is once the loops run."""
+        doing = self.starting()
+        return {**payload, "starting": doing} if doing else payload
+
     def route(self, method: str, path: str, query: str = "") -> tuple[int, str, bytes]:
         if method not in {"GET", "HEAD"}:
             return 405, "text/plain; charset=utf-8", b"method not allowed"
@@ -24401,7 +24529,7 @@ class WebServer:
                 return 200, "application/json; charset=utf-8", self.cached("data.json?private" if private else "data.json", lambda: self.json_body(
                     # (1.155.41: a private page's own build — the trader's lines page_payload drops are not worked out for it;
                     # any other page's asked for exactly as before)
-                    page_payload(self.bot.odds_payload(private=True) if private else self.bot.odds_payload(), private)))
+                    self.with_start(page_payload(self.bot.odds_payload(private=True) if private else self.bot.odds_payload(), private))))
             if parts[2] == "journal":
                 return 200, "text/html; charset=utf-8", self.pages["journal"]
             if parts[2] in self.HEAVY:
@@ -24812,7 +24940,7 @@ class WebServer:
         answer = lambda status, message: (status, "application/json; charset=utf-8",
                                           self.json_body({"ok": False, "locked": True, "message": message}))
         full = lambda: (200, "application/json; charset=utf-8", self.cached(
-            "control.json", lambda: self.json_body(self.bot.control_payload())))
+            "control.json", lambda: self.json_body(self.with_start(self.bot.control_payload()))))
         if not self.bot.config.web_control_key and not self.account_private():
             return full()  # no key configured and no real account behind it: the page is view-only and says so
         if failed := self.key_check(head, client):
@@ -24864,6 +24992,15 @@ class WebServer:
             # 1.155.10 (outside audits, 12-04: B P1-11): nothing is changed while the bot stops (a redeploy, a restart) — an action taken
             # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
             return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
+        if doing := self.starting():
+            # 1.155.48: the page is open while the bot still starts: what takes risk off is done now as ever (once the records are read, a
+            # moment — START_STOP_WAIT_S at the most), anything else once it runs: an order test, a redeem or a switch of the mode ran
+            # beside the start's own sign-in and first look at the account
+            if str(data.get("action") or "") not in self.CONTROL_WHILE_STOPPING:
+                return answer(503, False, f"{doing}：这次操作没有执行，等它启动完再点一次。紧急停止、暂停、撤单现在就能用")
+            if self.unread():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.bot.start_read.wait(), self.START_STOP_WAIT_S)
         result = await self.bot.control_action(data)
         if (act := str(data.get("action") or "")) in self.CONTROL_LOGGED:
             self.control_logged(act, client, str(result.get("message") or ""), bool(result.get("ok")))
@@ -24890,10 +25027,13 @@ class WebServer:
             gzip_ok = accepts_gzip(rest)
             split = urllib.parse.urlsplit(target)
             path, query = split.path, split.query
-            if method.upper() == "GET" and self.is_stream(path):
+            later = self.started_later(path) if method.upper() in {"GET", "HEAD"} else None  # (1.155.48)
+            if method.upper() == "GET" and self.is_stream(path) and later is None:
                 await self.stream(writer, self.client_of(rest, writer), reader)
                 return
-            if method.upper() == "POST" and self.is_control(path):
+            if later is not None:
+                status, ctype, body = later
+            elif method.upper() == "POST" and self.is_control(path):
                 status, ctype, body = await self.control(reader, rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.is_control(path, "control.json"):
                 status, ctype, body = self.control_json(rest, self.client_of(rest, writer))
@@ -25810,6 +25950,89 @@ class CardGuard:
 
 
 class Bot:
+    # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages open first. Their server was the last thing a start made — after Telegram's
+    # word on the token, the pre-open ledger, the sign-in, the balances and the account's orders, some thirty requests one after another
+    # — and until then every page was the proxy's HTTP 502: at least two and a half minutes after the deploy of 12-24 11:11. Offline, on
+    # files of the live ones' size: 15 s with answers in 0.3 s, 83 s with answers in 3 s. What a start still does the pages say meanwhile
+    starting = ""                                 # what the start is doing (start_step); "" once the loops run, or with no start under way
+    start_read: asyncio.Event | None = None       # set once the records the pages show are read (live.LiveBot.run); None: nothing to wait for
+    web_socket: socket.socket | None = None       # the pages' port, held since before the database was opened (early_port)
+    START_LAST = "正在连 Telegram 和行情"  # a start's last step (run)
+    START_LOG = "start:log"  # the store's record of the last START_KEPT starts: when, which version, how long, and how the run ended
+    START_KEPT = 10
+
+    async def web_open(self) -> None:
+        """The pages' server opened, unless it is or no port is set: a start's first step (1.155.48). A port that cannot be had is said
+        in the log and tried once more as the loops start (run) — the bot runs without its pages, as ever."""
+        if self.web is not None or not self.config.web_port:
+            return
+        sock, self.web_socket = self.web_socket, None
+        web = WebServer(self, self.config.web_port, self.web_token)
+        try:
+            port = await web.start(sock)
+        except OSError as error:
+            LOG.warning("概率网页启动失败（不影响提醒）：%s", clean_error(error))
+            if sock is not None:
+                sock.close()  # (held on, it took visitors in and answered none, and the second try could not have the port)
+            return
+        self.web = web
+        LOG.info("Probability page listening on port %s (%s)", port, "public URL via /web" if self.config.web_base else "no public domain yet")
+        self.start_kept(web=round(time.monotonic() - PROCESS_BEGAN, 1))
+
+    async def web_close(self, seconds: float | None = None) -> None:
+        """The pages' server closed, at a run's end (nothing when none is open)."""
+        web, self.web = self.web, None
+        if web is not None:
+            await web.stop(seconds)
+
+    def start_step(self, doing: str) -> None:
+        """A start's next step (1.155.48): ``doing``, in the pages' words (starting_text) — "" as the loops begin — and the step before it
+        ended now: the seconds since the process began, for the log and /diag (start_line)."""
+        steps = self.__dict__.setdefault("start_steps", [])
+        if self.starting:
+            steps.append([self.starting.removeprefix("正在"), round(time.monotonic() - PROCESS_BEGAN, 1)])
+        self.starting = doing
+        if not doing:
+            LOG.info("启动用时（从进程开始算，每一步做完的时间）：%s", " → ".join(f"{name} {at:g} 秒" for name, at in steps) or "—")
+            self.start_kept(ready=round(time.monotonic() - PROCESS_BEGAN, 1), steps=steps)
+
+    def starting_text(self) -> str:
+        """What the pages say while a start is under way; "" once the loops run."""
+        return f"机器人 {max(0, int(time.monotonic() - PROCESS_BEGAN))} 秒前刚重启，{self.starting}" if self.starting else ""
+
+    def start_kept(self, **figures: Any) -> None:
+        """This run's row of START_LOG: made at its first figure, changed by the later ones. Never raises: a start or a stop is never held
+        up by it."""
+        with contextlib.suppress(Exception):
+            kept = self.store.get(self.START_LOG)
+            rows = [r for r in kept if isinstance(r, dict)] if isinstance(kept, list) else []
+            if not rows or rows[-1].get("at") != PROCESS_BEGAN_MS:
+                rows.append({"at": PROCESS_BEGAN_MS, "version": VERSION})
+            rows[-1] = {**rows[-1], **figures}
+            self.store.put(self.START_LOG, rows[-self.START_KEPT:])
+
+    def start_line(self) -> str:
+        """/diag's line of the last starts (1.155.48): this one's times, how the run before it ended, how many in the last 24 hours."""
+        kept = self.store.get(self.START_LOG)
+        rows = [r for r in kept if isinstance(r, dict) and isinstance(r.get("at"), (int, float))] if isinstance(kept, list) else []
+        if not rows:
+            return ""
+        at = lambda ms: dt.datetime.fromtimestamp(ms / 1000, BEIJING).strftime("%m-%d %H:%M:%S")
+        last, before = rows[-1], rows[-2] if len(rows) > 1 else None
+        parts = [f"最近一次 {at(last['at'])}"]
+        if last.get("web") is not None:
+            parts.append(f"网页 {last['web']:g} 秒打开")
+        if last.get("ready") is not None:
+            steps = " → ".join(f"{name} {t:g} 秒" for name, t in last.get("steps") or [])
+            parts.append(f"{last['ready']:g} 秒全部就绪" + (f"（每一步做完的时间：{steps}）" if steps else ""))
+        line = "，".join(parts)
+        if before is not None:
+            line += (f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）运行到 {at(before['end'])}，"
+                     + ("有一部分停住了，自己退出重启" if before.get("code") else "正常停止") if before.get("end")
+                     else f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）开始，没有正常停止（崩溃或被强制结束）")
+        day = sum(1 for r in rows if last["at"] - r["at"] < DAY_MS)
+        return line + (f"；24 小时内启动 {day}{' 次以上' if day == self.START_KEPT else ' 次'}" if day > 1 else "")
+
     def __init__(self, config: Config, store: Store, market: Binance, telegram: Telegram):
         # the control page's saved changes, on top of the environment; what no longer validates is dropped (run() says so)
         config, self.control_dropped = self.control_config(config, store)
@@ -25936,6 +26159,7 @@ class Bot:
         # already taken of the asks the book still shows (sim_paper_book)
         self.sim_paper_used: dict[str, dict] = {}
         self.sim_unpriced_since: dict[str, int] = {}  # market -> when (ms) a step first found it unpriced with an order resting (sim_unpriced_reason)
+        self.sim_edge_seen: dict[tuple, float] = {}  # a resting order (sim_order_mark) -> its edge as last judged (sim_requote_reason); what sim_late_unjudged goes by
         self.sim_step_ms: dict[str, int] = {}  # the last decision phase, by part (for /diag)
         self.sim_step_info: dict[str, int] = {}  # ...and its size: markets judged, records held
         self.sim_checked: dict[str, float] = {}  # market id -> monotonic time Predict was last asked for its result
@@ -30803,6 +31027,9 @@ class Bot:
                 **({"sim_market_blend": [f"{k}:{w:g}" for k, w in c.sim_market_blend]} if c.sim_market_blend else {}),  # 1.154.79
                 **({"sim_taker_session": True} if c.sim_taker_session else {}),
                 **({"sim_quiet_minutes": c.sim_quiet_minutes} if c.sim_quiet_minutes else {}),
+                **({"sim_late_edge": c.sim_late_edge, "sim_late_minutes": c.sim_late_minutes,
+                    **({"sim_late_markets": sorted(c.sim_late_markets)} if c.sim_late_markets else {})}  # 1.155.48
+                   if c.sim_late_edge > 0 and c.sim_late_minutes > 0 else {}),
                 **({"sim_maker_min_bid": c.sim_maker_min_bid} if c.sim_maker_min_bid > 0 else {}),
                 **({"sim_maker_floor_shares": c.sim_maker_floor_shares, "sim_maker_floor": c.sim_maker_floor} if c.sim_maker_floor_shares > 0 else {}),
                 **({"sim_maker_floor_markets": sorted(c.sim_maker_floor_markets)} if c.sim_maker_floor_markets and c.sim_maker_floor_shares > 0 else {}),
@@ -30882,6 +31109,7 @@ class Bot:
                     continue
                 name, _, symbol = title.partition("｜")
                 close_ms, _ = self.target_close(title, odds.target)
+                late_ms = self.target_session_end(title, odds.target) - self.config.sim_late_minutes * 60_000  # (1.155.48)
                 # the lunch break: the card is still priced from the spot (the last morning print), but the trader is under
                 # the after-hours rules — by the afternoon open that print is an hour old and the book has long moved on
                 lunch = self.sim_lunch(self.sim_exchange(key, symbol or key), now_ms)
@@ -30890,6 +31118,7 @@ class Bot:
                                                    "line": float(odds.ref), "close_ms": close_ms},
                                      self.evidence(lambda title=title, odds=odds: self.close_evidence(title, odds, now_ms)),
                                      in_session=odds.direct and not lunch, lunch=lunch,
+                                     late=self.config.sim_late_minutes > 0 and late_ms <= now_ms < close_ms,
                                      move=math.log(float(odds.effective / odds.ref)) if odds.ref > 0 and odds.effective > 0 else None,
                                      sigma_day=odds.sigma_day or odds.sigma_daily, price_problem=odds.stale))
         if not self.config.touch:
@@ -31669,7 +31898,7 @@ class Bot:
                         parts.append(f"{name}：封顶 {cents(cap)}{capped}，可买 {q['got']:g} 份" + (f"（已吃 {taken:g} 份，上限 {c.sim_taker_max_shares:g}）" if taken > 0 else "")
                                      + (f"，但{hold}" if hold else ""))
                 after = mk.in_session is False and (self.sim_taker_after_hours(mk) or self.sim_after_hours_price(mk) is not None)
-                taker_text = ("盘后：" if after else "") + "；".join(parts)
+                taker_text = ("盘后：" if after else "") + (f"收盘前 {c.sim_late_minutes} 分钟只吃净优势 ≥ {cents(self.sim_taker_bar(mk))} 的：" if self.sim_late(mk) else "") + "；".join(parts)
             rows.append({"item": mk.item, "kind": SIM_KINDS.get(mk.kind, mk.kind), "market": mk.market,
                          "url": predict_url(mk.book.slug or mk.market.partition("#")[0], c.predict_ref), "fair": mk.fair_up,
                          "bid": [float(mk.book.bid[0]), float(mk.book.bid[1])] if mk.book.bid else None,
@@ -31690,7 +31919,8 @@ class Bot:
         need = max(mk.need, self.sim_taker_bar(mk))
         after = mk.in_session is False and (self.sim_taker_after_hours(mk) or self.sim_after_hours_price(mk) is not None)
         out: dict[str, Any] = {"item": mk.item, "kind": mk.kind, "bar": need, "after": after, "limit": self.sim_after_hours_price(mk),
-                               "label": "", "gap": None, "sides": [], "detail": ""}
+                               "label": "", "gap": None, "sides": [], "detail": "",
+                               **({"late": c.sim_late_minutes} if self.sim_late(mk) else {})}  # 1.155.48: the last stretch's bar in force
         if mk.kind not in c.sim_markets or str(mk.key).upper() in c.sim_skip:
             return {**out, "state": "off", "text": "不在模拟交易范围，不吃单", "short": "不吃单"}
         if c.sim_ways == "maker":
@@ -31898,7 +32128,8 @@ class Bot:
         rank = {"ready": 0, "blocked": 1, "near": 2}
         rows = sorted((g for g in gaps.values() if g["state"] in rank),
                       key=lambda g: (rank[g["state"]], g["gap"] if g.get("gap") is not None else 9.0))
-        return [{k: g.get(k) for k in ("item", "label", "state", "gap", "text", "short", "after")} for g in rows[:limit]]
+        return [{k: g.get(k) for k in ("item", "label", "state", "gap", "text", "short", "after")} | ({"late": g["late"]} if g.get("late") else {})
+                for g in rows[:limit]]
 
     @staticmethod
     def sim_mode_market(mk: SimMarket, markets: frozenset) -> bool:
@@ -32187,6 +32418,15 @@ class Bot:
             return f"{self.sim_closed(mk)}，不吃单"
         return ""
 
+    def sim_late(self, mk: SimMarket) -> bool:
+        """1.155.48 (the owner, 12-24: "上证 恒生 长鑫 宇树等这些最后一小时 30个点优势挂 买"): whether this market is under the bar of the last stretch
+        before the close now — a daily index / stock card in the last SIM_LATE_MINUTES of its day (SimMarket.late), SIM_LATE_EDGE_CENTS set, and one
+        of the chosen markets when SIM_LATE_MARKETS names them. The bar holds for a taker (sim_taker_bar: its cap, and a real one's rest) and
+        for a resting order of any kind (sim_maker_mode: one resting under it is withdrawn; one no look can judge now: sim_late_unjudged), never
+        under the others in force."""
+        c = self.config
+        return mk.late and c.sim_late_edge > 0 and self.sim_mode_market(mk, c.sim_late_markets)
+
     def sim_edge_bar(self, mk: SimMarket | None) -> float:
         """The entry bar on this market: a market in beta's own when set (SIM_CRYPTO_DAY_EDGE_CENTS, SIM_CRYPTO_15M_EDGE_CENTS:
         sim_beta), else SIM_EDGE_CENTS (the modes and the card's own error may raise it, never lower it)."""
@@ -32195,8 +32435,11 @@ class Bot:
 
     def sim_taker_bar(self, mk: SimMarket) -> float:
         """The net edge a taker needs on this market now: its entry bar (sim_edge_bar), after hours in the after-hours
-        taker mode SIM_TAKER_AFTER_HOURS_CENTS (never under the entry bar)."""
+        taker mode SIM_TAKER_AFTER_HOURS_CENTS (never under the entry bar), and in the last stretch before the close at least
+        SIM_LATE_EDGE_CENTS (sim_late, 1.155.48)."""
         c, bar = self.config, self.sim_edge_bar(mk)
+        if self.sim_late(mk):
+            bar = max(bar, c.sim_late_edge)
         return max(bar, c.sim_taker_after_hours) if self.sim_taker_after_hours(mk) else bar
 
     def sim_after_hours_price(self, mk: SimMarket) -> float | None:
@@ -32271,13 +32514,16 @@ class Bot:
 
     def sim_maker_mode(self, mk: SimMarket, deep: bool | None = None) -> tuple[float, str, str]:
         """The net edge a resting order on this market needs now, the mode that sets it for the order check ("" for the
-        ordinary SIM_EDGE_CENTS; "盘后" after hours in the after-hours mode; "价差 33.0¢ 的盘口" / "单边盘口" on a book
-        the deep-bid mode quotes on — ``deep`` overrides that test for an order already resting) and the name of its
-        withdrawal line. A mode only tightens the bar, and when both apply the higher one wins."""
+        ordinary SIM_EDGE_CENTS; "盘后" after hours in the after-hours mode; 1.155.48 "收盘前 60 分钟" in the last stretch
+        before the close; "价差 33.0¢ 的盘口" / "单边盘口" on a book the deep-bid mode quotes on — ``deep`` overrides that
+        test for an order already resting) and the name of its withdrawal line. A mode only tightens the bar, and when
+        several apply the highest one wins."""
         c = self.config
         bar, modes, names = self.sim_edge_bar(mk), [], []
         if self.sim_after_hours(mk):
             bar, modes, names = max(bar, c.sim_maker_after_hours), ["盘后"], ["盘后"]
+        if self.sim_late(mk):
+            bar, modes, names = max(bar, c.sim_late_edge), [*modes, f"收盘前 {c.sim_late_minutes} 分钟"], [*names, "收盘前"]
         wide = self.sim_deep_book(mk)
         if wide if deep is None else deep:
             bar, names = max(bar, c.sim_maker_deep), names + ["低价挂单"]
@@ -32357,9 +32603,14 @@ class Bot:
         new order goes on such a market, but one placed on Friday's view stood through the weekend, a free option for
         whoever has a newer one) or its suggestion held that long (``mk.hold``). The clock starts at the first step that
         finds the market unpriced with the order resting (sim_unpriced_since; a priced step clears it; a restart starts
-        it again). "" while the order stands, always with the setting at 0."""
+        it again). "" while the order stands, always with the setting at 0 — but for one that may not rest in the last stretch
+        before the close (sim_late_unjudged, 1.155.48): that one goes at once."""
         minutes = self.config.sim_no_odds_withdraw
-        if not minutes or not trade.get("maker") or (mk is not None and not mk.hold):
+        if not trade.get("maker") or (mk is not None and not mk.hold):
+            return ""
+        if late := self.sim_late_unjudged(trade, now_ms):
+            return late
+        if not minutes:
             return ""
         since = self.sim_unpriced_since.setdefault(trade["market"], now_ms)
         if now_ms - since < minutes * 60_000:
@@ -32368,6 +32619,33 @@ class Bot:
             return f"卡片暂不建议已超过 {minutes} 分钟（{brief_error(mk.hold, 80)}），撤单"
         why = self.sim_missing_why(trade, now_ms)
         return f"概率暂缺已超过 {minutes} 分钟" + (f"（{why}）" if why else "") + "，撤单"
+
+    @staticmethod
+    def sim_order_mark(trade: dict) -> tuple:
+        """What tells a resting order from the others, its record's id not at hand (sim_edge_seen)."""
+        return trade.get("market"), trade.get("side"), trade.get("opened"), trade.get("price")
+
+    def sim_late_unjudged(self, trade: dict, now_ms: int) -> str:
+        """Why an order resting on a daily card no look can judge now (its odds missing, its suggestion held: sim_requote_reason lets it
+        stand) is withdrawn all the same once the last stretch before the close has begun (sim_late): its edge as last judged — after a
+        restart as it was placed — is under that stretch's line. 1.155.48 (an independent read of it): it waited for
+        SIM_NO_ODDS_WITHDRAW_MINUTES like any other, so a 恒生 bid with 15¢ of edge whose card lost its odds at 14:58 stood until 15:28 in the
+        hour that asks for 30¢, and with the setting at 0 to the close. One last seen over the line waits as ever. The stretch is worked
+        out from the record (its card may be gone): its exchange, its target day and the settings as they are now."""
+        c, key = self.config, str(trade.get("key") or "")
+        if trade.get("kind") != "close" or c.sim_late_edge <= 0 or c.sim_late_minutes <= 0 or (c.sim_late_markets and key.upper() not in c.sim_late_markets):
+            return ""
+        market = self.sim_exchange(key)
+        try:
+            day = dt.date.fromisoformat(str((trade.get("settle") or {}).get("target") or ""))
+        except ValueError:
+            return ""  # a record without its day: the ordinary clock
+        if not market or now_ms < self.session_end_ms(market, day) - c.sim_late_minutes * 60_000:
+            return ""
+        edge = self.sim_edge_seen.get(self.sim_order_mark(trade), float(trade.get("edge") or 0))
+        if edge >= c.sim_late_edge - SIM_MAKER_MODE_SLACK - 1e-9:
+            return ""
+        return f"收盘前 {c.sim_late_minutes} 分钟只挂净优势 ≥ {cents(c.sim_late_edge)} 的，这张最近一次算的是 {cents(edge)}，卡片现在判断不了，撤单"
 
     def sim_missing_why(self, trade: dict, now_ms: int) -> str:
         """What a daily card says in place of its odds (概率暂缺：…) for the record's market; "" for the other kinds or
@@ -32449,6 +32727,8 @@ class Bot:
         # frozen above the model held up a bid the model's fall had put under the exit line
         fair, _ = self.sim_fair(mk, side, now_ms)
         edge = fair - price
+        if trade.get("kind") == "close":
+            self.sim_edge_seen[self.sim_order_mark(trade)] = edge  # (1.155.48: what sim_late_unjudged goes by, should the next look have no odds)
         exit_edge = self.sim_maker_exit(mk)
         if exit_edge > 0 and edge < exit_edge - 1e-9:
             # 1.150.0 (audit SIM-STALE-BOOK-REQUOTE): judged before the book's freshness — the exit line reads no book. The card's
@@ -33263,6 +33543,9 @@ class Bot:
                                    or any(t.get("status") == "resting" for t in trades_of_market(trades, market))}
         t3 = time.monotonic()
         self.sim_unpriced_since = {market: since for market, since in self.sim_unpriced_since.items() if market in unpriced}
+        if self.sim_edge_seen:  # (1.155.48: the orders still resting alone)
+            resting = {self.sim_order_mark(t) for _, t in trades_open(trades) if t.get("status") == "resting"}
+            self.sim_edge_seen = {mark: edge for mark, edge in self.sim_edge_seen.items() if mark in resting}
         for tid in rekeys:
             with self.card_guard("记录", tid, str(trades[tid].get("item") or tid)):  # (1.155.43: not moved, it holds its slot until the next quote moves it — sim_spent)
                 new_tid = self.sim_rekey(tid, trades[tid])
@@ -34001,6 +34284,10 @@ class Bot:
         if self.config.sim_quiet_minutes:
             how.append(f"每个市场结束前 {self.config.sim_quiet_minutes} 分钟起不开新单、撤掉未成交挂单（SIM_QUIET_MINUTES）")
         c = self.config
+        if c.sim_late_edge > 0 and c.sim_late_minutes > 0 and "close" in c.sim_markets:  # 1.155.48
+            late_ways = {"只挂单": "挂", "只吃单": "吃"}.get(r["ways"], "吃、才挂")
+            how.append(f"指数/个股日涨跌收盘前最后 {c.sim_late_minutes} 分钟净优势 ≥ {cents(max(c.sim_edge, c.sim_late_edge))} 才{late_ways}"
+                       + (f"，只管 {'、'.join(sorted(c.sim_late_markets))}" if c.sim_late_markets else "") + "（SIM_LATE_EDGE_CENTS）")
         beta = [part for part in (f"净优势 ≥ {cents(c.sim_crypto_day_edge)} 才买" if c.sim_crypto_day_edge > 0 else "",
                                   f"每次最多买 {c.sim_crypto_day_shares:g} 份" if c.sim_crypto_day_shares > 0 else "",
                                   f"每个市场每边持仓加挂单最多 {c.sim_crypto_day_max_shares:g} 份" if c.sim_crypto_day_max_shares > 0 else "",
@@ -34062,7 +34349,7 @@ class Bot:
             near = self.sim_near(self.sim_taker_gaps(self.market.now_ms()), 3)
         except Exception as error:
             near, _ = [], LOG.warning("sim: 距吃单计算失败：%s", clean_error(error) or type(error).__name__)
-        near_line = ("📏 距吃单最近：" + "｜".join(f"{g['item']} {g['short']}" + ("（盘后）" if g.get("after") else "") for g in near)) if near else ""
+        near_line = ("📏 距吃单最近：" + "｜".join(f"{g['item']} {g['short']}" + ("（盘后）" if g.get("after") else "") + ("（收盘前）" if g.get("late") else "") for g in near)) if near else ""
         if not t["trades"]:
             lines.append(f"\n还没有触发过：等有卡片的净优势达到 {edge:g}¢ 就开始记录。")
             if near_line:
@@ -36184,12 +36471,28 @@ class Bot:
         lines.append("\n⚠️ 模型只是参考；未计积分/LP 奖励与挂单返佣，挂单不保证成交。")
         return Reply("\n".join(lines), html=True)
 
-    def target_close(self, title: str, target: dt.date) -> tuple[int, str]:
-        """Epoch ms and label of the target session's official close for an odds item."""
+    def target_market(self, title: str) -> str:
+        """The exchange (STOCK_MARKETS' key) whose close decides an odds item's target."""
         market = {"恒生指数": "hk", "KOSPI": "kr", "上证指数": "sh"}.get(title)
         if market is None:
             ticker = self.config.tickers.get(title.split("｜")[-1])
             market = ticker.market if ticker else "sh"
+        return market
+
+    def target_session_end(self, title: str, target: dt.date) -> int:
+        """1.155.48: epoch ms of the end of the target day's continuous trading — 15:00 in Shanghai and Shenzhen, 16:00 in Hong Kong (12:00
+        on a half day; its closing auction runs ten minutes more, to target_close), 15:30 in Seoul: what 最后一小时 is counted back from."""
+        return self.session_end_ms(self.target_market(title), target)
+
+    @staticmethod
+    def session_end_ms(market: str, day: dt.date) -> int:
+        """target_session_end's moment for an exchange and a day (sim_late_unjudged knows a record's, not its card's title)."""
+        end = dt.datetime.combine(day, CALENDAR.sessions(market, day)[-1][1], dt.timezone(dt.timedelta(hours=STOCK_MARKETS[market].utc_offset)))
+        return int(end.timestamp() * 1000)
+
+    def target_close(self, title: str, target: dt.date) -> tuple[int, str]:
+        """Epoch ms and label of the target session's official close for an odds item."""
+        market = self.target_market(title)
         info = STOCK_MARKETS[market]
         close = dt.datetime.combine(target, CALENDAR.close_time(market, target), dt.timezone(dt.timedelta(hours=info.utc_offset)))
         local = f"，{info.tz_name[:-2]} {close.strftime('%H:%M')}" if info.utc_offset != 8 else ""
@@ -36368,6 +36671,8 @@ class Bot:
                   "SIM_MARKETS": "all" if c.sim_markets >= set(SIM_KINDS) else ",".join(k for k in SIM_KINDS if k in c.sim_markets),
                   "SIM_GROUP_USD": plain(c.sim_group_usd), "SIM_TAKER_SESSION": flag(c.sim_taker_session),
                   "SIM_TAKER_AFTER_HOURS_CENTS": f"{c.sim_taker_after_hours * 100:g}", "SIM_AFTER_HOURS_MAX_PRICE_CENTS": f"{c.sim_after_hours_max_price * 100:g}", "SIM_SKIP": ",".join(sorted(c.sim_skip)),
+                  "SIM_LATE_EDGE_CENTS": f"{c.sim_late_edge * 100:g}", "SIM_LATE_MINUTES": str(c.sim_late_minutes),  # 1.155.48
+                  "SIM_LATE_MARKETS": ",".join(sorted(c.sim_late_markets)),
                   "SIM_QUIET_MINUTES": str(c.sim_quiet_minutes), "SIM_MAKER_MIN_BID": plain(c.sim_maker_min_bid),
                   "SIM_MAKER_FLOOR_SHARES": plain(c.sim_maker_floor_shares), "SIM_MAKER_FLOOR_CENTS": f"{c.sim_maker_floor * 100:g}",
                   "SIM_CRYPTO_DAY_SHARES": plain(c.sim_crypto_day_shares), "SIM_CRYPTO_DAY_MAX_SHARES": plain(c.sim_crypto_day_max_shares),
@@ -36397,6 +36702,7 @@ class Bot:
                                               else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.weekend_pick)),  # 1.154.87
                   "PREOPEN_OWN_MARKETS": ("all" if c.preopen.own_picked >= {key for key, *_ in preopen_own_table()} else "none" if not c.preopen.own_picked
                                           else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.own_picked)),  # 1.155.17
+                  "PREOPEN_OFF_HOURS": day_spans_text(c.preopen.off_hours),  # 1.155.48
                   "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
                   "PREOPEN_PREDICT_PROTOCOL": flag(c.preopen.predict_protocol),  # 1.155.38
                   "PREOPEN_US_HOURS": c.preopen.us_hours,  # 1.155.14 (美股 23 小时)
@@ -37481,6 +37787,9 @@ class Bot:
         lines.append("📡 行情推送：" + "｜".join(f"{name} {stream.line()}" for name, stream in (
             ("币安合约", self.binance_streams["futures"]), ("币安现货", self.binance_streams["spot"]), ("Hyperliquid", self.hl_stream))))
         lines.append(f"💾 数据库：{self.store.line()}")
+        with contextlib.suppress(Exception):
+            if began := self.start_line():  # 1.155.48
+                lines.append(f"🚀 启动：{began}")
         if (disk := self.disk_line()):  # 1.155.10 (outside audits, 12-04: B P2-07): how full the database's volume is
             lines.append(f"💽 数据盘：{disk}")
         if (watch := getattr(self, "loop_watch", None)) is not None:
@@ -38936,8 +39245,14 @@ class Bot:
         # refusals are unchanged: a reported webhook and a token Telegram rejects still stop the start before any loop
         # (found only later, they end the commands loop: exit 1, and the next start refuses).
         self.note_version_start()  # 1.154.70: when this version first ran here (the review page's 版本更新起 ranges)
+        if self.starting != self.START_LAST:
+            self.start_step(self.START_LAST)  # (1.155.48: the last step — live.LiveBot.run has said those before it)
+        await self.web_open()  # 1.155.48: the pages before anything is waited for (open already under live.LiveBot.run)
         try:
             down = await self.telegram_check()
+        except BaseException:
+            await self.web_close()  # (no start after all)
+            raise
         finally:
             self.__dict__.pop("telegram_checking", None)
         if self.config.safe:  # 1.155.44: a variable that does not read — or, just found, a token Telegram refuses
@@ -38991,15 +39306,8 @@ class Bot:
         for name, stream in (("binance-ws-futures", self.binance_streams["futures"]), ("binance-ws-spot", self.binance_streams["spot"]),
                              ("hl-ws", self.hl_stream)):  # the price streams beside the REST reads (BINANCE_WS / HL_WS=off: they idle)
             tasks.append(asyncio.create_task(stream.run(self.stopping), name=name))
-        if self.config.web_port:
-            try:
-                self.web = WebServer(self, self.config.web_port, self.web_token)
-                port = await self.web.start()
-                LOG.info("Probability page listening on port %s (%s)", port,
-                         "public URL via /web" if self.config.web_base else "no public domain yet")
-            except OSError as error:
-                LOG.warning("概率网页启动失败（不影响提醒）：%s", clean_error(error))
-                self.web = None
+        await self.web_open()  # (1.155.48: open since the start's first step — tried again where the port could not be had then)
+        self.start_step("")
         exit_code = 0
         stopper = asyncio.create_task(self.stopping.wait(), name="stopping")
         try:
@@ -39048,8 +39356,8 @@ class Bot:
             for pool in (self.__dict__.get("diag_pool"), self.__dict__.get("speed_pool")):  # 1.154.33 (CR-11): made by /diag and /speed when first asked
                 if pool is not None:
                     pool.shutdown(wait=False, cancel_futures=True)
-            if self.web:
-                await self.web.stop(max(left(), 0.5))
+            await self.web_close(max(left(), 0.5))
+            self.start_kept(end=int(time.time() * 1000), code=exit_code)  # (1.155.48: the run ended by itself, and how: start_line)
             # (1.155.18, P2-12: the store's queued writes committed now — see SHUTDOWN_FLUSH_SECONDS)
             with contextlib.suppress(Exception):
                 if not self.store.flush(SHUTDOWN_FLUSH_SECONDS):
@@ -39160,7 +39468,7 @@ def main() -> int:
     handler = logging.StreamHandler()
     handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
-    store = None
+    store = port = None
     try:
         # 1.155.30: the secrets' own values masked in every log line and error from here on — 1.155.34 (the ninth outside audit, S-07):
         # before the settings are read (an error reading them names the setting, never its value, today; and a line logged then)
@@ -39185,6 +39493,7 @@ def main() -> int:
                 raise ValueError("请先设置 PREDICT_PRIVATE_KEY（和可选的 PREDICT_ACCOUNT、PREDICT_API_KEY）")
             import live
             return asyncio.run(live.live_approve(config) if args.approve else live.live_check(config))
+        port = early_port(config.web_port)  # 1.155.48: held before the database is read (Bot.web_open answers on it)
         private_state(config.db_path, config.preopen.db)  # (1.155.14: the files made before the umask above, before they are opened)
         store = Store(config.db_path)
         if config.live_key:
@@ -39194,6 +39503,7 @@ def main() -> int:
             bot: Bot = live.LiveBot(config, store, Binance(config), Telegram(config.token))
         else:
             bot = Bot(config, store, Binance(config), Telegram(config.token))
+        bot.web_socket = port
         return asyncio.run(bot.run())
     except KeyboardInterrupt:
         return 0
@@ -39203,6 +39513,8 @@ def main() -> int:
     finally:
         if store:
             store.close()
+        if port is not None:
+            port.close()  # (the server's own end closed it as a rule: nothing then)
 
 
 if __name__ == "__main__":

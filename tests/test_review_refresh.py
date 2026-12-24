@@ -723,13 +723,13 @@ async def no_mode() -> None:
 # --- the page ------------------------------------------------------------------------------------------------------------------------
 def page_source() -> None:
     page = m.JOURNAL_PAGE
-    for want in ("const RETRY=[1500,5000,15000,30000,60000,120000],FLOOR_MS=15000,SLOW_MS=300000,IDLE_MS=900000,OLD_MS=180000;",
+    for want in ("const RETRY=[1500,5000,15000,30000],FLOOR_MS=15000,SLOW_MS=300000,IDLE_MS=900000,OLD_MS=180000;",
                  'ask=[wantAll?"all=1":"",okAt?"":"soft=1"].filter(Boolean).join("&")',
                  'hk=head("X-Kept-Seconds"),kept=hk===null||hk===""?NaN:Number(hk),warming=head("X-Warming")==="1"',
                  "if(warming)plan(300,0);",
                  "const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));",
                  "plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}",
-                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.busy?10000:RETRY[Math.min(fails,RETRY.length)-1]}plan(wait)}",
+                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}",
                  'addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});',
                  'addEventListener("focus",()=>{seenAt=Date.now();back()});', 'addEventListener("online",()=>back());',
                  "if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}"):
