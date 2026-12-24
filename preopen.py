@@ -262,11 +262,13 @@ class Ledger:
     moved in since (ArchiveShare)."""
     rewrites = 0  # passes of this process (any ledger's) that replaced a record the archive already held: its rows did not only grow, and the counts kept of them are read afresh (ArchiveShare)
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, beside: bool = False):
+        """``beside``: opened and read in another thread than the one it is used on (1.155.49, LiveBot.preopen_open) — handed over once it is
+        read, and one thread's alone from then on."""
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, check_same_thread=not beside)
         if self.conn.execute("PRAGMA page_count").fetchone()[0] == 0:
             # 1.155.18 (the sixth outside audit, P2-16): a new file hands the pages the archive's purge frees back to the disk (release_space);
             # a file made before keeps its own setting (a change needs a VACUUM of it all) and reuses them for what it writes next
@@ -4582,7 +4584,13 @@ class Controller:
         import live
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
-        self.ledger = Ledger(self.settings.db)
+        opened = getattr(owner, "preopen_opened", None)  # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open)
+        if isinstance(opened, Ledger):
+            owner.preopen_opened = None
+            if opened.path != self.settings.db:
+                opened.close()
+                opened = None
+        self.ledger = opened if isinstance(opened, Ledger) else Ledger(self.settings.db)
         if left := getattr(owner, "preopen_unsaved", None):
             self.ledger.inherit(left)  # 1.155.46 (P1-001): what the last controller's file did not take, before anything is read off the records
         self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)

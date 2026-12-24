@@ -10338,6 +10338,8 @@ class LiveBot(core.Bot):
         word = "暂停" if value else "恢复"
         if preopen is None:
             self.preopen_owed = {**self.preopen_owed, "paused": value}
+            if self.preopen_opening:  # 1.155.49: a stop in a start's first seconds: what rests goes as soon as the records of it are read (Controller.withdrawing)
+                return f"机器人刚重启，预挂的记录还在读：已记下{word}，读完就{'把挂着的预挂单撤掉，不挂新的' if value else '照常挂单'}"
             return f"开盘前预挂现在没在跑（还没启动成功）：已记下{word}，启动后{'先不挂单' if value else '照常挂单'}"
         preopen.manual_pause = value
         try:
@@ -11368,6 +11370,30 @@ class LiveBot(core.Bot):
     PREOPEN_CRASH_RETRY_S = 600.0  # 1.155.43: ...and a mode that ended by itself PREOPEN_RETRY_S on, doubling with each end within the hour up to this (preopen_crash_wait)
     PREOPEN_LEFT_RETRY_S = (60.0, 600.0)  # 1.155.10 (A R02): the mode off and its file unreadable — looked at again this long on, doubling up to the second
 
+    preopen_opened: Any = None  # 1.155.49: the ledger as preopen_open read it, until the controller the start makes takes it (Controller.__init__)
+    preopen_opening = False     # ...from the moment it is begun to be read until then (preopen_pause_now)
+
+    async def preopen_open(self) -> None:
+        """1.155.49: the pre-open ledger opened and read beside the event loop, for the controller a start is about to make (preopen_apply):
+        45,000 working records, 46 s of the loop at the start of 12-24. One that does not open is left to that controller's own try,
+        which says so and tries again (preopen_start_failed)."""
+        want = self.config.preopen
+        if not want.enabled or want.db == ":memory:" or self.preopen_factory is not None or self.preopen is not None:
+            return
+        from preopen import Ledger
+        self.preopen_opening, began = True, time.monotonic()
+        try:
+            self.preopen_opened = await core.beside(Ledger, want.db, True)
+            self.start_reads["预挂记录"] = round(time.monotonic() - began, 1)
+        except Exception as error:
+            LOG.warning("启动时在后台读预挂记录没成，启动预挂时再读：%s", core.clean_error(error) or type(error).__name__)
+
+    def preopen_unopened(self) -> None:
+        """...let go where no controller took it (the mode switched off meanwhile, a start that failed, the run over first)."""
+        left, self.preopen_opened, self.preopen_opening = self.preopen_opened, None, False
+        if left is not None:
+            left.close()
+
     async def preopen_apply(self) -> None:
         """The pre-open mode as PREOPEN_15M and the PREOPEN_* settings say now (the environment, the control page's saved
         values over it): started when on and not running; restarted when its settings changed — the orders stay on the
@@ -12286,15 +12312,19 @@ class LiveBot(core.Bot):
         self.start_step("正在读记录")
         try:
             # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages first — they answered HTTP 502 until everything below was done. Their
-            # data waits for the ledger alone (start_read); the review is whole from there on, the rest says what it still waits for
+            # data waits for the records (start_read); the review is whole from there on, the rest says what it still waits for
             self.note_version_start()
             await self.web_open()
             # 1.155.44: Telegram's word on the token first (Bot.telegram_first) — a moment as a rule; out of reach, no longer than this. Nor
             # longer for one it refuses: the last word on that comes ten seconds and more later, and what begins here withdraws at its
             # time meanwhile and places nothing (telegram_doubt: Controller.blocked, live_send_hold, ORDERS_SHUT)
-            await asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S)
+            # 1.155.49: the records read meanwhile, beside the loop: the pre-open ledger, and the model trader's
+            await asyncio.gather(asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S), self.preopen_open(), self.start_trades())
             await self.preopen_apply()  # PREOPEN_15M as the environment and the control page's saved values say at the start
+            self.preopen_unopened()
+            await self.start_snapshots()
             self.start_read.set()
+            self.samples_read()  # ...and the samples, while the account is signed in to: Bot.run waits for them
             self.start_step("正在登录 Predict、核对余额和订单" if self.config.live_mode != "off" else self.START_LAST)
             self.rules_start()
             self.preopen_share_start(self.PREOPEN_SHARE_DELAY_S)  # 1.154.53: the archive's counts ready before the review is first asked for
@@ -12302,6 +12332,9 @@ class LiveBot(core.Bot):
         finally:
             self.start_read.set()  # (whoever waits for it goes on: the run is over)
             check.cancel()  # (the run over before Bot.run took it; nothing once it is done)
+            if self.sample_task is not None:
+                self.sample_task.cancel()  # (...and so)
+            self.preopen_unopened()  # (...and before a controller took it)
             await self.stop_beside()  # (Bot.run's end has run it already — before its pools went — unless the run ended before that)
             await self.web_close()  # (...and closed the pages' server)
 

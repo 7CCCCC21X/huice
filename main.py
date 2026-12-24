@@ -2681,6 +2681,7 @@ class Store:
         self.behind: float | None = None  # ...and since when the oldest write not on disk has waited (behind_s)
         self.writer: threading.Thread | None = None
         self.writer_conn: sqlite3.Connection | None = None
+        self.ahead: "ReadAhead | None" = None  # 1.155.49: the bot's own process: its start brings the records in ahead, and reads them off the event loop (main)
         if path != ":memory:" and persist:
             self.writer_conn = sqlite3.connect(path, check_same_thread=False)
             self.writer_conn.execute("PRAGMA synchronous=NORMAL")
@@ -2690,6 +2691,10 @@ class Store:
     def _bump(self, key: str) -> None:
         family = key.partition(":")[0]
         self.touched[family] = self.touched.get(family, 0) + 1
+
+    def reader(self) -> "StoreReader | None":
+        """These records for another thread to read (StoreReader, 1.155.49); None for a store in memory, or one opened to be read only."""
+        return StoreReader(self) if self.path != ":memory:" and self.persist else None
 
     def get(self, key: str, default: Any = None) -> Any:
         with self.lock:
@@ -3086,6 +3091,133 @@ class Store:
 # caller after it. 12-17's /diag: "main._each_text ← main.each ← main.items 2 次共 4.3 秒（最长 3266 ms）", and not whose read it was.
 # Their code objects' ids (the functions keep them alive: the ids stay theirs), so a frame's code is looked up without hashing it
 STORE_CODES = frozenset(id(f.__code__) for f in (*(getattr(m, "__func__", m) for m in vars(Store).values()), parse_rows) if inspect.isfunction(f))
+
+
+class StoreReader(Store):
+    """A store's records read in another thread (1.155.49: what a start reads in bulk, the event loop free meanwhile): a connection of
+    its own that only reads, and over the table what waits for the writer, as the store itself reads it (the same lock, the same
+    ``pending``). What it is told to write goes nowhere from here: it is kept in ``wrote``, for the event loop to write."""
+
+    def __init__(self, store: Store) -> None:
+        self.path, self.persist, self.writer, self.ahead = store.path, False, None, None
+        self.conn = sqlite3.connect(Path(store.path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+        self.lock, self.pending, self.touched = store.lock, store.pending, store.touched
+        self.wrote: list[tuple[str, Any]] = []
+        self.flush = store.flush  # type: ignore[method-assign]  # (a pass that has what is queued written first: window_items)
+
+    def put_many(self, pairs: Any) -> None:
+        self.wrote.extend(pairs)
+
+    def _write(self, rows: list[tuple[str, str | None]]) -> None:
+        raise TypeError("StoreReader only reads")
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+class ReadAhead:
+    """The records a start needs, brought in from the data disk before it comes to them (1.155.49). A start read page after page and
+    waited for each: some 1.6 ms on the volume the bot runs on (12-24: 84 s until its loops ran, then one read of 25 s and more with
+    nothing answered; nearly all of it those waits), however many the disk could have answered at once. THREADS threads ask
+    for the same pages side by side and throw away what they read: the system keeps it, and the start's own reads find it there.
+    Only what a start reads anyway: the bot's own database whole, in the order it stands in the file (128 KB a request of the disk
+    in place of 4: 3,700 requests where the start's own reads made 110,000), and of the pre-open ledger its working records and
+    the archive's keys (counted at the start) — never the archived records themselves, most of the disk.
+
+    Nothing waits for it and nothing rests on it: a file that is not there, or does not read, is left to whoever opens it in
+    earnest. The reads hold neither the event loop nor the interpreter's lock (it is let go of around each of them)."""
+    THREADS, STORE_THREADS = 12, 2  # (two are all the disk's requests a second allow for the large reads: Railway's volumes take 3,000)
+    STORE_MAX = 1_500_000_000       # the bot's own database is brought in up to this size (it stays in the system's memory for the files)
+    PIECE, READ = 8 << 20, 1 << 20  # ...in pieces of this many bytes, a thread's each, this many at a read
+    PAIR_PARTS, KEY_PARTS = 256, 32  # the ledger's records in so many pieces, by where they stand (rowid); the archive's keys, by the key
+
+    def __init__(self, store: str, ledger: str = "") -> None:
+        self.store, self.ledger = store, ledger
+        self.fd = -1  # the store's file (descriptor)
+        self.jobs: dict[str, collections.deque] = {}  # "file" / "pairs" / "archive" -> its pieces still to be read, once the first thread came to it
+        self.lock = threading.Lock()
+        self.pieces = 0  # ...read so far
+        self.left = 0
+        self.closing = False
+        self.done = threading.Event()
+        self.began, self.took = 0.0, None  # when it began (monotonic); the seconds it took, None until it is done
+
+    def start(self) -> "ReadAhead":
+        self.left, self.began = self.THREADS, time.monotonic()
+        for i in range(self.THREADS):
+            order = ("file", "pairs", "archive") if i < self.STORE_THREADS else ("pairs", "archive", "file")
+            threading.Thread(target=self.work, args=(order,), name=f"read-ahead-{i}", daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        """No piece is begun any more (the process ends)."""
+        self.closing = True
+
+    def connect(self) -> sqlite3.Connection | None:
+        """The ledger's file as it is, to be read: nothing is made of one that is not there."""
+        if not self.ledger or self.ledger == ":memory:" or not Path(self.ledger).is_file():
+            return None
+        return sqlite3.connect(Path(self.ledger).resolve().as_uri() + "?mode=ro", uri=True)
+
+    def split(self, what: str, conn: sqlite3.Connection | None) -> list[tuple]:
+        """The pieces ``what`` is read in."""
+        if what == "file":
+            if self.store == ":memory:" or not Path(self.store).is_file():
+                return []
+            # never closed: a process that closes any descriptor of a file loses every lock it holds on it, SQLite's too (POSIX
+            # advisory locks: sqlite.org/howtocorrupt.html, 2.2)
+            self.fd = os.open(self.store, os.O_RDONLY)
+            size = os.fstat(self.fd).st_size
+            return [(at,) for at in range(0, size, self.PIECE)] if size <= self.STORE_MAX else []
+        if conn is None:
+            return []
+        # (one end a statement: asked for both at once, SQLite goes through the whole index)
+        low, high = (conn.execute(f"SELECT {end}(rowid) FROM {what}").fetchone()[0] for end in ("MIN", "MAX"))
+        if low is None:
+            return []
+        parts = self.PAIR_PARTS if what == "pairs" else self.KEY_PARTS
+        cuts = sorted({low + (high - low + 1) * i // parts for i in range(parts)} | {high + 1})
+        if what == "archive":
+            keys = {conn.execute("SELECT slug FROM archive WHERE rowid >= ? LIMIT 1", (at,)).fetchone()[0] for at in cuts[1:-1]}
+            cuts = ["", *sorted(keys), chr(0x10ffff)]
+        return list(zip(cuts, cuts[1:]))
+
+    def read(self, what: str, piece: tuple, conn: sqlite3.Connection | None) -> None:
+        if what == "file":
+            at, end = piece[0], piece[0] + self.PIECE
+            while at < end and not self.closing and (got := len(os.pread(self.fd, self.READ, at))):
+                at += got
+        elif what == "pairs":  # (length() of a text goes through all of it, the pages it runs over onto too)
+            conn.execute("SELECT total(length(body)) FROM pairs WHERE rowid >= ? AND rowid < ?", piece).fetchone()  # type: ignore[union-attr]
+        else:
+            conn.execute("SELECT COUNT(*) FROM archive WHERE slug >= ? AND slug < ?", piece).fetchone()  # type: ignore[union-attr]
+
+    def work(self, order: tuple[str, ...]) -> None:
+        """One thread: the pieces of each of ``order``, as far as others have not taken them."""
+        conn = None
+        try:
+            conn = self.connect()
+            for what in order:
+                while not self.closing:
+                    with self.lock:
+                        if what not in self.jobs:
+                            self.jobs[what] = collections.deque()  # (whatever happens: tried once)
+                            self.jobs[what].extend(self.split(what, conn))
+                        piece = self.jobs[what].popleft() if self.jobs[what] else None
+                    if piece is None:
+                        break
+                    self.read(what, piece, conn)
+                    self.pieces += 1
+        except Exception as error:  # (no such table yet, a file that does not read: the start's own read says so, if it is one)
+            LOG.info("启动预读有一路停了（不影响启动，只是慢一点）：%s", clean_error(error) or type(error).__name__)
+        finally:
+            if conn is not None:
+                conn.close()
+            with self.lock:
+                self.left -= 1
+                if not self.left:
+                    self.took = round(time.monotonic() - self.began, 1)
+                    self.done.set()
 
 
 class PendingData(ValueError):
@@ -8225,6 +8357,28 @@ async def store_wait(fn: Any, *args: Any) -> Any:
     return await asyncio.get_running_loop().run_in_executor(_STORE_POOL, fn, *args)
 
 
+async def beside(fn: Any, *args: Any) -> Any:
+    """``fn`` in a thread of its own, the event loop free until it is done (1.155.49: a start's long reads). Not on a pool: a pool's
+    threads are waited for as the process ends, and such a read takes seconds — this one goes with the process."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def told(result: Any, error: BaseException | None) -> None:
+        if not done.done():
+            done.set_exception(error) if error is not None else done.set_result(result)
+
+    def run() -> None:
+        result, error = None, None
+        try:
+            result = fn(*args)
+        except BaseException as raised:
+            error = raised
+        with contextlib.suppress(RuntimeError):  # (the loop closed meanwhile: nobody waits any more)
+            loop.call_soon_threadsafe(told, result, error)
+    threading.Thread(target=run, name="beside", daemon=True).start()
+    return await done
+
+
 def predict_pools_close() -> None:
     """The end of a run: Predict's request pools let go, made again by the next request (1.154.76, an outside audit, P1-11: they
     were shut and kept — a request after it, a test's next bot, found a pool that takes no work)."""
@@ -8288,6 +8442,7 @@ class GcWatch:
         self.settles = 0   # ...how many there were
         self.thawed: float | None = None  # monotonic: when everything was last walked (the first settle, then each thaw); None before any
         self.early = 0     # the times a start's own reads were set aside before any settle (set_aside)
+        self.lock = threading.Lock()  # 1.155.49: held and let go from any thread (a start's reads beside the loop: gc_held)
 
     def start(self) -> None:
         if not self.watching:
@@ -8354,16 +8509,18 @@ class GcWatch:
     def hold(self, counted: bool = True) -> None:
         """No automatic collection from now (until every holder has released). ``counted``: one of the rule taker's stretches
         (/diag says how many there were); a stepped build of the review's data holds it too and is not one (1.155.25)."""
-        self.holders += 1
-        self.held += 1 if counted else 0
-        if self.holders == 1:
-            gc.disable()
+        with self.lock:
+            self.holders += 1
+            self.held += 1 if counted else 0
+            if self.holders == 1:
+                gc.disable()
 
     def release(self) -> None:
-        if self.holders:
-            self.holders -= 1
-            if not self.holders:
-                gc.enable()
+        with self.lock:
+            if self.holders:
+                self.holders -= 1
+                if not self.holders:
+                    gc.enable()
 
     def line(self) -> str:
         """/diag's line."""
@@ -25700,7 +25857,76 @@ class Bot:
         self.starting = doing
         if not doing:
             LOG.info("启动用时（从进程开始算，每一步做完的时间）：%s", " → ".join(f"{name} {at:g} 秒" for name, at in steps) or "—")
-            self.start_kept(ready=round(time.monotonic() - PROCESS_BEGAN, 1), steps=steps)
+            reads, ahead = dict(self.start_reads), self.store.ahead
+            if ahead is not None and ahead.took is not None:
+                reads["提前读进内存"] = ahead.took
+            self.start_kept(ready=round(time.monotonic() - PROCESS_BEGAN, 1), steps=steps, **({"reads": reads} if reads else {}))
+
+    # 1.155.49 — what a start reads in bulk, off the event loop. /diag, 12-24 14:09: the pages opened 17 s after the process began and the
+    # loops at 84 s, nearly all of it the records read off the disk; and then the first pass over the samples (sigma_measure, at the first
+    # look at a 15-minute card) held everything half a minute more — no page answered, no cancel sent. The same reads by the same code,
+    # in a thread, on a copy of this bot whose store is a reader's (Store.reader); put in place on the event loop, where it is as if it
+    # had been read there. What does not read so is read where it is first asked for, as before
+    unmeasured = False                       # the snapshots' factors are left to the start (start_snapshots): __init__ did not measure them
+    sample_task: asyncio.Task | None = None  # the samples' read (samples_read)
+
+    @functools.cached_property
+    def start_reads(self) -> dict[str, float]:
+        """The start's reads beside the loop: what of -> the seconds it took (/diag's line of the last start)."""
+        return {}
+
+    async def read_beside(self, what: str, read: Any) -> "Bot | None":
+        """``read`` run in a thread on a copy of this bot — which keeps there what it reads — and that copy, to take it from; None: it was
+        not read (the records in memory; an error, said in the log)."""
+        try:
+            if (reader := self.store.reader()) is None:
+                return None
+            twin, began = copy.copy(self), time.monotonic()
+            twin.store, twin.vols = reader, copy.copy(self.vols)
+
+            def run() -> None:
+                try:
+                    read(twin)
+                finally:
+                    reader.close()  # (by this thread: whoever waits may be cut short while it is in the middle of a read)
+            await beside(run)
+            self.start_reads[what] = round(time.monotonic() - began, 1)
+            return twin
+        except Exception as error:
+            LOG.warning("启动时在后台读%s没成，改成用到时再读：%s", what, clean_error(error) or type(error).__name__)
+            return None
+
+    async def start_trades(self) -> None:
+        """The model trader's records (sim_kept), nothing where they are in memory already. Before the pre-open mode begins: its first turn
+        asks for the day's loss over them (Controller.withdrawing)."""
+        if self.sim_cache is None and (twin := await self.read_beside("交易记录", lambda twin: twin.sim_kept())) is not None:
+            if self.sim_cache is None and twin.sim_gen == self.store.touched.get("sim", 0):  # (else a stop read them meanwhile, or one was written: as they stand, at the next look)
+                self.__dict__.update({name: twin.__dict__[name] for name in ("_sim_cache", "sim_index", "sim_gen", "sim_built")})
+
+    async def start_snapshots(self) -> None:
+        """The snapshots' factors (measure_snapshots) where __init__ left them to the start: before a page or a card prices by them."""
+        if self.unmeasured:
+            if (twin := await self.read_beside("校准快照", lambda twin: twin.measure_snapshots())) is not None:
+                self.clocks, self.vols.calib = twin.clocks, twin.vols.calib
+            else:
+                self.measure_snapshots()
+            self.unmeasured = False
+
+    def samples_read(self) -> "asyncio.Task | None":
+        """The samples' one pass (sigma_measure), begun by whoever asks first and waited for before the loops price a card by it
+        (sigma_calib); None: nothing to read."""
+        if self.sample_task is None and self.config.sigma_calib and self.sigma_moves is None and self.store.path != ":memory:":
+            self.sample_task = asyncio.create_task(self.read_samples(), name="start-samples")
+        return self.sample_task
+
+    async def read_samples(self) -> None:
+        written = self.store.touched.get("wsample", 0)
+        twin = await self.read_beside("校准样本", lambda twin: twin.sigma_measure())
+        if twin is None or self.sigma_moves is not None or self.store.touched.get("wsample", 0) != written:
+            return  # (measured at the first look, as it stands then)
+        if twin.store.wrote:  # (markets that ended while the bot was down, settled on the way: window_item)
+            self.store.put_many(twin.store.wrote)
+        self.sigma_moves, self.sigma_calib_cache = twin.sigma_moves, twin.sigma_calib_cache
 
     def starting_text(self) -> str:
         """What the pages say while a start is under way; "" once the loops run."""
@@ -25731,6 +25957,8 @@ class Bot:
         if last.get("ready") is not None:
             steps = " → ".join(f"{name} {t:g} 秒" for name, t in last.get("steps") or [])
             parts.append(f"{last['ready']:g} 秒全部就绪" + (f"（每一步做完的时间：{steps}）" if steps else ""))
+        if reads := last.get("reads"):
+            parts.append("后台读旧记录：" + "、".join(f"{name} {took:g} 秒" for name, took in reads.items()))
         line = "，".join(parts)
         if before is not None:
             line += (f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）运行到 {at(before['end'])}，"
@@ -25768,9 +25996,10 @@ class Bot:
             LOG.warning("BINANCE_WS_URL 的服务器 %s 用的是 ws://（明文）：建议改成 wss://", "、".join(plain))
         self.clocks: dict[str, tuple[float, int]] = {}  # 1.155.26: the stock cards' open-heavy clocks that passed their check (stock_clocks)
         if config.sigma_calib:
-            with contextlib.suppress(Exception):
-                stocks, self.clocks = self.stock_measures()  # (1.155.26: each stock card's snapshots read once, for its factors and its clock)
-                self.vols.calib = self.sigma_calibs(stocks=stocks)  # the cards' σ factors from the snapshots on disk (1.154.69: the stock cards' too)
+            if store.ahead is None:
+                self.measure_snapshots()
+            else:
+                self.unmeasured = True  # 1.155.49: the bot's own start: measured beside the loop, the pages open meanwhile (start_snapshots)
         if restored := self.vols.load():
             LOG.info("波动率历史已从数据库恢复：%d 个标的", restored)
         self.predict = PredictFeed(config)
@@ -28945,6 +29174,13 @@ class Bot:
         if symbol in indices:
             return {**{k: v for k, v in self.vols.calib.items() if k[0] not in indices}, **self.index_sigma_calibs()}
         return {**{k: v for k, v in self.vols.calib.items() if k[0] != symbol}, **(self.stock_sigma_calibs([symbol]) if stocks is None else stocks)}
+
+    def measure_snapshots(self) -> None:
+        """The cards' σ factors (VolBook.calib) and the stock cards' clocks from the snapshots on disk, each card's read once for both
+        (1.155.26; 1.154.69: the stock cards' too). One that does not read: the estimates alone, until the next outcome measures again."""
+        with contextlib.suppress(Exception):
+            stocks, self.clocks = self.stock_measures()
+            self.vols.calib = self.sigma_calibs(stocks=stocks)
 
     CALIB_ALL = frozenset({"all", "全部", "full"})
     CALIB_TEXT = frozenset({"text", "文字", "消息"})
@@ -36291,9 +36527,7 @@ class Bot:
         if config.sigma_calib != before.sigma_calib:  # on a change of the switch alone: measuring reads every snapshot on disk
             self.vols.calib, self.clocks = {}, {}
             if config.sigma_calib:
-                with contextlib.suppress(Exception):  # as at the start: the estimates alone until the next outcome measures again
-                    stocks, self.clocks = self.stock_measures()  # (1.155.26: and the stock cards' clocks, each card read once for both)
-                    self.vols.calib = self.sigma_calibs(stocks=stocks)
+                self.measure_snapshots()  # as at the start
 
     def control_value(self, key: str) -> str:
         """A control setting's value in force, as the variable would be written. (Read off the config alone, as it always was:
@@ -38942,6 +39176,12 @@ class Bot:
         # Binance, Telegram and the long poll share the default pool; on a one-core box Python gives it 5 threads, and at
         # a day change several contracts' candle requests would then queue the Telegram sends behind them.
         loop.set_default_executor(ThreadPoolExecutor(max_workers=16, thread_name_prefix="io"))
+        # 1.155.49: what the loops below go by, read before they run (by live.LiveBot.run as a rule, all but the end of the samples)
+        await self.start_trades()
+        await self.start_snapshots()
+        if (samples := self.samples_read()) is not None and not samples.done():
+            self.start_step("正在读校准样本")
+            await samples
         self.start_reference_tasks()
         core = [asyncio.create_task(self.monitor_loop(), name="monitor"),
                 asyncio.create_task(self.commands_loop(), name="commands"),
@@ -39117,7 +39357,7 @@ def main() -> int:
     handler = logging.StreamHandler()
     handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
-    store = port = None
+    store, port, marks = None, None, []
     try:
         # 1.155.30: the secrets' own values masked in every log line and error from here on — 1.155.34 (the ninth outside audit, S-07):
         # before the settings are read (an error reading them names the setting, never its value, today; and a line logged then)
@@ -39142,9 +39382,12 @@ def main() -> int:
                 raise ValueError("请先设置 PREDICT_PRIVATE_KEY（和可选的 PREDICT_ACCOUNT、PREDICT_API_KEY）")
             import live
             return asyncio.run(live.live_approve(config) if args.approve else live.live_check(config))
+        marks.append(["载入程序", round(time.monotonic() - PROCESS_BEGAN, 1)])  # 1.155.49: the start's steps before there is a bot to keep them (Bot.start_step)
         port = early_port(config.web_port)  # 1.155.48: held before the database is read (Bot.web_open answers on it)
         private_state(config.db_path, config.preopen.db)  # (1.155.14: the files made before the umask above, before they are opened)
+        ahead = ReadAhead(config.db_path, config.preopen.db if config.live_key else "").start()  # 1.155.49: what the start is about to read, on its way in
         store = Store(config.db_path)
+        store.ahead = ahead
         if config.live_key:
             # the real-trading module whenever a key is configured; LIVE (off / pause / on) is switched while running
             # (/live mode, the control page) and saved, the variable being its initial value; needs eth-account
@@ -39152,7 +39395,8 @@ def main() -> int:
             bot: Bot = live.LiveBot(config, store, Binance(config), Telegram(config.token))
         else:
             bot = Bot(config, store, Binance(config), Telegram(config.token))
-        bot.web_socket = port
+        marks.append(["打开数据库", round(time.monotonic() - PROCESS_BEGAN, 1)])
+        bot.start_steps, bot.web_socket = marks, port
         return asyncio.run(bot.run())
     except KeyboardInterrupt:
         return 0
@@ -39161,6 +39405,8 @@ def main() -> int:
         return 1
     finally:
         if store:
+            if store.ahead is not None:
+                store.ahead.stop()
             store.close()
         if port is not None:
             port.close()  # (the server's own end closed it as a rule: nothing then)
