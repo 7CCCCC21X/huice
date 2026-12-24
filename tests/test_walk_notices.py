@@ -424,6 +424,44 @@ class Words(Case):
             self.assertNotIn("这个命令，什么都没做", str(answer), word)
         await bot.drain_deliveries()
 
+    async def test_the_weekend(self):
+        """/preopen weekend: alone it says what is in force and how to change it (it was refused as no command — and named as one right under)."""
+        bot = await sw.ready()
+        how = ("\n改：/preopen weekend on（照挂）｜/preopen weekend btc（只挂 BTC 的卡）｜/preopen weekend off（不挂）"
+               "\n只挂几张卡：/preopen weekend cards btc,btc5（all = 跟平时一样，none = 一张都不挂）")
+        saved = dict(bot.store.get("control:env") or {})
+        for text in ("/preopen weekend", "/preopen weekend cards", "/preopen weekend 卡"):
+            answer = await self.ask(bot, text)
+            self.assertTrue(answer.startswith("现在：周末") and answer.endswith(how), answer)
+        self.assertEqual(await self.ask(bot, "/preopen weekend abc"), "❌ 没有“/preopen weekend abc”这个命令，什么都没做。" + how)
+        self.assertEqual(dict(bot.store.get("control:env") or {}), saved, "nothing was changed")
+        self.assertIn("周末不挂", await self.ask(bot, "/preopen weekend off"))
+        self.assertTrue((await self.ask(bot, "/preopen weekend")).startswith("现在：周末不挂："))
+        self.assertIn("周末只挂 BTC", await self.ask(bot, "/preopen weekend btc"))
+        self.assertTrue((await self.ask(bot, "/preopen weekend")).startswith("现在：周末只挂 BTC："))
+
+    async def test_the_words_named_for_preopen(self):
+        """Every word the answer names for /preopen is one."""
+        ctl, api, _ = tp.controller()
+        kept: list = []
+
+        async def later(req, text):
+            kept.append(text)
+        bot = await sw.ready()
+        bot.preopen, bot.reply = ctl, later
+        try:
+            words = (await self.ask(bot, "/preopen xyz")).rsplit("其他：/preopen ", 1)[1].split("｜")
+            self.assertEqual(words, ["check", "probe", "weekend", "测速", "排队"])
+            for word in (*words, "pause", "resume"):
+                self.assertNotIn("这个命令，什么都没做", str(await self.ask(bot, f"/preopen {word}")), word)
+            await self.ask(bot, "/preopen 测速 停")
+        finally:
+            for task in asyncio.all_tasks():
+                if task is not asyncio.current_task() and task.get_name() in {"preopen-probe", "preopen-speed"}:
+                    task.cancel()
+            bot.preopen = None
+            ctl.ledger.close()
+
     async def test_preopen_and_rules(self):
         ctl, api, _ = tp.controller()
         bot = types.SimpleNamespace(preopen=ctl, preopen_share_line=lambda: "", reply=None)

@@ -12783,6 +12783,9 @@ class LiveBot(core.Bot):
             LOG.warning("预挂成交读取失败：%s", self.preopen_fills_why)
             return {}
 
+    PREOPEN_WEEKEND_HOW = ("改：/preopen weekend on（照挂）｜/preopen weekend btc（只挂 BTC 的卡）｜/preopen weekend off（不挂）\n"
+                           "只挂几张卡：/preopen weekend cards btc,btc5（all = 跟平时一样，none = 一张都不挂）")
+
     def preopen_weekend_said(self) -> str:
         """/preopen weekend's answer: the weekend as it is now in force (PREOPEN_WEEKEND; 1.154.87 PREOPEN_WEEKEND_MARKETS, the cards picked)."""
         from preopen import weekend_cards
@@ -12818,6 +12821,9 @@ class LiveBot(core.Bot):
                 return "❌ " + result["message"]
             await self.preopen_apply()
             return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+        if action == "weekend":  # 1.155.50: alone, what is in force and how to change it; another word is none it knows
+            word = "" if len(req.args) < 2 or req.args[1].lower() in {"cards", "card", "卡"} else " ".join(req.args[1:])
+            return no_such_word("/preopen weekend", word, self.PREOPEN_WEEKEND_HOW) if word else f"现在：{self.preopen_weekend_said()}\n{self.PREOPEN_WEEKEND_HOW}"
         if action in {"on", "off"}:  # saved on the control page's record and applied at once, as the page would
             result = await self.control_kept(self.control_set({"PREOPEN_15M": action}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:

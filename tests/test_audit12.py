@@ -438,6 +438,8 @@ async def telegram() -> None:
 
     async def live(req):
         ran.append(req.args)
+        if req.args[-1:] == ["abc"]:
+            return "用法：/live mode off｜pause｜on"
         return "❌ 未就绪" if req.args[:1] == ["fail"] or req.args[:2] == ["mode", "on"] else f"好的：{' '.join(req.args)}"
     bot.answer = answer
     bot.handlers["/live"] = bot.handlers["/preopen"] = live
@@ -449,7 +451,7 @@ async def telegram() -> None:
     assert not ran and not answers and not m.forwarded(message("/live pause"))
     # S-12: the commands that change the trading kept, the others not
     for text in ("/live pause 测试", "/live redeem check", "/live redeem", "/live mode", "/live mode on", "/preopen weekend",
-                 "/preopen weekend on", "/live orders", "/preopen", "/live fail"):
+                 "/preopen weekend on", "/live orders", "/preopen", "/live fail", "/live mode abc"):  # (the last: answered with how it is written)
         await bot.process_message(message(text))
     log = bot.store.get("control:log")
     assert [e["action"] for e in log] == ["/live pause 测试", "/live redeem", "/live mode on", "/preopen weekend on"], log

@@ -27142,7 +27142,9 @@ class Bot:
             LOG.exception("命令 %s 处理失败", req.command)
             reply = (f"❌ 命令执行失败：{clean_error(error) or type(error).__name__}\n"
                      "已写入日志；可发 /diag 检查数据源，或稍后重试。")
-        if change:  # 1.155.34 (the ninth outside audit, S-12): kept beside the control page's changes (/live log reads them)
+        # 1.155.34 (the ninth outside audit, S-12): kept beside the control page's changes (/live log reads them). 1.155.50: but for a command
+        # answered with how it is written — /live release, /live mode abc: it changed nothing, and stood among the changes
+        if change and not (isinstance(reply, str) and reply.startswith("用法：")):
             said = reply if isinstance(reply, str) else ""
             self.control_log_add(" ".join([req.command, *req.args])[:200], "Telegram", said, ok=not said.startswith("❌"))
             if said and (later := self.change_begun) is not None and later is not req:
