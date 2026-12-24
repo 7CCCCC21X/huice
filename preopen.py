@@ -654,6 +654,12 @@ class Ledger:
             return row
         return next((p for p in self.rows.values() if any(o.get("hash") == digest for o in p["orders"].values())), None)
 
+    def side_of(self, digest: str) -> str:
+        """The outcome an order of this hash bids on, "up" | "down"; "" when the index names no record holding it (a word in a
+        list, /live orders: never worth holder's walk)."""
+        row = self.rows.get(self.by_hash.get(digest) or "") or {}
+        return next((side for side, o in (row.get("orders") or {}).items() if o.get("hash") == digest), "")
+
     def save(self, row: dict) -> None:
         try:
             body = stored(row)
@@ -2666,9 +2672,13 @@ def window_strikes(rows: Any) -> dict[str, int]:
     return out
 
 
-def order_brief(row: dict) -> str:
-    """An open order of the account in a few words (/preopen check: the ones neither strategy recorded): its id, side,
-    price and shares as the record states them, the market's title when it carries one."""
+SIDE_WORDS = {"up": "涨", "down": "跌"}
+
+
+def order_brief(row: dict, outcome: str = "") -> str:
+    """An open order of the account in a few words (/preopen check: the ones neither strategy recorded): its id, side — and the
+    ``outcome`` it bids on, where the caller knows it (1.155.50) —, price and shares as the record states them, the market's title
+    when it carries one."""
     import live
     order = row.get("order") if isinstance(row.get("order"), dict) else {}
     market = row.get("market") if isinstance(row.get("market"), dict) else {}
@@ -2680,7 +2690,7 @@ def order_brief(row: dict) -> str:
     except (ValueError, ArithmeticError, TypeError):
         shares, price, buy = 0.0, 0.0, True
     title = str(market.get("title") or market.get("question") or market.get("slug") or "")
-    return f"#{row.get('id')} {'买' if buy else '卖'} {core.cents(price) if price else '?'}×{shares:g}" + (f" {title[:28]}" if title else "") + f"（{row.get('status') or '?'}）"
+    return f"#{row.get('id')} {'买' if buy else '卖'}{outcome} {core.cents(price) if price else '?'}×{shares:g}" + (f" {title[:28]}" if title else "") + f"（{row.get('status') or '?'}）"
 
 
 def record_key(pair: dict) -> str:
@@ -2712,6 +2722,15 @@ def rounds_text(keys: Iterable[str]) -> str:
     of /preopen's lines counted the levels and called them 场 — "队列 84 场" for twelve rounds of seven levels each."""
     keys = [str(k).split("@")[0] for k in keys]
     return count_text(len({k.split("#")[0] for k in keys}), len(keys))
+
+
+def one_a_round(pairs: Iterable[dict]) -> list[dict]:
+    """The first of these records (or candidates) of every round, the order kept: for a list that names rounds — /preopen check named the
+    same one once for each of its levels (1.155.50)."""
+    first: dict[str, dict] = {}
+    for p in pairs:
+        first.setdefault(window_of(p), p)
+    return list(first.values())
 
 
 def last_rounds(pairs: list[dict], n: int) -> tuple[list[dict], int]:
@@ -5548,6 +5567,13 @@ class Controller:
                         f"{p.get('reason') or ''}；最近问题：{self.error_text()}" + (f"（另有 {len(stuck) - 3} 档同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
                         key="preopen:stuck:" + p["slug"])
 
+    def parked_rounds(self) -> list[tuple[str, int, dict]]:
+        """The rounds set aside for a while, each once — by its level that waits the shortest: (key, until when, the candidate)."""
+        first: dict[str, tuple[str, int, dict]] = {}
+        for key, (at, c) in sorted(self.parked.items(), key=lambda kv: kv[1][0]):
+            first.setdefault(key.split("@")[0].split("#")[0], (key, at, c))
+        return list(first.values())
+
     def queued_keys(self) -> list[str]:
         """The keys of the candidates queued to be placed now (the ones set aside for a while are ``parked``'s)."""
         return [key for _, key, _ in self.queue._queue]
@@ -5573,7 +5599,7 @@ class Controller:
                      + (f"；另有 {self.unmanaged} 笔两个策略都没记录的挂单：" + "；".join(self.unmanaged_detail) + ("…" if self.unmanaged > len(self.unmanaged_detail) else "")
                         if self.unmanaged else ""))
         lines.append(f"新挂：{hold or '正常'}；队列 {rounds_text(self.queued_keys())}，等候 {rounds_text(self.parked)}"
-                     + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
+                     + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, at, c in self.parked_rounds()[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
         if unguarded := self.unguarded_text():
@@ -5581,14 +5607,14 @@ class Controller:
         if card_line:
             lines.append(card_line)
         lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{rounds_text(map(record_key, stuck))}"
-                     + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in stuck[:5]) if stuck else ""))
-        waiting = self.settle_waiting(now)
+                     + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in one_a_round(stuck)[:5]) if stuck else ""))
+        waiting = one_a_round(whole := self.settle_waiting(now))
         if waiting:  # 1.154.81: filled, read final, Predict not done with the market yet — no problem till SETTLE_WAIT_MAX_MS past the end
-            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{rounds_text(map(record_key, waiting))}："
+            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{rounds_text(map(record_key, whole))}："
                          + "；".join(settle_wait_text(p, now) for p in waiting[:5]) + ("…" if len(waiting) > 5 else ""))
         if refusal := self.refusal_line():
             lines.append(refusal)
-        lines.append(f"状态未知的订单：{len(unknown)} 张" + ("：" + "；".join(f"{p.get('name') or p['slug']} {s}" for p, s in unknown[:5]) if unknown else ""))
+        lines.append(f"状态未知的订单：{len(unknown)} 张" + ("：" + "；".join(f"{p.get('name') or p['slug']} 买{SIDE_WORDS.get(s, s)} {core.cents(float(p.get('price') or 0))}" for p, s in unknown[:5]) if unknown else ""))
         lines.append(self.bulk_line())
         lines.append("最近 10 分钟的问题：" + ("；".join(f"{hms(t)} {e}" for t, e in recent[-5:]) if recent else "无"))
         return "\n".join(lines)

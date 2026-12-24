@@ -126,6 +126,35 @@ class Shanghai(Case):
         self.assertTrue(isinstance(got, str) and got.endswith("11-16 09:00 开盘后恢复概率"), got)
 
 
+class RoundsOnce(Case):
+    """/preopen check names a round once, not once for each of its levels."""
+
+    async def test_the_lists_of_the_check(self):
+        ctl, api, clock = tp.controller()
+        ago = clock.ms - 20 * 60_000
+        base = {"phase": "closing", "accounted": False, "cancel_ms": ago, "start_ms": ago, "end_ms": ago + 60_000, "price": "0.47", "reason": "到时撤单"}
+        for window, word in (("btc-updown-15m-1", "08:00–08:15"), ("btc-updown-15m-2", "08:15–08:30")):
+            for level in ("", "#1", "#2"):
+                ctl.ledger.save({**base, "slug": window + level, "name": f"BTC 15分涨跌 {word}",
+                                 "orders": {"up": {"state": "unknown", "hash": f"0x{window}{level}u", "filled": 0.0}, "down": {"state": "removed", "hash": f"0x{window}{level}d", "id": "9", "filled": 0.0}}})
+        for level in ("", "#1", "#2"):
+            ctl.ledger.save({**base, "slug": f"eth-updown-5m-3{level}", "name": "ETH 5分涨跌 08:00–08:05", "settle_wait": {"status": "PRICE_PROPOSED", "result": "", "since": ago},
+                             "orders": {"up": {"state": "final", "hash": f"0xe{level}u", "id": "1", "filled": 5.0}, "down": {"state": "final", "hash": f"0xe{level}d", "id": "2", "filled": 0.0}}})
+        c = P.candidate(tp.market(mid=77, stem="unitree"), tp.NOW, ctl.owner.config, ctl.settings)
+        ctl.parked = {c["slug"] + "#1": (clock.ms + 9_000, c), c["slug"]: (clock.ms + 3_000, c), c["slug"] + "#2@1": (clock.ms + 9_000, c)}
+        said = ctl.check().split("\n")
+        line = lambda head: next(x for x in said if head in x)
+        stuck = line("撤单后超过 15 分钟未结清：")
+        self.assertIn("未结清：2 场 6 档：BTC 15分涨跌 08:00–08:15（unknown/removed，到时撤单）；BTC 15分涨跌 08:15–08:30（unknown/removed，到时撤单）", stuck)
+        waiting = line("等 Predict 结算")
+        self.assertTrue("）：1 场 3 档：ETH 5分涨跌 08:00–08:05（" in waiting and waiting.count("ETH") == 1 and "…" not in waiting, waiting)
+        parked = line("新挂：")
+        self.assertTrue("等候 1 场 3 档：" in parked and parked.count("等到") == 1 and P.hms(clock.ms + 3_000) in parked, parked)
+        self.assertIn("状态未知的订单：6 张：BTC 15分涨跌 08:00–08:15 买涨 47.0¢；", line("状态未知的订单"))
+        self.assertEqual([p["slug"] for p in P.one_a_round([{"slug": "a#1"}, {"slug": "b"}, {"slug": "a"}, {"slug": "b#2@3"}])], ["a#1", "b"])
+        ctl.ledger.close()
+
+
 class RealTrader(Case):
     """Items 19 to 23."""
 
@@ -143,10 +172,31 @@ class RealTrader(Case):
         api.open["901"] = {"id": "901", "what": "a shape nobody reads"}
         said = (await bot.live_action("orders", [], NOW)).split("\n")
         self.assertEqual(said[0], "Predict 上的开放订单（读到 3 张）：")
-        self.assertEqual(said[1], f"#{oid} 买 55.0¢×100 恒生指数（OPEN），已成交 30 份")
+        self.assertEqual(said[1], f"#{oid} 买涨 55.0¢×100 恒生指数（OPEN），已成交 30 份")  # (which outcome: by its record)
         self.assertEqual(said[2], "#900 买 40.0¢×50（OPEN）｜不是机器人做的市场（市场号 7777），可能是你手动挂的")
         self.assertEqual(said[3], '{"id": "901", "what": "a shape nobody reads"}', "not the shape it is read by: as it came")
         self.assertEqual(said[-1], "原始数据：/live orders raw")
+        # the pre-open mode's: a round's two orders at one price are told apart — by the ledger's index, never by a walk of its records
+        led = P.Ledger(":memory:")
+        try:
+            led.save({"slug": "btc-updown-15m-1#2", "name": "BTC 15分涨跌 08:00–08:15", "market_id": "55", "phase": "active", "accounted": False,
+                      "orders": {"up": {"hash": "0xaa", "id": "910", "state": "open", "filled": 0.0}, "down": {"hash": "0xbb", "id": "911", "state": "open", "filled": 0.0}}})
+            self.assertEqual([led.side_of(h) for h in ("0xaa", "0xbb", "0xcc", "")], ["up", "down", "", ""])
+            led.holder = lambda digest: self.fail("a walk of every record for a word in a list")
+            bot.preopen = types.SimpleNamespace(ledger=led)
+            for i, digest in (("910", "0xAA"), ("911", "0xbb"), ("912", "0xcc")):
+                api.open[i] = {"id": i, "status": "OPEN", "amount": str(50 * WEI), "amountFilled": "0", "market": {"id": "55"},
+                               "order": {"hash": digest, "side": 0, "makerAmount": str(20 * WEI), "takerAmount": str(50 * WEI)}}
+            said = (await bot.live_action("orders", [], NOW)).split("\n")
+            self.assertEqual([x for x in said if x.startswith("#91")], ["#910 买涨 40.0¢×50 BTC 15分涨跌 08:00–08:15（OPEN）", "#911 买跌 40.0¢×50 BTC 15分涨跌 08:00–08:15（OPEN）",
+                                                                        "#912 买 40.0¢×50 BTC 15分涨跌 08:00–08:15（OPEN）"])
+        finally:
+            bot.preopen = None
+            led.close()
+        # /live: a waiting order's number once
+        text = bot.live_text(NOW)
+        line = next(x for x in text.split("\n") if f"#{oid}" in x)
+        self.assertEqual(line.count(f"#{oid}"), 1, line)
         raw = await bot.live_action("orders", ["raw"], NOW)
         self.assertIn('"takerAmount"', raw)
         self.assertNotIn("原始数据", raw)

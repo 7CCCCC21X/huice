@@ -9649,8 +9649,11 @@ class LiveBot(core.Bot):
         as_sent = lambda r: core.brief_error(json.dumps(r, ensure_ascii=False), 300)
         if raw:
             return head + "\n" + "\n".join(map(as_sent, shown))
-        from preopen import order_brief, v2_row
+        from preopen import SIDE_WORDS, order_brief, v2_row
         known, lines = self.live_known_markets(), []
+        # (which outcome each bids on, by its record: a round's two orders at one price read the same without it)
+        mine = {str(t["live"]["order_id"]): str(t.get("label") or "")[1:] for t in self.sim_trades().values() if isinstance(t.get("live"), dict) and t["live"].get("order_id")}
+        side_of = getattr(getattr(getattr(self, "preopen", None), "ledger", None), "side_of", None)
         for sent in shown:
             try:
                 row = sent if isinstance(sent.get("order"), dict) else v2_row(sent)
@@ -9663,7 +9666,8 @@ class LiveBot(core.Bot):
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             mid = str(market.get("id") or row.get("marketId") or "")
             name = self.live_market_of(row, known)
-            lines.append(order_brief({**row, "market": {"title": name}} if name else row) + (f"，已成交 {filled:g} 份" if filled > 0 else "")
+            outcome = mine.get(str(row.get("id"))) or (SIDE_WORDS.get(side_of(order_hash_of(row)), "") if callable(side_of) else "")
+            lines.append(order_brief({**row, "market": {"title": name}} if name else row, outcome) + (f"，已成交 {filled:g} 份" if filled > 0 else "")
                          + ("" if name else f"｜不是机器人做的市场{f'（市场号 {mid}）' if mid else ''}，可能是你手动挂的"))
         return head + "\n" + "\n".join(lines)
 
@@ -11524,8 +11528,9 @@ class LiveBot(core.Bot):
             for t in recent:
                 st = t["live"]
                 tag = f"#{st['order_id']}" if st.get("order_id") else st.get("state", "")
+                said = sim_status(t) + (f"·{core.sim_state(t)}" if core.sim_state(t) else "")
                 lines.append(f"{core.stamp(t['opened'], seconds=False)} {t['item']} {t['label']} {core.cents(float(t['price']))}×{float(t['order']):g}"
-                             f" → {sim_status(t)}" + (f"·{core.sim_state(t)}" if core.sim_state(t) else "") + f"（{tag}）")
+                             f" → {said}" + ("" if f"{tag} " in said else f"（{tag}）"))  # (1.155.50: a waiting order's number stood there twice)
         if self.live_errors:
             lines.append("\n最近错误：\n" + "\n".join(self.live_errors[-3:]))
         if last := (self.store.get("live:test") or {}).get("text"):
