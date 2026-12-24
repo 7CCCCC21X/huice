@@ -771,13 +771,13 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(ctl)
 
     async def test_snapshot_pace_counts_from_the_reads_start_and_a_failed_read_is_named(self):
-        """1.136.1: the pre-open API reads up to 600 pages of open orders (60 — 3,000 orders — was passed by twenty cards with
-        four levels a day ahead: the snapshot never completed again and every placement was held) at LIVE_ORDERS_PAGE a
+        """1.136.1: the pre-open API reads up to 2,000 pages of open orders (60 — 3,000 orders — was passed by twenty cards with
+        four levels a day ahead: the snapshot never completed again and every placement was held; 1.155.50: 600 came near) at LIVE_ORDERS_PAGE a
         page; the wait after a read is the pace less the read's duration; the staleness allows for the read's duration; a
         failed read is named by the hold (it used to say 启动后第一次扫描中), with the page count on an incomplete list."""
         ctl, api, clock = controller()
         fresh = p.Controller(ctl.owner)
-        self.assertEqual((fresh.api.ORDERS_PAGES_MAX, fresh.api.ORDERS_PAGE, fresh.cancel_api.ORDERS_PAGE), (600, 50, 50))
+        self.assertEqual((fresh.api.ORDERS_PAGES_MAX, fresh.api.ORDERS_PAGE, fresh.cancel_api.ORDERS_PAGE), (2000, 50, 50))
         fresh.ledger.close()
         wide, _, _ = controller(LIVE_ORDERS_PAGE="100")
         fresh = p.Controller(wide.owner)
@@ -793,8 +793,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         api.orders_complete = False
         with self.assertRaises(m.RemoteError) as caught:
             await ctl.account()
-        self.assertIn("账户挂单分页未读取完整（读了 0 条、0 页仍没到底，上限 ? 页）", str(caught.exception))
-        self.assertEqual((ctl.account_at, ctl.hold()), (0, "账户快照上次读取失败（账户挂单分页未读取完整（读了 0 条、0 页仍没到底，上限 ? 页），暂停新增订单），正在重读"))
+        cut = "挂单太多，一次读不完，先不挂新单：读了 0 张、0 页（最多 0 页）还没到底。把 Railway 的 LIVE_ORDERS_PAGE 从 50 改成 150，或者少开几张卡、少几档"
+        self.assertEqual(str(caught.exception), cut)  # (1.155.50: the cause and what to do; the figures: tests/test_walk_notices.py)
+        self.assertEqual((ctl.account_at, ctl.hold()), (0, f"账户快照上次读取失败（{cut}），正在重读"))
         api.orders_complete = True
         api.rows["other"] = {"id": "manual", "status": "OPEN", "amount": str(L.to_wei(2)), "amountFilled": "0", "order": {"hash": "0xother", "side": 0, "makerAmount": str(L.to_wei(1))}}
         await ctl.account()

@@ -39,6 +39,7 @@ import contextvars
 import dataclasses
 import datetime as dt
 import decimal
+import functools
 import heapq
 import itertools
 import json
@@ -1667,6 +1668,7 @@ class PredictApi:
 
     ORDERS_PAGE = 50      # orders per page (the API pages with first / after and answers a cursor)
     ORDERS_PAGES_MAX = 20  # ...and this many pages at most in one read (1000 orders)
+    ORDERS_UNREAD: tuple[str, ...] = ()  # 1.155.50: what of an open order's signed part is dropped as its page arrives (preopen.safe_api: it keeps the whole account's list)
 
     async def paged(self, path: str, query: dict, stop_ids: set | None = None, max_pages: int | None = None,
                     cap: int | None = None) -> tuple[list[dict], bool]:
@@ -1690,6 +1692,8 @@ class PredictApi:
             asked += 1
             self.__dict__.setdefault("paging", {})[path] = asked  # the read under way, page by page (1.154.8: the pre-open hold's progress)
             page = self.rows(data)
+            if path == "/orders" and (unread := getattr(self, "ORDERS_UNREAD", ())):
+                page = [row_without(row, unread) for row in page]
             # 1.154.26 (the audit of 11-18, 13): a list that shifts while it is paged (a fill, an order placed or gone between two
             # pages) shows the row at the boundary on both. Kept twice, a position's shares counted double — the minute's check
             # of the positions against the records (live_late_fills) sums the rows of an outcome, and what the account then
@@ -2020,6 +2024,14 @@ def row_mark(row: dict) -> Any:
     return json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
 
 
+def row_without(row: dict, unread: tuple[str, ...]) -> dict:
+    """1.155.50: an open order's row without the parts of its signed order nobody here reads (``unread``: a signature, a salt, three
+    addresses that are the same on every row) — a third of what a row weighs, and the pre-open mode keeps every open order of the
+    account, twice over while the next list is read: 60,000 orders were 257 MB of them, and are 169."""
+    order = row.get("order")
+    return {**row, "order": {k: v for k, v in order.items() if k not in unread}} if isinstance(order, dict) else row
+
+
 def position_mark(row: dict) -> Any:
     """...and a position's row (GET /positions): the market and the outcome it is of — whatever id the row carries (nothing says
     Predict's is one a position: were it one a market, the second outcome of a market held on both sides would go for a
@@ -2072,6 +2084,12 @@ def position_name(row: dict) -> str:
     outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
     mid, index_set = position_side(row)
     return f"{market.get('title') or market.get('question') or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
+
+
+def no_such_word(command: str, word: str, rest: str) -> str:
+    """1.155.50 (the walkthrough of 1.155.49, 5): a word a trading command does not know. /live off, /live stop, /live puase were
+    answered with the status card, as /live alone is: in a hurry it read as done."""
+    return f"❌ 没有“{command} {core.brief_error(word, 20)}”这个命令，什么都没做。\n{rest}"
 
 
 def order_hash_of(row: dict) -> str:
@@ -3212,6 +3230,8 @@ class LiveBot(core.Bot):
         self.live_seq = 0
         self.live_note_buffer: dict[str, list[str]] = {}  # sub id -> unkeyed live notices waiting for that chat's one batch message (live_notify)
         self.live_note_dropped: dict[str, int] = {}       # sub id -> notices dropped from a full buffer since its last batch
+        self.live_notes_kept = self.live_notes_load()     # 1.155.50: sub id -> the notices Telegram did not take (live_note_keep)
+        self.live_notes_next: dict[str, tuple[float, float]] = {}  # ...the next try (monotonic) and the wait before it
         self.live_last_sync = 0.0
         self.live_last_redeem = -1e9
         self.live_last_balance = -1e9
@@ -4455,9 +4475,10 @@ class LiveBot(core.Bot):
 
     def stall_watch(self, now_ms: int) -> None:
         """The parts that stand still told, and the ones told that go on again (the watchdog, twice a minute): everything due at one
-        look in one message — one outage of Predict stops several at once."""
+        look in one message — one outage of Predict stops several at once. 1.155.50: and what Telegram did not take, tried again."""
         if self.stopping.is_set():
             return
+        self.live_notes_send()
         looks: list[tuple[str, float, bool, str]] = []
         for part in (self.stall_store, self.stall_trader, self.stall_preopen):
             try:
@@ -9171,14 +9192,108 @@ class LiveBot(core.Bot):
     LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
                                 "stall", "preopen:crash", "preopen:start",  # 1.155.43: a part of the bot that stands still (stall_watch), the pre-open mode ended or not started
                                 "safe",  # 1.155.44: the safe mode: whether what rests can be withdrawn
+                                "preopen:pages",  # 1.155.50: more open orders than the account's read will take soon: every placement would stop
+                                "kill", "preopen:unread", "preopen:read",  # 1.155.50: real trading stopped for the day; not opened while today's loss is not known, and again
                                 "preopen:reconcile", "web:key", "predict:protocol"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
                        "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0,  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
                        "stall": 0, "preopen:crash": 3600, "preopen:start": 3600,  # (1.155.43; "stall": each kind an hour apart, stall_watch)
+                       "preopen:pages": 12 * 3600,
                        "safe": 0,  # (once a start, and once more when a sign-in that failed then goes through)
                        "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, core.protocol_skip)
     LIVE_NOTE_TRIES = 3
+    # 1.155.50 (the walkthrough of 1.155.49, 3): ...and the loss lines' stops and lifts, whose keys go on with a time or a card. After /pause,
+    # with LIVE_NOTIFY off or no chat subscribed, the day's stop took every order off the book and nobody was told of it
+    LIVE_NOTE_MUST_AS = ("preopen:loss:", "preopen:card:")
+    # 1.155.50 (4): a notice Telegram did not take is kept — in the store: a restart has it — and sent once it answers again, each with the
+    # time it was of. An outage lost them: three tries of a must-notice within some three seconds, one of any other. Not these: their
+    # callers say them again by themselves for as long as they are so (live_note_given_back, or the next round's clock)
+    LIVE_NOTE_AGAIN = frozenset({"stall", "redeem:gas", "redeem:fail", "redeem:fields", "redeem:out", "preopen:pages"})
+    LIVE_NOTES_KEPT = "live:notes-kept"
+    LIVE_NOTES_KEPT_MAX = 60               # a chat's, at the most: past it the oldest order and fill lines go, counted (the must-notices last)
+    LIVE_NOTES_KEPT_MS = 24 * 3600 * 1000  # not sent any more after this long
+    LIVE_NOTES_PART = 3000                 # characters a message: whole notices, as many as fit
+    LIVE_NOTES_WAIT_S = (30.0, 300.0)      # between two tries: this long after a failed one, twice as long after each more, up to that
+
+    def live_note_must(self, key: str) -> bool:
+        return key in self.LIVE_NOTE_MUST or key.startswith(self.LIVE_NOTE_MUST_AS)
+
+    def live_note_keep(self, sub_id: str, sub: dict, at: int, texts: list[str], must: bool, key: str = "", dropped: int = 0) -> None:
+        """What ``sub`` was not given, kept for live_notes_send: ``texts``, of the time ``at``; a later one of the same key in the
+        earlier one's place (a failure said every ten minutes: its last word)."""
+        kept = self.live_notes_kept.setdefault(sub_id, {"chat": int(sub["chat"]), "thread": int(sub.get("thread") or 0), "rows": [], "dropped": 0})
+        if key and not must:
+            kept["rows"] = [row for row in kept["rows"] if row["key"] != key]
+        kept["rows"] += [{"at": int(at), "text": text, "must": must, "key": key} for text in texts if text]
+        kept["dropped"] += dropped
+        for among in (lambda row: not row["must"], lambda row: True):
+            while len(kept["rows"]) > self.LIVE_NOTES_KEPT_MAX and (old := next((row for row in kept["rows"] if among(row)), None)) is not None:
+                kept["rows"].remove(old)
+                kept["dropped"] += 1
+        self.live_notes_store()
+
+    def live_notes_store(self) -> None:
+        if self.live_notes_kept:
+            self.store.put(self.LIVE_NOTES_KEPT, self.live_notes_kept)
+        elif self.store.get(self.LIVE_NOTES_KEPT) is not None:
+            self.store.delete_keys([self.LIVE_NOTES_KEPT])
+
+    def live_notes_load(self) -> dict[str, dict]:
+        """The notices an earlier run could not send. One not as live_note_keep writes it is left out."""
+        found = self.store.get(self.LIVE_NOTES_KEPT)
+        out: dict[str, dict] = {}
+        for sub_id, kept in (found.items() if isinstance(found, dict) else ()):
+            with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                rows = [{"at": int(row["at"]), "text": str(row["text"]), "must": bool(row["must"]), "key": str(row["key"])} for row in kept["rows"]]
+                out[str(sub_id)] = {"chat": int(kept["chat"]), "thread": int(kept["thread"]), "rows": rows, "dropped": int(kept["dropped"])}
+        return out
+
+    def live_notes_send(self, now: bool = False) -> None:
+        """The kept notices on their way again: at the watchdog's looks, each chat at its pace — ``now``: at once (telegram_back)."""
+        if self.telegram is None or self.stopping.is_set():
+            return
+        for sub_id in list(self.live_notes_kept):
+            if now or time.monotonic() >= self.live_notes_next.get(sub_id, (0.0, 0.0))[0]:
+                self.deliver(f"live:kept:{sub_id}", functools.partial(self.live_notes_flush, sub_id))
+
+    def telegram_back(self) -> None:
+        """Bot.telegram_back: Telegram answers again after requests that failed."""
+        self.live_notes_send(now=True)
+
+    async def live_notes_flush(self, sub_id: str) -> None:
+        """One chat's kept notices, the oldest first, a message at a time; what a message carried is dropped once Telegram took it. Order
+        and fill lines of a chat no longer subscribed (/pause) are not sent; the must-notices are, to the administrator's own chat."""
+        while (kept := self.live_notes_kept.get(sub_id)) is not None:
+            now_ms = self.market.now_ms()
+            active = bool((self.subscriptions().get(sub_id) or {}).get("active"))
+            quiet = not (active and self.config.live_notify)
+            chat, thread = (kept["chat"], kept["thread"]) if active or not self.config.admin_id else (self.config.admin_id, 0)
+            kept["rows"] = [row for row in kept["rows"] if now_ms - row["at"] <= self.LIVE_NOTES_KEPT_MS and (row["must"] or not quiet)]
+            part: list[dict] = []
+            for row in kept["rows"]:
+                if part and sum(len(r["text"]) + 12 for r in part) + len(row["text"]) > self.LIVE_NOTES_PART:
+                    break
+                part.append(row)
+            if not part:
+                del self.live_notes_kept[sub_id]
+                self.live_notes_next.pop(sub_id, None)
+                self.live_notes_store()
+                return
+            today = core.beijing_day(now_ms / 1000)
+            when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S" if core.beijing_day(ms / 1000) == today else "%m-%d %H:%M:%S")
+            dropped = kept["dropped"]
+            lost = f"（另有 {dropped} 条较早的没有保留）" if dropped else ""
+            text = (f"📨 Telegram 之前没连上，这几条当时没发出去，现在补发{lost}。前面是当时的北京时间：\n\n"
+                    + "\n\n".join(f"{when(row['at'])}　{row['text']}" for row in part))
+            if not await self.tell(chat, thread, text):
+                first, most = self.LIVE_NOTES_WAIT_S
+                wait = min(max(first, 2 * self.live_notes_next.get(sub_id, (0.0, 0.0))[1]), most)
+                self.live_notes_next[sub_id] = (time.monotonic() + wait, wait)
+                return
+            sent = {id(row) for row in part}
+            kept["rows"], kept["dropped"] = [row for row in kept["rows"] if id(row) not in sent], kept["dropped"] - dropped  # (what came meanwhile stays)
+            self.live_notes_store()
 
     def key_notice(self, text: str) -> None:
         """1.155.25: a wrong control key (WebServer.key_alert) told as a must-notice — LIVE_NOTIFY=off does not silence it, the private
@@ -9203,7 +9318,8 @@ class LiveBot(core.Bot):
         now passes LIVE_NOTIFY and falls back to the administrator's chat; a keyed notice's clock starts only when a chat was
         given it (False: none — no clock), and a must-notice no chat took after LIVE_NOTE_TRIES sends each gives its clock back
         (and its caller's: live_note_given_back), so the next round says it again. Every other notice as before."""
-        must = key in self.LIVE_NOTE_MUST
+        must, again = self.live_note_must(key), key in self.LIVE_NOTE_AGAIN
+        at = self.market.now_ms()
         if self.telegram is None or not (self.config.live_notify or must):
             return False
         # 1.155.18 (the sixth outside audit, P2-14): the private chats alone — these are the real account's (each order and fill, the
@@ -9237,17 +9353,24 @@ class LiveBot(core.Bot):
                 continue
             self.live_seq += 1
 
-            async def send(sub: dict = sub, text: str = text) -> None:
-                ok = await self.tell(sub["chat"], sub["thread"], text)
-                for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):  # (the sender waits out a 429's cool-down for that chat itself)
-                    if ok or self.stopping.is_set():
-                        break
+            async def send(sub: dict = sub, sub_id: str = sub_id, text: str = text) -> None:
+                try:
                     ok = await self.tell(sub["chat"], sub["thread"], text)
+                    for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):  # (the sender waits out a 429's cool-down for that chat itself)
+                        if ok or self.stopping.is_set():
+                            break
+                        ok = await self.tell(sub["chat"], sub["thread"], text)
+                except asyncio.CancelledError:  # a stop, its grace over
+                    if must and not again:
+                        self.live_note_keep(sub_id, sub, at, [text], must, key)
+                    raise
+                if not ok and not again:
+                    self.live_note_keep(sub_id, sub, at, [text], must, key)  # 1.155.50
                 if must:
                     told.append(ok)
                     if len(told) == len(targets):  # every chat's sends have ended
                         undo = self.__dict__.setdefault("live_note_undo", {}).pop((key, stamp), None)
-                        if not any(told):  # no chat has it: its clock given back — the next round says it, not an hour on
+                        if again and not any(told):  # no chat has it: its clock given back — the next round says it, not an hour on
                             if self.live_noted.get(key) == stamp:
                                 self.live_noted.pop(key, None)
                             if undo is not None:
@@ -9270,12 +9393,29 @@ class LiveBot(core.Bot):
         that arrived while it waited in the send queue, until none are left (no await between the last check and the
         end, so a notice is never left behind in the buffer without a batch on its way)."""
         while lines := self.live_note_buffer.pop(sub_id, []):
-            dropped = self.live_note_dropped.pop(sub_id, 0)
-            if dropped:
-                lines = [f"（另有 {dropped} 条较早的真实交易通知未单独发送）", *lines]
-            await self.tell(sub["chat"], sub["thread"], "\n\n".join(lines))
+            dropped, at = self.live_note_dropped.pop(sub_id, 0), self.market.now_ms()
+            said = [f"（另有 {dropped} 条较早的真实交易通知未单独发送）", *lines] if dropped else lines
+            ok = False
+            try:
+                ok = await self.tell(sub["chat"], sub["thread"], "\n\n".join(said))
+            finally:  # 1.155.50: refused, or cut off by a stop (its grace over) — with what waited behind it then, which has no other batch
+                if not ok:
+                    behind = self.live_note_buffer.pop(sub_id, []) if self.stopping.is_set() else []
+                    self.live_note_keep(sub_id, sub, at, lines + behind, False, dropped=dropped)
 
     # --- commands and texts -------------------------------------------------------------------------------------------------
+    def alerts_note(self, on: bool) -> str:
+        """Bot.alerts_note, with real trading on: /pause stops no order, /resume starts none — the words are one letter from /live's."""
+        if self.config.live_mode == "off":
+            return ""
+        if on:
+            return "\n真实交易还暂停着：要恢复下单，发 /live resume。" if self.live_paused() else ""
+        return ("\n这只是不再发提醒，机器人照常下单、撤单。要停止下单，发 /live pause。"
+                "\n到止损线停下、哪一部分停住不动这类大事，仍会私聊管理员。")
+
+    LIVE_WORDS = ("停止下单：/live pause（恢复：/live resume）\n撤掉全部挂单：/live cancel all\n切换模式：/live mode off｜pause｜on\n"
+                  "看状态：/live\n其他：/live check｜test｜orders｜positions｜fills｜redeem｜approve｜release｜log")
+
     async def cmd_live(self, req: core.Request) -> Any:
         words = [w.lower() for w in req.args]
         action = words[0] if words else ""
@@ -9446,6 +9586,8 @@ class LiveBot(core.Bot):
             if words and words[0] == "raw":  # 1.119.3: the rows as Predict sends them (which fields carry a price and a time)
                 return "Predict 持仓原始记录（前 10 条）：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 600) for r in rows[:10]) or "无")
             return self.positions_text(rows, now_ms)
+        if action not in {"", "status", "状态"}:
+            return no_such_word("/live", action, self.LIVE_WORDS)
         return core.Reply(self.live_text(now_ms), html=True)
 
     # --- the control page --------------------------------------------------------------------------------------------------
@@ -12368,8 +12510,9 @@ class LiveBot(core.Bot):
                 return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
-        elif action:
-            return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速｜/preopen 排队"
+        elif action and action not in {"status", "状态"}:
+            return no_such_word("/preopen", action, "停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n开关：/preopen on｜/preopen off\n看状态：/preopen\n"
+                                                    "其他：/preopen check｜probe｜weekend｜测速｜排队")
         return self.preopen.status() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
@@ -12596,6 +12739,8 @@ class LiveBot(core.Bot):
     def cmd_rules(self, req: core.Request) -> str:
         if getattr(self, "rules", None) is None:
             return "规则吃单没有运行（真实交易模块启动后自动运行）"
+        if word := " ".join(req.args if req is not None else ()):  # 1.155.50: /rules off read as done
+            return no_such_word("/rules", word, "/rules 只看状态；开关、价格和份数在控制台“规则吃单”一组里改。\n停止下单：/live pause")
         return self.rules.status()
 
     def live_redeem_loop_start(self) -> None:

@@ -517,7 +517,8 @@ async def the_command() -> None:
         ask = lambda *words: L.LiveBot.cmd_preopen(bot, m.Request("/preopen", list(words), 1, 0, 42))
         assert await ask("测速", "多少") == "用法：/preopen 测速（测到每分钟 400 次为止）｜/preopen 测速 600（测到 600，最多 1000）｜/preopen 测速 停"
         assert (await ask("测速", "停")).startswith("现在没有在跑的测速。") and (await ask("speed", "stop")).startswith("现在没有在跑的测速。")
-        assert (await ask("nonsense")).endswith("｜/preopen probe｜/preopen 测速｜/preopen 排队")  # (1.154.90: 排队)
+        wrong = await ask("nonsense")  # (1.155.50: that nothing was done; it read "用法：…")
+        assert wrong.startswith("❌ 没有“/preopen nonsense”这个命令，什么都没做。\n停止挂单并撤掉挂着的：/preopen pause") and wrong.endswith("｜测速｜排队"), wrong
         words = await ask("测速", "6000")
         assert words.startswith("🧪 开始测速") and told == [], "said at once; the report when it is over"
         assert (await ask("测速")).startswith("测速已经在跑")

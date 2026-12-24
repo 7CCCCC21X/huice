@@ -1178,7 +1178,12 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
     import live
 
     class Api(live.PredictApi):
-        ORDERS_PAGES_MAX = 600  # 30,000 open orders a read at 50 a page (1.136.1: the 60 of 1.131.2 — 3,000 — was passed at 11-07 01:20 by twenty cards, four levels, a day ahead; the snapshot never completed again and every placement was held)
+        # 1.155.50: 200,000 open orders a read at 100 a page. Past this many pages the list is never whole and nothing new is placed: the 60
+        # of 1.131.2 — 3,000 orders at 50 — was passed at 11-07 01:20 by twenty cards, four levels, a day ahead; the 600 of 1.136.1 was
+        # 60,000 at 100, and 12-18 stood at 506 pages. What such a list costs: 0.25 s of the event loop a snapshot at 100,000 orders,
+        # 0.4 at 150,000 (0.12 at 50,000); told ahead from PAGES_NEAR of it (Controller.pages_watch)
+        ORDERS_PAGES_MAX = 2000
+        ORDERS_UNREAD = ("signature", "salt", "maker", "signer", "taker", "nonce", "feeRateBps", "signatureType")
 
         @property
         def blocked_until(self) -> float:
@@ -4156,6 +4161,7 @@ FAST_VERIFY_MAX = 32
 FAST_REREAD_SHARE = 0.25        # the known windows re-read in a pass: this share of what the reads' pace gives in a poll's time (74 at 3,560, the poll five seconds)
 FAST_REREAD_SIDE = 16           #   ...this many asked at a time
 FAST_QUEUE_PER_WORKER = 40      # ...and they are re-read while fewer levels than this a worker wait in the queue (REREAD_QUEUE_MAX at the least)
+PAGES_NEAR = 0.8                # 1.155.50: the owner is told once the open orders fill this share of the pages one read takes (safe_api's ORDERS_PAGES_MAX)
 FAST_PAGE_S = 0.3               # the account snapshot's pace a page, at the least (ACCOUNT_PAGE_S × 220 / the reads' pace: 242 pages in 73 s, not six minutes)
 NOTICE_FIGURES = re.compile(r"\d+(?:\.\d+)?")  # the figures in a problem's text: not part of its notice's key (Controller.error)
 COOL_WAIT_S = 45.0              # a withdrawn pair's final reads wait out a cooldown of the mode's client this long at the most (Controller.cooled)
@@ -4772,6 +4778,7 @@ class Controller:
         self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
+        self.pages_near = 0  # 1.155.50: the pages one read takes, while the open orders fill PAGES_NEAR of them and more; 0 = room enough
         self.account_started_ms = 0  # when the snapshot read under way began (1.154.8: the hold says how far the first has come)
         self.snapshots_done = 0  # snapshots read whole since the start (1.154.8: first_snapshot_pending)
         self.started_ms = self.now()  # the controller's start (FIRST_SNAPSHOT_GRACE_MS)
@@ -6188,6 +6195,29 @@ class Controller:
             return ""
         return f"，每页 {got} 张" + ("" if got >= asked else f"（LIVE_ORDERS_PAGE={asked} 没生效：Predict 每页最多给 {got} 张）")
 
+    def pages_remedy(self, client: Any) -> str:
+        """1.155.50: what the owner can do about more open orders than one read of the account takes: a larger page, where Predict gives
+        one (150 at the most, whatever is asked), else fewer orders."""
+        import live
+        asked, got = int(getattr(client, "ORDERS_PAGE", 50) or 50), int(self.account_page_rows or 0)
+        larger = asked < live.PREDICT_PAGE_MAX and not 0 < got < asked
+        return (f"把 Railway 的 LIVE_ORDERS_PAGE 从 {asked} 改成 {live.PREDICT_PAGE_MAX}，或者" if larger else "") + "少开几张卡、少几档"
+
+    def pages_cut(self, client: Any, rows: int, pages: int, which: str = "") -> str:
+        """1.155.50: the account's list not read to its end — the pages one read takes were not enough (PredictApi.paged): why nothing
+        new is placed, and what to do. It said 分页未读取完整 and neither. (Within the 120 characters the standstill's notice quotes.)"""
+        return (f"{which}挂单太多，一次读不完，先不挂新单：读了 {rows:,} 张、{pages:,} 页（最多 {int(getattr(client, 'ORDERS_PAGES_MAX', 0) or 0):,} 页）还没到底。"
+                + self.pages_remedy(client))
+
+    def pages_watch(self, client: Any, rows: int, pages: int) -> None:
+        """1.155.50: the open orders near what one read takes (PAGES_NEAR of its pages): told ahead — past it every placement stops, and
+        nothing said so before it did (12-18: 506 pages of the 600 there were)."""
+        most = int(getattr(client, "ORDERS_PAGES_MAX", 0) or 0)
+        self.pages_near = most if most and pages >= PAGES_NEAR * most else 0
+        if self.pages_near:
+            self.notify(f"⚠️ 开盘前预挂：账户挂单已有 {rows:,} 张、{pages:,} 页，快到一次能读完的 {most:,} 页了。超过以后读不完账户，就不再挂新单（挂着的照样到点撤）。"
+                        f"现在就能做的：{self.pages_remedy(client)}", key="preopen:pages")
+
     def account_interval_s(self) -> float:
         """How often the account snapshot is read: the poll, or ACCOUNT_PAGE_S a page when the open orders fill more pages
         than that allows (1.134.1: 23 pages every five seconds was most of the request volume)."""
@@ -6580,8 +6610,9 @@ class Controller:
                 self.account_page_rows = full
             pages_read = asked or -(-len(rows) // page)
             if not client.orders_complete:
-                raise core.RemoteError(f"账户挂单分页未读取完整（读了 {len(rows)} 条、{pages_read} 页仍没到底，上限 {getattr(client, 'ORDERS_PAGES_MAX', '?')} 页），暂停新增订单")
+                raise core.RemoteError(self.pages_cut(client, len(rows), pages_read))
             self.account_pages = max(1, pages_read)
+            self.pages_watch(client, len(rows), pages_read)
             if v2 := self.v2_reads():
                 # 1.155.38: Predict's new protocol lists its open orders apart (GET /v2/orders; /v1's list has none of them) — read on the
                 # mode's own key, whole or not at all, each in /v1's shape (v2_row): its bids among the money reserved, its rows matched
@@ -6589,7 +6620,7 @@ class Controller:
                 own = self.snapshot_client()
                 listed = await own.predict_orders("OPEN")
                 if not getattr(own, "predict_orders_complete", True):
-                    raise core.RemoteError(f"新协议账户挂单分页未读取完整（读了 {len(listed)} 条），暂停新增订单")
+                    raise core.RemoteError(self.pages_cut(own, len(listed), int((getattr(own, "paged_stats", None) or {}).get("/v2/orders", (0, 0))[0] or 0), "新协议的"))
                 rows = [*rows, *(v2_row(r) for r in listed if isinstance(r, dict))]
             await self.give_way()  # 1.154.23: the digest below holds the loop a tenth of a second and more — after the rule taker's seconds
             other = self.unmanaged_rows(rows)
@@ -10263,6 +10294,7 @@ class Controller:
                 + (f"\n请求约 {self.request_rate():.1f} 次/秒（最近一分钟）；" if self.request_rate() is not None else "\n")
                 + self.pace_line()
                 + f"账户快照每 {self.account_interval_s():.0f} 秒（{self.account_pages} 页挂单" + self.page_rows_note()
+                + (f"，⚠️ 快到一次能读完的 {self.pages_near:,} 页，超过就不能挂新单" if self.pages_near else "")
                 + (f"，上次读了 {self.account_read_s:.0f} 秒" if self.account_read_s >= 1 else "")
                 + (f"，{self.snapshot_where}" if self.snapshot_where else "") + "）"
                 + f"\n扫描：{self.scan_note or '还没扫过'}（发布探测每 {LISTING_PROBE_S:g} 秒，预计发布前后每 {FAST_POLL_S:g} 秒；"

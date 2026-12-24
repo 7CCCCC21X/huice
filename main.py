@@ -1529,28 +1529,38 @@ class RuleSettings:
     def parse(cls, e: Mapping, mode: str) -> "RuleSettings":
         if mode not in {"off", "paper", "on"}:
             raise ValueError("RULE_TAKER 只能是 off、paper（只记录不下单）或 on（真实吃单）")
-        cents = {key: int(str(e.get(name, RULE_DEFAULT_CENTS[key])).strip() or 0) for key, name in RULE_SETTING_KEYS.items()}
+        def number(name: str, default: Any, kind: Any = int, said: str = "") -> Any:
+            """1.155.50 (the walkthrough of 1.155.49, 11): which setting does not read — "invalid literal for int() with base 10" said none."""
+            text = str(e.get(name, default)).strip()
+            try:
+                return kind(text or 0)
+            except ValueError:
+                raise ValueError(f"{said or name} 要填{'整数' if kind is int else '数字'}，现在是“{brief_error(text, 30)}”") from None
+        cents = {key: number(name, RULE_DEFAULT_CENTS[key]) for key, name in RULE_SETTING_KEYS.items()}
         switches = {m: str(e.get(switch, "on")).strip().lower() for m, (switch, _) in RULE_MARKET_KEYS.items()}
         default = str(e.get("RULE_SHARES", "50")).strip() or "50"
-        shares = {m: int(str(e.get(name, default)).strip() or 0) for m, (_, name) in RULE_MARKET_KEYS.items()}
-        max_day = float(str(e.get("RULE_MAX_DAY_USD", "0")).strip() or 0)
+        shares = {m: number(name, default, said="" if name in e else "RULE_SHARES") for m, (_, name) in RULE_MARKET_KEYS.items()}
+        max_day = number("RULE_MAX_DAY_USD", "0", float)
         fast = day_spans(e.get("RULE_FAST_HOURS", RULE_FAST_DEFAULT))
-        lead = int(str(e.get("RULE_LEAD_MINUTES", "300")).strip() or 0)
+        lead = number("RULE_LEAD_MINUTES", "300")
         if not 0 <= lead <= 1440:
             raise ValueError("RULE_LEAD_MINUTES 0～1440（对手提前多少分钟挂单，规则吃单在那一刻前后每秒检查；0 = 不按这个时刻）")
-        live = {key: int(str(e.get(name, "0")).strip() or 0) for key, name in RULE_LIVE_KEYS.items()}
-        if any(not (c == 0 or 1 <= c <= 97) for c in live.values()):
-            raise ValueError("RULE_*_LIVE_CENTS 是 0（盘中不做）或 1～97（¢，开场后的最高买价）")
-        if any(v not in {"on", "off"} for v in switches.values()):
-            raise ValueError("RULE_GOLD、RULE_OIL 只能是 on 或 off")
+        live = {key: number(name, "0") for key, name in RULE_LIVE_KEYS.items()}
+        # 1.155.50: each one that is out of its range named, with what it is — the three sentences named all of them, whichever it was
+        wrong = [f"{name} 是 0（盘中不做）或 1～97（¢，开场后的最高买价），现在是 {live[key]}" for key, name in RULE_LIVE_KEYS.items()
+                 if not (live[key] == 0 or 1 <= live[key] <= 97)]
+        wrong += [f"{switch} 只能是 on 或 off，现在是“{brief_error(switches[m], 30)}”" for m, (switch, _) in RULE_MARKET_KEYS.items() if switches[m] not in {"on", "off"}]
+        wrong += [f"{name} 是 0（不做这条规则）或 1～95（¢，最高买价），现在是 {cents[key]}" for key, name in RULE_SETTING_KEYS.items()
+                  if not (cents[key] == 0 or 1 <= cents[key] <= 95)]
+        wrong += [f"{name} 是每场最多买 1～100000 份，现在是 {shares[m]}" for m, (_, name) in RULE_MARKET_KEYS.items() if not 1 <= shares[m] <= 100_000]
+        if not 0 <= max_day <= 1_000_000:
+            wrong.append(f"RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 {max_day:g}")
+        if wrong:
+            raise ValueError("；".join(wrong))
         tail = str(e.get("RULE_TAIL", "on")).strip().lower() or "on"
         if tail not in {"on", "off"}:
             raise ValueError("RULE_TAIL 只能是 on（开场前最后 2 分钟也吃）或 off")
         predict_protocol = str(e.get("RULE_PREDICT_PROTOCOL", "off")).strip().lower() in {"on", "1", "true", "yes"}  # 1.155.39
-        if (any(not (c == 0 or 1 <= c <= 95) for c in cents.values()) or any(not 1 <= n <= 100_000 for n in shares.values())
-                or not 0 <= max_day <= 1_000_000):
-            raise ValueError("RULE_*_CENTS 是 0（不做这条规则）或 1～95（¢，最高买价）；RULE_GOLD_SHARES、RULE_OIL_SHARES 每场最多买 1～100000 份；"
-                             "RULE_MAX_DAY_USD 0～1000000（每天最多花多少，0 = 不限）")
         return cls(mode, tuple(cents.items()), frozenset(m for m, v in switches.items() if v == "on"), tuple(shares.items()), max_day, fast,
                    tuple(live.items()), lead, tail == "on", predict_protocol=predict_protocol)
 
@@ -1784,7 +1794,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("LIVE_TAKER_RETRY_SECONDS", "吃单没成交后回避（秒）", "1～3600：吃单一份没成交（到时撤掉、公平价变了撤掉）或发送前复核作废之后，同一市场同一边多久内不再吃单；机会还在就按这个短间隔再试"),
     ("LIVE_AUTO_REDEEM", "自动领取已结算持仓", "开 = 市场结算后自动在链上领取赢的一边：每 10 分钟查一次持仓，预挂或策略的单按 Predict 结果赢了约 20 秒内就领（签名钱包需有 BNB 付 gas）"),
     ("LIVE_REDEEM_MIN_USD", "小额赢单暂不领取（$）", "0～1000：已结算、赢了的持仓，价值（份数 × 每份赔付）低于这个数的先不领：自动领取和 /live redeem 都跳过，省下这笔领取交易的 gas；/live redeem check 里单列为“小额暂不领”（个数和合计金额）；不记成已领或输掉，调低或清零后（或这份持仓加到够数）下一轮就领；0 = 都领（默认）"),
-    ("LIVE_NOTIFY", "真实订单的 Telegram 通知", "开 = 真实下单、成交、撤单、失败都发 Telegram 通知；关了也照发 ⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了这几条（没有订阅时发到管理员私聊），以及机器人哪一部分停住不动、预挂异常停止的提醒"),
+    ("LIVE_NOTIFY", "真实订单的 Telegram 通知", "开 = 真实下单、成交、撤单、失败都发 Telegram 通知。关了、发过 /pause 或没有订阅，这些大事也照样私聊管理员：到止损线停下和解除、⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了、机器人哪一部分停住不动、预挂异常停止、控制台改了设置。Telegram 连不上时没发出去的先存着，连上了补发"),
     ("LIVE_ORPHAN_CANCEL", "自动撤掉无记录的挂单", "开 = 账户上本机器人没有记录、却挂在本机器人做过的市场上的挂单（丢失跟踪的单：重启、改设置或撤单没撤成留下的，成交了也没人记账），连续 2 分钟还在就自动撤掉并通知；没做过的市场上的挂单当作手动单，只报不撤。关 = 只报不撤，/live cancel account 手动撤"),
     ("PREOPEN_15M", "开盘前预挂（15 分钟市场）", "开 = 15 分钟场次一发布就在涨跌两边各挂一张 post-only 买单，开场前撤掉（PREOPEN.md）；需要 LIVE=on。改动即时生效：开就启动，关就撤单停下，改参数先撤单再按新参数重启。预挂的预留计入持仓+挂单上限，当日盈亏计入日亏损停机线"),
     ("PREOPEN_APP_AUTO", "按 Predict 报的限额自动定速", "开（默认，1.154.64）：上面两项“Predict 限额”都没填时，照 Predict 每个应答里报的这把 Key 的限额自动定速——"
@@ -25974,7 +25984,7 @@ COMMANDS: tuple[Command, ...] = (
             "  末尾再写 YYYY-MM-DD 可指定适用日（默认今天）；批量：每行一组，首行可写统一适用日"),
     Command("setexchange", "记录证券交易所收盘价，可带货币（对照显示）", "SKHYNIX 258000 KRW 09-17 14:30",
             "带 HKD/CNY/KRW 等非美元货币时只展示不算涨跌；不带货币按同口径算相对涨跌"),
-    Command("pause", "暂停当前订阅"),
+    Command("pause", "暂停当前订阅的提醒（不影响下单；停止下单是 /live pause）"),
     Command("resume", "恢复当前订阅"),
     Command("prob", "查看各标的下个收盘涨跌概率及计算过程"),
     Command("book", "对比 Predict 订单簿和模型公平价，看挂涨还是挂跌优势大"),
@@ -27097,19 +27107,24 @@ class Bot:
         if sub is None:
             raise ValueError("当前私聊/话题还没有订阅；请先发送 /subscribe")
         if sub.get("active"):
-            return "ℹ️ 当前订阅本来就在运行中，无需恢复。\n" + self.config_summary()
+            return "ℹ️ 当前订阅本来就在运行中，无需恢复。\n" + self.config_summary() + self.alerts_note(True)
         self.set_subscription(req, active=True)
         why = f"\n（此前因「{sub['suspended']}」被自动暂停）" if sub.get("suspended") else ""
-        return "✅ 当前订阅已恢复。" + why + "\n" + self.config_summary()
+        return "✅ 当前订阅已恢复。" + why + "\n" + self.config_summary() + self.alerts_note(True)
 
     def cmd_pause(self, req: Request) -> str:
         sub = self.subscriptions().get(req.sub_id)
         if sub is None:
             raise ValueError("当前私聊/话题没有订阅，无需暂停；/subscribe 可以订阅")
         if not sub.get("active"):
-            return "ℹ️ 当前订阅已经是暂停状态；/resume 可以恢复。"
+            return "ℹ️ 当前订阅已经是暂停状态；/resume 可以恢复。" + self.alerts_note(False)
         self.set_subscription(req, active=False)
-        return "⏸ 当前订阅已暂停；/resume 可以恢复。"
+        return "⏸ 当前订阅已暂停；/resume 可以恢复。" + self.alerts_note(False)
+
+    def alerts_note(self, on: bool) -> str:
+        """1.155.50 (the walkthrough of 1.155.49, 3): what a chat's alerts put on or off leave as it is, for the answers of /pause,
+        /unsubscribe (``on`` false) and /resume. Nothing on paper; LiveBot: the real orders."""
+        return ""
 
     def cmd_unsubscribe(self, req: Request) -> str:
         subs = self.subscriptions()
@@ -27119,7 +27134,7 @@ class Bot:
         self.store.put("subscriptions", subs)
         self.store.delete_prefix(f"alert:{req.sub_id}:")
         self.store.delete_prefix(f"notice:{req.sub_id}:")
-        return "✅ 已取消当前私聊/话题的订阅。"
+        return "✅ 已取消当前私聊/话题的订阅。" + self.alerts_note(False)
 
     def cmd_threshold(self, req: Request) -> str | tuple[str, dict]:
         if not req.args:
@@ -37457,15 +37472,18 @@ class Bot:
             config = Config.from_env({**self.config.env, **saved})
         except ValueError as error:
             return {"ok": False, "message": clean_error(error)}
-        if not config.preopen.enabled and any(str(k).startswith("PREOPEN_") for k in values):
-            # 1.155.10 (outside audits, 12-04: B P3-02): a pre-open value is checked with the mode off too — read leniently then
-            # (PreopenSettings.from_env), 45.5 was saved without a word and refused only once the mode was switched on. Refused when
-            # it is this request's values that do not read: one that did not before it (the environment's) never blocks a save
+        # 1.155.10 (outside audits, 12-04: B P3-02): a pre-open value is checked with the mode off too — read leniently then
+        # (PreopenSettings.from_env), 45.5 was saved without a word and refused only once the mode was switched on. Refused when
+        # it is this request's values that do not read: one that did not before it (the environment's) never blocks a save.
+        # 1.155.50 (the walkthrough of 1.155.49, 11): the rule taker's as well — a wrong one was answered 设置没有变化, and was saved
+        for settings, begins, off in ((PreopenSettings, "PREOPEN_", not config.preopen.enabled), (RuleSettings, "RULE_", not config.rules.enabled)):
+            if not off or not any(str(k).startswith(begins) for k in values):
+                continue
             try:
-                PreopenSettings.from_env({**self.config.env, **saved}, force=True)
+                settings.from_env({**self.config.env, **saved}, force=True)
             except ValueError as error:
                 try:
-                    PreopenSettings.from_env({**self.config.env, **before_saved}, force=True)
+                    settings.from_env({**self.config.env, **before_saved}, force=True)
                 except ValueError:
                     pass
                 else:
@@ -39591,6 +39609,8 @@ class Bot:
                                                    "allowed_updates": ["message", "callback_query"]}, timeout=30)
                 if not isinstance(updates, list):
                     raise ValueError("Telegram 更新格式异常")
+                if failures:
+                    self.telegram_back()
                 failures = 0
                 self.poll_conflicts = 0
                 for update in updates:
@@ -39617,6 +39637,9 @@ class Bot:
                 self.poll_conflict(error)  # 1.155.34
                 retry_after = getattr(error, "retry_after", 0)
                 await self.wait(max(retry_after, min(60, 2 ** min(failures, 6))))
+
+    def telegram_back(self) -> None:
+        """1.155.50: Telegram answers again after requests that failed. Nothing here; LiveBot sends the notices it could not."""
 
     CONFLICT_SAID_S = 3600.0  # 1.155.34: the administrator told of Telegram's 409 (another program polling) at most this often
 

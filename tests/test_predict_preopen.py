@@ -238,7 +238,7 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         api.predict_orders_complete = False
         with self.assertRaises(m.RemoteError) as caught:
             await ctl.account()
-        self.assertIn("新协议账户挂单分页未读取完整", str(caught.exception))
+        self.assertIn("新协议的挂单太多，一次读不完，先不挂新单：读了 2 张", str(caught.exception))
         api.predict_orders_complete = True
         ctl.ledger.close()
         legacy, lapi, _ = controller([TP.market()])

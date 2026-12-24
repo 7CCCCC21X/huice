@@ -1050,16 +1050,20 @@ class Watch(unittest.IsolatedAsyncioTestCase):
         bot.store.close()
 
     async def test_the_modes_end_no_chat_took(self):
-        """The notice of the end not delivered: no line of a new start for it."""
+        """The notice of the end not delivered: kept (1.155.50; it was lost, and no line of a new start was said for it), sent once
+        Telegram takes it — so the line of the new start has its beginning."""
         bot, run = await self.trading()
         bot.telegram.down = True
         bot.live_notify("⚠️ x", key="preopen:crash")
         bot.stall_mode_down("preopen:crash")
         self.assertIn("mode", bot.stall_told)
         await bot.drain_deliveries()
-        self.assertNotIn("mode", bot.stall_told)
+        self.assertIn("mode", bot.stall_told)
+        self.assertEqual([row["text"] for row in bot.live_notes_kept[f"{ADMIN}:0"]["rows"]], ["⚠️ x"])
         # switched off meanwhile: nothing is waited for
         bot.telegram.down = False
+        await look(bot)
+        self.assertTrue(bot.telegram.sent[-1][1].startswith("📨 Telegram 之前没连上") and bot.telegram.sent[-1][1].endswith("　⚠️ x"), bot.telegram.sent[-1])
         bot.stall_mode_down("preopen:start")
         self.assertFalse(bot.config.preopen.enabled)
         self.assertEqual(await look(bot), [])
