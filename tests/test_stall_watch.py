@@ -43,7 +43,7 @@ make_bot, step, hsi, NOW, PA = (T[k] for k in ("make_bot", "step", "hsi", "NOW",
 MIN, HOUR = 60, 3600
 ADMIN, GROUP = 4242, -100200
 JOB = "模拟交易"
-MARKS = ("⚠️", "✅")
+MARKS = ("⚠️", "✅", "⏳")
 
 # --- the machine's clocks: the real ones, moved on by hand (``gone`` seconds) --------------------------------------------------------
 gone = [0.0]
@@ -335,6 +335,33 @@ class Watch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(said), 1, said)
         self.assertTrue(said[0][1].startswith("✅ 之前对不上的行情又对上了"), said)
         self.assertEqual(bot.stall_trader(bot.market.now)[4][1:3], (0.0, True))
+        # the two still apart as the session ends, nobody heard since: over a minute later — not told as open for an hour more
+        wild[0] = True
+        gone[0] += HOUR
+        later(bot, 0)
+        self.assertEqual(len(await over(bot, 4, reading, every=5)), 1)
+        said = await over(bot, 70, run, every=30)
+        self.assertEqual([text for _, text in said if "行情" in text], [
+            "⏳ 之前对不上的行情现在没有新报价了（收盘、停牌，或者来源没应答），还没对上：恒指现货 新浪 报 25,482、腾讯 同时报 24,739，对不上，先不下单。有了新报价会接着核对"],
+            "not 又对上了: its card, in the session, stays as it is")
+        self.assertLessEqual(next(at for at, text in said if "行情" in text), 2, said)
+        self.assertTrue(bot.jumps.doubts, "(the doubt itself stands: no price of it was borne out)")
+        # ...said to be so in /diag as well, for as long as it holds its card (an hour: KEPT_S)
+        await reading(later(bot, 5))
+        later(bot, 61)
+        self.assertIn("；没对上、现在没有新报价：恒指现货 新浪 报 25,482、", bot.jumps.line())
+        self.assertNotIn("正在核对", bot.jumps.line())
+        self.assertTrue(bot.jumps.why("恒指现货"))
+        await reading(later(bot, 5))
+        self.assertIn("；正在核对：恒指现货 新浪 报 25,482、", bot.jumps.line())
+        self.assertNotIn("没有新报价", bot.jumps.line())
+        # a source read every two minutes (QUOTE_REFRESH_SECONDS): a minute and a half after its last word that is no end of it
+        for _ in range(2):
+            await reading(later(bot, 5))
+        later(bot, 90)
+        for every, open_ in ((120, True), (1, False)):  # (in this order: a look that finds it in order is what the next counts from)
+            bot.config = dataclasses.replace(bot.config, quote_refresh=every)
+            self.assertEqual(bot.stall_trader(bot.market.now)[4][1] > 0, open_, every)
         # nothing real on: nobody is told
         bot.config = dataclasses.replace(bot.config, live_mode="off")
         for _, trade in list(bot.sim_trades().items()):
@@ -888,62 +915,106 @@ class Watch(unittest.IsolatedAsyncioTestCase):
 
     # --- an operator's word to a mode that has no controller now ---------------------------------------------------------------------
     async def test_a_pause_or_resume_while_no_controller_could_be_made(self):
-        """The mode is on, its start failed and is tried again: /preopen pause said the mode was off; a pause waits for the controller now."""
+        """The mode is on, its start failed and is tried again: /preopen pause said the mode was off; a pause waits for the controller now.
+        1.155.49: in the bot's own database too — the process gone before there is a controller, the next one's has it. A resume is not kept
+        there: left behind by a deletion the disk never got, it undid a pause the ledger had since."""
         bot, run = await self.trading(fair=0.56)
+
+        def waiting(paused=None):  # a word that waits, as this process keeps it (and none)
+            bot.preopen_owed = {} if paused is None else {"paused": paused}
+            bot.store.delete_keys([bot.PREOPEN_WORD])
+            if paused:
+                bot.store.put(bot.PREOPEN_WORD, {"paused": True})
+        kept = lambda: bot.store.get(bot.PREOPEN_WORD)
         off = await bot.cmd_preopen(types.SimpleNamespace(args=["pause"]))
         self.assertTrue(off.startswith("开盘前预挂模式未启用（PREOPEN_15M=off）"), off)
         self.assertNotIn("预挂", await bot.live_cancel_command(["all"], bot.market.now))
-        self.assertEqual(bot.preopen_owed, {}, "off: nothing waits")
+        self.assertEqual((bot.preopen_owed, kept()), ({}, None), "off: nothing waits")
         bot.config = dataclasses.replace(bot.config, preopen=dataclasses.replace(bot.config.preopen, enabled=True))
         plain = await bot.cmd_preopen(types.SimpleNamespace(args=[]))
         self.assertTrue(plain.startswith("开盘前预挂模式开着，但现在没在跑（还没启动成功）"), plain)
         self.assertEqual(bot.preopen_owed, {})
         paused = "开盘前预挂现在没在跑（还没启动成功）：已记下暂停，启动后先不挂单"
-        resumed = "开盘前预挂现在没在跑（还没启动成功）：已记下恢复，启动后照常挂单"
+        resumed = "开盘前预挂现在没在跑（还没启动成功）：已记下恢复，启动后照常挂单（在那之前机器人又重启的话，要再恢复一次）"
         self.assertEqual(await bot.cmd_preopen(types.SimpleNamespace(args=["pause"])), paused)
-        self.assertEqual(bot.preopen_owed, {"paused": True})
+        self.assertEqual((bot.preopen_owed, kept()), ({"paused": True}, {"paused": True}))
         self.assertEqual(await bot.cmd_preopen(types.SimpleNamespace(args=["resume"])), resumed)
-        self.assertEqual(bot.preopen_owed, {"paused": False})
+        self.assertEqual((bot.preopen_owed, kept()), ({"paused": False}, None))
         for word in ("all", "account"):
-            bot.preopen_owed = {}
+            waiting()
             said = await bot.live_cancel_command([word], bot.market.now)
             self.assertTrue(said.endswith("\n" + paused), said)
-            self.assertEqual(bot.preopen_owed, {"paused": True}, word)
+            self.assertEqual((bot.preopen_owed, kept()), ({"paused": True}, {"paused": True}), word)
         self.assertFalse(bot.live_cancel_failed(said), "nothing failed: no red on the page")
-        bot.preopen_owed = {}
+        # ...a database that does not take it says so, and a withdrawal's reply is no success over it
+        why = mock.AsyncMock(return_value="数据库写入失败：disk full")
+        with mock.patch.object(bot, "control_durable", why):
+            for word, line in (("pause", "没有暂停的状态（会接着挂单）"), ("resume", "暂停的状态")):
+                said = await bot.cmd_preopen(types.SimpleNamespace(args=[word]))
+                self.assertTrue(said.startswith((paused if word == "pause" else resumed) + "\n⚠️"), said)
+                self.assertIn(line, said)
+                self.assertEqual("没有暂停的状态" in said, word == "pause", said)
+            said = await bot.live_cancel_command(["all"], bot.market.now)
+            self.assertIn(paused + "\n⚠️", said)
+            self.assertTrue(bot.live_cancel_failed(said), "the next start may not know of it: red")
+        self.assertEqual({call.kwargs["keys"] for call in why.await_args_list if call.kwargs.get("keys") == (bot.PREOPEN_WORD,)}, {(bot.PREOPEN_WORD,)})
+        waiting()
         self.assertNotIn("预挂", await bot.live_cancel_command(["12345"], bot.market.now))
-        self.assertEqual(bot.preopen_owed, {}, "one order of the original strategy's: no pause")
+        self.assertEqual((bot.preopen_owed, kept()), ({}, None), "one order of the original strategy's: no pause")
         # what the last controller left (a loss line's trip its file never took) stays beside it
         trip = {P.LOSS_STOP_KEY: {"day": "2026-12-23", "pnl": -120.0}}
         bot.preopen_owed = dict(trip)
         self.assertEqual(await bot.cmd_preopen(types.SimpleNamespace(args=["pause"])), paused)
         self.assertEqual(bot.preopen_owed, {**trip, "paused": True})
-        # the page's and /live's 恢复 lifts the pause that waits
-        bot.preopen_owed = {"paused": True}
-        said = await bot.live_action("resume", [], bot.market.now)
-        self.assertTrue(said.startswith("▶️ 真实交易已恢复") and said.endswith("\n" + resumed), said)
-        self.assertEqual(bot.preopen_owed, {"paused": False})
+        # the page's and /live's 恢复 lifts the pause that waits: this process's, one the last left, one a controller left owing (its file refused it)
+        for here, stored in ((True, True), (False, True), (True, False)):
+            waiting(True)
+            if not here:
+                bot.preopen_owed = {}
+            if not stored:
+                bot.store.delete_keys([bot.PREOPEN_WORD])
+            said = await bot.live_action("resume", [], bot.market.now)
+            self.assertTrue(said.startswith("▶️ 真实交易已恢复") and said.endswith("\n" + resumed), said)
+            self.assertEqual((bot.preopen_owed, kept()), ({"paused": False}, None))
         # ...and with none waiting it says nothing of the mode and leaves nothing for its start (a pause on file is /preopen resume's to lift)
-        bot.preopen_owed = {}
+        waiting()
         said = await bot.live_action("resume", [], bot.market.now)
         self.assertTrue(said.startswith("▶️ 真实交易已恢复") and "预挂" not in said, said)
-        self.assertEqual(bot.preopen_owed, {})
+        self.assertEqual((bot.preopen_owed, kept()), ({}, None))
         ctl, api, clock = tp.controller([tp.market()], PREOPEN_MARKETS="btc")
         bot.preopen_factory = lambda owner: ctl
-        for owed in (True, False, None):
+        for owed, here in ((True, True), (False, True), (None, True), (True, False), (None, False)):  # (here False: the last process's)
             before = ctl.manual_pause = not owed
             ctl.ledger.pause(before)
             ctl.stop.clear()
-            bot.preopen_owed = {} if owed is None else {"paused": owed}
+            waiting(owed)
+            if not here:
+                bot.preopen_owed = {}
+                if owed is None:  # (a record of it that says no pause: no word at all)
+                    bot.store.put(bot.PREOPEN_WORD, {"paused": False})
 
             async def idle():
                 await ctl.stop.wait()
             ctl.run = idle
             bot.preopen_start()
             want = before if owed is None else owed
-            self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), bot.preopen_owed), (want, want, {}), owed)
+            self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), bot.preopen_owed, kept()), (want, want, {}, None), (owed, here))
             with mock.patch.object(ctl.ledger, "close"):
                 await bot.preopen_stop("end", keep=True)
+        # a ledger that does not take the pause as the mode starts: the word stays until it does, or another is given
+        waiting(True)
+        ctl.ledger.pause(False)
+        ctl.stop.clear()
+        ctl.ledger.conn.execute("PRAGMA query_only=ON")
+        bot.preopen_start()
+        self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), kept()), (True, False, {"paused": True}))
+        await bot.cmd_preopen(types.SimpleNamespace(args=["resume"]))
+        self.assertEqual((ctl.manual_pause, kept()), (False, None), "the last word, never an older one")
+        ctl.ledger.conn.execute("PRAGMA query_only=OFF")
+        await bot.cmd_preopen(types.SimpleNamespace(args=["pause"]))
+        self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), kept()), (True, True, None))
+        with mock.patch.object(ctl.ledger, "close"):
+            await bot.preopen_stop("end", keep=True)
         ctl.ledger.close()
         bot.store.close()
 

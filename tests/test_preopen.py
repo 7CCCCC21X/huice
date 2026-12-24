@@ -2487,7 +2487,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         ctl, api, _ = controller()
         await ctl.place_pair(p.candidate(market(), NOW, ctl.owner.config, ctl.settings))
         bot = L.LiveBot.__new__(L.LiveBot)
-        bot.preopen, bot.config = ctl, ctl.owner.config
+        bot.preopen, bot.config, bot.store = ctl, ctl.owner.config, m.Store(":memory:")
+        bot.market = types.SimpleNamespace(now_ms=lambda: NOW)
         async def normal_cancel(*args): return "normal orders: none"
         bot._live_cancel_command = normal_cancel
         message = await bot.live_cancel_command(["all"], NOW)
@@ -2630,7 +2631,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             def status(self): return "fake"
         env = {"TELEGRAM_BOT_TOKEN": "offline", "STATE_DB": ":memory:", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64}
         bot = L.LiveBot.__new__(L.LiveBot)
-        bot.config, bot.stopping = m.Config.from_env({**env, "PREOPEN_15M": "on"}), asyncio.Event()
+        bot.config, bot.stopping, bot.store = m.Config.from_env({**env, "PREOPEN_15M": "on"}), asyncio.Event(), m.Store(":memory:")
         bot.preopen, bot.preopen_task, bot.preopen_factory, bot.preopen_lock = None, None, FakeCtl, asyncio.Lock()
         await bot.preopen_apply()
         first = bot.preopen
@@ -3778,7 +3779,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             env = {"TELEGRAM_BOT_TOKEN": "offline", "STATE_DB": str(Path(folder) / "s.sqlite3"), "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64}
             bot = L.LiveBot.__new__(L.LiveBot)
-            bot.config, bot.stopping = m.Config.from_env({**env, "PREOPEN_15M": "on"}), asyncio.Event()
+            bot.config, bot.stopping, bot.store = m.Config.from_env({**env, "PREOPEN_15M": "on"}), asyncio.Event(), m.Store(":memory:")
             bot.market = types.SimpleNamespace(now_ms=lambda: NOW)
             bot.preopen, bot.preopen_task, bot.preopen_factory, bot.preopen_lock = None, None, FakeCtl, asyncio.Lock()
             await bot.preopen_apply()

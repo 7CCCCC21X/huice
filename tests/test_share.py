@@ -383,7 +383,7 @@ async def the_real_trader(folder) -> None:
             assert len(steps) >= 1404 // P.SHARE_STEP + 1 and min(steps) >= 0.01, (len(steps), min(steps))  # (a hundred rows a step, the loop's turn after each)
             ready = bot.preopen_review()
             assert dumped(ready) == exact(saved) and "archive_note" not in ready and seen["n"] == 1404
-            assert bot.preopen_share_saved == (1404, 1404) and P.share_load(led.conn, led.path).count == 1404 and bot.preopen_share_seen == (led.path, 1404)
+            assert bot.preopen_share_saved == (1404, 1404) and P.share_load(led.conn, led.path).count == 1404 and bot.preopen_share_seen == (led.path, 1404, 0)
             seen["n"] = seen["here"] = 0  # (share_load's own parse above)
             assert bot.preopen_range("按价格档位")[1] is bot.preopen_share and not bot.preopen_share_due()
             # --- an hour's pass moves two records in. Asked for first: read on the caller's own turn, and the file follows
@@ -522,7 +522,7 @@ async def the_real_trader(folder) -> None:
             assert led.archive_old(NOW) == 2
             seen.let_go()
             await settled(bot)
-            assert seen["n"] == 1410 and bot.preopen_share.count == 1410 and bot.preopen_share_seen == (led.path, 1408) and bot.preopen_share_due()
+            assert seen["n"] == 1410 and bot.preopen_share.count == 1410 and bot.preopen_share_seen == (led.path, 1408, 0) and bot.preopen_share_due()
             assert dumped(bot.preopen_review()) == exact(saved) and seen["n"] == 1410 and not bot.preopen_share_due()
             await stopped(bot)
 

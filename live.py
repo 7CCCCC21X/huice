@@ -4432,7 +4432,7 @@ class LiveBot(core.Bot):
         faults = self.stall_faults() if steps else []
         card = ("card", max((time.monotonic() - row["since"] for row in faults), default=0.0), steps,
                 f"⚠️ 有 {len(faults)} 处反复出错，已单独跳过，别的照常：{self.card_faults_text(faults)}。跳过时它的这部分不做，原因看 /diag" if faults else "")
-        lasted, words = self.jumps.longest() if self.jumps is not None else (0.0, "")  # 1.155.49 (JumpGuard)
+        lasted, words = self.jumps.longest(self.config.quote_refresh) if self.jumps is not None else (0.0, "")  # 1.155.49 (JumpGuard)
         quotes = self.stall_look("quotes", now_ms, steps, int(now_ms - lasted * 1000), lambda span: (
             f"⚠️ 有行情突然跳得很大，已经 {span}没对上：{words}。这张卡挂着的单已撤，别的卡照常；对上了会自动接着做，好了会告诉你"))
         return [login, sync, step, card, quotes]
@@ -4484,7 +4484,10 @@ class LiveBot(core.Bot):
                 if needed and (  # (nothing needs it any more: nothing to say)
                         kind != "login" or self.live_noted.get("signin", -1e9) < self.stall_noted.get(kind, -1e9)):  # (else the sign-in said so itself: live_ensure_ready)
                     quiet = self.CARD_FAULT_KEEP_S if kind == "card" else 0.0  # (a card is in order again once it has not failed for that long)
-                    back.append(f"✅ {self.STALL_BACK[kind]}（前后约 {self.stall_span((now_ms - since) / 1000 - quiet)}）")
+                    # (1.155.49: a price in doubt that no source gives any more is not borne out by that: its card stays as it is)
+                    left = [doubt.text for doubt in self.jumps.asked(self.config.quote_refresh, heard=False)] if kind == "quotes" and self.jumps is not None else []
+                    back.append(f"⏳ 之前对不上的行情现在没有新报价了（收盘、停牌，或者来源没应答），还没对上：{'；'.join(left)}。有了新报价会接着核对" if left else
+                                f"✅ {self.STALL_BACK[kind]}（前后约 {self.stall_span((now_ms - since) / 1000 - quiet)}）")
                     ended[kind] = since
         if "mode" in self.stall_told:  # the pre-open mode ended, or would not start (told there): does it run again?
             ran = mono - self.preopen_began if getattr(self.preopen, "alive", False) else 0.0
@@ -9327,6 +9330,8 @@ class LiveBot(core.Bot):
             parts = ["不再开新仓", "原策略已有的挂单保留，/live cancel all 可撤"]
             if getattr(self, "preopen", None) is not None:
                 parts.append("开盘前双边预挂撤掉挂着的单（恢复后重新报价）")
+            elif self.preopen_opening:  # 1.155.49: a start still reads its records
+                parts.append("开盘前双边预挂的记录还在读，读完就撤掉挂着的单（恢复后重新报价）")
             taker = getattr(self, "rules", None)
             if taker is not None and getattr(getattr(taker, "settings", None), "mode", "") == "on":
                 parts.append("规则吃单不再下单（它的单没成交的部分照常几秒内撤掉）")
@@ -9342,7 +9347,7 @@ class LiveBot(core.Bot):
             # an error for an answer — and the model trader's pause, lifted the line before, gone all the same; today's loss stop
             # not lifted, nothing of that said
             mode = getattr(self, "preopen", None)
-            unsaved = self.preopen_pause_now(mode, False) if mode is not None or "paused" in self.preopen_owed else ""
+            unsaved = self.preopen_pause_now(mode, False) if mode is not None or self.preopen_word() is not None else ""
             lifted = ""
             record = self.live_kill_record()
             if record and not record.get("resumed"):
@@ -10293,14 +10298,17 @@ class LiveBot(core.Bot):
         """The rule taker's real orders asked to be withdrawn now (RuleTaker.withdraw_all, 1.154.26): the line for the reply, ""
         with no taker or none of its orders out."""
         taker = getattr(self, "rules", None)
-        if taker is None:
-            return ""
         try:  # (bounded: a client that hangs keeps no stop waiting — its own follow-up goes on asking)
+            if taker is None:
+                # 1.155.49: not there yet, the start still at its records for longer than a stop waits for them (START_STOP_WAIT_S): what the
+                # last process left resting is its own first look's to withdraw — said, where the whole answer was "没有真实挂单可撤。"
+                return "规则吃单：机器人刚重启，上次留下的单还没去撤；启动完它马上撤。" if any(self.rules_withdrawable()) else ""
             return await asyncio.wait_for(taker.withdraw_all(why), self.RULES_WITHDRAW_S)
         except asyncio.TimeoutError:
             return f"规则吃单：挂着的单没撤成（{self.RULES_WITHDRAW_S:g} 秒内没有答复），它自己每秒再撤。"
         except Exception as error:
-            return f"规则吃单：挂着的单没撤成（{core.clean_error(error) or type(error).__name__}），它自己每秒再撤。"
+            again = "它自己每秒再撤" if taker is not None else "启动完它会再撤"
+            return f"规则吃单：挂着的单没撤成（{core.clean_error(error) or type(error).__name__}），{again}。"
 
     RULES_WITHDRAW_S = 8.0  # the stop's wait for the rule taker's removals at the most (rules_withdraw)
 
@@ -10328,6 +10336,35 @@ class LiveBot(core.Bot):
     preopen_owed: dict[str, Any] = {}
     preopen_unwritten: tuple[int, str] = (0, "")
     preopen_unsaved: dict[str, str | None] = {}
+    # 1.155.49 (this version's independent review): an operator's pause given to a mode without a controller is kept in the bot's own store
+    # too, until a ledger has it. In this process's memory alone, one that ended first — a deploy, a crash, the memory's limit — had answered
+    # 已记下暂停, and the next one quoted on: a start reads the ledger beside the loops now, so there are seconds in which one can be given.
+    # A pause only: a resume left there — the store refusing its deletion, the process killed — undid a pause the ledger had since
+    PREOPEN_WORD = "preopen:paused"
+
+    def preopen_word(self) -> bool | None:
+        """An operator's word (True: pause) waiting for a controller: this process's, else the pause kept; None: none waits."""
+        if "paused" in self.preopen_owed:
+            return bool(self.preopen_owed["paused"])
+        kept = self.store.get(self.PREOPEN_WORD)
+        return True if isinstance(kept, dict) and kept.get("paused") else None
+
+    def preopen_word_keep(self, paused: bool) -> None:
+        if paused:
+            self.store.put(self.PREOPEN_WORD, {"paused": True})
+        else:
+            self.store.delete_keys([self.PREOPEN_WORD])
+
+    def preopen_word_taken(self, preopen: Any) -> None:
+        """A controller has the operator's last word: a pause kept goes once its ledger has it, or another word was given."""
+        if self.store.get(self.PREOPEN_WORD) is not None:
+            owed = getattr(getattr(preopen, "ledger", None), "owed", None) or {}
+            self.preopen_word_keep(bool(owed.get("paused")))
+
+    async def preopen_word_unkept(self) -> str:
+        """The reply's warning while the word just given (preopen_pause_now without a controller) is not in the bot's store; "" when it is."""
+        why = await self.control_durable(keys=(self.PREOPEN_WORD,))
+        return self.control_unkept(why, "没有暂停的状态（会接着挂单）" if self.preopen_word() else "暂停的状态") if why else ""
 
     def preopen_pause_now(self, preopen: Any, value: bool = True) -> str:
         """The pre-open mode paused (or resumed) by an operator: in memory at once, then written. 1.154.76 (an outside audit, P0-3): a
@@ -10341,9 +10378,11 @@ class LiveBot(core.Bot):
         word = "暂停" if value else "恢复"
         if preopen is None:
             self.preopen_owed = {**self.preopen_owed, "paused": value}
+            self.preopen_word_keep(value)  # (1.155.49: a pause through this process's end as well: preopen_word)
             if self.preopen_opening:  # 1.155.49: a stop in a start's first seconds: what rests goes as soon as the records of it are read (Controller.withdrawing)
                 return f"机器人刚重启，预挂的记录还在读：已记下{word}，读完就{'把挂着的预挂单撤掉，不挂新的' if value else '照常挂单'}"
-            return f"开盘前预挂现在没在跑（还没启动成功）：已记下{word}，启动后{'先不挂单' if value else '照常挂单'}"
+            return (f"开盘前预挂现在没在跑（还没启动成功）：已记下{word}，启动后"
+                    + ("先不挂单" if value else "照常挂单（在那之前机器人又重启的话，要再恢复一次）"))
         preopen.manual_pause = value
         try:
             preopen.manual_pause = preopen.ledger.pause(value)
@@ -10354,6 +10393,9 @@ class LiveBot(core.Bot):
                 preopen.wrote(error)
             return (f"⚠️ 预挂的{word}没写进数据库（{why}）：这次运行里已{word}，写得进去后自动补记；在那之前机器人重启的话，"
                     + ("会恢复挂单" if value else "仍是暂停"))
+        finally:
+            with contextlib.suppress(Exception):  # (nor this)
+                self.preopen_word_taken(preopen)
         return ""
 
     async def preopen_pause_kept(self, preopen: Any, unsaved: str) -> str:
@@ -10431,7 +10473,10 @@ class LiveBot(core.Bot):
                         + "\n" + status)
         if preopen is None and words[:1] in (["all"], ["account"]) and self.config.preopen.enabled:
             waits = self.preopen_pause_now(None)  # 1.155.43: on, but without a controller (its start failed, tried again): paused as a running one is
-            return await self.live_cancel_own(words, now_ms) + "\n" + waits
+            result = await self.live_cancel_own(words, now_ms)
+            if unkept := await self.preopen_word_unkept():  # 1.155.49 (after the withdrawals: nothing is waited for before them)
+                self.live_cancel_lines["pause"] = unkept
+            return result + "\n" + waits + (f"\n{unkept}" if unkept else "")
         return await self.live_cancel_own(words, now_ms)
 
     def preopen_unseen(self) -> str:
@@ -11228,9 +11273,11 @@ class LiveBot(core.Bot):
     @staticmethod
     def preopen_share_stamp(source: Any) -> tuple | None:
         """What a controller's ledger says of its archive now — (its file, its count of the archived records, kept as its
-        passes move them in) — None for a file no controller holds: the keeper looks again when it says otherwise than
+        passes move them in, and 1.155.49 how many of them are deleted, their counts kept: deleted while a round read the archive whole,
+        some were in neither) — None for a file no controller holds: the keeper looks again when it says otherwise than
         when the counts were last brought up to date (preopen_share_due)."""
-        return None if source is None or isinstance(source, str) else (getattr(source, "path", ""), int(getattr(source, "archived_count", 0) or 0))
+        return None if source is None or isinstance(source, str) else (
+            getattr(source, "path", ""), int(getattr(source, "archived_count", 0) or 0), int(getattr(source, "purged_count", 0) or 0))
 
     def preopen_share_mark(self, source: Any, share: Any, stamp: tuple | None) -> None:
         """The counts in hand are the archive's as it was at ``stamp`` (preopen_share_stamp, taken before they were brought up
@@ -11404,7 +11451,10 @@ class LiveBot(core.Bot):
         from preopen import opened_ledger
         self.preopen_opening, began = True, time.monotonic()
         try:
-            self.preopen_opened = await core.beside(opened_ledger, want.db, self.market.now_ms())
+            # (under the lock every start of the mode takes: one asked for meanwhile — Telegram refusing the token — waits for this read; it
+            # opened the file itself, read it all on the event loop, and two connections wrote it)
+            async with self.preopen_lock:
+                self.preopen_opened = await core.beside(opened_ledger, want.db, self.market.now_ms())
             self.start_reads["预挂记录"] = round(time.monotonic() - began, 1)
         except Exception as error:
             LOG.warning("启动时在后台读预挂记录没成，启动预挂时再读：%s", core.clean_error(error) or type(error).__name__)
@@ -11546,6 +11596,8 @@ class LiveBot(core.Bot):
         self.preopen_day_read = None  # a controller holds the ledger from here: its own records count (preopen_pnl), not a figure read off the file
         preopen = (self.preopen_factory or Controller)(self)
         owed, refused = self.preopen_owed, self.preopen_unwritten
+        if (word := self.preopen_word()) is not None:  # 1.155.49: a pause given before there was one, by this process or the one before
+            owed = {**owed, "paused": word}
         # 1.155.46: taken over before anything here says there is one — an error on the way left a controller standing with no task of its own:
         # it quoted and withdrew nothing, and no later start made another. None now, and what it was to take is the next try's (preopen_start_failed)
         try:
@@ -11559,6 +11611,7 @@ class LiveBot(core.Bot):
             raise
         self.preopen = preopen
         self.preopen_owed, self.preopen_unwritten, self.preopen_unsaved = {}, (0, ""), {}
+        self.preopen_word_taken(preopen)
         self.preopen_start_why = self.preopen_left_why = ""  # (1.155.44)
         # 1.155.46: by what the file itself held when it was opened — a new one in a damaged one's place, with the records handed over in it
         # already, counted as the old one, and the fills only that one has as nobody's
@@ -12280,7 +12333,9 @@ class LiveBot(core.Bot):
             return queue_text(rows, self.market.now_ms()) + "\n（预挂现在没开，上面是记录里的）"
         if self.preopen is None and self.config.preopen.enabled:  # 1.155.43: on, but its start failed and is tried again (preopen_start_failed)
             if action in {"pause", "resume"}:
-                return self.preopen_pause_now(None, action == "pause")
+                said = self.preopen_pause_now(None, action == "pause")
+                unkept = await self.preopen_word_unkept()  # 1.155.49
+                return said + (f"\n{unkept}" if unkept else "")
             down = self.preopen_down()  # 1.155.44: the reason itself, and what to do
             return ("开盘前预挂模式开着，但现在没在跑（还没启动成功）。" + (f"原因：{down}" if down else "原因看 /live 的“最近错误”")
                     + "；/preopen pause 可以先记下暂停")
@@ -12329,7 +12384,7 @@ class LiveBot(core.Bot):
     async def run(self) -> int:
         core.GC_WATCH.start()  # (1.154.43: before the pre-open ledger is read — its records are set aside from the collector as they come: GcWatch.set_aside)
         check = self.telegram_check()
-        self.start_read = asyncio.Event()
+        self.start_read, self.start_made = asyncio.Event(), asyncio.Event()
         self.start_step("正在读记录")
         try:
             # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages first — they answered HTTP 502 until everything below was done. Their
@@ -12343,14 +12398,16 @@ class LiveBot(core.Bot):
             await asyncio.gather(asyncio.wait({check}, timeout=self.TELEGRAM_FIRST_S), self.preopen_open(), self.start_trades())
             await self.preopen_apply()  # PREOPEN_15M as the environment and the control page's saved values say at the start
             self.preopen_unopened()
+            self.rules_start()
+            self.start_made.set()  # (a stop pressed meanwhile goes ahead, and withdraws the orders of both: WebServer.control)
             await self.start_snapshots()
             self.start_read.set()
-            self.samples_read()  # ...and the samples, while the account is signed in to: Bot.run waits for them
+            self.samples_read()  # ...and the samples, begun while the account is signed in to: the 15-minute cards wait for them (refresh_updown)
             self.start_step("正在登录 Predict、核对余额和订单" if self.config.live_mode != "off" else self.START_LAST)
-            self.rules_start()
             self.preopen_share_start(self.PREOPEN_SHARE_DELAY_S)  # 1.154.53: the archive's counts ready before the review is first asked for
             return await self._run_live()
         finally:
+            self.start_made.set()
             self.start_read.set()  # (whoever waits for it goes on: the run is over)
             check.cancel()  # (the run over before Bot.run took it; nothing once it is done)
             if self.sample_task is not None:

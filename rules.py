@@ -2967,7 +2967,7 @@ class RuleTaker:
         """At the start: the journal's orders the records do not hold — a request that left as the process ended, its record not
         yet written by the store — onto their records as orders whose answer is unknown (looked for by their hash, never sent
         again); then, the store written, the journal begun anew."""
-        path = self.journal_path()
+        path, put = self.journal_path(), False
         if not path:
             return
         try:
@@ -3003,8 +3003,11 @@ class RuleTaker:
                                     rec[k] = int(entry["rec"][k]) if k == "index_set" else str(entry["rec"][k])
                         self.recs[key] = rec
                         self.store.put(PREFIX + key, rec)
+                        put = True
                         LOG.warning("规则吃单：订单日志里有一张记录里没有的单（%s），按哈希核对", order["hash"][:12])
-            written = self.store.flush()
+            # (1.155.49: nothing of its own to wait for, none is waited for — a pause given in the start's first seconds and another program
+            # in the middle of a write on the file: the event loop stood still for ten seconds)
+            written = not put or self.store.flush()
             self.journal_fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | (os.O_TRUNC if written else 0), 0o600)
         except OSError as error:
             LOG.warning("规则吃单：订单日志打不开（%s），发单前改为等数据库写完", type(error).__name__)

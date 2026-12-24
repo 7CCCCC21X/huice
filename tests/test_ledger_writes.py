@@ -110,7 +110,7 @@ async def book(folder: str, n: int = 3, **env):
 
 def bot_with(ctl, factory=None) -> L.LiveBot:
     bot = L.LiveBot.__new__(L.LiveBot)
-    bot.notes, bot.errors = [], []
+    bot.notes, bot.errors, bot.store = [], [], m.Store(":memory:")
     bot.config, bot.stopping, bot.market = ctl.owner.config, ctl.owner.stopping, ctl.owner.market
     bot.preopen, bot.preopen_task, bot.preopen_lock = None, None, asyncio.Lock()
     bot.preopen_factory = factory or (lambda owner: ctl)
@@ -1138,7 +1138,6 @@ class LedgerWrites(unittest.IsolatedAsyncioTestCase):
         async def rules(why):
             return ""
         bot.live_cancel_own, bot.rules_withdraw = own, rules
-        bot.store = types.SimpleNamespace(delete_keys=lambda keys: None)
         bot.live_kill_record = dict
         bot.preopen_share_line = lambda: ""
         one = str(pairs[0]["orders"]["up"]["id"])

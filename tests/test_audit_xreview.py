@@ -329,6 +329,7 @@ async def prelate_crashed():
         clock.ms += 5 * 60_000  # no loop on a dead controller: still unread minutes on
         assert len(P.unverified_outcomes(P.read_rows(db), clock.ms)) == 6
         off = L.LiveBot.__new__(L.LiveBot)
+        off.store = m.Store(":memory:")
         off.config = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "offline", "STATE_DB": ":memory:", "LIVE": "on",
                                         "PREDICT_PRIVATE_KEY": "a" * 64, "PREOPEN_15M": "off", "PREOPEN_DB": db})
         off.market = types.SimpleNamespace(now_ms=lambda: clock.ms)

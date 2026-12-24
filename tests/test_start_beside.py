@@ -14,6 +14,7 @@ Offline. Run: python tests/test_start_beside.py
 """
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
 import functools
 import gc
@@ -38,6 +39,7 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 import live as L
 import preopen as P
+import rules as R
 import test_preopen as TP
 import test_share as TS
 import test_start_page as SP
@@ -559,7 +561,8 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
             slug, sample = next((k, v) for k, v in bot.store.items("wsample:u") if v.get("left") == 840)
             bot.store.put(slug, {**sample, "move": sample["move"] * 3})
 
-        # a sample written while they are read: measured at the first look, that one counted
+        # a sample written while they are read: read once more, in the thread again, that one counted (the loops run by then: a look at a card
+        # would measure them all on the event loop)
         plain = SL.make_bot(self.samples("plain"))
         another(plain)
         plain.sigma_measure()
@@ -570,9 +573,20 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
             another(bot)
             gate.set()
             await task
-        self.assertIsNone(bot.sigma_moves)
+        self.assertEqual((calls, SL.factors(bot), SL.kept(bot)), ([False, False], SL.factors(plain), SL.kept(plain)))
+        # ...one written each time: three reads in all, then measured at the first look
+        bot, reads = SL.make_bot(self.samples("e")), []
+        real = bot.read_beside
+
+        async def busy(what, read):
+            reads.append(what)
+            another(bot)
+            return await real(what, read)
+        bot.read_beside = busy
+        await bot.samples_read()
+        self.assertEqual((reads, bot.sigma_moves, bot.samples_due()), (["校准样本"] * 3, None, False))
         bot.sigma_calib("BTC-15M")
-        self.assertEqual((SL.factors(bot), SL.kept(bot)), (SL.factors(plain), SL.kept(plain)))
+        self.assertTrue(bot.sigma_moves)
         # measured by somebody meanwhile: that stands
         bot = SL.make_bot(self.samples("m"))
         with self.gated(m.Bot, "sigma_moves_of") as (gate, calls):
@@ -600,7 +614,7 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
         bot = SL.make_bot(self.samples("f"))
         with mock.patch.object(m.Bot, "sigma_moves_of", side_effect=[ValueError("odd")]):
             await bot.samples_read()
-        self.assertIsNone(bot.sigma_moves)
+        self.assertEqual((bot.sigma_moves, bot.samples_due()), (None, False))
         self.assertEqual(self.warned, ["启动时在后台读校准样本没成，改成用到时再读：odd"])
         with mock.patch.object(m.Bot, "sigma_measure", autospec=True, side_effect=m.Bot.sigma_measure) as measured:
             bot.sigma_calib("BTC-15M")
@@ -745,10 +759,13 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
         return [r["id"] for r in api.rows.values() if r["status"] == "OPEN"]
 
     @contextlib.asynccontextmanager
-    async def running(self, api, held=True, **env):
-        """A start whose read of the ledger stands still until the gate opens: (bot, port, the gate, its task, the threads that read a ledger)."""
+    async def running(self, api, held=True, store=None, **env):
+        """A start whose read of the ledger stands still until the gate opens: (bot, port, the gate, its task, the threads that read a ledger).
+        ``store``: the bot's own database, on file (else one in memory)."""
         port, t0 = SP.free(), time.monotonic()
         bot = SP.live_bot(port, **{"PREOPEN_15M": "on", "PREOPEN_DB": self.ledger, **CARDS, **env})
+        if store is not None:
+            store.ahead, bot.store = bot.store.ahead, store
         bot.market.now_ms = lambda: TP.NOW + int((time.monotonic() - t0) * 1000)
         init, read, gate, came, opened = P.Controller.__init__, P.opened_ledger, threading.Event(), threading.Event(), []
 
@@ -809,12 +826,13 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
             async with self.running(api) as run:
                 ok, said = await self.press(run, "stop")
                 self.assertIn("机器人刚重启，预挂的记录还在读：已记下暂停，读完就把挂着的预挂单撤掉，不挂新的", said)
-                self.assertEqual((ok, len(self.open(api)), run.bot.preopen_owed), (True, 4, {"paused": True}))
+                self.assertEqual((ok, len(self.open(api)), run.bot.preopen_owed, run.bot.store.get("preopen:paused")), (True, 4, {"paused": True}, {"paused": True}))
                 run.gate.set()
                 await until(lambda: not self.open(api), 20)
                 await until(lambda: not run.bot.starting, 20)
                 ctl = run.bot.preopen
                 self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), api.sent, run.bot.preopen_owed), (True, True, [], {}))
+                self.assertIsNone(run.bot.store.get("preopen:paused"), "the ledger has it")
         # kept through the next start
         with contextlib.closing(P.Ledger(self.ledger)) as led:
             self.assertTrue(led.pause())
@@ -845,6 +863,168 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
                         run.gate.set()
                         await until(lambda: not self.open(api), 20)
                         self.assertEqual((run.bot.preopen.manual_pause, api.sent), (own, []))
+
+    async def test_a_word_given_meanwhile_outlives_the_process(self):
+        """The process gone before the ledger was read (killed, out of memory, a deploy on its heels), 已记下暂停 answered: the next one finds the word
+        in the bot's own database — it quoted on; what rests comes off, nothing new is sent, and the word goes once the ledger has it."""
+        store = self.store()
+        for turn, (action, data) in enumerate((("stop", {}), ("cancel", {"id": "all"}))):
+            with self.subTest(action=action):
+                pathlib.Path(self.ledger).unlink(missing_ok=True)
+                api = await self.resting()
+                with mock.patch.object(m.WebServer, "START_STOP_WAIT_S", 0.05):
+                    async with self.running(api, store=store) as run:
+                        _, said = await self.press(run, action, **data)
+                        self.assertIn("预挂的记录还在读：已记下暂停", said)
+                        self.assertNotIn("⚠️", said.partition("预挂的记录还在读")[2])
+                        with contextlib.closing(sqlite3.connect(self.path)) as conn:  # (on the disk by the time it is answered)
+                            self.assertEqual(json.loads(conn.execute("SELECT v FROM records WHERE k='preopen:paused'").fetchone()[0]), {"paused": True})
+                        run.task.cancel()
+                        await asyncio.wait({run.task}, timeout=20)
+                        self.assertEqual((run.bot.preopen, len(self.open(api))), (None, 4))
+                        self.assertTrue(run.bot.start_made.is_set() and run.bot.start_read.is_set(), "who waits for either goes on: the run is over")
+                with contextlib.closing(P.Ledger(self.ledger)) as led:
+                    self.assertFalse(led.pause(), "nothing of it in the ledger")
+                store.delete_keys(["live:paused", "sim:paused"])  # (LIVE itself is on again: the word is the pre-open mode's own)
+                async with self.running(api, held=False, store=store, LIVE="on") as run:
+                    await until(lambda: not run.bot.starting, 20)
+                    await until(lambda: not self.open(api), 20)
+                    self.assertEqual((run.bot.preopen.manual_pause, run.bot.preopen.ledger.pause(), api.sent, store.get("preopen:paused")), (True, True, [], None))
+                    self.assertEqual(await run.bot.cmd_preopen(types.SimpleNamespace(args=["resume"])) != "", True)
+                    self.assertEqual((run.bot.preopen.manual_pause, store.get("preopen:paused")), (False, None))
+
+    async def test_a_resume_given_meanwhile_undoes_no_later_pause(self):
+        """A resume while the ledger is read, a pause once the mode runs — in the ledger's file, the bot's own database held by another program just then —
+        and the process killed: the next one is paused. (The resume was kept in that database, its deletion never on the disk: it won.)"""
+        api, store = await self.resting(), self.store()
+        say = lambda run, word: run.bot.cmd_preopen(types.SimpleNamespace(args=[word]))
+        async with self.running(api, store=store, LIVE="on") as run:
+            self.assertTrue((await say(run, "resume")).startswith("机器人刚重启，预挂的记录还在读：已记下恢复，读完就照常挂单"))
+            store.flush()
+            with held(self.path):
+                run.gate.set()
+                await until(lambda: run.bot.preopen is not None, 20)
+                self.assertFalse(run.bot.preopen.manual_pause)
+                await say(run, "pause")
+                await until(lambda: not self.open(api), 20)
+                for path in (self.path, self.ledger):  # (what is on the disk is all the next one has)
+                    for end in ("", "-wal"):
+                        with contextlib.suppress(FileNotFoundError):
+                            shutil.copy(path + end, path + ".left" + end)
+        api.sent.clear()
+        self.ledger += ".left"
+        async with self.running(api, held=False, store=self.store(self.path + ".left"), LIVE="on") as run:
+            await until(lambda: not run.bot.starting, 20)
+            self.assertEqual((run.bot.preopen.manual_pause, run.bot.preopen.ledger.pause(), api.sent), (True, True, []))
+
+    async def test_a_pause_meanwhile_with_the_bots_database_held(self):
+        """Another program in the middle of a write on the bot's own database, a pause to be kept there given while the ledger is read: the start goes on
+        without it (the rule taker's waited for whatever the store had queued: the event loop stood still for ten seconds)."""
+        api, store = await self.resting(), self.store()
+        async with self.running(api, store=store, LIVE="on") as run:
+            with held(self.path):
+                run.bot.preopen_pause_now(None, True)
+                began = time.monotonic()
+                run.gate.set()
+                await until(lambda: not run.bot.starting, 20)
+                self.assertLess(time.monotonic() - began, 6)
+                self.assertTrue(run.bot.preopen.manual_pause and run.bot.preopen.ledger.pause())
+                await until(lambda: not self.open(api), 20)
+                self.assertEqual(api.sent, [])
+
+    async def test_a_second_start_of_the_mode_meanwhile(self):
+        """Asked for while the file is read (Telegram refusing the token): it waits for that read — it read the file itself, on the event loop, and
+        two connections wrote it."""
+        api = await self.resting()
+        async with self.running(api) as run:
+            with mock.patch.object(P.Ledger, "__init__", autospec=True, side_effect=P.Ledger.__init__) as opened:
+                second = asyncio.ensure_future(run.bot.preopen_apply())
+                await asyncio.sleep(0.1)
+                self.assertEqual((second.done(), opened.call_count, run.bot.preopen), (False, 0, None))
+                run.gate.set()
+                await asyncio.wait_for(second, 20)
+                await until(lambda: not run.bot.starting, 20)
+            self.assertEqual((opened.call_count, run.opened, run.bot.preopen_start_tries), (1, [False], 0))
+            self.assertEqual((len(run.bot.preopen.ledger.rows), len(self.open(api)), api.sent), (2, 4, []))
+
+    def rule_order(self, asked: list, next_ms: int, **order):
+        """(The bot's database with an order the rule taker of the last process left on the book, the removals taken down in ``asked``)."""
+        store = self.store()
+        order = {"id": "R1", "hash": "0x" + "1" * 64, "state": "open", "shares": 100.0, "filled": 0.0, "price": 0.4, "cost": 40.0, "at": TP.NOW - 5_000,
+                 "next_ms": next_ms, "expires": TP.NOW // 1000 + 600, "side": "up", "phase": "early", **order}
+        store.put(R.PREFIX + R.rid("btc-updown-15m-1", "on"), {"slug": "btc-updown-15m-1", "mode": "on", "name": "BTC", "start_ms": TP.NOW + 300_000, "orders": [order]})
+        store.flush()
+
+        async def remove(taker, ids, predict=False):
+            asked.append(list(ids))
+            return {"removed": list(ids), "noop": []}
+        return store, remove
+
+    async def test_a_stop_before_the_rule_taker_is_there(self):
+        """The ledger's read longer than a stop waits: the rule taker's order of before the restart is not withdrawn yet, and the answer says so (it was
+        "没有真实挂单可撤。" alone) — its first look withdraws it once the start is through. With none out, or one that is over, not a word of it."""
+        for state, named in (("open", True), ("final", False)):
+            asked = []
+            api, (store, remove) = await self.resting(), self.rule_order(asked, TP.NOW, state=state)
+            with mock.patch.object(R.RuleTaker, "remove_ids", remove), mock.patch.object(m.WebServer, "START_STOP_WAIT_S", 0.05):
+                async with self.running(api, store=store) as run:
+                    ok, said = await self.press(run, "stop")
+                    self.assertTrue(ok, said)
+                    self.assertEqual("规则吃单：机器人刚重启，上次留下的单还没去撤；启动完它马上撤。" in said, named, said)
+                    self.assertEqual(("原策略没有真实挂单可撤。" in said, "规则吃单" in said, asked), (named, named, []), said)
+                    run.gate.set()
+                    await until(lambda: not run.bot.starting, 20)
+                    if named:
+                        await until(lambda: asked == [["R1"]], 20)
+                    # (the taker there: its own words again)
+                    self.assertNotIn("机器人刚重启", (await self.press(run, "stop"))[1])
+            self.tearDown()
+            self.setUp()
+        # its records cannot be read at that moment: the stop of the others goes on all the same, and says so
+        api, (store, remove) = await self.resting(), self.rule_order(asked, TP.NOW)
+        with mock.patch.object(R.RuleTaker, "remove_ids", remove), mock.patch.object(m.WebServer, "START_STOP_WAIT_S", 0.05):
+            async with self.running(api, store=store) as run:
+                with mock.patch.object(R, "records", mock.Mock(side_effect=sqlite3.OperationalError("disk I/O error"))):
+                    ok, said = await self.press(run, "stop")
+                self.assertIn("原策略没有真实挂单可撤。", said)
+                self.assertIn("规则吃单：挂着的单没撤成（disk I/O error），启动完它会再撤。", said)
+                run.gate.set()
+                await until(lambda: not run.bot.starting, 20)
+
+    async def test_a_stop_while_the_factors_are_measured(self):
+        """The mode there, the snapshots' factors not yet: a stop has all it needs to withdraw, and goes ahead (it waited its ten seconds out). The
+        rule taker's order the last process left as well: begun after them, the taker had no part in the stop, nor its answer a word of that order."""
+        measured, asked = asyncio.Event(), []
+        api, (store, remove) = await self.resting(), self.rule_order(asked, TP.NOW + 600_000)
+
+        async def slow(bot):
+            await measured.wait()
+        with mock.patch.object(m.Bot, "start_snapshots", slow), mock.patch.object(R.RuleTaker, "remove_ids", remove):
+            async with self.running(api, held=False, store=store) as run:
+                await until(lambda: run.bot.preopen is not None, 20)
+                await until(run.bot.start_made.is_set)
+                self.assertFalse(run.bot.start_read.is_set())
+                began = time.monotonic()
+                ok, said = await self.press(run, "stop")
+                self.assertTrue(ok, said)
+                self.assertLess(time.monotonic() - began, 5)
+                self.assertEqual((self.open(api), api.sent, run.bot.start_read.is_set()), ([], [], False))
+                self.assertIn("规则吃单：1 张挂着的单已请求撤回，Predict 确认 1 张。", said)
+                self.assertEqual(asked, [["R1"]])
+                measured.set()
+                await until(lambda: not run.bot.starting, 20)
+
+    async def test_live_pause_names_the_mode_while_it_is_read(self):
+        api = await self.resting()
+        reading, there = "开盘前双边预挂的记录还在读，读完就撤掉挂着的单（恢复后重新报价）", "开盘前双边预挂撤掉挂着的单（恢复后重新报价）"
+        async with self.running(api) as run:
+            said = await run.bot.live_action("pause", [], run.bot.market.now_ms())
+            self.assertTrue(reading in said and there not in said, said)
+            run.gate.set()
+            await until(lambda: not self.open(api), 20)
+            await until(lambda: not run.bot.starting, 20)
+            said = await run.bot.live_action("pause", [], run.bot.market.now_ms())
+            self.assertTrue(there in said and reading not in said, said)
 
     async def test_a_run_cut_short_while_it_is_read(self):
         """It ends at once, whatever the thread is waiting for, and closes its pages; nothing sent or withdrawn, no error from the thread after."""
@@ -926,7 +1106,7 @@ class OrderTests(Folder, unittest.IsolatedAsyncioTestCase):
             await until(came.is_set)
             return 0
         bot._run_live = loops
-        with mock.patch.object(m.Bot, "sigma_moves_of", slow):
+        with mock.patch.object(m.Bot, "sigma_moves_of", staticmethod(slow)):
             try:
                 self.assertEqual(await asyncio.wait_for(bot.run(), 30), 0)
                 self.assertEqual(seen, {"trades": True, "snapshots": True, "samples": False, "pages": True, "begun": True})
@@ -936,18 +1116,75 @@ class OrderTests(Folder, unittest.IsolatedAsyncioTestCase):
                 gate.set()
             await until(lambda: not [t for t in threading.enumerate() if t.name == "beside"], 20)
 
-    async def test_before_the_loops_begin(self):
-        """Bot.run itself, which has no start of its own before it where no key is configured."""
-        bot, seen = m.Bot(self.config, self.filled, SP.Market(self.config), SP.Chat()), []
-        begin = bot.start_reference_tasks
+    @contextlib.asynccontextmanager
+    async def loops(self):
+        """Bot.run itself (it has no start of its own before it where no key is configured), its loops running, the samples' read standing still
+        until the gate opens: (bot, its task, the gate, what was read as the loops began)."""
+        config = dataclasses.replace(self.config, touch=True)  # (the cards that go by the samples)
+        bot, seen = m.Bot(config, self.filled, SP.Market(config), SP.Chat()), []
+        begin, real, gate, came = bot.start_reference_tasks, m.Bot.sigma_moves_of, threading.Event(), threading.Event()
         bot.start_reference_tasks = lambda: (seen.append(self.read(bot)), begin())
-        task = asyncio.ensure_future(bot.run())
-        self.addCleanup(task.cancel)
-        await until(lambda: not bot.starting and bot.web is not None or task.done(), 20)
-        self.assertFalse(task.done(), task)
-        self.assertEqual((seen, sorted(bot.start_reads)), ([{"trades": True, "snapshots": True, "samples": True}], sorted(["交易记录", "校准快照", "校准样本"])))
-        bot.stopping.set()
-        self.assertEqual(await asyncio.wait_for(task, 30), 0)
+
+        def slow(*a, **kw):
+            came.set()
+            assert gate.wait(30), "the gate never opened"
+            return real(*a, **kw)
+        with mock.patch.object(m.Bot, "sigma_moves_of", staticmethod(slow)):
+            task = asyncio.ensure_future(bot.run())
+            try:
+                await until(lambda: not bot.starting and bot.web is not None and came.is_set() or task.done(), 20)
+                self.assertFalse(task.done(), task)
+                yield types.SimpleNamespace(bot=bot, task=task, gate=gate, seen=seen)
+            finally:
+                gate.set()
+                bot.stopping.set()
+                await asyncio.wait({task}, timeout=30)
+            await until(lambda: not [t for t in threading.enumerate() if t.name == "beside"], 20)
+        self.assertEqual(task.result(), 0)
+
+    async def test_the_loops_do_not_wait_for_the_samples(self):
+        """The trades and the snapshots' factors before the loops, the samples beside them. They waited for all three: half a minute on the live
+        disk without one stock's quote read, the pre-open mode quoting — the halt guard knows a stock by its quote alone."""
+        async with self.loops() as run:
+            bot, name = run.bot, "涨跌市场"
+            self.assertEqual((run.seen, sorted(bot.start_reads)), ([{"trades": True, "snapshots": True, "samples": False}], sorted(["交易记录", "校准快照"])))
+            state = lambda: {job: s["runs"] for job, s in bot.reference_state.items()}
+            await until(lambda: any(runs for job, runs in state().items() if job != name), 20)
+            # the cards priced by them wait alone: not refreshed, none sampled (it would have them read once more), /diag says why
+            now = bot.market.now_ms()
+
+            def sampled() -> int:  # a window fourteen minutes from its end: a sample due now
+                card = types.SimpleNamespace(spec=types.SimpleNamespace(key="X-15M", slug="x-15m", end_ms=now + 13 * 60_000))
+                with mock.patch.multiple(bot, updowns={"x": card}, window_kind=lambda mkt: "window", window_snapshot=lambda *a: {"left": a[2]}):
+                    return bot.window_sample(now)
+            self.assertEqual((bot.samples_due(), await bot.refresh_updown(now), sampled(), state().get(name, 0)), (True, False, 0, 0))
+            other = next(job for job, _ in bot.reference_jobs() if job != name)
+            with mock.patch.dict(bot.reference_state, {other: {**(bot.reference_state.get(other) or {}), "runs": 0, "running_since": 0}}):
+                diag = "\n".join(bot.diag_state(now))
+            self.assertIn(f"  ⏳ {name}：等校准样本在后台读完", diag)
+            self.assertNotIn(f"{name}：尚未完成首轮", diag)
+            self.assertIn(f"  ⏳ {other}：尚未完成首轮", diag)
+            (row,) = bot.store.get(m.Bot.START_LOG)
+            self.assertEqual(sorted(row["reads"]), sorted(["交易记录", "校准快照"]))
+            run.gate.set()
+            await until(lambda: not bot.samples_due(), 20)
+            self.assertEqual(self.read(bot), {"trades": True, "snapshots": True, "samples": True})
+            self.assertEqual(sampled(), 1)
+            await until(lambda: state().get(name, 0) > 0, 20)  # (the job's own next turn: it looks again by itself)
+            self.assertNotIn("等校准样本", "\n".join(bot.diag_state(bot.market.now_ms())))
+            # the start's row, written before that read was over, has its time too; what else it says stays
+            (after,) = bot.store.get(m.Bot.START_LOG)
+            self.assertEqual((sorted(after["reads"]), {**after, "reads": 0}), (sorted(["交易记录", "校准快照", "校准样本"]), {**row, "reads": 0}))
+            self.assertRegex(bot.start_line(), r"后台读旧记录：.*校准样本 [\d.]+ 秒")
+
+    async def test_a_read_that_never_ends_holds_up_no_stop(self):
+        async with self.loops() as run:
+            began = time.monotonic()
+            run.bot.stopping.set()
+            await asyncio.wait({run.task}, timeout=20)
+            self.assertTrue(run.task.done())
+            self.assertLess(time.monotonic() - began, 10)
+            self.assertTrue(run.bot.sample_task.cancelled())
 
 
 class MainTests(Folder):
@@ -1088,6 +1325,38 @@ class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):
         # the keeper's next look counts from there: exact again
         on = self.through(P.ShareReader(self.ledger, self.rows(), work.share.twin()))
         self.assertEqual(self.figures(on.share), self.whole())
+
+    def test_a_record_come_back_before_the_thread_began(self):
+        """...or a record of the archive saved again between the two: what the reader counts by is not the file's any more — begun again."""
+        reader = P.ShareReader(self.ledger, self.rows(), None)
+        gone = next(p for p in self.saved if p["slug"] in self.led.moved[-1])
+        self.led.save(dict(gone))
+        self.assertTrue(in_thread(reader.begin).stale)
+        reader.close()
+        self.assertFalse(self.through(P.ShareReader(self.ledger, self.rows(), None)).stale)
+
+    async def test_a_ledger_nothing_was_archived_in(self):
+        """A new one's first two days: it has no archive to ask about its windows — every second look at the review failed on that and was made again."""
+        led = P.Ledger(str(self.folder / "new.sqlite3"))
+        self.addCleanup(led.close)
+        led.save_many([TS.pair(0, TS.NOW - 300_000 * (k + 2), 0, up=30.0, result="up") for k in range(4)])
+        self.assertFalse(led.has_archive())
+        bot = TS.bot_on(led, TS.Clock(TS.NOW))
+        bot.preopen_share_task = types.SimpleNamespace(done=lambda: False, cancel=lambda: None)
+        with mock.patch.object(L.LOG, "warning") as warned, mock.patch.object(P.ArchiveShare, "learn", autospec=True, side_effect=P.ArchiveShare.learn) as learned:
+            for _ in range(4):
+                self.assertEqual(L.LiveBot.preopen_review_build(bot, None, None, P.review)["total"]["records"], 4)
+        self.assertEqual((warned.call_args_list, learned.call_count), ([], 4), "each window looked up once")
+
+    async def test_records_deleted_while_a_round_reads(self):
+        """The month-old details go (Ledger.purge_archive), their counts kept in the file: a round that read the archive whole meanwhile looks again."""
+        bot, led = self.bot, self.led
+        await bot.preopen_share_round()
+        self.assertFalse(bot.preopen_share_due())
+        led.purged_count += 5
+        self.assertTrue(bot.preopen_share_due())
+        await bot.preopen_share_round()
+        self.assertFalse(bot.preopen_share_due())
 
     def test_let_go_in_the_middle_of_a_read(self):
         """A round cut short while its thread is in a statement: the connection is closed by that thread, never under it."""

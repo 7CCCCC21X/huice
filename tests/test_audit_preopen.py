@@ -421,6 +421,7 @@ async def _crash(ctl, then=None):
     runs healthy — adopt() done, every loop going. The crash notice."""
     bot = _L.LiveBot.__new__(_L.LiveBot)
     notes = []
+    bot.store = _m.Store(":memory:")
     bot.preopen, bot.preopen_factory, bot.stopping = None, (lambda owner: ctl), ctl.owner.stopping
     bot.live_note_error, bot.live_notify = (lambda text: None), (lambda text, key="": notes.append(text))
     bot.config = ctl.owner.config

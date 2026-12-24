@@ -3210,6 +3210,18 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
                 f.write(lines[0] + '{"key": "x", "order": {"hash": "0xcu')
             third = R.RuleTaker(x.owner)
             self.assertEqual([(o["state"], o["filled"]) for o in third.record(slug)["orders"]], [("final", 50.0)])
+            # 1.155.49: nothing brought back, nothing waited for: a start stood still for ten seconds while another program was in the middle of a
+            # write on the file and something else (a pause) waited to be written. One brought back is, and its line kept until the store has it
+            waits, x.owner.store.flush = [], lambda *a: waits.append(1)
+            for there, want in ((True, ([], 0)), (False, ([1], len(lines[0].encode())))):
+                with open(journal, "w", encoding="utf-8") as f:
+                    f.write(lines[0])
+                if not there:
+                    x.owner.store.delete_keys([R.PREFIX + slug])
+                fourth = R.RuleTaker(x.owner)
+                self.assertEqual((waits, os.path.getsize(journal)), want, there)
+                self.assertEqual([o["state"] for o in fourth.record(slug)["orders"]], ["final" if there else "unknown"])
+            x.owner.store.flush = plain_flush
             x.owner.store.close()
         # a store in memory has no such file: the store's flush before the request, as before
         t, api, clock, x = taker("on")

@@ -97,7 +97,7 @@ async def placed_ladder(ctl, clock, window: str) -> list[tuple]:
 
 def bot_for(env: dict, clock) -> L.LiveBot:
     bot = L.LiveBot.__new__(L.LiveBot)
-    bot.config, bot.stopping = m.Config.from_env(env), asyncio.Event()
+    bot.config, bot.stopping, bot.store = m.Config.from_env(env), asyncio.Event(), m.Store(":memory:")
     bot.market = types.SimpleNamespace(now_ms=lambda: clock.ms)
     bot.preopen, bot.preopen_task, bot.preopen_lock = None, None, asyncio.Lock()
     bot.notes = []

@@ -111,8 +111,8 @@ WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another progra
 # 1.155.49 — a commit puts its pages in the ledger's log (WAL) and is done; the one that takes the log past this many pages also folds it into the
 # file, and waits for the disk to have it: up to 1.3 s of the event loop in one save on the volume the bot runs on (/diag, 12-24 14:09; it takes
 # 3,000 writes a second), at SQLite's own thousand. A tenth as many, ten times as often — on a stand-in for that disk the longest save 1.35 s -> 0.15 s,
-# all of them together 6% more. Not in a thread: a second connection that folds while this one writes can damage the file (SQLite's
-# WAL-reset bug, every version before 3.51.3)
+# all of them together 6% more; 1,500 saves all over the file, a page each: the longest 0.30 s -> 0.04 s, together 0.46 s -> 0.80 s. Not in a
+# thread: a second connection that folds while this one writes can damage the file (SQLite's WAL-reset bug, every version before 3.51.3)
 LOG_FOLD_PAGES = 100
 LOCK_WAIT_MS = 5_000  # ...and how long such a lock goes on before it is told (Controller.wrote): what that one write waited out in silence before
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
@@ -3770,8 +3770,11 @@ class ArchiveShare:
     def learn(self, conn: sqlite3.Connection, window: str) -> None:
         """``known`` for a window it does not hold: the lines the archive's records of that window are counted on, read off
         the archive by the keys a window's records have — <window>, <window>#<level>, either with @<attempt>
-        (record_key, window_of) — among the rows counted (those up to ``top``)."""
+        (record_key, window_of) — among the rows counted (those up to ``top``: none of an archive nothing was moved into yet)."""
         seen: tuple = ()
+        if not self.top:
+            self.known[window] = seen
+            return
         for slug, body in conn.execute("SELECT slug, body FROM archive WHERE rowid <= ? AND (slug = ? OR (slug >= ? AND slug < ?) OR (slug >= ? AND slug < ?))",
                                        (self.top, window, window + "#", window + "$", window + "@", window + "A")):
             q = self.quote(slug, json.loads(body))
@@ -3994,7 +3997,7 @@ class ShareReader:
     looked over as it is at that moment (a read begun here), so no pass falls between the two. The rows it reads after that are
     those of the moment they are read, as ShareWork's steps always were."""
     def __init__(self, path: str, rows: list[dict] | None, kept: ArchiveShare | None) -> None:
-        self.path, self.rows, self.kept = path, rows, kept
+        self.path, self.rows, self.kept, self.rewrites = path, rows, kept, Ledger.rewrites
         self.lock, self.over = threading.Lock(), False
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.conn.execute("BEGIN")
@@ -4016,6 +4019,8 @@ class ShareReader:
         try:
             rows = self.rows if self.rows is not None else read_rows(self.path)
             self.work = ShareWork(self.conn, self.path, rows, self.kept if self.kept is not None else share_load(self.conn, self.path))
+            if self.rewrites != Ledger.rewrites:
+                self.work.share.rewrites = self.rewrites  # (a record of it replaced, or saved again, since this was made: not what is looked at here — begun again: stale)
         finally:
             self.conn.execute("COMMIT")
         self.rows = None
