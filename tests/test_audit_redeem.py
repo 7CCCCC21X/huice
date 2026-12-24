@@ -2177,7 +2177,7 @@ async def notify_gates():
     assert await told_round(bot, NOW + 12 * MIN, "⚠️") == [ADMIN], "hourly: still the one notice"
     # the control page's hint of the switch says what 关 still sends
     hint = next(h for k, _, h in m.CONTROL_KEYS if k == "LIVE_NOTIFY")
-    assert "关了也照发 ⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了这几条（没有订阅时发到管理员私聊）" in hint, hint
+    assert "关了、发过 /pause 或没有订阅，这些大事也照样私聊管理员：" in hint and "⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了、" in hint, hint  # (1.155.50: the stops too)
     print("RDM_NOTIFY_GATES_OK")
 
 
