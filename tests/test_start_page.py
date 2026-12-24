@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import socket
 import sys
 import time
@@ -108,6 +109,19 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
         off = live_bot(port, WEB="off")
         await off.web_open()
         self.assertEqual((off.config.web_port, off.web), (0, None), "the pages switched off")
+
+    async def test_a_held_port_that_will_not_serve_is_let_go(self):
+        """The server failing on the port held since the process began: given up, so that nobody waits on it, and bound afresh the second time."""
+        port = free()
+        bot = live_bot(port)
+        bot.web_socket = sock = m.early_port(port)
+        with mock.patch.object(asyncio, "start_server", side_effect=OSError(98, "in use")):
+            await bot.web_open()
+        self.assertEqual((bot.web, bot.web_socket, sock.fileno()), (None, None, -1))
+        self.assertEqual((await ask(port, "/health", page=False))[0], 0, "nothing listens: the proxy says so at once")
+        await bot.web_open()
+        self.assertEqual((await ask(port, "/health", page=False))[0], 200)
+        await bot.web_close()
 
     async def test_the_run_itself_tries_it_again(self):
         """The port taken as the start begins (an old process still going), free by the time the loops do: the pages come up then."""
@@ -236,8 +250,21 @@ class StartTests(unittest.IsolatedAsyncioTestCase):
         (row,) = bot.store.get(m.Bot.START_LOG)
         self.assertEqual([name for name, _ in row["steps"]], ["读记录", "登录 Predict、核对余额和订单", "连 Telegram 和行情"])
         self.assertTrue(row["web"] <= row["steps"][0][1] <= row["steps"][1][1] <= row["steps"][2][1] <= row["ready"], row)
-        self.assertEqual((row["at"], row["version"], row["end"] >= row["at"]), (m.PROCESS_BEGAN_MS, m.VERSION, True))
+        self.assertEqual((row["at"], row["version"], row["end"] >= row["at"], row["code"]), (m.PROCESS_BEGAN_MS, m.VERSION, True, 0))
         self.assertRegex(bot.start_line(), r"^最近一次 \d\d-\d\d \d\d:\d\d:\d\d，网页 [\d.]+ 秒打开，[\d.]+ 秒全部就绪（每一步做完的时间：读记录 [\d.]+ 秒 → 登录 Predict、核对余额和订单 [\d.]+ 秒 → 连 Telegram 和行情 [\d.]+ 秒）$")
+
+    async def test_a_run_ended_by_a_part_that_stopped(self):
+        """A core loop that ends — the watchdog's word that one stands still is that too: exit 1, for Railway to start it again; no ordinary stop to /diag."""
+        bot, port, ledger, account, task = await self.start()
+
+        async def ended():
+            await asyncio.sleep(0.05)
+        bot.watchdog = ended
+        ledger.set()
+        account.set()
+        self.assertEqual(await asyncio.wait_for(task, 30), 1)
+        (row,) = bot.store.get(m.Bot.START_LOG)
+        self.assertEqual((row["code"], row["end"] >= row["at"]), (1, True))
 
     async def test_open_while_telegram_is_asked(self):
         """The pages do not wait for Telegram's word on the token (up to three seconds; it hangs here)."""
@@ -415,6 +442,20 @@ class WordsTests(unittest.TestCase):
         web = m.WebServer(types.SimpleNamespace(), 0, LINK)
         self.assertEqual((web.unread(), web.starting(), web.started_later(f"/p/{LINK}/data.json"), web.with_start({"a": 1})), (False, "", None, {"a": 1}))
 
+    def test_a_body_made_during_the_start_is_kept_a_few_seconds(self):
+        """The review's body says how the account stands: one made before the sign-in is made again soon after it, not minutes on."""
+        doing = ["机器人 4 秒前刚重启，正在登录 Predict"]
+        web = m.WebServer(types.SimpleNamespace(starting_text=lambda: doing[0]), 0, LINK)
+
+        def kept(name, took=0.0):
+            until, body = web.keep(name, b"x", took)
+            self.assertEqual((body, web.cache[name]), (b"x", (until, b"x")))
+            return round(until - time.monotonic())
+        self.assertEqual([kept("journal.json", 100.0), kept("journal.json?days=7", 100.0), kept("journal.csv"), kept("data.json"), kept("whole.json")], [5, 5, 5, 1, 0])
+        doing[0] = ""
+        self.assertEqual([kept("journal.json", 100.0), kept("journal.json?days=7", 100.0), kept("journal.csv"), kept("data.json"), kept("whole.json")],
+                         [round(web.HEAVY_KEEP_MAX_S)] * 2 + [30, 1, 0], "once it is over: as ever")
+
     def test_diag_says_how_the_last_starts_went(self):
         bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: NOW), None)
         self.assertEqual(bot.start_line(), "", "nothing kept: no line")
@@ -422,6 +463,11 @@ class WordsTests(unittest.TestCase):
         first = {"at": at(11, 11), "version": "1.155.47", "web": 1.4, "ready": 41.6, "steps": [["读记录", 2.8], ["登录 Predict、核对余额和订单", 40.1], ["连 Telegram 和行情", 41.6]], "end": at(14, 2, 9)}
         bot.store.put(bot.START_LOG, [first, {"at": at(14, 2, 40), "version": "1.155.48", "web": 1.2}])
         self.assertEqual(bot.start_line(), "最近一次 12-24 14:02:40，网页 1.2 秒打开；上一次从 12-24 11:11:00（v1.155.47）运行到 12-24 14:02:09，正常停止；24 小时内启动 2 次")
+        bot.store.put(bot.START_LOG, [{**first, "code": 0}, {"at": at(14, 2, 40), "version": "1.155.48"}])
+        self.assertIn("运行到 12-24 14:02:09，正常停止；", bot.start_line())
+        bot.store.put(bot.START_LOG, [{**first, "code": 1}, {"at": at(14, 2, 40), "version": "1.155.48"}])
+        self.assertIn("运行到 12-24 14:02:09，有一部分停住了，自己退出重启；", bot.start_line())
+        self.assertNotIn("正常停止", bot.start_line())
         bot.store.put(bot.START_LOG, [{**first, "end": None}, {**first, "at": at(14, 2, 40), "version": "1.155.48", "end": None}])
         self.assertEqual(bot.start_line(), "最近一次 12-24 14:02:40，网页 1.4 秒打开，41.6 秒全部就绪（每一步做完的时间：读记录 2.8 秒 → 登录 Predict、核对余额和订单 40.1 秒 → 连 Telegram 和行情 41.6 秒）"
                                            "；上一次从 12-24 11:11:00（v1.155.47）开始，没有正常停止（崩溃或被强制结束）；24 小时内启动 2 次")
@@ -453,7 +499,7 @@ class WordsTests(unittest.TestCase):
         reply = http.client.HTTPResponse(types.SimpleNamespace(makefile=lambda *a, **kw: __import__("io").BytesIO(m.WebServer.CONN_BUSY)))
         reply.begin()
         self.assertEqual((reply.status, reply.getheader("Content-Type"), int(reply.getheader("Content-Length"))), (503, "application/json; charset=utf-8", len(body)))
-        self.assertEqual(json.loads(body), {"ok": False, "busy": True, "message": "同时打开的网页连接太多，过一会儿自动再试"})
+        self.assertEqual(json.loads(body), TOO_MANY)
 
 
 # --- the pages, in a browser: every answer that is not the bot's own ------------------------------------------------------------------
@@ -464,6 +510,7 @@ PROXY = {  # what stands in front of a bot that is not up answers: Railway's own
     "504": (504, "text/plain", ""),
 }
 RESTART = "多半是刚部署、正在重启，一般一两分钟就好"
+TOO_MANY = {"ok": False, "busy": True, "message": "同时打开的网页连接太多，这次没有处理"}
 STARTING = {"ok": False, "starting": True, "message": "机器人 4 秒前刚重启，正在读记录，几秒后自动显示"}
 
 
@@ -523,8 +570,8 @@ async def the_pages() -> None:
                 said = await page.evaluate(read)
                 assert f"机器人没有应答（HTTP {reply[0]}）：{RESTART}" in said and not await page.evaluate(dead), (name, kind, said)
                 assert "分钟没有应答" not in said, (name, kind, said)
-                if name == "复盘":
-                    assert "下面显示的是" in said and "10 秒后自动重试" in said, said
+                if name == "复盘":  # (how soon: the owner's morning, below)
+                    assert "下面显示的是" in said and re.search(r"；(2|5|10) 秒后自动重试", said), said
             # nothing for five minutes: where to look
             await page.evaluate("downAt=Date.now()-7*60000")
             said = await page.evaluate(read)
@@ -539,9 +586,13 @@ async def the_pages() -> None:
             assert "这台设备现在没有网络" in said and "Railway" not in said and not await page.evaluate(dead), (name, said)
             await page.evaluate("Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>true})")
             # five minutes of it without an answer, whatever comes between ends them: an answer that is no good one, the device off the network
+            # (asked every minute; at(m, e): m minutes on, its word for the last one)
             words = await page.evaluate("""(()=>{const real=Date.now,d={down:true},out=[];let t=1.8e12;Date.now=()=>t;downAt=0;
-              const at=(m,e)=>{t+=m*60000;out.push(downFor(e))};at(0,d);at(4,d);at(0,{});at(2,d);at(4,{down:true,off:true});at(2,d);at(5,d);Date.now=real;downAt=0;return out})()""")
-            assert words[:-1] == [""] * 6 and words[-1].startswith("；已经 5 分钟没有应答"), words
+              const at=(m,e)=>{for(;m>0;m--){t+=60000;if(m>1)downFor(d)}out.push(downFor(e))};at(0,d);at(4,d);at(0,{});at(3,d);at(4,{down:true,off:true});at(1,d);at(4,d);at(1,d);
+              t+=3*3600000;out.push(downFor(d));at(4,d);at(1,d);Date.now=real;downAt=0;return out})()""")
+            assert words[:7] == [""] * 7 and words[7].startswith("；已经 5 分钟没有应答"), words
+            # three hours in which nobody asked (the phone put away, a deploy meanwhile) are no three hours without an answer: counted from now
+            assert words[8:10] == ["", ""] and words[10].startswith("；已经 5 分钟没有应答"), words
             if name == "复盘":
                 # its other reads: a record the proxy answers for is not a missing one; an export, a part, the same words
                 record = "loadDetail('zz',true).then(r=>[!!r.missing,r.error])"
@@ -560,6 +611,12 @@ async def the_pages() -> None:
             assert "⏳ " + STARTING["message"] in said and "失败" not in said and not await page.evaluate(dead), (name, said)
             if name == "复盘":
                 assert "3 秒后自动重试" in said, said
+                # an export asked for now: nothing follows by itself, so it does not say so
+                await page.route(lambda u: "/journal.csv" in u, lambda route: route.fulfill(status=503, content_type="application/json", body=json.dumps(STARTING, ensure_ascii=False)))
+                await page.evaluate("document.getElementById('csv').click()")
+                await holds(page, "!!document.getElementById('jtoast')")
+                assert "导出失败：机器人刚重启，还在读记录，过几秒再点一次" in await page.inner_text("#jtoast"), await page.inner_text("#jtoast")
+                assert "自动显示" not in await page.inner_text("#jtoast")
             plan["answer"] = None
             bot.starting = "正在登录 Predict、核对余额和订单"
             said = await page.evaluate(read)
@@ -582,9 +639,10 @@ async def the_pages() -> None:
             # an action the proxy answers: nothing said to be done, the page goes on; the bot's own refusal in its words
             if name == "控制台":
                 await page.evaluate("toast('',true)")
-                posted = {"answer": PROXY["404 of the proxy"]}
+                posted, sent = {"answer": PROXY["404 of the proxy"]}, []
 
                 async def action(route) -> None:
+                    sent.append(route.request.post_data)
                     status, ctype, body = posted["answer"]
                     await route.fulfill(status=status, content_type=ctype, body=body)
                 await page.route(lambda u: u.endswith("/control"), lambda route: action(route) if route.request.method == "POST" else route.continue_())
@@ -594,6 +652,13 @@ async def the_pages() -> None:
                 posted["answer"] = (503, "application/json", json.dumps({"ok": False, "message": "机器人 4 秒前刚重启，正在读记录：这次操作没有执行"}, ensure_ascii=False))
                 await page.evaluate("act({action:'resume'},false,{label:'恢复'})")
                 assert "这次操作没有执行" in await page.inner_text("#toast") and not await page.evaluate("gone")
+                # one connection too many: turned away at the door — said so, never as the bot's reply to it, and never sent again by itself
+                posted["answer"] = (503, "application/json; charset=utf-8", json.dumps(TOO_MANY, ensure_ascii=False))
+                for act, urgent, label in (("stop", "true", "⛔ 紧急停止"), ("cancel", "false", "撤单")):
+                    before = len(sent)
+                    assert await page.evaluate(f"act({{action:'{act}'}},{urgent},{{label:'{label}'}})") is False
+                    assert await page.inner_text("#toast") == f"{TOO_MANY['message']}：“{label}”没有执行，请马上再点一次" + "\n×", await page.inner_text("#toast")
+                    assert len(sent) == before + 1 and "bad" in await page.evaluate("document.getElementById('toast').className"), sent[before:]
                 posted["answer"] = (404, "text/plain; charset=utf-8", "not found")
                 await page.evaluate("act({action:'pause'},false,{label:'暂停'})")
                 assert await page.evaluate("gone"), "the bot's own 404: the link is dead"
@@ -629,12 +694,13 @@ async def the_pages() -> None:
             await until(lambda: len(asked) >= had + more)
             await holds(page, "!load.busy")
             assert len(asked) == had + more, (ms, asked[had:])
+        # (the first tries as soon as after any failure: a phone just unlocked loses its first request, the bot well)
         plan["answer"] = PROXY["502"]
         await page.evaluate("load()")
-        for _ in range(3):
-            assert "机器人没有应答（HTTP 502）" in await meta() and "10 秒后自动重试" in await meta(), await meta()
-            await after(9_000, 0)
-            await after(1_500, 1)
+        for wait, says in ((1_500, "；2 秒后"), (5_000, "；5 秒后"), (10_000, "；10 秒后"), (10_000, "；10 秒后"), (10_000, "；10 秒后")):
+            assert "机器人没有应答（HTTP 502）" in await meta() and says + "自动重试" in await meta(), (wait, await meta())
+            await after(wait - 400, 0)
+            await after(800, 1)
         plan["answer"] = (503, "application/json", json.dumps(STARTING, ensure_ascii=False))
         await after(10_500, 1)
         assert "⏳ " + STARTING["message"] in await meta() and "3 秒后自动重试" in await meta(), await meta()

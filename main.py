@@ -19618,8 +19618,9 @@ async function oops(r){let t="",j=null;try{t=await r.text();j=JSON.parse(t)}catc
 function noAnswer(why,off){const e=new Error(why);e.down=true;e.off=!!off;return e}
 function noNet(e){  // (fetch itself failed: no answer at all)
   throw e&&e.name==="AbortError"?e:navigator.onLine===false?noAnswer("这台设备现在没有网络",true):noAnswer("连不上机器人：多半是正在重启，也可能是这台设备的网络不通")}
-let downAt=0;
-function downFor(e){if(!e||!e.down||e.off){downAt=0;return""}  // (since when nothing has answered)
+let downAt=0,downLast=0;
+function downFor(e){if(!e||!e.down||e.off){downAt=0;return""}  // (since when nothing has answered: of the time the page went on asking)
+  if(Date.now()-downLast>90000)downAt=0;downLast=Date.now();  // (the phone put away over a deploy: nothing is known of the hours between)
   downAt=downAt||Date.now();const m=Math.floor((Date.now()-downAt)/60000);return m>=5?"；已经 "+m+" 分钟没有应答，到 Railway 看看这次部署是不是失败了":""}"""
 WEB_PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -22041,7 +22042,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
     // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
-    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy||e.down?10000:RETRY[Math.min(fails,RETRY.length)-1]}plan(wait)}
+    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
     document.getElementById("meta").replaceChildren($("span",e.starting?"warn":"bad",(e.starting?"⏳ ":"⚠️ 读取失败：")+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+downFor(e)+
       (okAt?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
@@ -22050,7 +22051,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
-  catch(err){toast("导出失败："+err.message+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
+  catch(err){toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""))}})});
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -22792,6 +22793,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
     if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
     else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
+    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次",false);  // (1.155.48: turned away at the door — never sent again by itself)
     else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&o.onOk)o.onOk();toast(j.message||("HTTP "+r.status),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
@@ -24040,6 +24042,8 @@ class WebServer:
             WEB_KEPT.set(max(0.0, entry[0] - time.monotonic()))
         return entry[1]
 
+    START_KEEP_S = 5.0  # the most a body made while a start is under way is kept (keep)
+
     def keep(self, name: str, body: bytes, took: float, spent: float = 0.0) -> tuple[float, bytes]:
         """A body just made, kept (cached; warm_samples): for its interval (CACHE_SECONDS) — a heavy one's by what it cost: HEAVY_KEEP_FACTOR
         times the seconds its build held the loop (``took``) and WARM_KEEP_FACTOR times its slices' (``spent``), HEAVY_KEEP_MAX_S at
@@ -24047,6 +24051,8 @@ class WebServer:
         keep = self.CACHE_SECONDS.get(name.partition("?")[0], 0.0)
         if keep > 0 and name.partition("?")[0] in self.HEAVY:
             keep = max(keep, min(self.HEAVY_KEEP_MAX_S, self.HEAVY_KEEP_FACTOR * took + self.WARM_KEEP_FACTOR * spent))
+        if self.starting():  # 1.155.48: the account's orders and positions are still being read: made again soon after, not minutes on
+            keep = min(keep, self.START_KEEP_S)
         self.built[name] = time.monotonic()
         entry = self.cache[name] = (time.monotonic() + keep, body)
         self.zips_prune()  # (the body replaced, or trimmed away in cached: its gzip goes with it)
@@ -24132,7 +24138,7 @@ class WebServer:
         return self.port
 
     # (1.155.48: with the reason, as every 503 of this server's: a page takes one without for the proxy's — PAGE_FAILS)
-    CONN_BUSY_BODY = json.dumps({"ok": False, "busy": True, "message": "同时打开的网页连接太多，过一会儿自动再试"}, ensure_ascii=False).encode()
+    CONN_BUSY_BODY = json.dumps({"ok": False, "busy": True, "message": "同时打开的网页连接太多，这次没有处理"}, ensure_ascii=False).encode()
     CONN_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nRetry-After: 5\r\n"
                  b"Cache-Control: no-store\r\nConnection: close\r\n\r\n" % len(CONN_BUSY_BODY)) + CONN_BUSY_BODY
 
@@ -25655,6 +25661,8 @@ class Bot:
             port = await web.start(sock)
         except OSError as error:
             LOG.warning("概率网页启动失败（不影响提醒）：%s", clean_error(error))
+            if sock is not None:
+                sock.close()  # (held on, it took visitors in and answered none, and the second try could not have the port)
             return
         self.web = web
         LOG.info("Probability page listening on port %s (%s)", port, "public URL via /web" if self.config.web_base else "no public domain yet")
@@ -25708,7 +25716,8 @@ class Bot:
             parts.append(f"{last['ready']:g} 秒全部就绪" + (f"（每一步做完的时间：{steps}）" if steps else ""))
         line = "，".join(parts)
         if before is not None:
-            line += (f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）运行到 {at(before['end'])}，正常停止" if before.get("end")
+            line += (f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）运行到 {at(before['end'])}，"
+                     + ("有一部分停住了，自己退出重启" if before.get("code") else "正常停止") if before.get("end")
                      else f"；上一次从 {at(before['at'])}（v{before.get('version') or '?'}）开始，没有正常停止（崩溃或被强制结束）")
         day = sum(1 for r in rows if last["at"] - r["at"] < DAY_MS)
         return line + (f"；24 小时内启动 {day}{' 次以上' if day == self.START_KEPT else ' 次'}" if day > 1 else "")
@@ -38937,7 +38946,7 @@ class Bot:
                 if pool is not None:
                     pool.shutdown(wait=False, cancel_futures=True)
             await self.web_close(max(left(), 0.5))
-            self.start_kept(end=int(time.time() * 1000))  # (1.155.48: the run ended by its own stop: start_line)
+            self.start_kept(end=int(time.time() * 1000), code=exit_code)  # (1.155.48: the run ended by itself, and how: start_line)
             # (1.155.18, P2-12: the store's queued writes committed now — see SHUTDOWN_FLUSH_SECONDS)
             with contextlib.suppress(Exception):
                 if not self.store.flush(SHUTDOWN_FLUSH_SECONDS):
