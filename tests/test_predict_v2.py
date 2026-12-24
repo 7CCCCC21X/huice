@@ -399,7 +399,7 @@ class PredictV2Tests(unittest.IsolatedAsyncioTestCase):
         await bot.live_prepare()
         bot.live.api = api
         notes = []
-        bot.live_notify = lambda text, key="": notes.append(text) or True
+        bot.live_notify = lambda text, key="", **kw: notes.append(text) or True
         return bot, notes
 
     async def test_the_new_protocol_order_test(self):

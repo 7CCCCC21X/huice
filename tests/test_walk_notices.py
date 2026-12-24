@@ -410,7 +410,7 @@ class Words(Case):
             answer = await self.ask(bot, f"/live {word}")
             self.assertTrue(answer.startswith(f"❌ 没有“/live {word}”这个命令，什么都没做。\n停止下单：/live pause（恢复：/live resume）\n撤掉全部挂单：/live cancel all\n"), answer)
             self.assertEqual((bot.live_paused(), bot.config.live_mode), ("", "on"))
-        self.assertLess(len(await self.ask(bot, "/live " + "x" * 500)), 300)
+        self.assertTrue((await self.ask(bot, "/live " + "x" * 500)).startswith("❌ 没有“/live " + "x" * 19 + "…”这个命令，什么都没做。\n"))
         for word in ("status", "状态"):
             self.assertEqual((await self.ask(bot, f"/live {word}"))[:40], card[:40])
         self.assertTrue(card.startswith("💵") or "真实交易" in card, card[:60])

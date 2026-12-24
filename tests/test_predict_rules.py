@@ -838,7 +838,7 @@ class PtestIoc(unittest.IsolatedAsyncioTestCase):
         await bot.live_prepare()
         bot.live.api = api
         bot.PTEST_IOC_SETTLE_S = 0.0
-        bot.live_notify = lambda text, key="": True
+        bot.live_notify = lambda text, key="", **kw: True
         return bot
 
     async def test_the_ioc_test_matches_nothing_and_removes_nothing(self):

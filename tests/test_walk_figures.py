@@ -67,11 +67,19 @@ def fills_of_an_order() -> None:
     assert L.legacy_fills(["x", {"taker": None, "makers": None}], "0xab") == (0, 0, 0)
     assert L.legacy_fills([event(leg("0xab", 10, 0.5, None))], "0xab")[2] is None  # no fee stated: none known, not none taken
     assert L.legacy_fills([event(leg("0xab", 10, 0.5, 0.1, unit="COLLATERAL")), event(leg("0xab", 5, 0.5, 0.1))], "0xab") == (15 * WEI, int(7.5 * WEI), None)
-    for bad in (leg("0xab", 10, 0.5, 0.1, quote="Ask"), {**leg("0xab", 10, 0.5), "amount": "ten"}, {**leg("0xab", 10, 0.5), "price": str(2 * WEI)},
-                {**leg("0xab", 10, 0.5), "price": None}):
+    # the ends of what is sensible are taken (nothing filled, a price of 0 or of the whole share), one past them is not; the error says the figures
+    for good, want in (({"amount": "0"}, (0, 0, 0)), ({"price": "0"}, (10 * WEI, 0, 0)), ({"price": str(WEI)}, (10 * WEI, 10 * WEI, 0))):
+        assert L.legacy_fills([event({**leg("0xab", 10, 0.5), **good})], "0xab") == want, good
+    fee = {"amount": "-1", "type": "SHARES"}
+    for bad, says in ((leg("0xab", 10, 0.5, 0.1, quote="Ask"), f"（Ask，数量 {10 * WEI}，价格 {WEI // 2}，手续费 {WEI // 10}）"),
+                      ({**leg("0xab", 10, 0.5), "amount": "-1"}, "（Bid，数量 -1，"), ({**leg("0xab", 10, 0.5), "price": "-1"}, "，价格 -1，手续费 0）"),
+                      ({**leg("0xab", 10, 0.5), "price": str(WEI + 1)}, f"，价格 {WEI + 1}，"), ({**leg("0xab", 10, 0.5), "fee": fee}, "，手续费 -1）"),
+                      ({**leg("0xab", 10, 0.5), "fee": fee, "quoteType": None}, "数字不合常理（?，数量 "),
+                      ({**leg("0xab", 10, 0.5), "amount": "ten"}, "读不懂（{'hash': '0xab'"), ({**leg("0xab", 10, 0.5), "price": None}, "读不懂（{'hash': '0xab'")):
         try:
             L.legacy_fills([event(bad)], "0xab")
-        except m.RemoteError:
+        except m.RemoteError as error:
+            assert says in str(error) and str(error).startswith("成交记录里这张单的"), (says, str(error))
             continue
         raise AssertionError(bad)
     print("ORDER_FILLS_OK")
@@ -95,17 +103,24 @@ async def matches_request() -> None:
     asked.clear()
     answers[:] = [{"success": True, "cursor": f"c{i}", "data": [{"id": i}]} for i in range(40)]
     assert len(await api.order_matches(["0xaa"])) == api.MATCH_PAGES == len(asked)
-    for bad in ({}, {"success": False, "message": "no"}, {"data": None}, []):
+    long = ["数" * 200]
+    for bad, says in (({}, "{}"), ({"success": False, "message": "no"}, "no"), ({"success": False, "data": []}, '{"success": false, "data": []}'), ({"data": None}, '{"data": null}'),
+                      ([], "[]"), (long, m.brief_error('["' + "数" * 200 + '"]', 120))):
         answers[:] = [bad]
         try:
             await api.order_matches(["0xaa"])
-        except m.RemoteError:
+        except m.RemoteError as error:
+            assert str(error) == "Predict 成交记录应答读不懂：" + says, (says, str(error))
             continue
         raise AssertionError(bad)
+    asked.clear()
+    answers[:] = [{"success": True, "data": []}] * 2
+    assert await api.order_matches(["0xaa"]) == [] and await api.order_matches([f"0x{i}" for i in range(25)]) == [] and len(asked) == 2  # one, and as many as Predict takes
     for hashes in ([], [""], [f"0x{i}" for i in range(26)]):
         try:
             await api.order_matches(hashes)
-        except ValueError:
+        except ValueError as error:
+            assert "1～25 个订单哈希" in str(error)
             continue
         raise AssertionError(hashes)
     print("ORDER_MATCHES_OK")

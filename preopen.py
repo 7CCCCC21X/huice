@@ -8647,6 +8647,27 @@ class Controller:
         return sum(1 for p in self.ledger.rows.values() if p["phase"] != "closed" and now_ms < (int(p.get("expires") or 0) * 1000 or int(p.get("start_ms") or 0))
                    for o in (p.get("orders") or {}).values() if not o.get("id") and o.get("state") in {"unknown", "placing"})
 
+    def unsure_said(self, result: dict) -> str:
+        """What a withdrawal's answers left unsaid (remove_pairs' result), "" for nothing."""
+        # 1.155.10 (outside audits, 12-04: A R01): the ids Predict's answer left out of both its lists (unanswered: one try, the
+        # few) — neither removed nor said gone, they may rest. They were counted as neither: a stop whose answers named none of
+        # its orders came back green (its pre-open line empty), the orders still up — and on a crashed controller nothing asks
+        # again before their signed expiry. /live cancel account, the orphan sweep and the rule taker's withdrawal count them
+        k = len(result.get("unanswered") or [])
+        return "" if not k else (f"{k} 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；"
+                                 + ("本模式的撤单循环稍后接着撤）" if self.alive else "各自到期前仍可能挂着；重新打开预挂会接着撤，或再发一次）"))
+
+    def left_said(self, result: dict) -> str:
+        """What a few orders' withdrawal here and now (cancel_many's result) left on the book, and why; "" for nothing. Read by the
+        stop's verdict as well ("没撤成": LiveBot.live_cancel_failed)."""
+        missed, silent = len(result["failed"]) + len(result["left"]), self.unsure_said(result)
+        if not missed:
+            return ("预挂单有 " if self.alive else "预挂模式已停止：") + silent if silent else ""
+        why = result["errors"][-1] if result["errors"] else "没发出"
+        if not self.alive:
+            return f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" + (f"；{silent}" if silent else "")
+        return f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤" + (f"；{silent}" if silent else "")
+
     async def withdraw_all(self, reason: str) -> str:
         """An operator's withdrawal of this mode's orders (the pause, /live cancel, the emergency stop), the pause already set
         by the caller (1.141.0): a few withdrawn here and now; a book of more than BULK_MIN_IDS left to the cancellation
@@ -8661,15 +8682,6 @@ class Controller:
             what = (f"{k} 张下单结果未知（没有订单号，这次撤不到：可能没下成，也可能还挂着；"
                     + ("本模式按哈希接着核对，查到就撤）" if self.alive else "按哈希核对一次，查到就撤，查不到的各自到期前仍可能挂着）"))
             return f"{text}；另有 {what}" if text else (f"预挂单有 {what}" if self.alive else f"预挂模式已停止：{what}")
-
-        def unsure(result: dict) -> str:
-            # 1.155.10 (outside audits, 12-04: A R01): the ids Predict's answer left out of both its lists (unanswered: one try, the
-            # few) — neither removed nor said gone, they may rest. They were counted as neither: a stop whose answers named none of
-            # its orders came back green (its pre-open line empty), the orders still up — and on a crashed controller nothing asks
-            # again before their signed expiry. /live cancel account, the orphan sweep and the rule taker's withdrawal count them
-            k = len(result.get("unanswered") or [])
-            return "" if not k else (f"{k} 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；"
-                                     + ("本模式的撤单循环稍后接着撤）" if self.alive else "各自到期前仍可能挂着；重新打开预挂会接着撤，或再发一次）"))
         n = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
         if n <= BULK_MIN_IDS or not self.alive:
             # Audit PRE-PAUSE-STRIKES: an operator's stop is not the window's doing, so the resting pairs withdrawn here and
@@ -8696,26 +8708,19 @@ class Controller:
             # to remove: the order is gone) and an id its answer left out are not — the ledger still says "open" for those
             # until the reconcile reads them, so a recount of removable_ids here would turn an ordinary stop red. The same
             # requests go out as before; only the reply changes (the stop, /preopen pause and /live cancel all print it).
-            result = await self.cancel_all(reason)
-            missed = len(result["failed"]) + len(result["left"])
-            silent = unsure(result)
-            if not missed:
-                return named(("预挂单有 " if self.alive else "预挂模式已停止：") + silent if silent else "")
-            why = result["errors"][-1] if result["errors"] else "没发出"
-            if not self.alive:
-                return named(f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" + (f"；{silent}" if silent else ""))
-            return named(f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤" + (f"；{silent}" if silent else ""))
+            return named(self.left_said(await self.cancel_all(reason)))
         if not self.alive:  # 1.141.1: no loop to leave them to — here, for DEAD_WITHDRAW_S at most (the command waits)
             result = await self.cancel_all(reason, deadline_s=DEAD_WITHDRAW_S)
             # 1.155.10 (outside audits, 12-04: A R01): counted from the removals' own answer, as above — a recount of removable_ids
             # took an order Predict answered "noop" for (gone already; the ledger says "open" until the reconcile reads it) for one
             # not withdrawn: a stop red over orders long gone. One left out of the answers is 结果未知 (unsure)
-            left, silent = len(result["failed"]) + len(result["left"]), unsure(result)
+            left, silent = len(result["failed"]) + len(result["left"]), self.unsure_said(result)
             gone = n - left - len(result.get("unanswered") or [])
             if not left and not silent:
                 return named(f"预挂模式已停止：{n} 张预挂单已撤")
+            why = result["errors"][-1] if result["errors"] else "没发出"  # (1.155.50: said here, as for the few — the whole status page under the answer said it)
             return named(f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {gone} 张"
-                         + (f"，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
+                         + (f"，还有 {left} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
         return named(f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度")
 
     async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None,

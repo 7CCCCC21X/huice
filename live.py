@@ -10883,9 +10883,11 @@ class LiveBot(core.Bot):
                 unsaved = self.preopen_pause_now(preopen)
                 self.live_cancel_lines["pause"] = unsaved
                 if matches:
-                    await preopen.cancel_many(matches, "管理员撤单")
+                    result = await preopen.cancel_many(matches, "管理员撤单")
+                    # (1.155.50: what did not go, and why — the whole status page under the answer said it; read by the page's verdict too)
+                    left = self.live_cancel_lines["preopen"] = preopen.left_said(result)
                     unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
-                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + self.PREOPEN_PAUSED_HOW
+                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + "".join(f"\n{line}" for line in (unsaved, left) if line) + "\n" + self.PREOPEN_PAUSED_HOW
                 # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
                 # that hang (a sign-in: twelve seconds a try) held its withdrawal back until the command was cut off, never asked for
                 own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
