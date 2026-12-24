@@ -21797,7 +21797,9 @@ function detail(t){
     const ST={pending:"准备发送",placing:"发送中（待确认）",open:"已挂出",cancelling:"撤单中",unknown:"状态未知（对账中）",done:"已结束"},FN={filled:"已成交",cancelled:"已撤单",failed:"失败",expired:"未成交"};
     p("订单号",lv.order_id?"#"+lv.order_id:"—");p("状态",(ST[lv.state]||lv.state||"—")+(lv.final?" · "+(FN[lv.final]||lv.final):""));
     if(lv.placed_at)p("下单时间",when(lv.placed_at));if(lv.attempt>1)p("尝试次数",num(lv.attempt));
-    if(t.cost_confirmed===false&&t.shares>0)p("成本","待对账：按限价计，读到 Predict 的成交均价后改为实际值");if(lv.error)p("错误",String(lv.error));
+    if(t.cost_confirmed===false&&t.shares>0)p("成本","待对账：先按限价计，一两分钟内按 Predict 成交记录改成实际值");
+    else if(t.cost_read)p("成本","按 Predict 成交记录："+(cent(t.avg)===cent(t.cost_read.avg_was)?"均价就是限价 "+cent(t.avg):"均价 "+cent(t.avg)+"（限价 "+cent(t.cost_read.avg_was)+"），共 "+usd(t.price*t.shares)+"，原来按限价记 "+usd(t.cost_read.cost_was)));
+    if(lv.error)p("错误",String(lv.error));
     const ev=$("div");ev.append(ld);if((lv.events||[]).length)ev.append($("div","sub","订单事件"),table(["时间","事件"],lv.events.map(x=>[whenK(x.at),x.what||""])));
     d.append(sec("真实订单",ev))}
   // 6. how it was settled
@@ -38299,6 +38301,9 @@ class Bot:
                                # 1.154.9: the minute's positions check, in the step too (its pages: the pre-open mode's positions)
                                + (f"；每分钟一次的持仓核对上次 {late['s']:.1f}s（{late['pages']} 页）" if (late := getattr(self, "live_late_last", None)) else "")
                                + (f"，跳过了 {len(bad)} 个市场里读不懂的持仓（/live fills 看是哪一行）" if (bad := getattr(self, "live_murky", None)) else "") + "）")
+                costs = getattr(self, "live_cost_line", None)
+                if name == "模拟交易" and callable(costs) and (note := costs()):
+                    detail += "｜" + note  # 1.155.50: the takers costed at their real prices, and those still at their limit
                 rates = getattr(self, "live_request_rates", None)
                 if name == "模拟交易" and rates and (rate_list := rates()):
                     # 1.154.3: not "the same API key" any more — the pre-open mode may have its own (PREOPEN_API_KEY); each key's

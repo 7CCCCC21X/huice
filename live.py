@@ -366,6 +366,39 @@ def predict_fills(matches: Any, digest: str) -> tuple[int, int, int]:
     return shares, spent, fee
 
 
+def legacy_fills(matches: Any, digest: str) -> tuple[int, int, int | None]:
+    """1.155.50 (the walk-through of 12-24, item 7): a buy's own fills in GET /v1/orders/matches (order_matches), the legacy protocol's
+    match events: (shares, USDT at the prices executed, the fee Predict took of those shares) in wei, over every leg whose hash is
+    the order's — the taker's, or a maker's (a rest that stood on the book for a while). The order's own record states no price there
+    (order_price: none on any legacy order), so a taker's fills were booked at its limit, the most they can have cost. A leg's price
+    is what its shares cost: a taker's is its event's priceExecuted, averaged over the makers it took (all 1,396 taker legs in the
+    public events read on 12-04; the fee of all 366 buys among them exactly core.taker_fee's, stated in shares). The fee is None when
+    a leg states none in shares. A leg whose figures do not read, or a sale, raises: a part of the fills unread is no total to book."""
+    want = str(digest or "").strip().lower()
+    shares = spent = 0
+    fee: int | None = 0
+    for m in matches or ():
+        if not isinstance(m, dict) or not want:
+            continue
+        for leg in [m.get("taker"), *(m.get("makers") or [])]:
+            if not isinstance(leg, dict) or str(leg.get("hash") or "").strip().lower() != want:
+                continue
+            taken = leg.get("fee") if isinstance(leg.get("fee"), dict) else {}
+            try:
+                amount, price, paid = int(str(leg.get("amount"))), int(str(leg.get("price"))), int(str(taken.get("amount") or "0"))
+            except (TypeError, ValueError):
+                raise core.RemoteError(f"成交记录里这张单的数量、价格或手续费读不懂（{core.brief_error(repr(leg), 80)}）") from None
+            if amount < 0 or not 0 <= price <= WEI or paid < 0 or str(leg.get("quoteType") or "").upper() == "ASK":
+                raise core.RemoteError(f"成交记录里这张单的数字不合常理（{leg.get('quoteType') or '?'}，数量 {amount}，价格 {price}，手续费 {paid}）")
+            shares += amount
+            spent += amount * price // WEI
+            if not taken or (paid and str(taken.get("type") or "").upper() != "SHARES"):
+                fee = None
+            elif fee is not None:
+                fee += paid
+    return shares, spent, fee
+
+
 def predict_position(token: Any, condition_id: Any) -> bool:
     """1.155.38: whether an outcome is on Predict's new protocol, from its own figures: a Predict position's id is its condition with
     the outcome's place in the last byte (positionId = conditionId << 8 | outcome: Predict's docs, and every new-protocol outcome
@@ -1647,6 +1680,31 @@ class PredictApi:
             raise core.RemoteError("Predict 成交记录应答读不懂：" + ((core.http_error_text(data) if isinstance(data, dict) else "")
                                                          or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
         return [m for m in data["data"] if isinstance(m, dict)]
+
+    MATCH_PAGES = 10  # order_matches: pages of 150 events at most in one read (25 taking orders fill through a few each)
+
+    async def order_matches(self, hashes: list[str]) -> list[dict]:
+        """1.155.50: GET /v1/orders/matches for these legacy orders (1–25 hashes), its pages followed: the match events each took part
+        in, newest first — the prices a taking order's shares were bought at, which its own record does not state (legacy_fills).
+        The API key alone, no sign-in. An answer that says nothing is an error, never "no fills"; what a cut at MATCH_PAGES leaves
+        out shows as an order whose fills do not add up (its callers book only a whole one)."""
+        wanted = [str(h).strip().lower() for h in hashes if str(h or "").strip()]
+        if not 0 < len(wanted) <= 25:
+            raise ValueError("一次按 1～25 个订单哈希查成交")
+        rows: list[dict] = []
+        after = ""
+        for _ in range(self.MATCH_PAGES):
+            query = {"orderHashes": ",".join(wanted), "first": PREDICT_PAGE_MAX, **({"after": after} if after else {})}
+            data = await self.call("GET", "/orders/matches?" + core.urllib.parse.urlencode(query))
+            if not isinstance(data, dict) or data.get("success") is False or not isinstance(data.get("data"), list):
+                raise core.RemoteError("Predict 成交记录应答读不懂：" + ((core.http_error_text(data) if isinstance(data, dict) else "")
+                                                             or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
+            rows += [m for m in data["data"] if isinstance(m, dict)]
+            cursor = str(data.get("cursor") or "")
+            if not cursor or cursor == after or not data["data"]:
+                break
+            after = cursor
+        return rows
 
     async def gateway_redeem_auth(self, positions: list[list[int]], amounts: list[list[int]]) -> dict:
         """1.155.38: POST /v1/gateway/authorize/redeem — Predict's signature for one Gateway.redeem of these positions (grouped by engine
@@ -3271,6 +3329,11 @@ class LiveBot(core.Bot):
         self.live_positions_busy = ""    # ...or left a surplus that cannot be told from the pre-open mode's shares: why (1.150.0)
         self.live_late_checked = -1e9    # when the ended orders were last set against the account's positions (live_late_fills)
         self.live_murky: dict[str, str] = {}  # market id -> what a position row of it left unsaid at the last look (live_late_fills, 1.155.47)
+        self.live_cost_task: asyncio.Task | None = None  # 1.155.50: the takers' real prices being read (live_cost_round)...
+        self.live_cost_next_ms = 0                       # ...the next look for those due (0: none yet)...
+        self.live_cost_waits: dict[str, tuple[int, int]] = {}  # ...an order whose matches do not account for its fills yet: (reads so far, the next one)...
+        self.live_cost_open_n = 0                        # ...how many the last look found due, and why the last read failed ("" when it did not)
+        self.live_cost_error = ""
         self.live_trim_seen: dict[tuple[str, int], tuple[float, int]] = {}  # outcome -> (the holding's shortfall seen, when): trimmed once it stands a minute
         self.live_errors: list[str] = []  # the latest failures, newest last, for /live
         self.live_sync_why = ""  # 1.155.43: why the last step's sync of the real orders failed, "" when it did not (stall_watch)
@@ -4069,6 +4132,133 @@ class LiveBot(core.Bot):
         trade["fee_calc"] = {"avg": avg, "shares": part, "cut": round(cut_now, 6)}
         st.setdefault("events", []).append({"at": now_ms, "what": f"订单记录读到均价 {core.cents(avg)}，结算时按 {core.cents(was)} 算的手续费份额重算：份数 {before:g} → {held:g}，"
                                                                   f"成本按均价 × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
+
+    @staticmethod
+    def live_cost_hash(trade: dict) -> str:
+        """1.155.50: the hash of a taker's order that is over and whose fills are still costed at its limit (cost_confirmed False:
+        live_apply) — what its match events are asked by (live_cost_round); "" for any other record. Not one whose shares were
+        booked from the account's holding (live_from_holding: net of the fee, costed at the position's own average)."""
+        st = trade.get("live")
+        if (trade.get("cost_confirmed") is not False or trade.get("maker") or not isinstance(st, dict) or st.get("state") != "done"
+                or float(trade.get("shares") or 0) <= 1e-9 or not st.get("hash") or LiveBot.live_from_holding(trade)):
+            return ""
+        return str(st["hash"]).lower()
+
+    def live_true_cost(self, trade: dict, got: int, spent: int, taken: int | None, now_ms: int) -> bool:
+        """1.155.50 (the walk-through of 12-24, item 7): a taker's fills costed at the prices they were bought at — ``got`` shares for
+        ``spent`` USDT, ``taken`` of the shares kept by Predict as its fee (legacy_fills, in wei) — in place of its limit. False, the
+        record untouched, when they do not account for the shares it holds (a match not listed yet, a fill it has not read), or cost
+        more than its limit allows (another order's figures). The same costing as a price its record states (live_apply): the average
+        plus the fee a share while the fee's shares are still counted, the money spent over the shares held once they are cut.
+        The fee's shares are taken off here, exactly, unless a positions check has cut the record already (live_late_fills (b): the
+        outcome's shortfall spread over its records — right in all, not each) — with both sides of a market bought, each short by
+        its own fee, that check took the one's shortfall for shares merged with the other's, and the fee stayed in the records.
+        What changed is kept on the record (``cost_read``) — not among its order's events: their latest is when the record last
+        changed (core.trade_updated), by which the positions check picks the orders ended lately, and the page sorts."""
+        st, want = trade["live"], trade["live"].get("want") or {}
+        held, cut = float(trade.get("shares") or 0), float(trade.get("fee_shares") or 0)
+        bought, limit = held + cut, float(want.get("limit") or want.get("cap") or 1)
+        if got <= 0 or abs(got / WEI - bought) > self.LIVE_COST_APART:
+            return False
+        avg = float(D(spent) / D(got))
+        if not 0 < avg <= limit + 0.0005:
+            return False
+        bps, was, cost, booked = int(want.get("fee_bps") or 0), float(trade.get("avg") or limit), float(trade["price"]) * held, self.live_settled_pnl(trade)
+        fee = core.taker_fee(avg, bps)
+        trade.update(avg=avg, fee=fee, price=avg + fee, slip=avg - float(trade.get("best", avg)), cost_confirmed=True)
+        calc = trade.get("fee_calc") if isinstance(trade.get("fee_calc"), dict) else None
+        off = (bought * taken / got if taken is not None else bought * fee / avg if calc else 0.0)  # (on the record's own scale: the order is signed in whole hundredths)
+        if (cut <= 1e-9 or (calc and abs(float(calc.get("cut") or 0) - cut) < 1e-5)) and 1e-9 < off < bought:
+            held = round(bought - off, 6)
+            cut = round(bought - held, 6)
+            trade.update(shares=held, fee_shares=cut)
+            trade["fee_calc"] = {"avg": avg, "shares": bought, "cut": cut}
+            trade.pop("fee_untrimmed", None)
+        if cut > 1e-9:
+            trade["price"] = avg * bought / held  # (unrounded, as live_fee_trim's: price × shares is the money spent)
+        trade["cost_read"] = {"at": now_ms, "avg_was": was, "cost_was": round(cost, 6)}
+        if booked is not None:
+            if self.live_settled_pnl(trade) < booked - 1e-9:
+                self.live_note_late(trade, booked, now_ms)  # (a loss learned today counts today; not seen — a real price is never over the limit)
+            else:
+                self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # live_pnl_rows, RuleTaker.pnl_mark: summed afresh
+        return True
+
+    def live_cost_tick(self, now_ms: int) -> None:
+        """From the sync: the takers' fills still costed at their limit looked for once a minute, their match events read beside the
+        step (live_cost_round), 25 orders a read, the newest first — a backlog (every taker before 1.155.50) a read every
+        LIVE_COST_EVERY_MS. Nothing here places, withdraws or re-prices an order."""
+        if not self.live_cost_next_ms:
+            self.live_cost_next_ms = now_ms + self.LIVE_COST_FIRST_MS  # (a start's own reads first)
+        if (now_ms < self.live_cost_next_ms or self.rules_quiet() > 0 or (self.live_cost_task is not None and not self.live_cost_task.done())
+                or not callable(getattr(self.live.api, "order_matches", None))):
+            return
+        due, open_n = [], 0
+        for tid, t in self.sim_trades().items():
+            if t.get("cost_confirmed") is False and (digest := self.live_cost_hash(t)):
+                open_n += 1
+                if self.live_cost_waits.get(digest, (0, 0))[1] <= now_ms:
+                    due.append((int(t.get("opened") or 0), tid, digest))
+        self.live_cost_open_n = open_n
+        self.live_cost_next_ms = now_ms + (self.LIVE_COST_EVERY_MS if len(due) > self.LIVE_COST_BATCH else self.LIVE_COST_LOOK_MS)
+        told = self.store.get(self.LIVE_COST_KEY)
+        if not isinstance(told, dict):  # the first look ever: a handful is the day's own, no backlog to tell of
+            self.store.put(self.LIVE_COST_KEY, {"n": 0, "less": 0.0, "told": len(due) < self.LIVE_COST_TELL})
+        elif not due and not told.get("told"):
+            self.store.put(self.LIVE_COST_KEY, {**told, "told": True})
+            if int(told.get("n") or 0) > 0:
+                self.live_notify(f"ℹ️ 过去 {int(told['n']):,} 笔吃单的成本已改成 Predict 成交记录里的真实成交价（之前按限价记），合计少 {money(float(told.get('less') or 0)).lstrip('+')}，"
+                                 "复盘页的累计盈亏相应多这么多。以后的吃单成交后一两分钟内自动改准。", key="live:cost")
+        if due:
+            batch = [(tid, digest) for _, tid, digest in sorted(due)[-self.LIVE_COST_BATCH:]]  # (after a start the records stand in the store's order)
+            self.live_cost_task = asyncio.create_task(self.live_cost_round(batch), name="live-cost")
+
+    async def live_cost_round(self, batch: list[tuple[str, str]]) -> None:
+        """One read of match events for ``batch`` (record key, order hash) and what it says booked (live_true_cost). An order they do
+        not account for is asked again after LIVE_COST_WAITS_MS; a read that failed, the whole batch, at the next look."""
+        try:
+            events = await self.live.api.order_matches([digest for _, digest in batch])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.live_cost_error = core.clean_error(error) or type(error).__name__
+            self.live_cost_next_ms = self.market.now_ms() + self.LIVE_COST_LOOK_MS
+            return
+        self.live_cost_error = ""
+        now_ms, trades = self.market.now_ms(), self.sim_trades()
+        less, done = 0.0, 0
+        for tid, digest in batch:
+            trade = trades.get(tid)
+            if trade is None or self.live_cost_hash(trade) != digest:
+                continue  # (moved, removed or costed while the read was on its way)
+            cost = float(trade["price"]) * float(trade["shares"])
+            try:
+                fits = self.live_true_cost(trade, *legacy_fills(events, digest), now_ms)
+            except core.RemoteError as error:
+                self.live_cost_error, fits = core.clean_error(error), False
+            if not fits:
+                tries = self.live_cost_waits.get(digest, (0, 0))[0]
+                self.live_cost_waits[digest] = (tries + 1, now_ms + self.LIVE_COST_WAITS_MS[min(tries, len(self.LIVE_COST_WAITS_MS) - 1)])
+                continue
+            self.live_cost_waits.pop(digest, None)
+            self.live_save(tid, trade)
+            done += 1
+            less += cost - float(trade["price"]) * float(trade["shares"])
+        self.live_cost_open_n = max(self.live_cost_open_n - done, 0)
+        if done:
+            kept = self.store.get(self.LIVE_COST_KEY)
+            kept = kept if isinstance(kept, dict) else {"told": True}
+            self.store.put(self.LIVE_COST_KEY, {**kept, "n": int(kept.get("n") or 0) + done, "less": round(float(kept.get("less") or 0) + less, 6)})
+
+    def live_cost_line(self) -> str:
+        """/diag: how the takers' real costs stand ("" with nothing read and nothing to read)."""
+        kept = self.store.get(self.LIVE_COST_KEY)
+        n, less = (int(kept.get("n") or 0), float(kept.get("less") or 0)) if isinstance(kept, dict) else (0, 0.0)
+        if not n and not self.live_cost_open_n:
+            return ""
+        return (f"吃单成本：{n:,} 笔已按 Predict 成交记录改成真实成交价（合计少 {money(less).lstrip('+')}）"
+                + (f"，还有 {self.live_cost_open_n:,} 笔按限价记、等读成交记录" if self.live_cost_open_n else "")
+                + (f"；上次读取失败：{core.brief_error(self.live_cost_error, 80)}" if self.live_cost_error else ""))
 
     @staticmethod
     def live_took_cost(trade: dict) -> None:
@@ -5297,8 +5487,7 @@ class LiveBot(core.Bot):
         for key in [k for k in errors if k not in failed and k not in untold]:
             errors.pop(key, None)
             gone += 1
-        pace = max([self.LIVE_NOTE_SECONDS, *self.LIVE_NOTE_EVERY.values()])
-        for key in [k for k, at in self.live_noted.items() if now - at > pace]:
+        for key in [k for k, at in self.live_noted.items() if now - at > self.LIVE_NOTE_EVERY.get(k, self.LIVE_NOTE_SECONDS)]:  # (each by its own pace)
             self.live_noted.pop(key, None)
             gone += 1
         markets = getattr(self.live, "markets", None)
@@ -5376,6 +5565,10 @@ class LiveBot(core.Bot):
         if self.live_late_checked != checked:  # 1.154.9: the minute's positions check ran in this step — how long it held it (/diag)
             pages = (getattr(self.live.api, "paged_stats", None) or {}).get("/positions", (0, 0))[0]
             self.live_late_last = {"s": time.monotonic() - started, "pages": pages}
+        try:
+            self.live_cost_tick(now_ms)  # 1.155.50: the takers' real prices (their limit until then), read beside the step
+        except Exception as error:
+            self.live_note_error(f"核对吃单成本失败：{core.clean_error(error) or type(error).__name__}")
         self.live_redeem_tick(now_ms)  # also on its own timer (live_redeem_loop): the step is not the only way a round starts
 
     def live_renew_auth(self) -> None:
@@ -6347,6 +6540,15 @@ class LiveBot(core.Bot):
     LIVE_ADOPT_WAIT_MS = 10 * 60_000           # ...and how long after the newest ended those records get before the fill is guessed onto the newest
     LIVE_ADOPT_RECHECK_MS = 2 * 3_600_000      # ...and how long a guess is checked against the other orders' records
     LIVE_LATE_FILLS_GRACE_MS = 15_000          # ...and not before this long after their end: the positions list follows the matching a little late
+
+    LIVE_COST_KEY = "live:cost-read"           # 1.155.50 (live_cost_round): {"n": takers' records costed at their real price so far, "less": USDT that came off, "told"}
+    LIVE_COST_FIRST_MS = 150_000               # ...the first look this long after a start...
+    LIVE_COST_LOOK_MS = 60_000                 # ...then one a minute...
+    LIVE_COST_EVERY_MS = 10_000                # ...and one read this often while more than a batch is due (1,300 takers: nine minutes)
+    LIVE_COST_BATCH = 25                       # orders a read (Predict's most)
+    LIVE_COST_WAITS_MS = (60_000, 300_000, 1_800_000, 21_600_000)  # an order its matches do not account for: asked again after these, the last one from then on
+    LIVE_COST_APART = 0.02                     # shares a record and its matches may differ by (an order is signed in whole hundredths of a share)
+    LIVE_COST_TELL = 20                        # a first look that finds this many is a backlog: told once when it is done
 
     LIVE_TRIM_MAX = 0.05                       # a holding short of the records by more than this share is not a fee: left as it is (noted on the page)
 
@@ -8037,7 +8239,8 @@ class LiveBot(core.Bot):
                         self.live_fee_more(trade, now_ms)
             if trade.get("filled") is None:
                 trade["filled"], trade["fill_fair"] = now_ms, fair
-            self.live_notify(f"✅ 成交：{trade['item']} {trade['label']} {core.cents(float(trade['price']))}×{new:g} 份"
+            most = "≤" if not trade.get("maker") and trade.get("cost_confirmed") is False else ""  # (1.155.50: at its limit until its matches are read)
+            self.live_notify(f"✅ 成交：{trade['item']} {trade['label']} {most}{core.cents(float(trade['price']))}×{new:g} 份"
                              f"（累计 {filled:g}/{order:g}，订单 #{st.get('order_id')}）")
             # 1.150.0: read after the market's result (the record lapsed at 0 shares): settled on that result now. Only as shares
             # land — every caller saves a record whose shares grew; a read that shows nothing new changes nothing here
@@ -12589,7 +12792,7 @@ class LiveBot(core.Bot):
         (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
         none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end. 1.155.47:
         and any client's sign-in renewed beside its requests (PredictApi.renew_beside)."""
-        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping")]
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping", "live_cost_task")]
         own += [task for task in PredictApi.RENEWALS if task.get_loop() is asyncio.get_running_loop()]
         return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
