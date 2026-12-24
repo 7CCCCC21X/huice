@@ -3136,7 +3136,7 @@ class ReadAhead:
         self.fd = -1  # the store's file (descriptor)
         self.jobs: dict[str, collections.deque] = {}  # "file" / "pairs" / "archive" -> its pieces still to be read, once the first thread came to it
         self.lock = threading.Lock()
-        self.pieces = 0  # ...read so far
+        self.pieces = 0  # ...begun so far
         self.left = 0
         self.closing = False
         self.done = threading.Event()
@@ -3203,11 +3203,10 @@ class ReadAhead:
                         if what not in self.jobs:
                             self.jobs[what] = collections.deque()  # (whatever happens: tried once)
                             self.jobs[what].extend(self.split(what, conn))
-                        piece = self.jobs[what].popleft() if self.jobs[what] else None
-                    if piece is None:
-                        break
+                        if not self.jobs[what]:
+                            break
+                        piece, self.pieces = self.jobs[what].popleft(), self.pieces + 1
                     self.read(what, piece, conn)
-                    self.pieces += 1
         except Exception as error:  # (no such table yet, a file that does not read: the start's own read says so, if it is one)
             LOG.info("启动预读有一路停了（不影响启动，只是慢一点）：%s", clean_error(error) or type(error).__name__)
         finally:
