@@ -431,6 +431,7 @@ async def without_the_counts() -> None:
                 assert (("归档的 9,000 条旧记录" if many > 0 else "归档的旧记录") in note) if ahead else not note, note
                 web.cache.clear(); web.built.clear(); made.clear()
                 misses = getattr(bot, "review_misses", 0)
+                await asyncio.sleep(0)  # (the warm-up before it given back by its name: a loop's turn after its end — asked in that very turn, the ended one was found)
                 await web.warm_for(PATH, "")
                 assert name in web.cache and getattr(bot, "review_misses", 0) == misses
                 assert made == (["review-steps"] if ahead else [threading.current_thread().name]), (many, made)
