@@ -453,6 +453,30 @@ def plain_ws_hosts(urls: Any) -> list[str]:
     return out
 
 
+DEFAULT_QUOTE_JUMP = "0.3,1"
+QUOTE_JUMP_MAX = 20.0
+
+
+def parse_quote_jump(text: str) -> tuple[float, float]:
+    """QUOTE_JUMP_PERCENT: "0.3,1" -> (0.3, 1.0): a live price that steps further than so many % from the one in hand — an index's, a
+    stock's — is borne out before anything is priced on it (JumpGuard, 1.155.49); one number: both; off / none, or a 0: never."""
+    words = [w for w in re.split(r"[,，;；、\s]+", str(text or "").strip().lower().replace("%", "").replace("％", "")) if w]
+    if words and words[0] in {"off", "none", "关"} and len(words) == 1:
+        return 0.0, 0.0
+    try:
+        values = [float(w) for w in words]
+    except ValueError:
+        values = []
+    if len(values) not in (1, 2) or not all(math.isfinite(v) and 0 <= v <= QUOTE_JUMP_MAX for v in values):
+        raise ValueError(f"QUOTE_JUMP_PERCENT（行情一下跳多少就先核对）写成 指数,个股 两个百分数，例如 {DEFAULT_QUOTE_JUMP}；每个 0～{QUOTE_JUMP_MAX:g}，0 或 off = 不核对")
+    return values[0], values[-1]
+
+
+def quote_jump_text(limits: tuple[float, float]) -> str:
+    """QUOTE_JUMP_PERCENT as the variable is written: "0.3,1", or off."""
+    return f"{limits[0]:g},{limits[1]:g}" if any(limits) else "off"
+
+
 def bounded_int(env: dict[str, str], key: str, default: int, low: int, high: int) -> int:
     try:
         value = int(env.get(key, str(default)))
@@ -1692,6 +1716,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("SIM_NO_ODDS_WITHDRAW_MINUTES", "概率暂缺多久撤单（分钟）", "0～1440：卡片的概率暂缺（如上证卡周末 A50 休市、行情断流）或暂不建议持续这么多分钟后，这个市场挂着的单撤掉（低价挂单也撤），概率回来再按新公平价重挂；没有概率时本来就不开新单；0 = 不撤、挂着等。收盘前最后一段（“收盘前最后一段的门槛”）里不等：净优势不够那个门槛的当场撤"),
     ("SIM_MAX_FAIR_CENTS", "公平价最多按多少计（¢）", "50～100：这一边的公平价高于这个数时按这个数算净优势——模型再自信也只信到这里（出事时 95¢ 也能归零），接近必然的一边只在价格低到上限之下仍留足门槛时才吃、才挂：公平价 99.6¢、卖1 85¢，按 95 − 85.3 = 9.7¢ 判；100 = 按模型的公平价"),
     ("PROB_BIG_MOVE_SIGMAS", "大波动日放宽 σ（倍日 σ）", "0～10：指数 / 个股日涨跌卡片，今日相对参考收盘的涨跌幅超过这么多倍日 σ 时，剩余时段的 σ 按超出的比例放大（最多 2 倍，连续变化）：日 σ 来自 40 根日收盘，对当天的波动没有反应，大跌日里“跌 99.6¢”这种过度自信的公平价会被压回 90–97¢；0 = 关"),
+    ("QUOTE_JUMP_PERCENT", "行情一下跳多少就先核对（%）", "写成 指数,个股 两个百分数，默认 0.3,1：恒指、上证、KOSPI（和恒指期货、A50）的现价一下跳了 0.3% 以上、个股现价一下跳了 1% 以上时，"
+     "先不按它下单，马上问第二个行情源：对得上就照用（通常多花 0.2 秒左右）；对不上就停这张卡、撤掉它挂着的单，直到两边一致；没有第二个源的（海力士、期货）要它自己连着 3 秒这样报才用。每个 0～20，0 或 off = 不核对"),
     ("SIM_TAKER_SWEEP_SHARES", "吃单一次最多吃光多少份", "0～10000000：封顶价之下的卖单不止一档时一张单全吃掉（公平价 50¢，20¢ 和 30¢ 的卖单都够优势就一起吃），最多这么多份、不少于每次的份数；组上限或真实交易风控容不下这么多时退回按每次份数买；0 = 只按每次份数买"),
     ("SIM_TAKER_HOLD_SECONDS", "吃单前净优势至少连续保持多少秒", "0～600：卖1 要连续这么多秒都在封顶价之下（每次看都够优势、买得到）才吃，中途一次不够就重新计时：币安一根插针把公平价推上去又回来的那一两秒不吃；0 = 一够就吃"),
     ("SIM_TAKER_HOLD_RANGE_SECONDS", "价格阶梯吃单前净优势至少连续保持多少秒", "0～600：价格阶梯（BTC / ETH 等按币安现货实时定价的各档）单独按这个秒数，不按上一项：几十个档位的盘口每分钟才刷一次，一根插针推出的假优势要等更久才露馅；0 = 一够就吃"),
@@ -2030,6 +2056,7 @@ class Config:
     sim_taker_hold: float = 0.0                # SIM_TAKER_HOLD_SECONDS: a taker buys only once its side has been buyable at every look for this long (a price wick is not); 0 = at once
     sim_taker_hold_range: float = 30.0         # SIM_TAKER_HOLD_RANGE_SECONDS: ...on a price ladder (the crypto levels: priced from every trade, their books refreshed by the minute)
     sim_max_fair: float = 0.95                 # SIM_MAX_FAIR_CENTS: the trader judges a side by its fair price at most this high (the tail a normal model cannot see); 1 = as the card says
+    quote_jump: tuple[float, float] = (0.3, 1.0)  # QUOTE_JUMP_PERCENT (1.155.49): an index's / a stock's live price that steps further than so many % at once is borne out first (JumpGuard); 0 = never
     sse_sigma_extra: float = 1.0               # SSE_SIGMA_EXTRA (1.154.69; 1.154.79: 1, the 1.5 withdrawn): the SSE card's in-session σ times this on top of SIGMA_CALIB's factor (Bot.sse_odds)
     # SIM_MARKET_BLEND (1.154.79): (card key, weight) — the trader judges that card's sides by its fair price taken this far toward the
     # market's own (Bot.sim_fair: market_view); none listed = the model alone
@@ -2354,6 +2381,7 @@ class Config:
             sim_taker_hold_range=parse_bounded(e, "SIM_TAKER_HOLD_RANGE_SECONDS", "30", 0, 600),
             sim_max_fair=parse_bounded(e, "SIM_MAX_FAIR_CENTS", "95", 50, 100) / 100,
             big_move_sigmas=parse_bounded(e, "PROB_BIG_MOVE_SIGMAS", "1.5", 0, 10),
+            quote_jump=parse_quote_jump(e.get("QUOTE_JUMP_PERCENT") or DEFAULT_QUOTE_JUMP),
             sse_sigma_extra=parse_bounded(e, "SSE_SIGMA_EXTRA", "1", 1, 3),
             sim_market_blend=parse_market_blend(e["SIM_MARKET_BLEND"]) if "SIM_MARKET_BLEND" in e else DEFAULT_SIM_MARKET_BLEND,
             sim_after_hours_max_shares=parse_bounded(e, "SIM_AFTER_HOURS_MAX_SHARES", "300", 0, 10_000_000),
@@ -4149,7 +4177,7 @@ class JumpGuard:
 
     def far(self, kind: str, price: D, base: D | None) -> bool:
         limit = self.limits(kind)
-        return bool(limit and base and base > 0 and abs(percent(price, base)) > limit)
+        return bool(limit and base and base > 0 and abs(float(percent(price, base))) > limit)  # (as floats: 0.300 is not over 0.3)
 
     def why(self, stream: str) -> str:
         """What a card priced on ``stream`` says while its price is in doubt ("" = it is not)."""
@@ -4223,6 +4251,11 @@ class JumpGuard:
             return None  # settled meanwhile, by a read beside this one: the next round looks again
         got = self.judge(stream, what, doubt, q, base, others)
         return got if got is q or got is not None and not self.far(kind, got.last, base) else None
+
+    def longest(self) -> tuple[float, str]:
+        """The doubt that has stood the longest: its seconds, and what its card says ((0, "") = none)."""
+        now = time.monotonic()
+        return max(((now - doubt.at, doubt.text) for stream, doubt in self.doubts.items() if self.why(stream)), default=(0.0, ""))
 
     def line(self) -> str:
         """/diag's line ("" while there was nothing)."""
@@ -16816,6 +16849,8 @@ CONTROL_FORMS: dict[str, dict] = {
     "SIM_TAKER_HOLD_SECONDS": {"kind": "number", "group": "策略", "presets": ["0", "2", "3", "5", "10", "30"], "unit": "秒", "zero": "一够就吃"},
     "SIM_TAKER_HOLD_RANGE_SECONDS": {"kind": "number", "group": "策略", "presets": ["0", "5", "10", "30", "60", "120"], "unit": "秒", "zero": "一够就吃"},
     "SIM_MAX_FAIR_CENTS": {"kind": "number", "group": "策略", "presets": ["90", "95", "97", "99", "100"], "unit": "¢"},
+    "QUOTE_JUMP_PERCENT": {"kind": "text", "group": "高级", "presets": ["0.3,1", "0.5,2", "off"], "unit": "",
+                           "captions": {"0.3,1": "指数 0.3%、个股 1%", "0.5,2": "指数 0.5%、个股 2%", "off": "不核对"}},  # 1.155.49
     "PROB_BIG_MOVE_SIGMAS": {"kind": "number", "group": "高级", "presets": ["0", "1", "1.5", "2", "3"], "unit": "σ", "zero": "关"},
     "SIM_AFTER_HOURS_MAX_SHARES": {"kind": "number", "group": "策略", "presets": ["0", "100", "200", "300", "500", "1000"], "unit": "份", "zero": "不限"},
     "SIM_OPEN_QUIET_MINUTES": {"kind": "number", "group": "策略", "presets": ["0", "1", "3", "5", "10"], "unit": "分钟", "zero": "不限"},
@@ -29682,7 +29717,7 @@ class Bot:
         close_ms = int(dt.datetime.combine(today, CALENDAR.close_time(ticker.market, today), tz).timestamp() * 1000)
         if now_ms < close_ms + CLOSE_SETTLE_MS.get(ticker.market, 60_000):
             return
-        if self.jumps.why(self.stocks.stream(symbol)):
+        if self.doubted(StockMarket.stream(symbol)):
             return  # 1.155.49: the closing auction's print is being borne out — the one before it is not the close
         live, why = self.stocks.live_quote(symbol, now_ms)  # None once the close is final (+15 min): keep the last one
         if live is None:
@@ -30205,14 +30240,26 @@ class Bot:
             stream = "上证" if odds.direct else "A50"
         else:
             stream = "" if not odds.direct else "KOSPI" if key == "KOSPI" else StockMarket.stream(key)
-        return self.jumps.why(stream) if stream else ""
+        return self.doubted(stream)
+
+    def lead_doubt(self, mkt: "UpDownMarket", now_ms: int) -> str:
+        """1.155.49 (JumpGuard): why the exchange price leading a 15-minute stock card (LEAD_QUOTE) is not traded on right now ("" = it
+        is, or the index alone prices the card): the card stands on the print before the one in doubt."""
+        if not isinstance(mkt, IndexUpDownMarket) or not mkt.effective(now_ms)[1]:
+            return ""
+        return self.doubted(StockMarket.stream(mkt.spec.symbol))
+
+    def doubted(self, stream: str) -> str:
+        """JumpGuard.why of ``stream`` ("" = its price stands, or nothing is checked)."""
+        return self.jumps.why(stream) if stream and self.jumps is not None else ""
 
     def quote_doubted(self, stream: str) -> None:
         """A live price came into doubt, or its source took it back (JumpGuard): its card is looked at now — the price in hand did not
         move, so nothing else would wake it, and what rests at that price is to come off."""
         key = "HSI" if stream.startswith("恒指") else "SSE" if stream in ("上证", "A50") else stream.rpartition(":")[2]
+        led = {name for name, mkt in self.updowns.items() if getattr(mkt, "lead_code", "") and mkt.spec.symbol == key}  # (its 15-minute cards)
         try:
-            self.priced({key}, now=True)
+            self.priced({key, *led}, now=True)
         except Exception as error:
             self.log_limited("quote-doubt", f"{stream} 的报价在核对，当场看这张卡时出错：{clean_error(error) or type(error).__name__}")
 
@@ -30578,6 +30625,8 @@ class Bot:
         category shows one) must be the same opening close we read from Binance."""
         hold = mkt.advice_problem(odds, now_ms)
         index = isinstance(mkt, IndexUpDownMarket)
+        if index and not hold and not odds.settled:
+            hold = self.lead_doubt(mkt, now_ms)  # 1.155.49
         if index and not hold:
             hold = self.window_title_problem(mkt.spec)  # the window Predict names must be the one the slug was read as
         if index and not hold and not odds.settled:
@@ -31154,7 +31203,8 @@ class Bot:
                                      self.edge_need(mkt.model_swing(odds)), self.updown_hold(mkt, odds, now_ms)[0], ("涨", "跌"),
                                      self.updown_settle(mkt.spec),
                                      self.evidence(lambda mkt=mkt, odds=odds: self.market_evidence("updown", now_ms, mkt=mkt, odds=odds)),
-                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.updown_line_problem(mkt, odds))))
+                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.lead_doubt(mkt, now_ms)
+                                                                            or self.updown_line_problem(mkt, odds))))
         for fm in self.flips.values():
             if only is not None and fm.spec.key != only:
                 continue
@@ -36663,6 +36713,7 @@ class Bot:
                   "SIM_TAKER_MAX_SHARES": plain(c.sim_taker_max_shares), "SIM_TAKER_SWEEP_SHARES": plain(c.sim_taker_sweep),
                   "SIM_TAKER_HOLD_SECONDS": f"{c.sim_taker_hold:g}", "SIM_TAKER_HOLD_RANGE_SECONDS": f"{c.sim_taker_hold_range:g}",
                   "SIM_MAX_FAIR_CENTS": f"{c.sim_max_fair * 100:g}", "SIM_AFTER_HOURS_MAX_SHARES": plain(c.sim_after_hours_max_shares),
+                  "QUOTE_JUMP_PERCENT": quote_jump_text(c.quote_jump),  # 1.155.49
                   "PROB_BIG_MOVE_SIGMAS": f"{c.big_move_sigmas:g}", "SSE_SIGMA_EXTRA": f"{c.sse_sigma_extra:g}", "LEAD_QUOTE": c.lead_quote,
                   "SIM_MARKET_BLEND": market_blend_text(c.sim_market_blend) or "none",
                   "SIM_OPEN_QUIET_MINUTES": str(c.sim_open_quiet_minutes), "SIM_NO_ODDS_WITHDRAW_MINUTES": str(c.sim_no_odds_withdraw),
@@ -37907,6 +37958,8 @@ class Bot:
         if cooling:
             lines.append("⏸️ 暂时排到最后的源（连续失败；其余源优先，全部失败时仍会尝试）")
             lines.extend(cooling)
+        if self.jumps is not None and (jumped := self.jumps.line()):  # 1.155.49
+            lines.append(jumped)
         lines.append("📌 当前使用中的数据")
         if self.config.sse_index:
             close = self.cn.close
@@ -38777,6 +38830,7 @@ class Bot:
     ON_THE_SECOND = frozenset({"股票实时", "恒指期货", "KOSPI", "上证/A50"})  # the jobs whose rounds begin REFERENCE_TICK apart (reference_loop)...
     ON_THE_SECOND_MIN = 0.2                  # ...with this much rest after a round at the least...
     ON_THE_SECOND_EDGE = 0.02                # ...and this much past the second
+    jumps: JumpGuard | None = None  # 1.155.49: the one guard of every feed's (set in __init__)
     QUOTE_KEYS = {"恒指期货": ("HSI",), "KOSPI": ("KOSPI",), "上证/A50": ("SSE",)}  # an index feed's job -> the book keys of the cards taken on its price
 
     def quote_mark(self, name: str) -> dict[str, D]:

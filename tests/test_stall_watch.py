@@ -315,6 +315,39 @@ class Watch(unittest.IsolatedAsyncioTestCase):
         self.assertIn("上证指数（决策，9 分钟里 3 次：TypeError：", said[0])
         bot.store.close()
 
+    async def test_a_price_that_stays_in_doubt(self):
+        """1.155.49 (JumpGuard): a live price a second source does not bear out holds its card; said once it has lasted a minute."""
+        bot, run = await self.trading()
+        quote = lambda price, source: m.IndexQuote("x", m.D(price), None, None, None, None, bot.market.now, source, fetched_ms=bot.market.now)
+        wild = [True]
+
+        async def reading(at):  # (every 5 s: a doubt its source has not repeated for ten is over)
+            await run(at)
+            await bot.jumps.take("恒指现货", "恒指现货", "index", quote("25482" if wild[0] else "24741", "新浪"), m.D("24740"), lambda: self.answer([quote("24739", "腾讯")]))
+
+        self.assertEqual(await over(bot, 1, reading, every=5), [], "seconds of it: the page and /diag say so")
+        said = await over(bot, 30, reading, every=5)
+        self.assertEqual([round(at * 60) for at, _ in said], [5], said)  # (first seen five seconds in, a minute ago now)
+        self.assertEqual(said[0][1], "⚠️ 有行情突然跳得很大，已经 1 分钟没对上：恒指现货 新浪 报 25,482、腾讯 同时报 24,739，对不上，先不下单。"
+                                     "这张卡挂着的单已撤，别的卡照常；对上了会自动接着做，好了会告诉你")
+        wild[0] = False
+        said = await over(bot, 2, reading, every=5)
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0][1].startswith("✅ 之前对不上的行情又对上了"), said)
+        self.assertEqual(bot.stall_trader(bot.market.now)[4][1:3], (0.0, True))
+        # nothing real on: nobody is told
+        bot.config = dataclasses.replace(bot.config, live_mode="off")
+        for _, trade in list(bot.sim_trades().items()):
+            trade.pop("live", None)
+        wild[0] = True
+        self.assertEqual(await over(bot, 70, reading, every=5), [])
+        self.assertTrue(bot.jumps.longest()[1])
+        bot.store.close()
+
+    @staticmethod
+    async def answer(quotes):
+        return quotes
+
     async def test_a_card_waiting_for_its_hour_is_not_taken_as_told(self):
         """A second card fails soon after the first was told: its line waits for the hour of its kind — and is not lost when another
         part's trouble is told meanwhile."""

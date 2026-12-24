@@ -4365,14 +4365,14 @@ class LiveBot(core.Bot):
     # looking. The watchdog looks twice a minute; a part not in order for this long is told in the private chat whatever LIVE_NOTIFY
     # says ("stall" in LIVE_NOTE_MUST), each kind once an hour at the most, and once more when it goes on again; what was said to go on
     # and then stands still for STALL_RETOLD_S is told within the hour too: the last word on a part is not a wrong "恢复了" for long
-    STALL_AFTER_S = {"store": 30.0, "rows": 30.0, "login": 300.0, "sync": 180.0, "step": 300.0, "card": 300.0, "ledger": 60.0, "snapshot": 180.0, "scan": 300.0}
+    STALL_AFTER_S = {"store": 30.0, "rows": 30.0, "login": 300.0, "sync": 180.0, "step": 300.0, "card": 300.0, "quotes": 60.0, "ledger": 60.0, "snapshot": 180.0, "scan": 300.0}
     STALL_FIRST_SNAPSHOT_S = 600.0   # ...a start's first account snapshot: minutes of pages with thousands of orders open
     STALL_NOTE_S = 3600.0            # a kind is told again this long after it was last told, at the soonest...
     STALL_RETOLD_S = 900.0           # ...or once it has stood still this long again after it was said to go on...
     STALL_CARD_AGAIN_S = 6 * 3600.0  # ...and the same failing cards after this long: a defect stays until the next version
     STALL_STEADY_S = 120.0           # the pre-open mode started again by itself: said once it has run this long, twice as long for each end before it within the hour
     STALL_BACK = {"store": "机器人的数据库又写得进了，之前没写进的都已补写", "rows": "之前写不进数据库的记录都写进去了",
-                  "login": "Predict 登录恢复了", "sync": "原策略的订单核对恢复了", "step": "原策略的定时检查恢复了", "card": "之前反复出错的卡已 5 分钟没再出错",
+                  "login": "Predict 登录恢复了", "sync": "原策略的订单核对恢复了", "step": "原策略的定时检查恢复了", "quotes": "之前对不上的行情又对上了", "card": "之前反复出错的卡已 5 分钟没再出错",
                   "ledger": "预挂的记录写入恢复了", "snapshot": "预挂的账户读取恢复了", "scan": "预挂的新场次读取恢复了"}  # what is said when it goes on again
 
     @staticmethod
@@ -4432,7 +4432,10 @@ class LiveBot(core.Bot):
         faults = self.stall_faults() if steps else []
         card = ("card", max((time.monotonic() - row["since"] for row in faults), default=0.0), steps,
                 f"⚠️ 有 {len(faults)} 处反复出错，已单独跳过，别的照常：{self.card_faults_text(faults)}。跳过时它的这部分不做，原因看 /diag" if faults else "")
-        return [login, sync, step, card]
+        lasted, words = self.jumps.longest() if self.jumps is not None else (0.0, "")  # 1.155.49 (JumpGuard)
+        quotes = self.stall_look("quotes", now_ms, steps, int(now_ms - lasted * 1000), lambda span: (
+            f"⚠️ 有行情突然跳得很大，已经 {span}没对上：{words}。这张卡挂着的单已撤，别的卡照常；对上了会自动接着做，好了会告诉你"))
+        return [login, sync, step, card, quotes]
 
     def stall_preopen(self, now_ms: int) -> list[tuple[str, float, bool, str]]:
         """The pre-open mode's three: its records written, its account snapshot read, its listings answered — none of them while it does
