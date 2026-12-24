@@ -4281,6 +4281,7 @@ class PriceDoubt:
     text: str       # what the card says meanwhile
     first: bool = False  # no price was in hand: it is measured by yesterday's close
     told: bool = False   # not settled at once: the card was looked at for it, and what rests on it is withdrawn (JumpGuard.tell)
+    against: float = 0.0  # when another source was last read at the old price (monotonic; 0 = none was)
 
 
 class JumpGuard:
@@ -4293,10 +4294,11 @@ class JumpGuard:
         one more request, some 0.2 s;
       - while another source's quote, stamped no earlier than the print in doubt, still stands at the old price: not at all — until
         the two agree, or the first is back;
-      - with no other source to ask, or none newer than the print: by itself, once the source has printed there anew and ALONE_S has
-        passed; OLDER_S after it was first seen in any case.
+      - with no other source to ask: by itself, once the source has printed there anew and ALONE_S has passed. OLDER_S after it was
+        first seen where the other's print is older than its own, and after the other's last word where that one did contradict it.
     Meanwhile the price in hand stays and the card sends nothing new (Bot.odds_items); what rests on it is withdrawn too unless the
-    second source settles it within SOON_S (an order pulled and placed again a moment later has lost its place for nothing).
+    second source settles it within SOON_S (an order pulled and placed again a moment later has lost its place for nothing). So it
+    stands until the next word of its source, however long that takes (stands): the last one was that the price in hand is wrong.
     With no current price in hand — a start, the day's first print, after an outage — nothing has jumped: the print is measured by
     yesterday's close where another source can be asked, and held back only while that one contradicts it; else taken, as before.
     A feed on its own (no Bot) has no guard and takes what it reads, as before."""
@@ -4305,7 +4307,9 @@ class JumpGuard:
     ALONE_S = 3.0
     OLDER_S = 20.0    # (Sina's KOSPI, the slowest second source: a print every 10 s, first seen 6 s after its time)
     FRESH_MS = 2_000  # two feeds' stamps of one moment differ by this much at the most
-    LAPSE_S = 10.0    # a doubt its source has not repeated for this long is over (the source fails, or is not asked any more)
+    LAPSE_S = 10.0    # its source silent this long, a doubt is over if another has been read at the old price since...
+    KEPT_S = 3600.0   # ...and else stands: every source failing, or read this seldom (QUOTE_REFRESH_SECONDS; the Hang Seng's timed
+    #                   feeds half a minute after a failed round). An hour on, no price in hand is current while its market trades
 
     def __init__(self, limits: Any, changed: Any = None):
         self.limits, self.changed = limits, changed or (lambda stream: None)
@@ -4316,10 +4320,13 @@ class JumpGuard:
         limit = self.limits(kind)
         return bool(limit and base and base > 0 and abs(float(percent(price, base))) > limit)  # (as floats: 0.300 is not over 0.3)
 
+    def stands(self, doubt: PriceDoubt) -> bool:
+        return time.monotonic() - doubt.said <= (self.LAPSE_S if doubt.against > doubt.said else self.KEPT_S)
+
     def why(self, stream: str) -> str:
         """What a card priced on ``stream`` says while its price is in doubt ("" = it is not)."""
         doubt = self.doubts.get(stream)
-        return doubt.text if doubt is not None and time.monotonic() - doubt.said <= self.LAPSE_S else ""
+        return doubt.text if doubt is not None and self.stands(doubt) else ""
 
     def gone(self, stream: str) -> str:
         """why, where what rests on the card is to be withdrawn as well: the doubt was not settled at once."""
@@ -4346,15 +4353,22 @@ class JumpGuard:
         None where none is current; q is measured by ``close`` then (yesterday's; None: not at all)."""
         old, now, first = self.doubts.get(stream), time.monotonic(), base is None
         base = close if first else base
-        if old is not None and now - old.said > self.LAPSE_S:
+        if old is not None and not self.stands(old):
             del self.doubts[stream]
             old = None
+        there = old is not None and bool(base) and abs(q.last - old.price) <= abs(q.last - base)  # q bears the print in doubt out, not the price in hand
+        if there and old.source != q.source:
+            self.over(stream, what, f"{q.source} 也是 {fmt(q.last)}，已采用")  # (its own source does not answer now: two have it all the same)
+            return None
         if not self.far(kind, q.last, base):
             if old is not None and old.source == q.source:
-                self.over(stream, what, f"{q.source} 又回到 {fmt(q.last)}，没有采用那一笔", refused=True)
+                back = bool(base) and not there  # (else: the limit was changed, or no price in hand is current any more)
+                self.over(stream, what, f"{q.source} 又回到 {fmt(q.last)}，没有采用那一笔" if back else f"{q.source} 现在报 {fmt(q.last)}，不用再核对，已采用", refused=back)
                 self.changed(stream)
+            elif old is not None and q.quoted_ms >= old.quoted_ms - self.FRESH_MS:
+                old.against = now
             return None
-        if old is None or old.source != q.source or abs(q.last - old.price) > abs(q.last - base):  # (a move further the same way is the same doubt)
+        if not there:  # (a move further the same way is the same doubt)
             text = (f"{what} {q.source} {'报' if first else '突然报'} {fmt(q.last)}（{'昨收' if first else '刚才'} {fmt(base)}，"
                     f"差 {percent(q.last, base):+.2f}%），正在核对，先不下单")
             old = self.doubts[stream] = PriceDoubt(q.last, q.source, q.quoted_ms, now, now, text, first)
@@ -4377,16 +4391,19 @@ class JumpGuard:
     def judge(self, stream: str, what: str, doubt: PriceDoubt, q: Any, base: D, others: list) -> Any:
         """q, borne out; another source's quote to stand in for the price in hand; or None (it stays, the doubt too). ``base``: the
         price q was measured by."""
-        waited = time.monotonic() - doubt.at
+        now = time.monotonic()
         for other in others:
             if abs(other.last - q.last) <= abs(other.last - base):
                 self.over(stream, what, f"{other.source} 也是 {fmt(other.last)}，已采用")
                 return q
         for other in others:
             if other.quoted_ms >= doubt.quoted_ms - self.FRESH_MS:
+                doubt.said = doubt.against = now  # (read together: neither is the last word)
                 doubt.text = f"{what} {q.source} 报 {fmt(q.last)}、{other.source} 同时报 {fmt(other.last)}，对不上，先不下单"
                 return other
-        if doubt.first or waited >= self.OLDER_S or (not others and waited >= self.ALONE_S and q.quoted_ms > doubt.quoted_ms):
+        waited = now - max(doubt.at, doubt.against)  # (one failed read of the source that contradicts it is no word for it)
+        if waited >= self.OLDER_S or not doubt.against and (
+                doubt.first or not others and waited >= self.ALONE_S and q.quoted_ms > doubt.quoted_ms):
             self.over(stream, what, "没有别的行情源能核对，" + ("手里也没有价，已采用" if doubt.first else "它一直这样报，已采用"))
             return q
         return None
@@ -4422,9 +4439,9 @@ class JumpGuard:
         return got if got is q or got is not None and not self.far(kind, got.last, base) else None
 
     def longest(self) -> tuple[float, str]:
-        """The doubt that has stood the longest: its seconds, and what its card says ((0, "") = none)."""
-        now = time.monotonic()
-        return max(((now - doubt.at, doubt.text) for stream, doubt in self.doubts.items() if self.why(stream)), default=(0.0, ""))
+        """The doubt its source has gone on giving the longest: for how many seconds, and what its card says ((0, "") = none). (A source
+        silent since, or a session over, is not two prices that differ: nothing is said about it.)"""
+        return max(((doubt.said - doubt.at, doubt.text) for stream, doubt in self.doubts.items() if self.why(stream)), default=(0.0, ""))
 
     def line(self) -> str:
         """/diag's line ("" while there was nothing)."""

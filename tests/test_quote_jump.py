@@ -213,8 +213,22 @@ async def guard(clock) -> None:
     q = quote("100.2")
     assert await take(q) is q and g.why("s") == "" and told == ["s", "s"] and g.longest() == (0.0, "")
     assert "又回到 100.2，没有采用那一笔" in g.line() and "其中 1 次没有采用" in g.line() and "停了 80.0 秒" in g.line(), g.line()
-    # nobody else to ask: by itself, once it has printed there anew and three seconds are over
+    # the one that contradicts it misses a read: no word for the print — twenty seconds without one are
+    others[:] = [quote("100.1", "乙")]
+    assert await take(quote("97")) is others[0]
     others.clear()
+    for n in range(1, 20):
+        clock.t += 1
+        assert await take(quote("97", ms=NOW + n * 1000)) is None and "对不上" in g.why("s"), n
+    others[:] = [quote("100.1", "乙", NOW + 19_000)]
+    assert await take(quote("97", ms=NOW + 19_000)) is others[0], "...and there it is again"
+    others.clear()
+    clock.t += 19.5
+    assert await take(quote("97", ms=NOW + 39_000)) is None
+    clock.t += 0.5
+    q = quote("97", ms=NOW + 39_000)
+    assert await take(q) is q and "没有别的行情源能核对，它一直这样报，已采用（停了 39.0 秒）" in g.line(), g.line()
+    # nobody else to ask: by itself, once it has printed there anew and three seconds are over
     assert await take(quote("97")) is None and g.why("s") == "某指数 甲 突然报 97（刚才 100，差 -3.00%），正在核对，先不下单", g.why("s")
     clock.t += 5
     assert await take(quote("97")) is None, "the same print again bears nothing out"
@@ -267,29 +281,78 @@ async def guard(clock) -> None:
     async def broken():
         raise RuntimeError("x")
     assert await g.take("s", "某指数", "index", quote("97"), D("100"), broken) is None and g.why("s")
-    # a doubt nobody repeats is over by itself (its source failing, or not asked any more): the card goes on at the price in hand
-    clock.t += 10
-    assert g.why("s")
-    clock.t += 0.1
+    # its source silent after it, and nobody else heard: the last word there is says the price in hand is wrong — the card stands still until
+    # one of them answers, an hour at the most. (No news of two prices that differ, though: longest is by how long its source went on)
+    clock.t += 3600
+    assert g.why("s") and g.gone("s") and g.longest()[0] == 0
+    clock.t += 0.5
     assert g.why("s") == "" and g.longest() == (0.0, "")
     began = clock.t
     others.clear()
     assert await take(quote("97")) is None and g.doubts["s"].at == began, "...and the next one is a doubt of its own"
     g.doubts.clear()
-    # another source at the old price: its quote is taken, and the first one's doubt is not over for it — only its own word is, or time
+    # another source at the old price: its quote is taken, and the first one's doubt is not over for it at once — only its own word is, or time
     assert await take(quote("97")) is None and g.why("s")
-    q = quote("100.1", "乙")
-    assert await take(q) is q and "甲 突然报 97" in g.why("s"), (g.why("s"), "it says nothing of 甲's: the two still disagree")
-    clock.t += 10.1
-    assert g.why("s") == ""
+    clock.t += 1
+    q = quote("100.1", "乙", NOW - 2001)
+    assert await take(q) is q
+    clock.t += 10
+    assert "甲 突然报 97" in g.why("s"), "a print from before the one in doubt says nothing against it"
+    q = quote("100.1", "乙", NOW - 2000)
+    assert await take(q) is q and g.why("s") == "", "...this one does, and the first has not repeated its own for ten seconds"
     g.doubts.clear()
-    # a step on in the same direction is the same doubt; one the other way, or another source's, is a new one
+    assert await take(quote("97")) is None
+    clock.t += 1
+    assert await take(quote("100.1", "乙")) is not None
+    clock.t += 9
+    assert "甲 突然报 97" in g.why("s"), (g.why("s"), "the two still disagree")
+    assert await take(quote("97", ms=NOW + 9000)) is None, "...and the first is not believed for having the last word: the other's is nine seconds old"
+    clock.t += 10.5
+    assert g.why("s"), "said again since: the other's word is the older one now"
+    clock.t += 0.5
+    assert await take(quote("97", ms=NOW + 9000)) is not None, "twenty seconds since anyone said otherwise"
+    # ...a contradiction at the same look is not the last word either
+    async def soon():
+        clock.t += 0.25  # (the second source takes its time)
+        return [quote("100.1", "乙")]
+    assert (await g.take("s", "某指数", "index", quote("97"), D("100"), soon)).source == "乙"
+    clock.t += 60
+    assert "对不上" in g.why("s"), "both silent since: nobody knows"
+    g.doubts.clear()
+    # ...and one that has it too while the first is silent: borne out, as if it had been asked
+    assert await take(quote("97")) is None
+    clock.t += 1
+    q = quote("97.2", "乙")
+    assert await take(q) is q and "s" not in g.doubts and "乙 也是 97.2，已采用" in g.line(), g.line()
+    # a source read once in so many seconds (QUOTE_REFRESH_SECONDS; a time-out before it; once a minute between sessions): in doubt from the one
+    # read to the next, taken with the first new print there — a doubt that ended before the next read began anew each time, for ever
+    for every in (11, 15, 60, 300):
+        g.doubts.clear()
+        began = clock.t
+        assert await take(quote("97")) is None
+        clock.t += every - 0.1
+        assert g.why("s"), every
+        clock.t += 0.1
+        assert await take(quote("97", ms=NOW + every * 1000)) is not None and g.why("s") == "" and g.last.endswith(f"（停了 {every}.0 秒）"), (every, g.last)
+    # within the limit again, and still nearer the print than the price in hand (a limit's width from both): that is no taking back
+    refused = g.refused
+    for q, how in ((quote("99.72"), "甲 现在报 99.72，不用再核对，已采用"), (quote("99.72", "乙"), "乙 也是 99.72，已采用")):
+        assert await take(quote("99.69")) is None and await take(q) is q and "s" not in g.doubts and how in g.last and g.refused == refused, g.last
+    assert await take(quote("99.69")) is None and await take(quote("99.85")) is not None and "又回到 99.85，没有采用那一笔" in g.last and g.refused == refused + 1
+    # the limit widened, the check switched off, or nothing current left to measure by, in the middle of one: taken, and not called refused
+    refused = g.refused
+    for after in (lambda q: g.take("s", "某指数", "off", q, D("100"), ask), lambda q: g.take("s", "某指数", "index", q, None, ask)):
+        g.limits = lambda kind: {"index": 0.3, "stock": 1.0, "off": 0.0}[kind]
+        assert await take(quote("97")) is None
+        q = quote("97.1")
+        assert await after(q) is q and "s" not in g.doubts and "已采用" in g.last and "又回到" not in g.last and g.refused == refused, g.last
+    # a step on in the same direction is the same doubt; one the other way, or another source's that is, is a new one
     assert await take(quote("97")) is None
     clock.t += 1
     assert await take(quote("95")) is None and g.doubts["s"].at == clock.t - 1
     assert await take(quote("104")) is None and g.doubts["s"].at == clock.t
     clock.t += 1
-    assert await take(quote("104", "丙")) is None and g.doubts["s"].at == clock.t and g.doubts["s"].source == "丙"
+    assert await take(quote("97", "丙")) is None and g.doubts["s"].at == clock.t and g.doubts["s"].source == "丙"
     # settled by a read beside this one while the second source was being asked: this one changes nothing
     g.doubts.clear()
 
@@ -311,6 +374,12 @@ async def guard(clock) -> None:
     assert g.gone("f") == g.why("f") == "某指数 甲 报 103、乙 同时报 100.1，对不上，先不下单"
     others[:] = [quote("101", "乙")]
     assert await first(quote("103")) is None and g.seen == seen + 1, "two sources, two moves: neither is a price to trade on"
+    # ...and once contradicted, a read the other one misses does not let it in — whether its own quote is the price in hand by now or not
+    others.clear()
+    clock.t += 5
+    assert await g.take("f", "某指数", "index", quote("103", ms=NOW + 5000), D("100.1"), ask, D("100")) is None and await first(quote("103", ms=NOW + 5000)) is None
+    clock.t += 15
+    assert await first(quote("103", ms=NOW + 20_000)) is not None and "手里也没有价，已采用" in g.last, g.last
     others[:] = [quote("102.9", "乙")]
     assert (await first(quote("103"))).last == D("103") and "已采用" in g.line() and g.why("f") == ""
     others.clear()
@@ -386,6 +455,27 @@ async def feed_hsi(clock) -> None:
             break
         assert hsi.quote.spot == D("25092")
     assert 12 <= took <= 16 and hsi.quote.spot == D(f"24300.{10 + took // 2 - 1}"), (took, hsi.quote.spot)
+    # the timed feeds failing right after a far print (they are asked again half a minute later): the card stands still meanwhile, until the
+    # page's own index, some seconds behind, bears it out — or is still at the old price, and Sina has not said it again for ten seconds
+    for level, how in ((24938, "etnet 也是 24,938"), (24761, "")):
+        bot, w = fresh(clock)
+        hsi = bot.hsi
+        w.say(页=("24650", "24750.09"), 恒指新浪="24760", 恒指腾讯="24759")
+        await hsi.refresh(w.now, True)
+        await hsi.refresh_spot(w.now)
+        w.on(1)
+        w.say(恒指新浪="24940", 恒指腾讯=None)
+        await hsi.refresh(w.now)
+        held = []  # (seconds since, the price in hand, on hold)
+        for n in range(1, 16):
+            w.on(1)
+            w.say(恒指新浪=None, 恒指腾讯=None, 页=("24650", f"{level}.{10 + n}"))
+            await hsi.refresh(w.now)
+            held.append((n, hsi.quote.spot, bool(bot.jumps.gone("恒指现货"))))
+        free = next(n for n, _, on_hold in held if not on_hold)
+        assert 7 <= free <= 11 and not any(on_hold for n, _, on_hold in held if n > free), (level, held)
+        assert all(price == D("24760") for n, price, _ in held if n < 6) and all(int(price) == level for n, price, _ in held if n >= free), (level, held)
+        assert how in bot.jumps.line() and "正在核对" not in bot.jumps.line(), bot.jumps.line()
     # the day's first figure, with nothing in hand: against yesterday's close — Sina has it too, or neither timed feed answers: taken
     for sina, tencent in (("24305", "24304"), (None, None)):
         bot, w = fresh(clock)
@@ -497,6 +587,30 @@ async def feed_sse(clock) -> None:
     assert (await look(A50新浪="14600", 上证腾讯="3860.1", 上证新浪="3860"))[2] == D("14203") and "A50 新浪CFD 突然报" in bot.jumps.why("A50")
     assert (await look(A50新浪="14601", 上证腾讯="3860.2", 上证新浪="3860"))[2] == D("14203") and bot.jumps.why("上证") == ""
     assert (await look(A50新浪="14602", 上证腾讯="3860.3", 上证新浪="3860"))[2] == D("14602") and bot.jumps.why("A50") == ""
+    # its first source timing out, every read of the second takes twelve seconds: a real fall gets in with the second one, and the card never
+    # goes on at the old price between them
+    bot, w = fresh(clock)
+    cn = bot.cn
+    w.say(上证腾讯=None, 上证新浪="3840", A50新浪="14200")
+    await cn.refresh(w.now, True)
+    free, got = [], []
+    for price in ("3805", "3805.4"):
+        w.on(1)
+        w.say(上证新浪=price, A50新浪="14200")
+        await cn.refresh(w.now, True)
+        got.append(cn.quote.last)
+        for _ in range(11):
+            free.append(cn.quote.last == D("3840") and not bot.jumps.why("上证"))
+            w.on(1)
+    assert got == [D("3840"), D("3805.4")] and not any(free) and bot.jumps.why("上证") == "", (got, free)
+    # ...and with the first source back, having it too: at once
+    w.say(上证腾讯=None, 上证新浪="3850", A50新浪="14200")
+    await cn.refresh(w.now, True)
+    assert cn.quote.last == D("3805.4") and bot.jumps.why("上证")
+    w.on(1)
+    w.say(上证腾讯="3850.2", 上证新浪=None, A50新浪="14200")
+    await cn.refresh(w.now, True)
+    assert cn.quote.last == D("3850.2") and bot.jumps.why("上证") == "" and "腾讯 也是 3,850.2，已采用" in bot.jumps.line(), bot.jumps.line()
     # the open, far from yesterday's close with nothing in hand: Sina has it too, or does not answer — taken; the A50's first, whatever it is
     for sina in ("3751", None):
         bot, w = fresh(clock)
@@ -592,6 +706,18 @@ async def feed_stocks(clock) -> None:
     got = [await look(宇树腾讯="79.52", 宇树新浪="79.52", 海力士Naver=p) for p in ("630,000", "630,500", "631,000")]
     assert [g[1][0] for g in got] == [D("650000"), D("650000"), D("631000")] and "海力士" in bot.jumps.line(), got
     assert sorted(w.asked) == ["宇树腾讯", "海力士Naver"], (w.asked, "...and nobody else is asked about it")
+    # ...read every fifteen seconds (QUOTE_REFRESH_SECONDS): with the second read; the card stands still all the while — also while Naver fails
+    bot, w = fresh(clock)
+    w.say(宇树腾讯="75.50", 宇树新浪="75.51", 海力士Naver="650,000")
+    await bot.stocks.refresh_live(w.now, True)
+    got = []
+    for price in ("663,000", None, "663,500"):
+        w.on(15)
+        w.say(宇树腾讯="75.50", 海力士Naver=price)
+        assert not got or bot.jumps.gone("个股:SKHYNIXUSDT"), got
+        await bot.stocks.refresh_live(w.now, True)
+        got.append(price_of(bot, "SKHYNIXUSDT"))
+    assert got == [D("650000"), D("650000"), D("663500")] and not bot.jumps.why("个股:SKHYNIXUSDT") and "停了 30.0 秒" in bot.jumps.line(), (got, bot.jumps.line())
     # the very first print of the day, with nothing in hand: against yesterday's close (75.20) — a second source's word against it holds it
     # back; none, or a Korean stock's (649,000 → 720,000, Naver alone): taken, as ever
     bot, w = fresh(clock)
@@ -642,8 +768,13 @@ async def feed_stocks(clock) -> None:
     assert price_of(bot, "UNITREEUSDT") == D("75.50") and bot.jumps.why("个股:UNITREEUSDT")
     bot.note_live_close("UNITREEUSDT", ticker, w.now)
     assert saved() is None, saved()
+    w.on(5 * 60)  # (...nor when nobody answers for a while)
+    w.say(宇树腾讯=None, 宇树新浪=None)
+    await bot.stocks.refresh_live(w.now, True)
+    bot.note_live_close("UNITREEUSDT", ticker, w.now)
+    assert saved() is None, saved()
     w.on(2)
-    w.say(宇树新浪=("78.50", bj(28, 15, 0, 3)))
+    w.say(宇树腾讯=("78.50", bj(28, 15, 0, 2)), 宇树新浪=("78.50", bj(28, 15, 0, 3)))
     await bot.stocks.refresh_live(w.now, True)
     bot.note_live_close("UNITREEUSDT", ticker, w.now)
     assert saved() == [bj(28, 15, 0), "78.50", "腾讯"], saved()
