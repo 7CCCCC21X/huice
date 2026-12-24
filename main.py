@@ -5601,8 +5601,10 @@ class IndexFutures:
     # Sina's 5-minute bars of the same hf_HSI record the CFD quote comes from: its 16:10 price when no print was recorded
     CFD_FIVE_MINUTES = "https://gu.sina.cn/ft/api/jsonp.php/var%20_HSI_5=/GlobalService.getMink?symbol=HSI&type=5"
     # 1.155.49 (audit P2-019): etnet's page prints no time, so its own cash index is dated by the bot's first sight of it
-    # (dated) — and what it shows then is already seconds old: read beside Sina's and Tencent's own stamps through a whole
-    # session (12-24), PAGE_LAG_NOTE. This long before that sight is when the market showed it, as near as can be told
+    # (dated) — and what it shows then is already seconds old: read beside Sina's own stamps through a
+    # session (12-24): 4.7 s in the middle, 7.3 one time in ten, 11.1 one in a hundred — older than Sina's in 92 reads of 100.
+    # This long before that sight is when the market showed it, as near as can be told, with room: a page's figure a second or
+    # two older than it is taken for does no harm, one put in the place of a newer one does
     PAGE_BEHIND_MS = 8_000
     jumps: "JumpGuard | None" = None  # 1.155.49 (set by Bot, as the other feeds'): a price far from the one in hand is borne out first
     SPOT_SECONDS = 1         # the cash index alone, between the futures page's refreshes, while the cash session runs (1.145.2: 3 s before)
@@ -29937,7 +29939,8 @@ class Bot:
         saved = self.store.get(key)
         behind = (close_ms - q.quoted_ms) // 60_000  # the print's own age at the close: a lagging feed read at 16:10:03 may still show 16:01
         late = (read_ms - close_ms) // 60_000
-        note = (f"16:10 前 {behind} 分钟的报价近似" if behind >= 1 else "16:10 现货收市时" if late < 1 else f"16:10 后 {late} 分钟首笔近似")
+        close = f"{CALENDAR.close_time('hk', day):%H:%M}"  # (1.155.49: 12:10 on a half day; the label said 16:10 there, the price was the right one)
+        note = (f"{close} 前 {behind} 分钟的报价近似" if behind >= 1 else f"{close} 现货收市时" if late < 1 else f"{close} 后 {late} 分钟首笔近似")
         if isinstance(saved, list) and saved and saved[0] == close_ms:
             if "近似" not in str(saved[2]):
                 return  # the print at the close stands
@@ -29979,7 +29982,7 @@ class Bot:
     def anchor_quality(note: str, approximate: bool) -> int:
         """How close an anchor is to the price at the close: 0 itself, 1 within minutes (a late first print, a 5-minute
         bar), 2 the 16:30 day close (twenty minutes of futures moves missing)."""
-        return 0 if not approximate else 2 if "16:30" in note else 1
+        return 0 if not approximate else 2 if note.startswith("日市") else 1  # (1.155.49: by the word, not the hour: 12:30 on a half day)
 
     def hsi_proxy(self, now_ms: int, close_date: dt.date,
                   choices: list[FuturesQuote]) -> tuple[FuturesQuote | None, D | None, str, bool]:
@@ -30027,13 +30030,14 @@ class Bot:
                 return D(str(saved[1])), label, unsure or "近似" in str(saved[2])
         holidays = self.hsi.holidays
         session, quoted = q.session_name(holidays), dt.datetime.fromtimestamp(q.quoted_ms / 1000, BEIJING)
-        approx = "日市 16:30 收市（近似：缺 16:10 现货收市时的期货价，未含 16:10–16:30 期货变动）"
+        close, end = f"{CALENDAR.close_time('hk', close_date):%H:%M}", f"{CALENDAR.hk_futures_day_end(close_date):%H:%M}"  # (1.155.49: 12:10 and 12:30 on a half day)
+        approx = f"日市 {end} 收市（近似：缺 {close} 现货收市时的期货价，未含 {close}–{end} 期货变动）"
         if q.source == "etnet" and q.prev_settle and (session == "夜市" or quoted.date() > close_date):
             return q.prev_settle, approx, True  # etnet's 前收市 there is that contract's 16:30 day close
         if session == "日市" and quoted.date() == close_date and hk_futures_session(now_ms, holidays) != "日市":
             return q.last, approx, True  # the day session is over: its last price is the 16:30 close
-        why = f"缺少恒指期货在 {close_date:%m-%d} 16:10 现货收市时的价格（只能在收市时记录）"
-        return None, why + ("；16:30 日市收市后按收市价近似" if session == "日市" and quoted.date() == close_date else ""), False
+        why = f"缺少恒指期货在 {close_date:%m-%d} {close} 现货收市时的价格（只能在收市时记录）"
+        return None, why + (f"；{end} 日市收市后按收市价近似" if session == "日市" and quoted.date() == close_date else ""), False
 
     def hsi_odds(self, now_ms: int) -> CloseOdds | str | None:
         q = self.hsi.quote

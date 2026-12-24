@@ -173,6 +173,29 @@ def hsi_card() -> None:
     print("HSI_CARD_OK")
 
 
+def anchor_labels() -> None:
+    """1.155.49: the anchor is called by the day's own hours — 12:10 and 12:30 on a half day (12-24's report said \"16:10 现货收市时\" of the price at 12:10)."""
+    for day, close, end in ((24, (12, 10), "12:30"), (23, (16, 10), "16:30")):
+        at, name = (lambda mi, s=0: bj(12, day, close[0], close[1] + mi, s)), "%02d:%02d" % close
+        for quoted, read, label, exact in ((at(0, 1), at(0, 3), f"{name} 现货收市时", True), (at(-2), at(0, 3), f"{name} 前 2 分钟的报价近似", False),
+                                           (at(2, 1), at(2, 3), f"{name} 后 2 分钟首笔近似", False)):
+            bot = m.Bot(config(STATE_DB=":memory:"), m.Store(":memory:"), Clock(read), None)
+            q = futures(quoted, read)
+            bot.note_hsi_close_print(q)
+            assert bot.store.get("anchor:HSI")[:3] == [at(0), "24846", label], (day, label, bot.store.get("anchor:HSI"))
+            anchor, note, approximate = bot.hsi_anchor(q, dt.date(2026, 12, day), read)
+            assert (anchor, note, approximate, bot.anchor_quality(note, approximate)) == (D("24846"), label, not exact, 0 if exact else 1), (day, note)
+        # none noted: the day session's own last price stands in, the farther of the two approximations; before its end, what is missing
+        bot = m.Bot(config(STATE_DB=":memory:"), m.Store(":memory:"), Clock(at(30)), None)
+        q = futures(at(19, 58), at(30))
+        anchor, note, approximate = bot.hsi_anchor(q, dt.date(2026, 12, day), at(30))
+        assert (anchor, note, approximate) == (D("24846"), f"日市 {end} 收市（近似：缺 {name} 现货收市时的期货价，未含 {name}–{end} 期货变动）", True), (day, note)
+        assert bot.anchor_quality(note, approximate) == 2, note
+        assert bot.hsi_anchor(futures(at(8), at(9)), dt.date(2026, 12, day), at(9)) == (
+            None, f"缺少恒指期货在 12-{day} {name} 现货收市时的价格（只能在收市时记录）；{end} 日市收市后按收市价近似", False), day
+    print("ANCHOR_LABELS_OK")
+
+
 def kospi_card() -> None:
     """KOSPI on 01-04 after 12-30's close of 5,000 (12-31 and 01-01 shut), KR200 −1% since: the open is 10:00 KST."""
     last = dt.date(2026, 12, 30)
@@ -228,6 +251,7 @@ def main() -> None:
     the_calendar()
     half_day()
     hsi_card()
+    anchor_labels()
     kospi_card()
     hynix_windows()
     print("SPECIAL_DAYS_OK")
