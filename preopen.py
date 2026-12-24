@@ -7045,7 +7045,7 @@ class Controller:
                 if not wanted:
                     continue
                 if self.passed_over(slug, st):  # 1.155.47: its last read failed: asked beside this pass, the card's next one here
-                    if not st["past"] and not self.faulty(slug):
+                    if self.silent() and not st["past"] and not self.faulty(slug):
                         return False  # (nobody answered, and its read beside the last pass still out: waited for as this pass's own would be)
                     first = first and self.faulty(slug)  # (a single failure: what the card waits for — awaiting — is this window still)
                     continue
@@ -7074,7 +7074,12 @@ class Controller:
                     self.listing_found(rolling, start, slug, market, wanted, known_before, attempts, st)
             return False
 
-        reading, over = len(leaders), asyncio.Event()  # 1.155.47: the cards being read for (one that waits to be taken up again is not); set once there are none
+        reading, over = len(leaders), asyncio.Event()  # 1.155.47: the cards being read for (one that waits to be taken up again is not); set while there are none
+
+        def begun(cards: int) -> None:
+            nonlocal reading
+            reading += cards
+            over.clear()
 
         def ended() -> None:
             nonlocal reading
@@ -7087,22 +7092,22 @@ class Controller:
             — what failed is passed over then. 1.155.47: at a start, a day of every card to read, that is minutes, and one failure left the
             card's nearest windows off the book until the others' last was read (before, a failure ended the pass of every card, and
             the next began at the front again)."""
-            nonlocal reading
-            while await one_card(items) and st["past"] and not st["stopped"] and not self.silent():
+            while await one_card(items):
                 ended()
                 try:
                     await asyncio.wait_for(over.wait(), READ_AGAIN_S)
-                    reading += 1  # (counted by its caller still)
                     return  # nobody else is being read for: the pass is over, and the next one begins here
                 except asyncio.TimeoutError:
-                    reading += 1
+                    if self.silent():
+                        return  # (nobody is answered: a pass asks for a card's first window then, once)
+                finally:
+                    begun(1)  # (its caller has it ended)
 
         async def lead(leader: str, followers: list[str]) -> None:
-            nonlocal reading
             await walk(per_card[leader])
-            if not followers or self.listed_by_card.get(leader, 0) < per_card[leader][0][1]:
+            if self.listed_by_card.get(leader, 0) < per_card[leader][0][1]:
                 return ended()
-            reading += len(followers)  # the sentinel's window listed: the others now
+            begun(len(followers))  # the sentinel's window listed: the others now
             ended()
 
             async def follow(key: str) -> None:
@@ -7141,11 +7146,9 @@ class Controller:
         return self.reads_unanswered >= 2
 
     def goes_past(self) -> bool:
-        """Whether the pass that begins goes past the windows whose last read failed (passed_over). Not while nobody is answered: it asks
-        for the first of them and ends there, as every pass did — but once every READ_DOUBT_MS it does, for only another's answer
-        tells a window that fails on its own from Predict's trouble."""
-        if not self.silent():
-            return True
+        """Whether the pass that begins goes past the windows whose last read failed even while nobody is answered (passed_over): a pass
+        asks for the first of them then and ends there, as every pass did — but one every READ_DOUBT_MS goes on, for only another's
+        answer tells a window that fails on its own from Predict's trouble."""
         if self.now() < self.read_doubt_ms:
             return False
         self.read_doubt_ms = self.now() + READ_DOUBT_MS
@@ -7195,10 +7198,7 @@ class Controller:
                 fault["own"] += 1
             if not fault["own"]:
                 self.reads_unanswered += 1
-                if self.reads_unanswered == 2:
-                    self.read_doubt_ms = now + READ_DOUBT_MS
-                if self.silent():
-                    fault["since"] = now
+                fault["since"] = now  # (as well Predict's trouble: no time it has failed for by itself)
         fault.update(answered=self.reads_answered, at=now, why=why, name=f"{card_words(rolling.key)} {when(start, now)}",
                      until=now + min(SKIP_RETRY_MS, max(READ_APART_MS, (now - fault["since"]) // READ_APART_SHARE)))
         if error is not None:
@@ -7231,7 +7231,7 @@ class Controller:
         if fault is None:
             return False
         fault["met"] = self.scan_no
-        if not fault["own"] and slug not in self.reads_apart and (not st["past"] or self.apart_full() and not self.silent()):
+        if not fault["own"] and slug not in self.reads_apart and (not st["past"] if self.silent() else self.apart_full()):
             return False
         st["passed"] += 1
         if fault["own"] or not self.silent():  # (else the next one's answer is what is wanted: this one is asked for by every other pass)
@@ -7252,9 +7252,9 @@ class Controller:
         otherwise only the next pass would — at a start, a day of every card to read, minutes on."""
         while True:
             await asyncio.sleep(READ_APART_S)
-            due = [slug for slug, f in self.read_faults.items() if f["met"] == self.scan_no and f["until"] <= self.now() and slug not in self.reads_apart]
-            if due and not self.scan_state["stopped"] and not self.silent():
-                self.read_apart(min(due, key=lambda slug: self.read_faults[slug]["until"]))
+            left = [slug for slug, f in self.read_faults.items() if f["met"] == self.scan_no and slug not in self.reads_apart]
+            if left and not self.scan_state["stopped"] and not self.silent():
+                self.read_apart(min(left, key=lambda slug: self.read_faults[slug]["until"]))
 
     def read_apart(self, slug: str) -> None:
         """A window whose last read failed asked beside the passes, once it is due (read_failed): nothing waits for its answer, however
@@ -7300,7 +7300,6 @@ class Controller:
         fails is that window's (read_failed) and the next one is asked; two in a row are Predict's, and end the pass as one did."""
         if self.fast():
             return await self.reread_known_fast(known_before, strikes, attempts, st)
-        failed = False
         for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept):
             if start > known_before.get(rolling.key, 0) or (self.card_holds.get(rolling.key) and start - self.now() <= CARD_HOLD_NEAR_MS):
                 continue
@@ -7336,13 +7335,11 @@ class Controller:
                 market = asked.result()
             except Exception as error:
                 said = self.read_failed(rolling, start, slug, error, st)
-                if failed or self.silent():
+                if self.silent():
                     st["stopped"] = st["stopped"] or said
                 if st["stopped"]:
                     return
-                failed = True
                 continue
-            failed = False
             self.read_answered(slug, st)
             if market is None:  # a window known listed answers 404: not asked again for a minute
                 self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()

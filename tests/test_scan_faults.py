@@ -19,6 +19,7 @@ import pathlib
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -89,13 +90,32 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.ctl.account_at = self.clock.ms
         self.asked.clear()
         await self.ctl.discover(probe_only=probe_only)
-        self.assertIsNone(self.ctl.apart_task, "over with the pass")
         await self.beside()
+        await asyncio.sleep(0)
+        self.assertEqual([t for t in asyncio.all_tasks() if t.get_name() == "preopen-read-turns"], [], "over with the pass, and none begun after it")
         return list(self.asked)
 
     async def beside(self) -> None:
         if self.ctl.reads_apart:
             await asyncio.wait(self.ctl.reads_apart.values(), timeout=0.05)
+
+    def slow(self, *then, secs: float = 0.02, ms: int = 100, times: int = 1):
+        """A window's read that takes a while, ``ms`` on the clock with each of the ``times`` it waits ``secs``. ``then``: what each try comes
+        to — an exception raised, None answered —, the last one from then on."""
+        left = list(then)
+
+        async def read():
+            for _ in range(times):
+                self.clock.ms += ms
+                await asyncio.sleep(secs)
+            how = left.pop(0) if len(left) > 1 else left[0] if left else None
+            if how is not None:
+                raise how
+        return read
+
+    def out(self, name: str) -> None:
+        """A read beside the passes that does not come back."""
+        self.ctl.reads_apart[name] = asyncio.create_task(asyncio.sleep(30))
 
     def levels(self) -> list[str]:
         """The levels waiting to be placed, one by one."""
@@ -158,44 +178,133 @@ class Scan(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_failure_at_a_start(self):
         """A day of every card to read is minutes of one pass, and one failure ends its card's part of it: the card is taken up again while
-        the others are read for, the window itself asked again beside them — neither left to the pass after this one."""
-        ctl = self.scan(stems=("btc", "eth"))
-        ctl.full_scan_ms = 0  # (every card read for by itself)
-        tries = []
+        the others are read for, the window itself asked again beside them — neither left to the pass after this one. So too when
+        nobody was answered as the pass began, and is."""
+        for silent in (False, True):
+            with self.subTest(silent=silent):
+                ctl = self.scan(stems=("btc", "eth"))
+                ctl.full_scan_ms = 0  # (every card read for by itself)
+                if silent:
+                    ctl.reads_unanswered, ctl.read_doubt_ms = 2, NOW + 60 * MIN
+                self.bad.update({slug(1): self.slow(BOOM, None, secs=0.03), **{slug(n, "eth"): self.slow() for n in range(1, 25)}})
+                with mock.patch.multiple(p, READ_AGAIN_S=0.06, READ_APART_S=0.03):
+                    asked = await self.step(500)
+                self.assertEqual((len(self.queued()), asked.count(slug(1)), len(asked)), (48, 2, 49))
+                others = asked.index(slug(18, "eth"))
+                self.assertLess(asked.index(slug(24)), others)
+                self.assertLess(len(asked) - 1 - asked[::-1].index(slug(1)), others)
+                await self.asyncTearDown()
+                self.ctl = None
 
-        async def once():
-            tries.append(1)
-            if len(tries) == 1:
-                raise BOOM
-
-        async def slow():
-            self.clock.ms += 100
-            await asyncio.sleep(0.02)
-        self.bad.update({slug(1): once, **{slug(n, "eth"): slow for n in range(1, 25)}})
-        was, (p.READ_AGAIN_S, p.READ_APART_S) = (p.READ_AGAIN_S, p.READ_APART_S), (0.06, 0.03)
-        try:
+    async def test_failures_among_the_cards_that_follow(self):
+        """The cards read once their sentinel's window is listed are taken up again too, each as often as it fails while others are being
+        read — though the sentinel's own part of the pass had ended with nobody else to wait for."""
+        ctl = self.scan(stems=("btc", "eth", "bnb"))
+        ctl.probe_turn = 0  # (the sentinel: BTC)
+        self.bad.update({slug(2): BOOM, slug(1, "bnb"): self.slow(BOOM, None), slug(3, "bnb"): self.slow(BOOM, None)})
+        self.bad.update({slug(n, "eth"): self.slow() for n in range(1, 25)})
+        with mock.patch.multiple(p, READ_AGAIN_S=0.04, READ_APART_S=0.03):
             asked = await self.step(500)
-        finally:
-            p.READ_AGAIN_S, p.READ_APART_S = was
-        self.assertEqual((len(self.queued()), asked.count(slug(1)), len(asked)), (48, 2, 49))
-        others = asked.index(slug(18, "eth"))
-        self.assertLess(asked.index(slug(24)), others)
-        self.assertLess(len(asked) - 1 - asked[::-1].index(slug(1)), others)
+        self.assertEqual({s for s in asked if s.startswith("btc")}, {slug(1), slug(2)})
+        self.assertLessEqual({slug(n, s) for n in range(1, 25) for s in ("eth", "bnb")}, self.queued())
+        self.assertLess(asked.index(slug(24, "bnb")), asked.index(slug(24, "eth")))
 
     async def test_a_pass_is_over_when_nobody_else_is_read_for(self):
-        """...but with no other card left to read for, the pass is over at once — the next one begins with that card —, whether the sentinel's
-        read failed or a card's that follows it."""
-        went = set()
-        for turn in (0, 1):
-            ctl = self.scan(1, stems=("btc", "eth"))
-            ctl.probe_turn = turn
-            self.bad[slug(1)] = BOOM
-            began = time.monotonic()
-            went.add(tuple(await self.step(500, probe_only=True)))
-            self.assertLess(time.monotonic() - began, p.READ_AGAIN_S / 2)
-            await self.asyncTearDown()
-        self.ctl = None
-        self.assertEqual(went, {(slug(1),), (slug(1, "eth"), slug(2, "eth"), slug(1))})
+        """...but with no other card left to read for, the pass is over at once — the next one begins with that card —, whether it is the
+        sentinel's read that failed, that of a card that follows it, the last of two that do, or one of a full scan's cards, each its own."""
+        later = self.slow(BOOM, secs=0.05)
+        for stems, turn, full, unlisted, bad, want in (
+                (("btc", "eth"), 1, False, (), {slug(1): BOOM}, [slug(1)]),
+                (("btc", "eth"), 0, False, (), {slug(1): BOOM}, [slug(1, "eth"), slug(2, "eth"), slug(1)]),
+                (("btc", "eth", "bnb"), 0, False, (), {slug(1, "eth"): later}, [slug(1), slug(2), slug(1, "bnb"), slug(1, "eth"), slug(2, "bnb")]),
+                (("btc", "eth"), 0, True, (slug(1), slug(2)), {slug(1, "eth"): later}, [slug(1), slug(1, "eth"), slug(2)])):
+            with self.subTest(want=want):
+                ctl = self.scan(1, 2, stems=stems, PREOPEN_AHEAD_MINUTES="40")
+                ctl.probe_turn = turn
+                self.api.unlisted |= set(unlisted)
+                self.bad.update(bad)
+                if full:
+                    ctl.full_scan_ms = 0
+                began = time.monotonic()
+                asked = await self.step(500, probe_only=True)
+                self.assertLess(time.monotonic() - began, p.READ_AGAIN_S / 2)
+                self.assertEqual(sorted(asked), sorted(want))
+                await self.asyncTearDown()
+                self.ctl = None
+
+    async def test_what_failed_once_is_asked_again_beside_the_same_pass(self):
+        """A known window: the pass goes on to the ones behind it, and it is asked again beside them. Nor is it asked for by a pass that
+        is for the listings alone (a long queue waits, or a listing is expected)."""
+        ctl = self.scan(*range(1, 9), known=8, PREOPEN_AHEAD_MINUTES="120")
+        self.bad.update({slug(1): self.slow(BOOM, None), **{slug(n): self.slow() for n in range(2, 9)}})
+        with mock.patch.multiple(p, READ_APART_S=0.02):
+            asked = await self.step(6_000)
+        self.assertEqual((self.queued(), asked.count(slug(1))), ({slug(n) for n in range(1, 9)}, 2))
+        self.assertLess(len(asked) - 1 - asked[::-1].index(slug(1)), asked.index(slug(8)))
+        await self.asyncTearDown()
+        ctl = self.scan(known=24)
+        self.bad[slug(3)] = BOOM
+        await self.step(6_000)
+        self.assertFalse(ctl.read_faults[slug(3)]["probe"])
+        self.assertEqual(await self.step(6_000, probe_only=True), [])
+
+    async def test_the_turns_beside_a_pass(self):
+        """While a pass lasts, what it left to a read beside it is asked as it is due again: the one due the longest first, one under way
+        left alone. Not what no pass comes to any more (its card stopped for the day), nor once a rate limit has ended the pass."""
+        ctl = self.scan(stems=("btc", "eth"))
+        ctl.fast_reads = lambda: 8
+        ctl.full_scan_ms = 0
+        ctl.read_faults.update({slug(1): self.fault(1, until=NOW + 600), slug(2): self.fault(2, until=NOW + 900), slug(3): self.fault(3, until=NOW + 1_100)})
+        self.bad.update({slug(1): asyncio.Event().wait, slug(2): BOOM, slug(3): BOOM, **{slug(n, "eth"): self.slow() for n in range(1, 25)}})
+        with mock.patch.multiple(p, READ_APART_S=0.16):  # (800 ms on the clock)
+            asked = await self.step(500)
+        self.assertEqual([s for s in asked if s in {slug(1), slug(2), slug(3)}][:3], [slug(1), slug(2), slug(3)])
+        self.assertEqual(asked.count(slug(1)), 1)
+        await self.asyncTearDown()
+        ctl = self.scan(stems=("btc", "eth"))
+        ctl.read_faults[slug(1)] = self.fault(1)
+        ctl.card_stop_until["BTC-15M"] = NOW + 24 * 60 * MIN
+        self.bad.update({slug(n, "eth"): self.slow(secs=0.01) for n in range(1, 25)})
+        with mock.patch.multiple(p, READ_APART_S=0.02):
+            asked = await self.step(500)
+        self.assertEqual(sorted(asked), sorted(slug(n, "eth") for n in range(1, 25)))
+        await self.asyncTearDown()
+        ctl = self.scan(1, stems=("btc", "eth", "bnb"), PREOPEN_AHEAD_MINUTES="20")
+        ctl.full_scan_ms = 0
+        ctl.read_faults[slug(1)] = self.fault(1, until=NOW + 800)
+        self.bad.update({slug(1, "eth"): m.RemoteError("HTTP 429: too many requests"), slug(1, "bnb"): self.slow(times=10)})
+        with mock.patch.multiple(p, READ_APART_S=0.02):
+            self.assertEqual(sorted(await self.step(500)), sorted([slug(1, "eth"), slug(1, "bnb")]))
+
+    async def test_a_pass_that_asks_itself_is_not_helped(self):
+        """No room beside the passes for one more window that failed: the pass asks for it itself, and it is not asked beside it as well
+        once there is."""
+        for known, env in ((0, {}), (24, {}), (24, FAST)):
+            with self.subTest(known=known, fast=bool(env)):
+                ctl = self.scan(known=known, **env)
+                ctl.queued |= {slug(n) for n in range(2, 25)}
+                ctl.fast_reads = lambda: 3
+                self.out("another")
+                asyncio.get_running_loop().call_later(0.03, lambda task=ctl.reads_apart["another"]: (task.cancel(), ctl.reads_apart.pop("another")))
+                ctl.read_faults[slug(1)] = self.fault(1, own=0, probe=not known)
+                self.bad[slug(1)] = self.slow(times=8)
+                with mock.patch.multiple(p, READ_APART_S=0.02):
+                    self.assertEqual(await self.step(6_000), [slug(1)])
+                self.assertIn(slug(1), self.levels())
+                await self.asyncTearDown()
+                self.ctl = None
+
+    async def test_an_ordinary_pass_judges_a_window_once(self):
+        """(What is wanted of it is looked at again after its answer only if it may have been queued meanwhile: one that failed before.)"""
+        for known, env in ((0, {}), (24, {}), (24, FAST)):
+            with self.subTest(known=known, fast=bool(env)):
+                ctl = self.scan(stems=("btc", "eth"), known=known, **env)
+                judged, real = collections.Counter(), ctl.wanted_levels
+                ctl.wanted_levels = lambda slug, *args: (judged.update([slug]), real(slug, *args))[1]
+                await self.step(6_000)
+                self.assertEqual((len(judged), set(judged.values())), (48, {1}))
+                await self.asyncTearDown()
+                self.ctl = None
 
     async def test_a_listing_that_failed_is_asked_for_with_the_listings(self):
         """Later ones of its card found since, it is no window beyond the card's known listing any more. It is asked for with the listings
@@ -292,6 +401,12 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([gap for _, gap, _ in gaps[:19]], [500] * 19)
         self.assertGreaterEqual([gap for _, gap, _ in gaps].count(p.SKIP_RETRY_MS), 5)
         self.assertTrue(ctl.faulty(slug(4)))
+        await self.asyncTearDown()
+        self.scan(1, 2, 3, 4, stems=("btc", "eth"), known=3)  # (and no sooner, however fast the passes follow one another)
+        self.bad[slug(4)] = BOOM
+        for _ in range(3):
+            await self.step(500, probe_only=True)
+        self.assertEqual([slug(4) in await self.step(100, probe_only=True) for _ in range(8)], [False, False, False, True] * 2)
 
     async def test_an_outage_is_no_failing_of_its_own(self):
         """The time nobody was answered counts for nobody: what failed then is asked for at once, and as often as at first."""
@@ -343,7 +458,15 @@ class Scan(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_waits_for_one_that_hangs(self):
         """A read that never comes back: the first holds its pass (as long as the client lets it, 12 s) — each pass was held by it,
         and stopped there. The passes after it go past it, one read of it under way whatever passes meanwhile."""
+        for room in (3, 8):
+            with self.subTest(room=room):
+                await self.one_that_hangs(room)
+                await self.asyncTearDown()
+                self.ctl = None
+
+    async def one_that_hangs(self, room: int) -> None:
         ctl = self.scan()
+        ctl.fast_reads = lambda: room
         limit = [0.4]
 
         async def hangs():
@@ -523,6 +646,32 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         await self.step(2_000)
         await self.step(2_000)
         self.assertLessEqual({slug(k, s) for s in cards for k in range(1, 25)}, self.queued())
+
+    async def test_predict_down_with_a_card_that_hangs(self):
+        """Nobody answered, and one card's read takes long to say so: the others are not taken up again meanwhile, nor asked beside it."""
+        ctl = self.scan(stems=("btc", "eth", "bnb"))
+        ctl.full_scan_ms = 0
+        self.bad.update({"*": BOOM, slug(1, "bnb"): self.slow(BOOM, times=10)})
+        with mock.patch.multiple(p, READ_AGAIN_S=0.04, READ_APART_S=0.03):
+            asked = await self.step(500)
+        self.assertEqual(sorted(asked), sorted(slug(1, s) for s in ("btc", "eth", "bnb")))
+
+    async def test_what_a_pass_asks_for_while_nobody_is_answered(self):
+        """A card's first window that failed; nothing of the card with its read beside the passes still out; the one behind, of one known
+        to fail on its own; and in the pass that is to find out (goes_past) the first that has not failed yet, whatever is under way."""
+        for doubt, faults, out, want in ((False, (0, 0), (), [slug(1)]), (False, (0, 0), (slug(1),), []), (False, (1, 0), (), [slug(2)]),
+                                         (False, (1, 1), (), [slug(3)]), (True, (0, 0), (), [slug(3)]), (True, (0, 0), (slug(1),), [slug(3)]),
+                                         (True, (0, 0), ("another",), [slug(3)])):
+            with self.subTest(doubt=doubt, faults=faults, out=out):
+                ctl = self.scan()
+                self.bad["*"] = BOOM
+                ctl.reads_unanswered, ctl.read_doubt_ms = 2, 0 if doubt else NOW + 60 * MIN
+                ctl.read_faults.update({slug(n): self.fault(n, own=own, until=NOW + 60 * MIN if own else 0) for n, own in enumerate(faults, 1)})
+                for name in out:
+                    self.out(name)
+                self.assertEqual(await self.step(500), want)
+                await self.asyncTearDown()
+                self.ctl = None
 
     async def test_another_trouble_in_an_outage_is_said(self):
         ctl = self.scan()
