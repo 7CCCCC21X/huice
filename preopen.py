@@ -6488,7 +6488,7 @@ class Controller:
         # them (budget_problem, room_problem) — LIVE_MAX_ORDER_USD lowered, or a snapshot with a smaller balance applied, while the
         # requests waited their turn: sent all the same, past the cap, or into Predict's invalidation of the market's bids past the balance
         if price and shares and price * shares > float(self.owner.config.live_max_order_usd) + 1e-9:
-            return f"每边 {price * shares:g}U 超过 LIVE_MAX_ORDER_USD {float(self.owner.config.live_max_order_usd):g}U，不再发送"
+            return f"每边 {price * shares:g}U 超过 LIVE_MAX_ORDER_USD {float(self.owner.config.live_max_order_usd):.12g}U，不再发送"
         if why := self.room_problem(pair, 0.0):  # (the pair's own orders, on their way, among the market's bids: market_bids' pending)
             return why + "，不再发送"
         return ""

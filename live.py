@@ -3951,7 +3951,7 @@ class LiveBot(core.Bot):
             self.store.put("live:killed", {**record, "resumed_pnl": pnl})
             return
         if pnl <= self.live_loss_floor(cap):
-            why = f"今日已结算亏损 {money(pnl)} 达到 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+            why = f"今日已结算亏损 {money(pnl)} 达到 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
             if record:  # the second stop of a day says what the first one's resume found, and what went since
                 found = float(record["resumed_pnl"])
                 was_own, was_pre = record.get("resumed_own"), record.get("resumed_preopen")
@@ -4862,7 +4862,7 @@ class LiveBot(core.Bot):
         # recomputed now, not a flag saved a step ago — after /live resume too (1.150.0: against the line the resume left,
         # live_loss_floor; the check used to be skipped for the rest of a day whose stop was lifted by hand)
         if (cap := c.live_max_daily_loss_usd) and (pnl := self.live_daily_pnl(trades, now_ms) + self.side_pnl()) <= self.live_loss_floor(cap):
-            return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+            return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
         if hold := self.preopen_day_hold():  # 1.155.10 (A R02): ...and a day whose pre-open part did not read is no ground for new risk
             return hold
         if not self.live.ready:
@@ -10257,7 +10257,7 @@ class LiveBot(core.Bot):
                     "给一个低于最低卖价的价格，或不给价格（自动挂在最高买价之下）")
         most = c.live_max_order_usd if c.live_allowed else min(c.live_max_order_usd, self.LIVE_TEST_HARD_USD)
         if notional > most + 1e-9:
-            limit = f"LIVE_MAX_ORDER_USD ${most:g}" if most == c.live_max_order_usd else f"${most:g}（部署变量 LIVE_TRADING_ALLOWED=off 时挂单测试的上限）"
+            limit = f"LIVE_MAX_ORDER_USD ${most:.12g}" if most == c.live_max_order_usd else f"${most:.12g}（部署变量 LIVE_TRADING_ALLOWED=off 时挂单测试的上限）"
             return f"❌ 测试单 {core.cents(price)}×{shares:g} 份 = ${notional:,.2f}，超过 {limit}：减少份数或降低价格（不给份数和价格时约 $1）"
         if caution and (why := self.live_test_hold(notional)):
             return (f"❌ {why}：测试价 {core.cents(price)} 不低于盘口最高买价 {core.cents(best_bid)}，可能成交。"
@@ -10442,7 +10442,7 @@ class LiveBot(core.Bot):
         if notional < 1.0 - 1e-9:
             return f"❌ 测试单 {core.cents(float(price))}×{float(shares):g} 份 = ${notional:,.2f}，低于新协议的最低买单 1 USDT：多给些份数"
         if notional > most + 1e-9:
-            return f"❌ 测试单 ${notional:,.2f} 超过 ${most:g}：减少份数或降低价格（不给份数和价格时约 $1）"
+            return f"❌ 测试单 ${notional:,.2f} 超过 ${most:.12g}：减少份数或降低价格（不给份数和价格时约 $1）"
         try:
             amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
             # 1.155.39: what Predict holds for the fee on top of the spend — 0 for a post-only bid where makers pay nothing (Predict's docs:
@@ -11467,7 +11467,7 @@ class LiveBot(core.Bot):
             if words:
                 total = own + sum(more.values())
                 lack = sum(max(0.0, recorded.get(o, 0.0) + sum(by.get(o, 0.0) for by in others.values()) - holds.get(o, 0.0))
-                           for o in {*recorded, *(x for by in others.values() for x in by if x[0] == k[0])} if o[0] == k[0] and o != k)
+                           for o in {*recorded, *(x for by in others.values() for x in by if x[0] == k[0])} if o[0] == k[0] and o != k) if all(k) else 0.0
                 merged = min(max(total - shares, 0.0), lack)
                 diff = shares - (total - merged)
                 line += ("｜" + " + ".join(words) + (f"，其中 {merged:g} 份已和另一边合并成 USDT" if merged > 0.01 else "")

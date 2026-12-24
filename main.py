@@ -1554,7 +1554,7 @@ class RuleSettings:
                   if not (cents[key] == 0 or 1 <= cents[key] <= 95)]
         wrong += [f"{name} 是每场最多买 1～100000 份，现在是 {shares[m]}" for m, (_, name) in RULE_MARKET_KEYS.items() if not 1 <= shares[m] <= 100_000]
         if not 0 <= max_day <= 1_000_000:
-            wrong.append(f"RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 {max_day:g}")
+            wrong.append(f"RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 {max_day:.12g}")
         if wrong:
             raise ValueError("；".join(wrong))
         tail = str(e.get("RULE_TAIL", "on")).strip().lower() or "on"
@@ -10385,7 +10385,7 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
         row = [f"{e.label} {cents(e.price)} 净 {bold(cents(e.edge, True)) if e.edge > need else cents(e.edge, True)}"
                for e in edges if e.maker == maker]
         if row:
-            note = "（免手续费）" if maker else (f"（按 ${notional:g} 吃单：含深度与手续费）" if notional else "（含手续费）")
+            note = "（免手续费）" if maker else (f"（按 ${notional:.12g} 吃单：含深度与手续费）" if notional else "（含手续费）")
             lines.append("｜".join(row) + note)
     if book.stale(now_ms):
         lines.append("盘口过期，不给建议")
@@ -10398,7 +10398,7 @@ def book_lines(book: PredictBook | None, error: str, odds: "CloseOdds | str | No
             lines.append(f"👉 挂单 {bold(maker.label)} @ {cents(maker.price)} 净优势 {cents(maker.edge, True)}（排队，成交不保证）")
         if taker:
             fill = f"均价 {cents(taker.price + taker.slip)}·手续费 {cents(taker.fee)}"
-            size = (f"盘口只够 {taker.size:,.0f} 份" if taker.short else f"${notional:g} 约 {taker.size:,.0f} 份") if notional \
+            size = (f"盘口只够 {taker.size:,.0f} 份" if taker.short else f"${notional:.12g} 约 {taker.size:,.0f} 份") if notional \
                 else f"卖1/买1 只有 {taker.size:g} 份"
             lines.append(f"👉 吃单 {bold(taker.label)} @ {cents(taker.price)} 净优势 {cents(taker.edge, True)}（立即成交，{fill}，{size}）")
         if not maker and not taker:
@@ -34684,7 +34684,7 @@ class Bot:
         candidate = {"kind": mk.kind, "key": mk.key, "side": side, "settle": mk.settle, "price": price, "shares": shares}
         worst, event = group_worst_case([*mine, candidate], name)
         if -worst > cap + 1e-9:
-            return (f"{event}时这组仓位合计将亏 ${-worst:,.2f}，超过组上限 ${cap:g}"
+            return (f"{event}时这组仓位合计将亏 ${-worst:,.2f}，超过组上限 ${cap:.12g}"
                     f"（{name} 已有 {len(mine)} 笔，SIM_GROUP_USD 调整）")
         return ""
 
@@ -34930,7 +34930,7 @@ class Bot:
         beta = [part for part in (f"净优势 ≥ {cents(c.sim_crypto_15m_edge)} 才买" if c.sim_crypto_15m_edge > 0 else "",
                                   f"每次最多买 {c.sim_crypto_15m_shares:g} 份（托底单也不例外）" if c.sim_crypto_15m_shares > 0 else "",
                                   f"每个窗口两边持仓加挂单合计最多 {c.sim_crypto_15m_max_shares:g} 份（不抵扣）" if c.sim_crypto_15m_max_shares > 0 else "",
-                                  f"每张卡未结算窗口的持仓加挂单合计不超过 ${c.sim_crypto_15m_open_usd:g}" if c.sim_crypto_15m_open_usd > 0 else "",
+                                  f"每张卡未结算窗口的持仓加挂单合计不超过 ${c.sim_crypto_15m_open_usd:.12g}" if c.sim_crypto_15m_open_usd > 0 else "",
                                   f"每个窗口最后 {max(c.sim_crypto_15m_quiet, 60)} 秒不下单、撤掉挂单") if part]
         if self.updown_windows and "updown" in c.sim_markets:
             how.append("15 分钟涨跌（" + "、".join(dict.fromkeys(w.coin for w in self.updown_windows.values())) + "，内测）：" + "，".join(beta) + "（SIM_CRYPTO_15M_*）")
@@ -35034,7 +35034,7 @@ class Bot:
         capped = [b for b in r["blocks"] if sim_block_kind(b.get("why")) == "group"]  # 1.155.50: its own refusals, not every buy that was not made
         if capped:
             b = capped[0]
-            lines.append(f"⛔ 组上限 ${r['group_cap']:g} 一周内拦下 {len(capped)} 笔；最近 {stamp(b['at'], seconds=False)} "
+            lines.append(f"⛔ 组上限 ${r['group_cap']:.12g} 一周内拦下 {len(capped)} 笔；最近 {stamp(b['at'], seconds=False)} "
                          f"{b['item']} {b['label']} @ {cents(b['price'])}：{b['why']}")
         marks = r["total"].get("markout") or {}
         if marks:

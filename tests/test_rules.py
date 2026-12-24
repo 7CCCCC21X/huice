@@ -420,6 +420,9 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
             await t.tick()
             self.assertEqual(api.sent, [], word)
             self.assertIn(word, t.track[slug]["word"])
+        t, api, clock, x = taker("on", LIVE_MAX_DAILY_LOSS_USD="1000000")
+        x.state.day = -1_000_000.0
+        self.assertEqual(t.block(0.0), "今日已结算亏损 −$1,000,000.00 已达 LIVE_MAX_DAILY_LOSS_USD $1000000", "(it said $1e+06)")
         t, api, clock, x = taker("on", LIVE="pause")
         api.markets["901"] = gold_market(GOLD_0600)
         api.listed.add(slug)
@@ -1204,6 +1207,13 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(api.sent), 2)
         self.assertIn("到了每天上限", t.track[s2]["word"])
         self.assertIn("每天最多花 $20", t.status())
+        # (1.155.50: a cap in the millions written out — $1e+06 stood here)
+        t.settings = m.dataclasses.replace(t.settings, max_day_usd=1_234_567.0)
+        with mock.patch.object(R, "spent_on", lambda *a: 1_234_566.5):
+            clock.ms += int(R.SLOW_S * 1000)
+            await t.tick()
+            self.assertEqual(t.track[s2]["word"], "今天已花 $1,234,566.50，到了每天上限 $1234567（RULE_MAX_DAY_USD）")
+        self.assertEqual(len(api.sent), 2)
 
     async def test_an_offer_is_bought_the_moment_matching_opens(self):
         """An offer at the rule's price before matching opens: the status read every OFFER_STATUS_S (every FAST_S near the

@@ -1402,7 +1402,7 @@ class RuleTaker:
             pnl = self.day_pnl_now()
             floor = owner.live_loss_floor(cap) if hasattr(owner, "live_loss_floor") else -cap
             if pnl <= floor:
-                return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+                return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
             # 1.155.10 (outside audits, 12-04: A R02, the owner's choice): the pre-open mode's day unreadable (its ledger file, the
             # mode not running) counted 0 in that sum — no order until it reads (LiveBot.preopen_day_hold)
             hold = getattr(owner, "preopen_day_hold", None)

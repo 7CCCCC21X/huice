@@ -1092,6 +1092,7 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text, f"已请求撤销该场双边预挂单，预挂模式已暂停。\n{want}\n预挂的详情：/preopen；恢复预挂：/preopen resume")
             self.assertTrue(bot.live_cancel_failed(text), "still on the book: no green toast")
             self.assertEqual((self.quoted(), self.ctl.manual_pause), (before, True))
+            self.assertEqual([p.get("reason") for p in self.pairs], [None, "管理员撤单"] + [None] * (len(self.pairs) - 2), "its record says who withdrew it")
             await self.close()
         # an answer that names neither of them: 结果未知, no "withdrawn"
         bot = await self.bot(order=False, preopen=True)

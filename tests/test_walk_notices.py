@@ -226,6 +226,15 @@ class Kept(Case):
         bot.telegram_back()
         await bot.drain_deliveries()
         self.assertEqual(len(ours()), 1)
+        # the next outage: from the shortest wait again
+        bot.telegram.down = True
+        await told(bot, "⚠️ 预挂异常停止", "preopen:crash")
+        tries.clear()
+        for turn in range(1, 9):
+            asked.clear()
+            await looks(bot, 30)
+            tries += [turn * 30] * sum(text.startswith(HEAD) for text in asked)
+        self.assertEqual(tries, [30, 60, 120, 240])
 
     async def test_the_poll_says_when_telegram_answers_again(self):
         """Bot.updates_loop: after requests that failed, the first that answers — and none before a failure."""
@@ -266,6 +275,32 @@ class Kept(Case):
         self.assertTrue(said(bot)[0][1].startswith(HEAD + "（另有 11 条较早的没有保留）。前面是当时的北京时间：\n\n"), said(bot)[0][1][:80])
         self.assertEqual("".join(text for _, text in said(bot)).count("✅ 成交 "), 59)
 
+    async def test_to_the_topic_it_was_for_with_what_was_left_out(self):
+        """A chat's topic kept with its notices; the lines a full buffer had dropped before are among those said to be missing."""
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        sub_id, sent = subscribe(bot, 777), []
+
+        async def tell(chat, thread, text, **kwargs):
+            sent.append((chat, thread, text))
+            return True
+        bot.tell = tell
+        for sub, thread in (({"chat": 777, "thread": 7}, 7), ({"chat": 777}, 0), ({"chat": "777", "thread": None}, 0)):
+            sent.clear()
+            bot.live_note_keep(sub_id, sub, bot.market.now_ms(), ["✅ 成交 1"], False, dropped=3)
+            bot.live_note_keep(sub_id, sub, bot.market.now_ms(), ["✅ 成交 2", ""], False, dropped=2)
+            bot.live_notes_send(now=True)
+            await bot.drain_deliveries()
+            at = clock(bot)
+            self.assertEqual(sent, [(777, thread, f"{HEAD}（另有 5 条较早的没有保留）。前面是当时的北京时间：\n\n{at}　✅ 成交 1\n\n{at}　✅ 成交 2")])
+            self.assertEqual(bot.live_notes_kept, {})
+        # no longer subscribed: the administrator's own chat, no topic of the other's
+        sent.clear()
+        subscribe(bot, 777, active=False)
+        bot.live_note_keep(sub_id, {"chat": 777, "thread": 7}, bot.market.now_ms(), ["🛑 停机"], True)
+        bot.live_notes_send(now=True)
+        await bot.drain_deliveries()
+        self.assertEqual([(chat, thread) for chat, thread, _ in sent], [(ADMIN, 0)])
+
     async def test_long_ones_in_several_messages(self):
         bot = await sw.ready(LIVE_NOTIFY="on")
         subscribe(bot)
@@ -294,6 +329,7 @@ class Kept(Case):
         chat.send = once
         await looks(bot, 30)
         self.assertEqual([len(said(bot)), [r["text"][0] for r in next(iter(bot.live_notes_kept.values()))["rows"]]], [1, ["2", "3"]])
+        self.assertEqual([r["text"][0] for r in next(iter(bot.store.get(bot.LIVE_NOTES_KEPT).values()))["rows"]], ["2", "3"], "a restart now: not the first two again")
         chat.send, chat.down = send, False
         await looks(bot, 30)
         self.assertTrue("2222" in said(bot)[1][1] and "3333" in said(bot)[1][1] and "0000" not in said(bot)[1][1])
@@ -363,6 +399,7 @@ class Kept(Case):
         bot.telegram.down = True
         for n in range(3):
             await told(bot, f"⚠️ 下单失败 {n}", "place:101")
+            self.assertEqual(bot.telegram.tried, n + 1, "one try each: the three are a must-notice's")
             sw.later(bot, 3600)
         await told(bot, "⚠️ 别的", "place:102")
         self.assertEqual([r["text"] for r in bot.live_notes_kept[sub_id]["rows"]], ["⚠️ 下单失败 2", "⚠️ 别的"])
@@ -390,6 +427,65 @@ class Kept(Case):
         self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["✅ 成交 1", "✅ 成交 2", "🛑 停机"])
         bot.live_notes_send(now=True)
         self.assertFalse(any(k.startswith("live:kept") for k in bot.deliveries), "nothing more is sent by a run that stops")
+        # ...in the second of its tries, the first refused: kept once
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        sub_id, tries = subscribe(bot), []
+
+        async def refused_then_never(*_, **__):
+            tries.append(1)
+            if len(tries) == 1:
+                raise m.RemoteError("Telegram: Bad Gateway")
+            await hold.wait()
+        bot.telegram.send = refused_then_never
+        bot.live_notify("🛑 停机", key="kill")
+        await asyncio.sleep(0.01)
+        self.assertEqual(len(tries), 2)
+        bot.stopping.set()
+        (task,) = [t for t in bot.deliveries.values() if not t.done()]
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual([r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]], ["🛑 停机"])
+
+    async def test_what_came_while_a_message_waited(self):
+        """One batch a chat at a time: the lines behind a message go in the next one — at once, that one refused or taken; past the
+        buffer's size the oldest are counted. What was taken is not kept."""
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        sub_id, tries, sent = subscribe(bot), [], []
+        bot.LIVE_NOTE_BUFFER = 3
+
+        async def send(chat, thread, text, *_, **__):
+            go = asyncio.Event()
+            tries.append(go)
+            await go.wait()
+            if refuse:
+                raise m.RemoteError("Telegram: Bad Gateway")
+            sent.append(text)
+        bot.telegram.send = send
+        refuse = True
+        bot.live_notify("✅ 1")
+        await asyncio.sleep(0.01)
+        bot.live_notify("✅ 2")
+        tries[0].set()
+        await asyncio.sleep(0.01)
+        self.assertEqual(([r["text"] for r in bot.live_notes_kept[sub_id]["rows"]], len(tries)), (["✅ 1"], 2), "the first kept, the second on its way")
+        refuse = False
+        for n in range(3, 8):
+            bot.live_notify(f"✅ {n}")
+        tries[1].set()
+        await asyncio.sleep(0.01)
+        tries[2].set()
+        await bot.drain_deliveries()
+        self.assertEqual(sent, ["✅ 2", "（另有 2 条较早的真实交易通知未单独发送）\n\n✅ 5\n\n✅ 6\n\n✅ 7"])
+        self.assertEqual([r["text"] for r in bot.live_notes_kept[sub_id]["rows"]], ["✅ 1"], "what Telegram took is not kept")
+
+    async def test_a_subscription_without_a_private_chat(self):
+        """A group's, or a record with no chat in it: none of the real account's lines; the stops go to the administrator."""
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        for n, chat in enumerate((0, None, -100123)):
+            bot.store.put("subscriptions", {"x": {"chat": chat, "thread": 0, "active": True}})
+            self.assertFalse(await told(bot, "✅ 成交"), chat)
+            self.assertTrue(await told(bot, f"🛑 停机 {n}", f"preopen:loss:stop:{n}"), chat)
+        self.assertEqual(said(bot), [(ADMIN, f"🛑 停机 {n}") for n in range(3)])
 
 
 class Words(Case):
@@ -470,7 +566,8 @@ class Words(Case):
             self.assertTrue(answer.startswith(f"❌ 没有“/preopen {word}”这个命令，什么都没做。\n停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n"), answer)
         self.assertFalse(ctl.manual_pause)
         plain = await L.LiveBot.cmd_preopen(bot, m.Request("/preopen", [], 1, 0, 42))
-        self.assertEqual(await L.LiveBot.cmd_preopen(bot, m.Request("/preopen", ["status"], 1, 0, 42)), plain)
+        for word in ("status", "状态"):
+            self.assertEqual(await L.LiveBot.cmd_preopen(bot, m.Request("/preopen", [word], 1, 0, 42)), plain, word)
         ctl.ledger.close()
         bot = types.SimpleNamespace(rules=types.SimpleNamespace(status=lambda: "规则吃单：关"))
         self.assertEqual(L.LiveBot.cmd_rules(bot, m.Request("/rules", [], 1, 0, 42)), "规则吃单：关")
@@ -510,6 +607,7 @@ class RuleValues(Case):
     WRONG = (("RULE_MAX_DAY_USD", "abc", "RULE_MAX_DAY_USD 要填数字，现在是“abc”"),
              ("RULE_MAX_DAY_USD", "-5", "RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 -5"),
              ("RULE_MAX_DAY_USD", "nan", "RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 nan"),
+             ("RULE_MAX_DAY_USD", "2000000", "RULE_MAX_DAY_USD 是 0～1000000（每天最多花多少美元，0 = 不限），现在是 2000000"),
              ("RULE_GOLD_SHARES", "1.5", "RULE_GOLD_SHARES 要填整数，现在是“1.5”"),
              ("RULE_OIL_SHARES", "0", "RULE_OIL_SHARES 是每场最多买 1～100000 份，现在是 0"),
              ("RULE_GOLD", "maybe", "RULE_GOLD 只能是 on 或 off，现在是“maybe”"),
@@ -535,6 +633,30 @@ class RuleValues(Case):
         self.assertTrue(bot.control_set({"RULE_OIL_SHARES": "60"})["ok"])
         self.assertTrue(bot.control_set({"SIM_SHARES": "120"})["ok"])
         self.assertFalse(bot.control_set({"RULE_TAKER": "on"})["ok"], "switched on: it is read")
+
+    def test_the_ends_of_each_range(self):
+        """The first and the last value a box takes, and those just past them; an empty box is 0 where there is no 0 of its own; a long word cut."""
+        E = {"RULE_TAKER": "on"}
+        read = lambda **more: m.RuleSettings.from_env({**E, **more})
+
+        def refused(**more) -> bool:
+            try:
+                read(**more)
+            except ValueError:
+                return True
+            return False
+        shares = {name: (1, 100_000) for _, name in m.RULE_MARKET_KEYS.values()}
+        for ends in ({name: (1, 97) for name in m.RULE_LIVE_KEYS.values()}, {name: (1, 95) for name in m.RULE_SETTING_KEYS.values()}, shares):
+            for name, (low, high) in ends.items():
+                with self.subTest(name=name):
+                    self.assertEqual([refused(**{name: str(v)}) for v in (-1, 0, low, high, high + 1)], [True, name in shares, False, False, True])
+        self.assertEqual([refused(RULE_MAX_DAY_USD=v) for v in ("0", "1000000", "1000000.5")], [False, False, True])
+        self.assertEqual([refused(RULE_LEAD_MINUTES=v) for v in ("-1", "0", "1440", "1441")], [True, False, False, True])
+        self.assertEqual((read(RULE_MAX_DAY_USD="").max_day_usd, dict(read(**{name: "" for name in m.RULE_LIVE_KEYS.values()}).live)), (0.0, dict.fromkeys(m.RULE_LIVE_KEYS, 0)))
+        for name, kind in (("RULE_GOLD_SHARES", "要填整数"), ("RULE_GOLD", "只能是 on 或 off")):
+            with self.assertRaises(ValueError) as caught:
+                read(**{name: "x" * 31})
+            self.assertEqual(str(caught.exception), f"{name} {kind}，现在是“{'x' * 29}…”")
 
     def test_the_shares_shared_default(self):
         with self.assertRaisesRegex(ValueError, "^RULE_SHARES 要填整数，现在是“abc”$"):
@@ -588,6 +710,9 @@ class Pages(Case):
         ctl, notes, error = await self.reading(Listed(690))
         self.assertEqual((error, notes, ctl.pages_near, ctl.account_pages, len(ctl.account_rows)), ("", [], 0, 7, 690))
         self.assertNotIn("快到一次能读完的", ctl.status())
+        ctl.ledger.close()
+        ctl, notes, error = await self.reading(Listed(800))  # eight pages of ten: from there on
+        self.assertEqual((ctl.account_pages, ctl.pages_near, len(notes)), (8, 10, 1))
         ctl.ledger.close()
         ctl, notes, error = await self.reading(Listed(1000))
         self.assertEqual((error, ctl.pages_near, len(ctl.account_rows), ctl.hold()), ("", 10, 1000, ""), "read whole, orders placed as ever")

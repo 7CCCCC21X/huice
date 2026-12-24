@@ -91,14 +91,18 @@ def the_kinds() -> None:
         "money": ("USDT 余额 $12.00 不足本单 $150.00", "未授权交易所使用 USDT（python main.py --approve）", "交易所的 USDT 授权额度只有 $0.00，不够本单 $1.00"),
         "off": ("LIVE=pause：只做登录、自检、挂单测试和撤单，不开新仓（改成 LIVE=on 才会下单）", "真实交易已暂停（手动暂停；/live resume 恢复）", "今日停止开新仓：触发日亏损上限",
                 "余额尚未读到，暂不开新仓", "账户订单已 200 秒没有同步成功，暂不开新仓", "安全模式：不下单（SIM_EDGE_CENTS 有问题，在 Railway 改对后自动恢复）",
-                "预挂记录读不出来，今天的亏损算不准，先不开新单（能读出来后自动恢复）：disk"),
+                "预挂记录读不出来，今天的亏损算不准，先不开新单（能读出来后自动恢复）：disk", "开盘前固定双边预挂模式：普通模型策略不开新仓", "真实交易未就绪：正在登录 Predict",
+                "部署变量 LIVE_TRADING_ALLOWED=off：不下真实单"),
         "cap": ("单笔 $231.00 超过 LIVE_MAX_ORDER_USD $100", "持仓+挂单 $990.00 加本单 $20.00 超过 LIVE_MAX_OPEN_USD $1000", "盘后这一边持仓 300 份，达到上限 300 份（SIM_AFTER_HOURS_MAX_SHARES）",
                 "盘后这一边只剩 3 份额度，封顶价之下买不到一份", "本单 $0.60 低于 Predict 最低订单金额 $1（提高 SIM_SHARES）",
-                "这一边只剩 40 份额度，托底单要 100 份（1.0¢×100 份 = Predict 最低订单金额）才挂得上", "单边上限"),
+                "这一边只剩 40 份额度，托底单要 100 份（1.0¢×100 份 = Predict 最低订单金额）才挂得上", "单边上限",
+                "托底单要 100 份（1.0¢×100 份 = Predict 最低订单金额 $1），超过BTC 15 分钟每单 50 份", "超过每单 50 份"),
         "other": ("市场信息（结果代币、费率）尚未读到，稍后再试", "吃单未成交（吃单 5 秒未全部成交），30 秒后再试", "", None)}
     for want, whys in texts.items():
         assert [kind(w) for w in whys] == [want] * len(whys), (want, [(w, kind(w)) for w in whys if kind(w) != want])
     assert set(texts) == {key for key, _, _ in m.BLOCK_KINDS}
+    assert [name for _, name, _ in m.BLOCK_KINDS] == ["组上限", "上一张单还没了结", "这个时段不交易", "逆势不买", "优势没保持够久", "余额或授权不够", "实盘没开、暂停、停机或在对账",
+                                                      "份数或金额限制", "其他（没读到数据、刚失败过等）"]
     # made after all: the same market, side and way within ten minutes of the refusal — a taker's that filled, a bid's that was placed
     mm = 60_000
     blocks = [{"at": 100 * mm, "market": "m-hsi", "label": "吃涨", "price": 0.5, "why": texts["hold"][0], "shares": 10.0},
@@ -108,12 +112,19 @@ def the_kinds() -> None:
     made = lambda label, opened, shares, market="m-hsi", **more: {"market": market, "label": label, "maker": label[0] == "挂", "opened": opened * mm, "shares": shares,
                                                                   "status": "settled", "payout": float(label[1] == "涨"), **more}
     went = m.sim_blocks_went
-    assert went(blocks, [made("吃涨", 101, 5.0), made("挂涨", 110, 0.0)]) == [True, True, False, False]
+    assert went(blocks, [made("吃涨", 101, 0.5), made("挂涨", 110, 0.0)]) == [True, True, False, False]  # (half a share is a fill)
     assert went(blocks, [made("吃涨", 101, 0.0), made("挂涨", 111, 0.0), made("吃跌", 99, 5.0), made("挂跌", 101, 5.0, market="m-other")]) == [False] * 4
     assert went(blocks, [made("挂跌", 100, 0.0), made("吃跌", 100, 5.0)]) == [False, False, True, True] and went([], []) == [] and went(blocks, []) == [False] * 4
     out = m.sim_blocked_outcomes(blocks, [made("吃涨", 101, 5.0)], 300)  # 涨 won: the refused 吃涨 was bought a minute later
     assert (out["n"], out["went"], out["settled"], out["taker"]["n"], out["maker"]["n"]) == (3, 1, 3, 1, 2) and near(out["pnl"], -5.0), out
     assert [(k["key"], k["n"], k["taker"], k["settled"], round(k["pnl"], 6)) for k in out["kinds"]] == [("time", 2, 1, 1, -5.0), ("busy", 1, 0, 0, 0)], out["kinds"]
+    # ...each reason's own wins, losses and ties: the takers' alone, against each market's result (涨 won m-w, 跌 won m-l, m-t a tie, m-o still open)
+    each = [{"at": mm, "market": mk, "label": label, "price": 0.4, "why": texts[of][0], "shares": 10.0} for of, mk, label in (
+        ("time", "m-w", "吃涨"), ("time", "m-w", "挂涨"), ("time", "m-l", "吃涨"), ("time", "m-t", "吃跌"), ("time", "m-o", "吃涨"), ("busy", "m-l", "吃跌"), ("busy", "m-w", "吃跌"), ("busy", "m-l", "吃跌"))]
+    over = [{**made("吃涨", 900, 5.0, market=mk), "payout": pay} for mk, pay in (("m-w", 1.0), ("m-l", 0.0), ("m-t", 0.5))]
+    out = m.sim_blocked_outcomes(each, over, 300)
+    assert [(k["key"], k["n"], k["taker"], k["settled"], k["wins"], k["losses"], k["ties"], round(k["pnl"], 6)) for k in out["kinds"]] == [
+        ("time", 5, 4, 3, 1, 1, 1, 3.0), ("busy", 3, 3, 3, 2, 1, 0, 8.0)], out["kinds"]
     # the group cap's line leads however few there are; the counts add up to the total's
     out = m.sim_blocked_outcomes(BLOCKS + [{**b, "market": "m-x"} for b in blocks], TRADES, 300)
     assert [(k["name"], k["n"]) for k in out["kinds"]] == [("组上限", 6), ("这个时段不交易", 2), ("上一张单还没了结", 1), ("优势没保持够久", 1), ("份数或金额限制", 1)], out["kinds"]
@@ -166,9 +177,22 @@ async def the_note() -> None:
     capped = [x["id"] for x in bot.sim_report()["blocks"] if m.sim_block_kind(x["why"]) == "group"]
     assert "⛔ 组上限 $259 一周内拦下 2 笔" in text and sorted(capped) == sorted([b["id"], tid]), (text, capped)
     assert not any(x.get("went") for x in bot.journal_payload()["blocks"])
+    # a record that is none (a damaged one) is passed over, by the list and by the hourly pruning's look alike
+    bot.store.put("simblock:odd", [1, 2])
+    assert len(bot.sim_blocks()) == 3 and bot.sim_blocks_kept([mine]) == [("simblock:" + b["driver"], {"name": kept[tid]["name"], "blocked": {
+        i: {k: v for k, v in x.items() if k not in ("id", "driver", "name")} | ({"went": True} if i == b["id"] else {})
+        for i, x in {x["id"]: x for x in bot.sim_blocks()}.items()}})], bot.sim_blocks_kept([mine])
+    bot.store.delete_keys(["simblock:odd"])
+    # with a real account behind the records the public odds page gets the totals alone: no refused buy, no trade, no group
+    assert bot.sim_report(public=True)["blocks"], "paper records: shown there as before"
+    real, bot.config = bot.config, m.dataclasses.replace(bot.config, live_key="0x" + "1" * 64)
+    shown = bot.sim_report(public=True)
+    assert shown["private"] and [shown[k] for k in ("blocks", "rows", "groups", "sources")] == [[], [], [], []] and bot.sim_report()["blocks"], shown
+    bot.config = real
     bot.store.put("sim:later|down|吃", mine)
     text = "\n".join(bot.sim_risk_lines(bot.sim_report()))
     assert "⛔ 组上限 $259 一周内拦下 1 笔" in text, text
+    assert "⛔ 组上限 $1000000 一周内拦下 1 笔" in "\n".join(bot.sim_risk_lines({**bot.sim_report(), "group_cap": 1_000_000.0}))  # (it said $1e+06)
     assert {x["id"] for x in bot.journal_payload()["blocks"] if x.get("went")} == {b["id"]} and len(bot.journal_payload()["blocks"]) == len(bot.sim_blocks())
     assert bot.journal_payload()["analysis"]["blocked"]["went"] == 1
     bot.store.delete_keys(["sim:later|down|吃"])
