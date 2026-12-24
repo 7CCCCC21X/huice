@@ -2702,6 +2702,31 @@ def window_of(pair: dict) -> str:
     return record_key(pair).split("#")[0]
 
 
+def count_text(rounds: int, levels: int) -> str:
+    """So many rounds — and so many levels where those are more: "3 场", "3 场 12 档"."""
+    return f"{rounds} 场" + (f" {levels} 档" if levels != rounds else "")
+
+
+def rounds_text(keys: Iterable[str]) -> str:
+    """count_text of these records or candidates, by their keys ('#<level>' for a deeper one). 1.155.50 (the walk-through of 12-24): several
+    of /preopen's lines counted the levels and called them 场 — "队列 84 场" for twelve rounds of seven levels each."""
+    keys = [str(k).split("@")[0] for k in keys]
+    return count_text(len({k.split("#")[0] for k in keys}), len(keys))
+
+
+def last_rounds(pairs: list[dict], n: int) -> tuple[list[dict], int]:
+    """The records of the last ``n`` rounds in ``pairs`` (every level of theirs there, the order kept), and how many rounds those are:
+    timing_line's "最近 20 场" took the last 20 records — three rounds of seven levels."""
+    rounds: set[str] = set()
+    out = []
+    for p in reversed(pairs):
+        name = window_of(p)
+        if name in rounds or len(rounds) < n:
+            rounds.add(name)
+            out.append(p)
+    return out[::-1], len(rounds)
+
+
 RESULT_PAY = {"up": 1.0, "down": 0.0, "split": 0.5}  # a settled pair's result -> what its 涨 side pays a share (settle_pair's ``up``)
 
 
@@ -4792,7 +4817,9 @@ class Controller:
         self.full_scan_ms = 0  # discover: when the last full scan ran (FULL_SCAN_MS)
         self.keep_on_stop = False  # the owner's stop for a settings change: the orders stay on the book, the next controller takes them over
         self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
-        self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
+        self.resumed = self.requoted = 0  # the levels taken over at this start; those quoted again (superseded records) since
+        self.resumed_windows: set[str] = set()  # 1.155.50: ...of which rounds
+        self.requoted_rounds = 0                # ...and how many rounds those were
         # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
         # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
         # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
@@ -5513,8 +5540,12 @@ class Controller:
         for p in stuck[:3]:
             states = "/".join(f"{s} {o['state']}" for s, o in p["orders"].items())
             self.notify(f"⚠️ 预挂 {p.get('name') or p['slug']} 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清：{states}；"
-                        f"{p.get('reason') or ''}；最近问题：{self.error or '无'}" + (f"（另有 {len(stuck) - 3} 场同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
+                        f"{p.get('reason') or ''}；最近问题：{self.error or '无'}" + (f"（另有 {len(stuck) - 3} 档同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
                         key="preopen:stuck:" + p["slug"])
+
+    def queued_keys(self) -> list[str]:
+        """The keys of the candidates queued to be placed now (the ones set aside for a while are ``parked``'s)."""
+        return [key for _, key, _ in self.queue._queue]
 
     def check(self) -> str:
         """/preopen check: what is wrong now, in one message — the cooldown and the 429s, the account snapshot, why nothing
@@ -5536,7 +5567,7 @@ class Controller:
                      f"账户挂单占用 {self.open_reserved:.2f}U，本模式预留 {self.risk():.2f}U（{f'限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '不设上限'}）"
                      + (f"；另有 {self.unmanaged} 笔两个策略都没记录的挂单：" + "；".join(self.unmanaged_detail) + ("…" if self.unmanaged > len(self.unmanaged_detail) else "")
                         if self.unmanaged else ""))
-        lines.append(f"新挂：{hold or '正常'}；队列 {self.queue.qsize()} 场，等候 {len(self.parked)} 场"
+        lines.append(f"新挂：{hold or '正常'}；队列 {rounds_text(self.queued_keys())}，等候 {rounds_text(self.parked)}"
                      + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
@@ -5544,11 +5575,11 @@ class Controller:
             lines.append(unguarded)
         if card_line:
             lines.append(card_line)
-        lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{len(stuck)} 场"
+        lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{rounds_text(map(record_key, stuck))}"
                      + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in stuck[:5]) if stuck else ""))
         waiting = self.settle_waiting(now)
         if waiting:  # 1.154.81: filled, read final, Predict not done with the market yet — no problem till SETTLE_WAIT_MAX_MS past the end
-            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{len(waiting)} 场："
+            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{rounds_text(map(record_key, waiting))}："
                          + "；".join(settle_wait_text(p, now) for p in waiting[:5]) + ("…" if len(waiting) > 5 else ""))
         if refusal := self.refusal_line():
             lines.append(refusal)
@@ -6880,6 +6911,7 @@ class Controller:
                         pair["cancel_ms"] = cancel_ms
                         changed[pair["slug"]] = pair
                     self.resumed += 1
+                    self.resumed_windows.add(window_of(pair))
                     if how:
                         self.kept[str(pair["slug"])] = (how, int(pair.get("created_ms") or 0))
                         if how == "ladder":
@@ -6994,9 +7026,9 @@ class Controller:
         """The way out: the orders are withdrawn when the mode is switched off or crashed; they stay on the book when the
         process is stopping or the owner restarts the mode for a settings change (keep_on_stop) — the signed expiry is the
         backstop, and the next controller takes them over (adopt)."""
-        resting = sum(1 for p in self.ledger.rows.values() if p["phase"] == "active")
+        resting = [record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"]
         if self.owner.stopping.is_set() or self.keep_on_stop:
-            LOG.info("开盘前预挂：%d 场挂单留在簿上（签名到期兜底，重启后接管）", resting)
+            LOG.info("开盘前预挂：%s挂单留在簿上（签名到期兜底，重启后接管）", rounds_text(resting))
             return
         if (not resting and not any(removable_ids(p) for p in self.ledger.rows.values() if p["phase"] != "closed")
                 and not self.unknown_orders(self.now())):  # (1.155.14, A3: an order known by its hash alone may rest too — stop_unknown)
@@ -7632,6 +7664,7 @@ class Controller:
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
         self.move(aside)
         self.requoted += len(aside)
+        self.requoted_rounds += bool(aside)
         for key, level, price, shares in wanted:
             self.queued.add(key)
             st["found"] += 1
@@ -8855,7 +8888,7 @@ class Controller:
 
     def results_awaited(self, now_ms: int) -> int:
         """The windows with fills whose result is still to be booked (awaiting_result)."""
-        return sum(1 for p in self.ledger.pending() if awaiting_result(p, now_ms))
+        return len({window_of(p) for p in self.ledger.pending() if awaiting_result(p, now_ms)})  # (1.155.50: rounds, as said — it counted the levels)
 
     def wound_up(self, now_ms: int) -> bool:
         """Winding down: done once nothing of this mode can rest and the withdrawn orders' fills are read (rest_cleared) —
@@ -9983,8 +10016,8 @@ class Controller:
                 waiting = self.results_awaited(now)
                 if not self.wound_told:  # (said when the orders are off the book, as before — not hours later, when the last result is in)
                     self.wound_told = True
-                    unread = sum(1 for p in self.ledger.rows.values() if not p.get("accounted") and any(not order_verified(o) for o in p["orders"].values()))
-                    self.notify(f"✅ 开盘前预挂已关闭：本模式的挂单已全部撤完" + (f"（{unread} 场的成交还没核对完，下次开启时接着核对）" if unread else "")
+                    unread = [record_key(p) for p in self.ledger.rows.values() if not p.get("accounted") and any(not order_verified(o) for o in p["orders"].values())]
+                    self.notify(f"✅ 开盘前预挂已关闭：本模式的挂单已全部撤完" + (f"（{rounds_text(unread)}的成交还没核对完，下次开启时接着核对）" if unread else "")
                                 + (f"；还有 {waiting} 场有成交、等结果：出结果后照常结算入账，都结算完本模式才停" if waiting else "")
                                 + (f"；{owed}还没写进数据库，写进去后本模式才停" if (owed := self.ledger.owed_text()) else ""), key="preopen:wound")
                 if not waiting and not self.ledger.owes:  # 1.155.46 (P1-001): what the file has not taken is in this memory alone
@@ -10079,27 +10112,27 @@ class Controller:
         """What the last windows measured: the cancel's round trip and how long before the start it was confirmed, and how
         long before the start the listing first showed them OPEN — the evidence PREOPEN_CANCEL_SECONDS is set against."""
         rows = sorted(self.ledger.rows.values(), key=lambda p: p["cancel_ms"])
-        sent = [p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms")
-                and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000][-20:]  # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
+        # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
+        sent, sent_n = last_rounds([p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000], 20)
         parts = []
         if sent:
             trips = sorted((p["cancel_done_ms"] - p["cancel_sent_ms"]) / 1000 for p in sent)
             leads = sorted((p["start_ms"] - p["cancel_done_ms"]) / 1000 for p in sent)
             parts.append(f"撤单确认用时中位 {trips[len(trips) // 2]:.1f} 秒（最长 {trips[-1]:.1f}），确认时距开场中位 {leads[len(leads) // 2]:.0f} 秒"
-                         f"（最短 {leads[0]:.0f}；最近 {len(sent)} 场）")
+                         f"（最短 {leads[0]:.0f}；最近 {sent_n} 场）")
         else:
             parts.append("撤单确认用时：还没有撤过")
-        opened = [p for p in rows if p.get("open_seen_ms")][-20:]
+        opened, opened_n = last_rounds([p for p in rows if p.get("open_seen_ms")], 20)
         if opened:
             leads = sorted((p["start_ms"] - p["open_seen_ms"]) / 1000 for p in opened)
-            parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{len(opened)} 场）")
+            parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{opened_n} 场）")
         else:
-            unseen = sum(1 for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"])
+            unseen = len({window_of(p) for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"]})
             parts.append(f"撮合开启：{unseen} 场到撤单时还没见到 OPEN" if unseen else "撮合开启：还没有观察")
-        placed = [p for p in rows if p.get("created_ms")][-20:]
+        placed, placed_n = last_rounds([p for p in rows if p.get("created_ms")], 20)
         if placed:  # how long before the start a window was found listed and placed: the evidence PREOPEN_AHEAD_MINUTES is set against
             leads = sorted((p["start_ms"] - p["created_ms"]) / 60_000 for p in placed)
-            parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{len(placed)} 场）"
+            parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{placed_n} 场）"
                          + ("，贴着提前范围：Predict 可能发布得更早，可调大 PREOPEN_AHEAD_MINUTES"
                             if self.settings.ahead_minutes < 1440 and leads[-1] >= self.settings.ahead_minutes - 15 else ""))
         # (1.154.94: the first levels — a listing's deeper ones wait FRESH_DEEP_WAIT_MS on purpose: not the queue position's)
@@ -10252,7 +10285,7 @@ class Controller:
         listed = ("没选卡：不挂新场次（控制台“预挂哪几张卡”一键全关；再点亮一张就恢复）" if not self.settings.markets
                   else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {hms(max(quoted_to.values()))}" if quoted_to else "") if len(self.settings.markets) == 1
                   else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
-        held = sum(1 for _, c in self.parked.values() if not c.get("deep_wait"))  # (1.154.94: a listing's deeper levels' seconds apart)
+        held = [k for k, (_, c) in self.parked.items() if not c.get("deep_wait")]  # (1.154.94: a listing's deeper levels' seconds apart)
         return (f"开盘前自动预挂：{state}\n" + (bulk + "\n" if busy else "") +
                 f"{' / '.join(sorted(self.settings.markets)) or '没选卡'}：两边各 {levels_text(self.settings)}；"
                 f"扫描 {self.settings.poll:g} 秒，"
@@ -10277,11 +10310,11 @@ class Controller:
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计"
                    + (f"；其中开场超过 {PURGE_AFTER_MS // core.DAY_MS} 天的 {self.ledger.purged_count} 条只留计数、明细已删" if self.ledger.purged_count else "")  # (1.155.10: purge_archive)
                    + "）" if self.ledger.archived_count else "") + "，"
-                f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
-                + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"
-                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "")
+                f"队列 {rounds_text([*self.queued_keys(), *self.parked])}" + (f"（{rounds_text(held)}在等，见暂不新挂）" if held else "")
+                + (f"（{len(self.parked) - len(held)} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > len(held) else "") + f"；{listed}"
+                + (f"；本次启动接管 {count_text(len(self.resumed_windows), self.resumed)}" if self.resumed else "")
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
-                + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
+                + (f"；重新报价 {count_text(self.requoted_rounds, self.requoted)}" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
                 + self.card_loss_text()

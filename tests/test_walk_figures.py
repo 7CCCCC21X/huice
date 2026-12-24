@@ -7,11 +7,21 @@
 - 13: with both sides of a market bought, each short by its own fee, the positions check took the one's shortfall for shares merged
   with the other's and the fee's shares stayed in the records: they are taken off by the same read, exactly.
 
+- 9: /preopen's lines counted the levels of a round and called them rounds ("队列 84 场" for twelve rounds of seven levels; "最近 20 场" the
+  last twenty records — three rounds): rounds are counted as rounds, the levels beside them where they are more (preopen.count_text);
+- 10: every fill of the pre-open mode's (and the rule taker's) was listed under Predict's positions as "⚠️ 无记录（…手动买的或旧持仓…）": those
+  strategies' own records are looked at too, whose shares they are is said, and what both sides of a market lost to a merge is no
+  shortfall (LiveBot.position_lines, side_look). The mode off, its file is read again only once it changed (preopen_file_sides);
+- 12: 今日下单 (and 失败) went down each hour, as the empty attempts of a slot past its newest twenty are deleted: those of the day are
+  counted as they go (core.sim_pruned_day, LiveBot.live_gone_today).
+
 Run: python tests/test_walk_figures.py
 """
 import asyncio
+import dataclasses
 import pathlib
 import sys
+import tempfile
 import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -21,6 +31,8 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 import live as L
 import rules as R
+import preopen as P
+import test_preopen as tp
 import test_rules as TR
 
 _src = (ROOT / "tests" / "test_audit5_fills.py").read_text(encoding="utf-8").split("\nasync def run() -> None:")[0]
@@ -477,6 +489,223 @@ async def rule_taker() -> None:
     print("RULE_TAKER_COSTS_OK")
 
 
+# --- 9: rounds and levels ---------------------------------------------------------------------------------------------------------------
+def rounds_and_levels() -> None:
+    assert [P.count_text(*x) for x in ((0, 0), (3, 3), (3, 12), (1, 7))] == ["0 场", "3 场", "3 场 12 档", "1 场 7 档"]
+    assert P.rounds_text([]) == "0 场" and P.rounds_text(["a", "a#1", "a#2@3", "b", "b@1"]) == "2 场 5 档" and P.rounds_text(iter(["a", "b"])) == "2 场"
+    rows = [{"slug": s} for s in ("a", "b", "a#1", "c", "c#1", "b#1", "d@2", "d#1")]
+    got = lambda n: ([r["slug"] for r in P.last_rounds(rows, n)[0]], P.last_rounds(rows, n)[1])
+    assert got(1) == (["d@2", "d#1"], 1) and got(2) == (["b", "b#1", "d@2", "d#1"], 2) and got(9) == ([r["slug"] for r in rows], 4) and P.last_rounds([], 5) == ([], 0)
+    print("ROUNDS_TEXT_OK")
+
+
+async def preopen_counts() -> None:
+    start = tp.NOW + 900_000
+    slugs = [f"btc-updown-15m-{(start + k * 900_000) // 1000}" for k in range(3)]
+    ctl, api, clock = tp.controller([tp.market(at=start + k * 900_000, mid=700 + k) for k in range(3)], PREOPEN_MARKETS="btc", PREOPEN_LEVELS="48x20,47x40,46x40",
+                                    PREOPEN_AHEAD_MINUTES="60", PREOPEN_DEEP_AHEAD_MINUTES="60")
+    await ctl.discover()
+    status = ctl.status()
+    assert "队列 3 场 12 档（9 档是刚发布场次的深档，第 1 档先挂" in status and "场在等" not in status, [x for x in status.split("\n") if "队列" in x]
+    assert "队列 3 场，等候 3 场 9 档：" in ctl.check(), ctl.check()
+    clock.ms += P.FRESH_DEEP_WAIT_MS
+    ctl.unpark()
+    queued = ctl.queued_keys()
+    assert {k.split("#")[0] for k in queued} == set(slugs) and len(queued) == 12, queued  # three rounds of four levels
+    line = next(x for x in ctl.status().split("\n") if "队列 " in x)
+    assert "队列 3 场 12 档" in line, line
+    assert "队列 3 场 12 档，等候 0 场" in ctl.check(), ctl.check()
+    items = [ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())]
+    for c in items[4:]:
+        ctl.parked[c["slug"]] = (clock.ms + 60_000, c)
+    status = ctl.status()
+    assert "队列 2 场 8 档（2 场 8 档在等，见暂不新挂）" in status and "队列 0 场，等候 2 场 8 档：" in ctl.check(), (status, ctl.check())
+    ctl.parked.clear()
+    for c in items:
+        assert await ctl.place_pair(c) == ""
+    rows = [p for p in ctl.ledger.rows.values()]
+    assert len(rows) == 12
+    # taken over at a start; quoted again
+    ctl.resumed, ctl.resumed_windows, ctl.requoted, ctl.requoted_rounds = 12, set(slugs), 5, 2
+    status = ctl.status()
+    assert "本次启动接管 3 场 12 档；重新报价 2 场 5 档" in status, status
+    # what the last windows measured: rounds, every level of theirs
+    clock.ms = start + 1_900_000
+    for k, p in enumerate(rows):
+        p.update(cancel_sent_ms=p["cancel_ms"], cancel_done_ms=p["cancel_ms"] + 300 + k, open_seen_ms=p["start_ms"] - 40_000, phase="closing")
+    line = ctl.timing_line()
+    assert "最近 3 场）" in line and "最晚 40；3 场）" in line and "；3 场）" in line.split("挂上时距开场")[1] and "12 场" not in line, line
+    for p in rows:
+        p.pop("open_seen_ms")
+    assert "撮合开启：3 场到撤单时还没见到 OPEN" in ctl.timing_line(), ctl.timing_line()
+    # not cleared long after: the check's counts, the notice's "another so many"
+    for p in rows:
+        for o in p["orders"].values():
+            o["state"] = "removed"
+    clock.ms = start + 3 * 3_600_000
+    stuck = ctl.stuck_pairs(clock.ms)
+    assert len(stuck) == 12 and "分钟未结清：3 场 12 档：" in ctl.check(), ctl.check()
+    told: list = []
+    ctl.notify = lambda text, key="", **kw: told.append(text)
+    ctl.check_stuck(clock.ms)
+    assert len(told) == 3 and all("（另有 9 档同样未结清" in x for x in told), told
+    # filled, waiting for the result: rounds
+    for p in rows[:8]:
+        for o in p["orders"].values():
+            o.update(filled=5.0, state="final")
+    assert ctl.results_awaited(clock.ms) == len({P.window_of(p) for p in rows if P.awaiting_result(p, clock.ms)}) and ctl.results_awaited(clock.ms) in (2, 3)
+    await tp.PreopenTests.finish(None, ctl)
+    print("PREOPEN_COUNTS_OK")
+
+
+# --- 10: whose shares a position is --------------------------------------------------------------------------------------------------------
+def position(mid: int, index: int, shares: float, token: str = "", title: str = "") -> dict:
+    return {"market": {"id": mid, "title": title or f"m{mid}"}, "outcome": {"name": {1: "Down", 2: "Up"}[index], "indexSet": index, "onChainId": token or f"{mid}{index}"},
+            "amount": wei(shares)}
+
+
+async def whose_position() -> None:
+    bot, t, digest = await bought(50)
+    want = t["live"]["want"]
+    A.holding(bot, t, 50.0)
+    mine = bot.live.api.positions_rows[0]
+    now = TNOW + 60_000
+    filled = {("900", 2): 40.0, ("900", 1): 37.0, ("901", 2): 20.0, ("902", 1): 30.0}
+    unsure = {("903", 2)}
+    recs = {"w": {"mode": "on", "start_ms": now, "market_id": "904", "index_set": 1, "orders": [{"filled": 100.0, "state": "final", "limit": 0.5, "avg": 0.5, "fee_bps": 200}]}}
+    held_r = R.filled_by_outcome(recs, now)[("904", 1)]
+    looks: list = []
+
+    def fills(days=30):
+        looks.append(days)
+        return dict(filled)
+    bot.preopen_filled, bot.preopen_unverified, bot.rules_records = fills, lambda: set(unsure), lambda: recs
+    bot.preopen_fills_unknown = lambda: ""
+    tail = lambda row, *more: bot.position_lines([row, *more], bot.sim_trades(), now)[0].split("份", 1)[1]
+    assert tail(position(901, 2, 20.0)) == "｜预挂成交 20 份，一致"
+    assert tail(position(901, 2, 25.0)) == "｜预挂成交 20 份，比记录多 5 份" and tail(position(901, 2, 18.5)) == "｜预挂成交 20 份，比记录少 1.5 份"
+    assert tail(position(904, 1, held_r)) == f"｜规则吃单成交 {held_r:g} 份，一致"
+    # both sides bought: what is gone from both is merged — here all of the smaller side; the other side's row counts what is left of it
+    assert tail(position(900, 2, 3.0)) == "｜预挂成交 40 份，其中 37 份已和另一边合并成 USDT，一致", tail(position(900, 2, 3.0))
+    assert tail(position(900, 2, 40.0), position(900, 1, 37.0)) == "｜预挂成交 40 份，一致"
+    assert tail(position(900, 2, 30.0), position(900, 1, 37.0)) == "｜预挂成交 40 份，比记录少 10 份"
+    assert bot.position_lines([position(900, 2, 30.0)], bot.sim_trades(), now, whole=[position(900, 1, 37.0), position(900, 2, 30.0)])[0].endswith("比记录少 10 份"), \
+        "the other side's row past the lines listed counts too"
+    # an order there whose fills are not read yet: neither hand-bought nor an odd count
+    assert tail(position(903, 2, 9.0)) == "｜记录？（预挂或规则吃单这一边的成交还没读完，无法对照）"
+    unsure.add(("901", 2))
+    bot.side_seen = None
+    assert tail(position(901, 2, 25.0)) == "｜预挂成交 20 份，比记录多 5 份（预挂或规则吃单这一边的成交还没读完）"
+    # nobody's: as it read
+    assert tail(position(905, 2, 9.0)) == "｜⚠️ 无记录（本机器人近两天没有这一边的订单：手动买的或旧持仓，到期照常自动领取）"
+    # the original strategy's: its record alone, and beside the others' shares on the same side
+    line = bot.position_lines([mine], bot.sim_trades(), now)[0]
+    assert line.endswith(f"｜记录 1 笔 50 份（#{t['live']['order_id']}），一致"), line
+    here = L.position_side(mine)
+    filled[here] = 12.0
+    bot.side_seen = None
+    line = bot.position_lines([{**mine, "amount": wei(62)}], bot.sim_trades(), now)[0]
+    assert line.endswith(f"｜记录 1 笔 50 份（#{t['live']['order_id']}） + 预挂成交 12 份，一致"), line
+    # looked up once in ten seconds, whatever the number of rows and builds
+    looks.clear()
+    bot.side_seen = None
+    for at in (now, now + 5_000, now + 9_999, now + 10_000):
+        bot.position_lines([position(900 + i, 2, 5.0) for i in range(8)], bot.sim_trades(), at)
+    assert len(looks) == 2, looks
+    # the head's counts; the page's colours come of the same words (main.py posTone)
+    unsure.discard(("901", 2))
+    bot.side_seen = None
+    text = bot.positions_text([position(901, 2, 20.0), position(900, 2, 3.0), position(903, 2, 9.0), position(905, 2, 9.0), position(904, 1, 1.0)], now)
+    assert text.split("\n")[0] == "Predict 上的持仓 5 个：2 个与记录一致，1 个份数不符，1 个无记录，1 个无法核对", text
+    # the pre-open's ledger unreadable: said, not "hand-bought"
+    bot.preopen_filled, bot.preopen_fills_unknown = lambda days=30: {}, lambda: "预挂的账本打不开"
+    bot.side_seen = None
+    assert tail(position(901, 2, 20.0)) == "｜记录？（预挂的账本打不开，无法对照）"
+
+    def broken(days=30):
+        raise RuntimeError("disk")
+    bot.preopen_filled = broken
+    bot.side_seen = None
+    assert "｜记录？（预挂和规则吃单的记录没读到：" in bot.position_lines([position(901, 2, 20.0)], {}, now)[0]
+    print("WHOSE_POSITION_OK")
+
+
+async def the_switched_off_ledger() -> None:
+    """The mode off: its file read once for both lookups, and again only when it changed."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(pathlib.Path(folder) / "p.sqlite3")
+        led = P.Ledger(path)
+        now = TNOW
+        pair = lambda slug, mid, filled, state="final": {"slug": slug, "start_ms": now, "end_ms": now, "cancel_ms": now, "market_id": mid, "phase": "closing", "price": "0.49", "shares": "50",
+                                                          "orders": {"up": {"state": state, "filled": filled, "index_set": 2, "hash": "0x1"}, "down": {"state": "final", "filled": 0.0, "index_set": 1, "hash": "0x2"}}}
+        led.save(pair("a", "11", 20.0))
+        led.save(pair("b", "12", 0.0, "removed"))
+        led.close()
+        bot, _, _ = await bought(50)
+        bot.config = dataclasses.replace(bot.config, preopen=dataclasses.replace(bot.config.preopen, db=path))
+        bot.preopen, reads = None, []
+        real = bot.preopen_file_rows
+
+        def rows():
+            reads.append(1)
+            return real()
+        bot.preopen_file_rows = rows
+        bot.market.now = now + 60_000
+        for _ in range(3):
+            assert bot.preopen_filled() == {("11", 2): 20.0} and bot.preopen_unverified() == {("12", 2)}
+        assert len(reads) == 1, reads
+        bot.preopen_filled()[("x", 1)] = 5.0  # (each caller's own copy)
+        assert ("x", 1) not in bot.preopen_filled()
+        led = P.Ledger(path)
+        led.save(pair("c", "13", 7.0))
+        led.close()
+        assert bot.preopen_filled() == {("11", 2): 20.0, ("13", 2): 7.0} and len(reads) == 2
+        bot.market.now += bot.PREOPEN_SIDES_MS
+        assert bot.preopen_filled()[("13", 2)] == 7.0 and len(reads) == 3, "once an hour whatever the file: the windows' ages"
+        bot.preopen_unsaved = {"d": m.json.dumps(pair("d", "14", 9.0))}  # what the last controller could not write
+        assert bot.preopen_filled()[("14", 2)] == 9.0 and len(reads) == 4
+        pathlib.Path(path).write_bytes(b"not a database at all, " * 400)
+        assert bot.preopen_filled() == {} and bot.preopen_fills_why and bot.preopen_unverified() == set()
+        n = len(reads)
+        bot.preopen_filled()
+        assert len(reads) > n, "an error is not kept"
+    print("SWITCHED_OFF_LEDGER_OK")
+
+
+# --- 12: the orders placed today, whatever sim_prune deleted -------------------------------------------------------------------------------
+async def placed_today() -> None:
+    bot, t, _ = await bought(50)
+    base, day_ms = TID.rpartition("|")[0], m.DAY_MS
+    noon = TNOW - (TNOW + 8 * 3_600_000) % day_ms + day_ms // 2  # Beijing's
+    bot.market.now = noon
+    bot.sim_save([(TID, {**t, "opened": noon})])
+
+    def attempt(slot: str, n: int, opened: int, **live) -> tuple[str, dict]:
+        return f"{slot}|挂跌#{n}", {**t, "maker": True, "status": "cancelled", "shares": 0.0, "opened": opened, "id": f"{slot}|挂跌#{n}",
+                                   "live": {"state": "done", "order_id": f"{slot}-{n}", "want": {"token": "9"}, **live}}
+    mine = [attempt(base, i, noon - i * 1_000, **({"final": "failed"} if i % 10 == 0 else {})) for i in range(1, 61)]  # sixty today, six of them failed
+    old = [attempt(base + "x", i, noon - day_ms - i * 1_000) for i in range(1, 41)]  # forty of yesterday, another slot
+    bot.sim_save([*mine, *old])
+    bot.live_open_ids_at = 1.0
+    bot.prunable = lambda trade: True
+    said = lambda: tuple(bot.live_status(bot.market.now)[k] for k in ("placed_today", "failed_today"))
+    line = lambda: next(l for l in bot.live_text(bot.market.now).split("\n") if "今日下单" in l).split("｜今日下单 ")[1]
+    assert said() == (61, 6) and line() == "61｜失败 6", (said(), line())
+    assert bot.sim_prune() == 40 + 20 and len(bot.sim_trades()) == 1 + 40
+    assert said() == (61, 6) and line() == "61｜失败 6", (said(), line())  # (it read 21 and 2)
+    assert bot.store.get(m.SIM_PRUNED_DAY_KEY) == {"day": m.beijing_day(noon / 1000), "placed": 40, "failed": 4}
+    # a second pruning of the day adds to it; the next day starts from none, whatever is stored
+    bot.sim_save([attempt(base, 100 + i, noon + i * 1_000) for i in range(1, 6)])
+    assert said() == (66, 6)
+    assert bot.sim_prune() == 5 and said() == (66, 6), said()
+    bot.market.now = noon + day_ms
+    assert said() == (0, 0), said()
+    bot.sim_save([attempt(base, 200 + i, noon + day_ms + i * 1_000) for i in range(1, 26)])
+    assert said() == (25, 0) and bot.sim_prune() == 25 and said() == (25, 0), said()
+    assert bot.store.get(m.SIM_PRUNED_DAY_KEY)["placed"] == 5
+    print("PLACED_TODAY_OK")
+
+
 async def run() -> None:
     fills_of_an_order()
     await matches_request()
@@ -489,6 +718,11 @@ async def run() -> None:
     await pace_and_backlog()
     await from_the_sync()
     await rule_taker()
+    rounds_and_levels()
+    await preopen_counts()
+    await whose_position()
+    await the_switched_off_ledger()
+    await placed_today()
     print("WALK_FIGURES_OK")
 
 

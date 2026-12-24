@@ -19715,6 +19715,7 @@ def withdrawal_reason_key(trade: dict) -> str:
 
 
 SIM_PRUNED_KEY = "simpruned"   # the store's record of what sim_prune removed; not under "sim:", so never read as a trade
+SIM_PRUNED_DAY_KEY = "simpruned:day"  # ...and how many of the day's real orders were among it (sim_pruned_day; 1.155.50)
 SIM_PRUNED_REASONS = 40        # distinct withdrawal reasons kept per card and kind there; any further one counts as 其他
 
 
@@ -19743,6 +19744,21 @@ def sim_pruned_count(rows: Any, gone: Iterable[dict]) -> list[dict]:
                 why = "其他"
             reasons[why] = int(reasons.get(why) or 0) + 1
     return list(by.values())
+
+
+def sim_pruned_day(kept: Any, gone: Iterable[dict], day: str) -> dict:
+    """``kept`` (the stored figure, SIM_PRUNED_DAY_KEY) with the real orders of the Beijing day ``day`` among ``gone``, the records
+    sim_prune is about to delete, counted in: how many were placed, how many of them failed. Another day's figure is dropped.
+    1.155.50 (the walk-through of 12-24, item 12): 今日下单 counts the records, and went DOWN each hour as the empty attempts of a
+    slot past its newest twenty were deleted (1,619 orders, then 1,560)."""
+    out = {"day": day, "placed": 0, "failed": 0}
+    if isinstance(kept, dict) and kept.get("day") == day:
+        out.update(placed=int(kept.get("placed") or 0), failed=int(kept.get("failed") or 0))
+    for t in gone:
+        if isinstance(st := t.get("live"), dict) and beijing_day(int(t.get("opened") or 0) / 1000) == day:
+            out["placed"] += 1
+            out["failed"] += st.get("final") == "failed"
+    return out
 
 
 def sim_maker_efficiency(trades: list[dict], pruned: Iterable[Mapping] | None = None) -> dict:
@@ -19792,6 +19808,46 @@ def sim_block_maker(block: Mapping) -> bool:
     return str(block.get("label") or "").startswith("挂")
 
 
+# Why a buy was not made (1.155.50), by the first of these words its refusal's own text holds: (key, name, the words). The refusal texts are
+# sim_maker_pick's and sim_taker_pick's (the quiet windows, the rules, the caps) and LiveBot.live_room's (the account, the order before it).
+BLOCK_KINDS = (
+    ("group", "组上限", ("组上限",)),
+    ("busy", "上一张单还没了结", ("还有同类订单",)),
+    ("time", "这个时段不交易", ("已到结束时间", "不开新单，挂单撤掉", "不交易", "不挂新单", "不再交易")),
+    ("move", "逆势不买", ("个日 σ",)),
+    ("hold", "优势没保持够久", ("要连续保持",)),
+    ("money", "余额或授权不够", ("USDT 余额", "授权")),
+    ("off", "实盘没开、暂停、停机或在对账", ("安全模式", "LIVE=pause", "LIVE_TRADING_ALLOWED", "真实交易已暂停", "停止开新仓", "真实交易未就绪", "普通模型策略不开新仓", "先不开新单", "暂不开新仓")),
+    ("cap", "份数或金额限制", ("上限", "额度", "LIVE_MAX_", "每单", "最低订单金额")),
+    ("other", "其他（没读到数据、刚失败过等）", ("",)))
+
+
+def sim_block_kind(why: Any) -> str:
+    """Which of BLOCK_KINDS a refusal's text (a block's "why") is."""
+    text = str(why or "")
+    return next(key for key, _, words in BLOCK_KINDS if any(w in text for w in words))
+
+
+BLOCK_WENT_MS = 10 * 60_000  # a refused buy made on the same market and side this soon after was late, not missed (sim_blocks_went)
+
+
+def sim_blocks_went(blocks: list[dict], trades: list[dict]) -> list[bool]:
+    """Per refused buy, whether it was made after all within BLOCK_WENT_MS of its refusal: a taker's — one on the same market and side that
+    filled; a resting bid's — one placed there, whatever became of it. (1.155.50: a refusal noted while the order before it was being
+    withdrawn, or for the 30 seconds an edge has to hold, and the same buy made seconds later, stood among the missed ones with the P&L
+    it "would have" made — 5 of 104 in the owner's export of 11-27.)"""
+    made: dict[tuple, list[int]] = {}
+    for t in trades:
+        maker = bool(t.get("maker"))
+        if maker or float(t.get("shares") or 0) > 0:
+            made.setdefault((str(t.get("market") or ""), str(t.get("label") or "")[1:], maker), []).append(int(t.get("opened") or 0))
+    out = []
+    for b in blocks:
+        at = int(b.get("at") or 0)
+        out.append(any(at <= x <= at + BLOCK_WENT_MS for x in made.get((str(b.get("market") or ""), str(b.get("label") or "")[1:], sim_block_maker(b)), ())))
+    return out
+
+
 def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) -> dict:
     """What the buys the caps refused (sim_blocks) would have done: each against a settled record on the same market
     (the market's result is one; the block's side is read off its label against the record's). How many are settled, how
@@ -19803,7 +19859,12 @@ def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) 
     filled in full would have made, a bound and no estimate — summed apart ("maker"), never in "pnl". Before, every row was
     booked as ``shares`` bought at the block's price: the owner's summary of 12-23 read +$2,507.74 over 34 settled rows, 28
     of them resting bids — a 2¢ bid on the side that then won, noted as the market closed, was 300 shares bought at 2¢
-    (+$294.00) — and the 6 takers' rows together +$159."""
+    (+$294.00) — and the 6 takers' rows together +$159.
+    1.155.50: those made after all within minutes ("went": sim_blocks_went) are in no count and no sum but their own, and "kinds" says
+    what refused the rest (BLOCK_KINDS, the most first; the group cap's leads): the page put every one of them down to the group cap — of
+    the owner's 104 in the week to 11-27 it had refused none (48 were the quiet times, 37 the order before not yet withdrawn)."""
+    went = sim_blocks_went(blocks, trades)
+    late, blocks = sum(went), [b for b, gone in zip(blocks, went) if not gone]
     settled: dict[str, dict] = {}
     for t in trades:
         if t.get("status") == "settled" and t.get("payout") is not None:
@@ -19821,6 +19882,15 @@ def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) 
         count = own or shares
         rows.append({"at": b.get("at"), "item": b.get("item", ""), "label": b.get("label", ""), "price": price, "why": b.get("why", ""),
                      "payout": payout, "maker": maker, "shares": count, "sized": own > 0, "pnl": (payout - price) * count})
+    kinds = []
+    for key, name, _ in BLOCK_KINDS:
+        mine = [b for b in blocks if sim_block_kind(b.get("why")) == key]
+        if mine:
+            takers = [r for r in rows if not r["maker"] and sim_block_kind(r["why"]) == key]
+            kinds.append({"key": key, "name": name, "n": len(mine), "taker": sum(not sim_block_maker(b) for b in mine), "settled": len(takers),
+                          "wins": sum(r["payout"] == 1 for r in takers), "losses": sum(r["payout"] == 0 for r in takers),
+                          "ties": sum(0 < r["payout"] < 1 for r in takers), "pnl": sum(r["pnl"] for r in takers)})
+    kinds.sort(key=lambda k: (k["key"] != "group", -k["n"]))
 
     def part(maker: bool) -> dict:
         mine = [r for r in rows if r["maker"] == maker]
@@ -19829,7 +19899,7 @@ def sim_blocked_outcomes(blocks: list[dict], trades: list[dict], shares: float) 
     taker, maker = {**part(False), "unsized": sum(not (r["maker"] or r["sized"]) for r in rows)}, part(True)
     return {"n": len(blocks), "settled": len(rows), "shares": shares, "wins": sum(r["payout"] == 1 for r in rows),
             "losses": sum(r["payout"] == 0 for r in rows), "ties": sum(0 < r["payout"] < 1 for r in rows),
-            "pnl": taker["pnl"], "taker": taker, "maker": maker, "rows": rows[:30]}
+            "pnl": taker["pnl"], "taker": taker, "maker": maker, "kinds": kinds, "went": late, "rows": rows[:30]}
 
 
 # --- markouts: where the market goes after a fill (a fill that is followed by a fall was someone else's exit) ---------
@@ -20849,8 +20919,9 @@ function simCard(c,it){
     c.append(g);if(held.length>5)c.append($("div","small mut","还有 "+(held.length-5)+" 组，见复盘页"))}
   if((s.sources||[]).length){const d=$("div","simln mut");d.title="持仓的概率依赖哪些行情源：一个源停更或出错，这些仓位的判断一起失效";
     d.append($("span","","持仓依赖的数据源："+s.sources.slice(0,4).map(x=>x.source+" "+x.trades+" 笔 "+usd(x.cost)).join(" · ")+(s.sources.length>4?" …":"")));c.append(d)}
-  if((s.blocks||[]).length){const b=s.blocks[0],d=$("div","simln warn");d.title=b.why;
-    d.append($("span","","⛔ 组上限 $"+s.group_cap+" 一周内拦下 "+s.blocks.length+" 笔；最近 "+b.item+" "+b.label+" @ "+cent(b.price)));c.append(d)}
+  const gb=(s.blocks||[]).filter(b=>/组上限/.test(b.why||""));  // 1.155.50: the group cap's own refusals (sim_block_kind) — the quiet times' and the rest were counted as its
+  if(gb.length){const b=gb[0],d=$("div","simln warn");d.title=b.why;
+    d.append($("span","","⛔ 组上限 $"+s.group_cap+" 一周内拦下 "+gb.length+" 笔；最近 "+b.item+" "+b.label+" @ "+cent(b.price)));c.append(d)}
   const mo=t.markout||{},mks=["1m","5m","30m"].filter(k=>mo[k]);
   if(mks.length){const d=$("div","simln");d.title="成交后 1 / 5 / 30 分钟，盘口中间价减成交价（每份）的平均：持续为负说明挂单常被更快的人吃掉旧报价，赚到的积分要先补这个";
     d.append($("span","mut","成交后市场走向："));mks.forEach(k=>{const x=$("span","",k.replace("m"," 分钟")+" "+sg(mo[k].avg)+"（"+mo[k].n+" 笔）");x.style.color=col(mo[k].avg);d.append(x)});c.append(d)}
@@ -21571,7 +21642,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <details class="fold" data-k="preopen" id="h-preopen" hidden><summary><h3>开盘前预挂</h3></summary><div id="a-preopen" hidden></div><details class="hint" id="p-preopen" hidden><summary>说明</summary><p>开盘前预挂模式（PREOPEN_15M）自己的记录，不受上面的筛选条影响：每场涨、跌两边各一张固定价买单，成交的那一边按官方结果结算（赢 = 1 − 价格、输 = −价格，每份，平局按 0.5）。记录 = 一次报价（同一场重新报价算两条），场次 = 不同的窗口；没成交就撤掉的场次不算输赢。按日期、开始时间都是场次开始的北京时间。</p></details></details>
 <details class="fold" data-k="ruletaker" id="h-rules" hidden><summary><h3>规则吃单 · 近 90 天</h3></summary><div id="a-rules"></div><details class="hint"><summary>说明</summary><p>黄金、原油 15 分钟的几个固定时段（控制台“规则吃单”一组，RULE_TAKER）：开场前盘口出现规则价格以下的指定方向就吃单，每场最多 RULE_SHARES 份。真实吃单和只记录（paper：按当时盘口记下会买到多少，不下单）分开算；成本含吃单手续费，按 Predict 的结果结算。不受上面的筛选条影响。规则吃单只保留开始时间在近 90 天内的场次，更早的、已经了结的记录会删掉，所以这里的合计是近 90 天的，不是开张以来的（1.154.82 起写明）。</p></details></details>
 <details class="fold" data-k="makers"><summary><h3>挂单效率</h3></summary><div id="a-makers"></div></details>
-<details class="fold" data-k="blocked"><summary><h3>被拦下的机会</h3></summary><div id="a-blocked"></div><details class="hint"><summary>说明</summary><p>最近一周被上限拦下、没下的买入（组上限 SIM_GROUP_USD、单边上限等；每个市场每个方向只留最近一次），市场已出结果的拿来算。吃单：当时盘口上有货，按当时的价格和能买到的份数算若买入的盈亏——长期为正说明上限偏紧。挂单：要等别人来卖才成交，这些能成交多少无从知道，所以只列出来、不计入盈亏；表里“全部成交才”后面的数是按每笔份数（SIM_SHARES）全部成交算的，是个上限，不是预期。</p></details></details></div></section>
+<details class="fold" data-k="blocked"><summary><h3>被拦下的机会</h3></summary><div id="a-blocked"></div><details class="hint"><summary>说明</summary><p>最近一周想买、没下成的单，按原因分开数（每个市场每个方向只留最近一次）：组上限（SIM_GROUP_USD）、份数或金额上限、这个时段不交易、上一张单还没了结等。10 分钟内又买成（挂上）了的不算错过，只写个数。市场已出结果的拿来算。吃单：当时盘口上有货，按当时的价格和能买到的份数算若买入的盈亏——哪个原因长期为正，说明那条规则偏紧。挂单：要等别人来卖才成交，这些能成交多少无从知道，所以只列出来、不计入盈亏；表里“全部成交才”后面的数是按每笔份数（SIM_SHARES）全部成交算的，是个上限，不是预期。</p></details></details></div></section>
 <section class="box" id="statsbox"><div class="hd" id="statshd"><h2>统计与风险</h2><span class="sum" id="statsum"></span><button type="button" class="lnk" id="foldstats">展开</button></div>
 <div class="body" id="statsbody" hidden><div id="stats"></div>
 <h3 id="h-groups" hidden>分组</h3><div class="tbl" id="groups" hidden></div>
@@ -22409,9 +22480,10 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
     p("没成交的挂了多久",mk.rest_n?"平均 "+span(mk.rest_avg)+"（"+mk.rest_n+" 笔）":"—");
     mb.append(d);if((mk.reasons||[]).length)mb.append($("div","sub","撤单原因（数字换成 N 后归并）"),table(["笔数","原因"],mk.reasons.map(x=>[x.n,x.why])))}}
   const bl=a.blocked||{},bb=document.getElementById("a-blocked");
-  if(open){bb.replaceChildren();if(!bl.n)bb.append($("p","small mut","最近一周没有被组上限拦下的买入"));
+  if(open){bb.replaceChildren();if(!bl.n)bb.append($("p","small mut","最近一周没有被拦下的买入"+(bl.went?"（"+bl.went+" 次几分钟内就买成或挂上了）":"")));
   else{const tk=bl.taker||{},bm=bl.maker||{},wl=x=>"赢 "+x.wins+" 输 "+x.losses+(x.ties?" 平 "+x.ties:"");  // 1.155.42: a refused taker buy and a refused resting bid apart — a bid fills only when someone sells into it
-    bb.append($("p","small","最近一周被拦下 "+bl.n+" 次（吃单 "+(tk.n||0)+"、挂单 "+(bm.n||0)+"），其中市场已出结果的 "+bl.settled+" 次"));
+    bb.append($("p","small","最近一周被拦下 "+bl.n+" 次（吃单 "+(tk.n||0)+"、挂单 "+(bm.n||0)+"），其中市场已出结果的 "+bl.settled+" 次"+(bl.went?"；另有 "+bl.went+" 次几分钟内就买成或挂上了，不算":"")));
+    if((bl.kinds||[]).length)bb.append(table(["原因","次数","吃单","挂单","吃单已出结果","若当时买入（吃单）"],bl.kinds.map(k=>[k.name,k.n,k.taker,k.n-k.taker,k.settled?wl(k):"—",k.settled?money(k.pnl):"—"])));  // 1.155.50: what refused them
     if(tk.settled){const s=$("p","small","吃单 "+tk.settled+" 次："+wl(tk)+"，若当时买入 ");s.append(pn(tk.pnl),"（按当时盘口能买到的份数"+(tk.unsized?"；其中 "+tk.unsized+" 次是 1.155.42 之前记的、没有份数，按 "+num(bl.shares)+" 份":"")+"）");bb.append(s)}
     if(bm.settled)bb.append($("p","small mut","挂单 "+bm.settled+" 次："+wl(bm)+"。挂单要等别人来卖才成交，这些能成交多少无从知道，不计入盈亏；每次 "+num(bl.shares)+" 份全部成交才有 "+money(bm.pnl)+"，是上限不是预期——后来赢的那一边，很少有人肯按挂单的低价卖"));
     if((bl.rows||[]).length)bb.append(table(["时间","市场","方向","价格","份数","结果","若买入的盈亏","原因"],bl.rows.map(r=>[whenK(r.at),r.item,r.label,cent(r.price),r.maker?{t:"—",k:""}:num(r.shares),
@@ -22493,7 +22565,8 @@ function risk(){  // the open positions by the event that settles them (ten mark
   if(src.length){parts.push($("div","sub","持仓依赖的数据源（一个源停更或出错，这些仓位的判断一起失效）"));
     parts.push(table(["数据源","持仓/挂单","金额","市场"],src.map(x=>[x.source,x.trades+" 笔",usd(x.cost),(x.items||[]).join("、")])))}
   if(bl.length){const go=$("button","lnk","在“复盘分析 → 被拦下的机会”里看 ↓");go.type="button";go.addEventListener("click",()=>openAnaFold("blocked"));  // (1.155.29: the same rows there, with their results)
-    const p=$("p","small","最近一周被组上限拦下 "+bl.length+" 次：每一次的时间、价格、原因和市场出结果后若买入的盈亏都在复盘分析里 ");p.append(go);parts.push($("div","sub","组上限拦下的买入"),p)}
+    const gb=bl.filter(b=>/组上限/.test(b.why||"")).length;  // 1.155.50: the group cap's own; the other reasons' (a quiet time, the order before) counted apart
+    const p=$("p","small",(gb?"最近一周被组上限拦下 "+gb+" 次":"最近一周没有被组上限拦下的买入")+(bl.length>gb?"，因别的原因没下成 "+(bl.length-gb)+" 次":"")+"：每一次的时间、价格、原因和市场出结果后若买入的盈亏都在复盘分析里 ");p.append(go);parts.push($("div","sub","被拦下的买入"),p)}
   el.replaceChildren(...parts)}
 function filters(){  // one row of chips with counts; a chip nobody matches is not shown; 全部 is the status's own, 清除筛选 clears them all (1.143.1)
   const ts=data.trades,cnt=fn=>ts.filter(fn).length,parts=[];
@@ -33469,9 +33542,11 @@ class Bot:
             by_slot.setdefault(f"{head}|{label}", []).append((int(t.get("opened") or 0), tid))
         doomed = over + [tid for rows in by_slot.values() for _, tid in sorted(rows, reverse=True)[self.SIM_ATTEMPTS_KEEP:]]
         if doomed:
-            counted = sim_pruned_count(self.store.get(SIM_PRUNED_KEY), [trades[tid] for tid in doomed])
+            gone = [trades[tid] for tid in doomed]
+            counted = sim_pruned_count(self.store.get(SIM_PRUNED_KEY), gone)
+            today = sim_pruned_day(self.store.get(SIM_PRUNED_DAY_KEY), gone, beijing_day(now_ms / 1000))
             # one transaction (Store.replace): an attempt is never deleted uncounted, nor counted and still there to be counted again
-            self.store.replace([f"sim:{tid}" for tid in doomed], [(SIM_PRUNED_KEY, counted)])
+            self.store.replace([f"sim:{tid}" for tid in doomed], [(SIM_PRUNED_KEY, counted), (SIM_PRUNED_DAY_KEY, today)])
             if self.sim_cache is not None:
                 index = self.__dict__.get("sim_index")
                 for tid in doomed:
@@ -34840,9 +34915,10 @@ class Bot:
         if r["sources"]:
             lines.append("📡 持仓依赖的数据源：" + "｜".join(f"{x['source']} {x['trades']} 笔 ${x['cost']:,.0f}" for x in r["sources"][:5])
                          + ("…" if len(r["sources"]) > 5 else ""))
-        if r["blocks"]:
-            b = r["blocks"][0]
-            lines.append(f"⛔ 组上限 ${r['group_cap']:g} 一周内拦下 {len(r['blocks'])} 笔；最近 {stamp(b['at'], seconds=False)} "
+        capped = [b for b in r["blocks"] if sim_block_kind(b.get("why")) == "group"]  # 1.155.50: its own refusals, not every buy that was not made
+        if capped:
+            b = capped[0]
+            lines.append(f"⛔ 组上限 ${r['group_cap']:g} 一周内拦下 {len(capped)} 笔；最近 {stamp(b['at'], seconds=False)} "
                          f"{b['item']} {b['label']} @ {cents(b['price'])}：{b['why']}")
         marks = r["total"].get("markout") or {}
         if marks:
@@ -35820,6 +35896,11 @@ class Bot:
             {"记录": tk["n"], "已结算": tk["settled"], "赢": tk["wins"], "输": tk["losses"], "平": tk["ties"], "盈亏": r4(tk["pnl"])})
         put("被拦下的机会", f"其中挂单：盈亏是每次 {bl['shares']:g} 份全部成交才有的数（上限，不是预期）",
             {"记录": bm["n"], "已结算": bm["settled"], "赢": bm["wins"], "输": bm["losses"], "平": bm["ties"], "盈亏": r4(bm["pnl"])})
+        for k in bl["kinds"]:  # 1.155.50: what refused them (BLOCK_KINDS); its results the takers' alone
+            put("被拦下的机会", f"原因：{k['name']}（吃单 {k['taker']}、挂单 {k['n'] - k['taker']}；结果和盈亏只算吃单）",
+                {"记录": k["n"], "已结算": k["settled"], "赢": k["wins"], "输": k["losses"], "平": k["ties"], "盈亏": r4(k["pnl"])})
+        if bl["went"]:
+            put("被拦下的机会", "几分钟内就买成或挂上了的（不算在上面）", {"记录": bl["went"]})
         for r in bl["rows"]:
             size = f"（挂单，{r['shares']:g} 份全部成交才有）" if r["maker"] else f" × {r['shares']:g} 份"
             put("被拦下的机会", f"{when(r['at'])} {r['item']} {r['label']} @{r['price'] * 100:.1f}¢{size}",

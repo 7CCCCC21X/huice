@@ -9911,6 +9911,7 @@ class LiveBot(core.Bot):
         since = int(today.timestamp() * 1000)
         rows = []
         tally = self.live_tally(trades, now_ms, since)
+        gone_placed, gone_failed = self.live_gone_today(now_ms)
         active, finished = tally["active"], tally["finished"]
         # (1.155.41: the newest few of the finished — heapq.nlargest, by its documentation sorted(..., reverse=True)[:n], equal keys
         # in the records' order too; every finished record of the day's thousands was sorted to show at most thirty)
@@ -9952,14 +9953,22 @@ class LiveBot(core.Bot):
                 "whole_max_s": self.LIVE_SNAPSHOT_MAX_AGE_MS // 1000,
                 "gate": (f"未就绪：{self.live.not_ready_why}" if not self.live.ready else self.live_balance_gate() or self.live_send_hold(now_ms)),
                 "balance_age_s": int(time.time() - self.live.balance[2]) if self.live.balance else None, "balance_error": self.live.balance_error,
-                "placed_today": tally["placed_today"], "failed_today": tally["failed_today"],
-                "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms),
+                "placed_today": tally["placed_today"] + gone_placed, "failed_today": tally["failed_today"] + gone_failed,
+                "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms, whole=positions),
                 "positions_total": len(positions),  # 1.154.89: the page lists 30 of them at the most — and says so past that
                 "positions_at": core.stamp(at * 1000) if at else "", "errors": self.live_errors[-5:],
                 "last_test": str((self.store.get("live:test") or {}).get("text") or ""),
                 # 1.155.10 (outside audits, 12-04: A §4 4b): the other order paths' orders believed still on the book — the
                 # page's stop / cancel answers counted the model trader's alone ("还剩 0 张" with pre-open orders resting)
                 "others_open": self.live_others_open(now_ms)}
+
+    def live_gone_today(self, now_ms: int) -> tuple[int, int]:
+        """(placed, failed): the real orders of now's Beijing day whose records sim_prune has deleted (core.sim_pruned_day) — 今日下单 and
+        失败 count them beside the records kept (1.155.50)."""
+        kept = self.store.get(core.SIM_PRUNED_DAY_KEY)
+        if not isinstance(kept, dict) or kept.get("day") != core.beijing_day(now_ms / 1000):
+            return 0, 0
+        return int(kept.get("placed") or 0), int(kept.get("failed") or 0)
 
     def live_tally(self, trades: Any, now_ms: int, since: int) -> dict:
         """1.155.41: what live_status counts of the records with a real order, from ONE walk of them — the ones in flight or
@@ -11312,16 +11321,45 @@ class LiveBot(core.Bot):
             return next((str(o.get("token") or "") for o in info.outcomes if int(o.get("index_set") or 0) == index), "")
         return ""
 
-    def position_lines(self, rows: list[dict], trades: dict, now_ms: int) -> list[str]:
+    SIDE_LOOK_MS = 10_000  # position_lines: what the other strategies hold, looked up again after this long (the control page builds every few seconds)
+    side_seen: tuple | None = None
+
+    def side_look(self, now_ms: int) -> tuple[dict[str, dict[tuple[str, int], float]], set, str]:
+        """(strategy -> outcome -> shares, the outcomes with fills not read yet, why the pre-open's are not all known): what the pre-open
+        mode's and the rule taker's own records explain of the account's positions (side_filled, side_unverified), for position_lines."""
+        if self.side_seen is None or not 0 <= now_ms - self.side_seen[0] < self.SIDE_LOOK_MS:
+            import rules
+            try:
+                held = {"预挂": self.preopen_filled(), "规则吃单": rules.filled_by_outcome(self.rules_records(), now_ms)}
+                self.side_seen = (now_ms, held, self.side_unverified(), self.preopen_fills_unknown())
+            except Exception as error:  # (a position's line is no place to fail)
+                self.side_seen = (now_ms, {}, set(), f"预挂和规则吃单的记录没读到：{core.clean_error(error) or type(error).__name__}")
+        return self.side_seen[1:]
+
+    def position_lines(self, rows: list[dict], trades: dict, now_ms: int, whole: list[dict] | None = None) -> list[str]:
         """Predict's positions, each against the bot's records on its outcome token (1.118.2): the records holding it
         and their shares against Predict's, or ⚠️ 无记录 — then the orders on that outcome that ended without a fill in
-        the last two days, the way a fill that landed as the cancel did can go unread."""
+        the last two days, the way a fill that landed as the cancel did can go unread.
+        1.155.50 (the walk-through of 12-24, item 10): the pre-open mode's fills and the rule taker's are the bot's as well (side_look) —
+        every one of them was listed as "⚠️ 无记录（…手动买的或旧持仓…）" — and shares gone from both sides of a market are merged, not
+        missing (Predict pays a 涨 and a 跌 share out as USDT: live_late_fills (b)), the other side read off ``whole``, every position."""
         # 1.155.49: the records of the outcomes listed found in one pass — a pass over every record for each position was 0.3–0.6 s of the
         # event loop at each build of the control page's data (/diag, 12-24: 36 in ten minutes, 11.7 s)
         by_token: dict[str, list] = {token: [] for r in rows if (token := self.position_token(r))}
+        markets = {k[0] for r in rows if (k := position_side(r))[0]}
+        recorded: dict[tuple[str, int], float] = {}  # ...and what the original strategy's records hold on these markets, by side
         for tid, t in trades.items() if by_token else ():
-            if isinstance(live := t.get("live"), dict) and (mine := by_token.get(str((live.get("want") or {}).get("token") or ""))) is not None:
-                mine.append((tid, t))
+            if isinstance(live := t.get("live"), dict):
+                want = live.get("want") or {}
+                if (mine := by_token.get(str(want.get("token") or ""))) is not None:
+                    mine.append((tid, t))
+                if (mid := str(want.get("market_id") or t.get("market_id") or "")) in markets and t.get("status") in {"filled", "resting", "settled"}:
+                    k = (mid, int(want.get("index_set") or 0))
+                    recorded[k] = recorded.get(k, 0.0) + float(t.get("shares") or 0)
+        holds: dict[tuple[str, int], float] = {}
+        for r in rows if whole is None else whole:
+            if not amount_unread(r) and (k := position_side(r))[0] in markets:
+                holds[k] = holds.get(k, 0.0) + self.position_shares(r)
         out = []
         for r in rows:
             token, shares, line = self.position_token(r), self.position_shares(r), self.position_line(r)
@@ -11337,11 +11375,25 @@ class LiveBot(core.Bot):
             mine = by_token[token]
             held = [(tid, t) for tid, t in mine if float(t.get("shares") or 0) > 1e-9 and t.get("status") in {"filled", "resting", "settled"}]
             tag = lambda tid, t: f"#{t['live']['order_id']}" if t["live"].get("order_id") else tid
-            if held:
-                total = sum(float(t["shares"]) for _, t in held)
-                diff = shares - total
-                line += (f"｜记录 {len(held)} 笔 {total:g} 份（{'、'.join(tag(tid, t) for tid, t in held[:5])}）"
-                         + (f"，比记录多 {diff:g} 份" if diff > 0.01 else f"，比记录少 {-diff:g} 份" if diff < -0.01 else "，一致"))
+            own = sum(float(t["shares"]) for _, t in held)
+            words = [f"记录 {len(held)} 笔 {own:g} 份（{'、'.join(tag(tid, t) for tid, t in held[:5])}）"] if held else []
+            k = position_side(r)
+            others, unread, blind = self.side_look(now_ms) if all(k) else ({}, set(), "")
+            more = {name: n for name, by in others.items() if (n := by.get(k, 0.0)) > 1e-9}
+            words += [f"{name}成交 {n:g} 份" for name, n in more.items()]
+            if words:
+                total = own + sum(more.values())
+                lack = sum(max(0.0, recorded.get(o, 0.0) + sum(by.get(o, 0.0) for by in others.values()) - holds.get(o, 0.0))
+                           for o in {*recorded, *(x for by in others.values() for x in by if x[0] == k[0])} if o[0] == k[0] and o != k)
+                merged = min(max(total - shares, 0.0), lack)
+                diff = shares - (total - merged)
+                line += ("｜" + " + ".join(words) + (f"，其中 {merged:g} 份已和另一边合并成 USDT" if merged > 0.01 else "")
+                         + (f"，比记录多 {diff:g} 份" + ("（预挂或规则吃单这一边的成交还没读完）" if k in unread else "") if diff > 0.01
+                            else f"，比记录少 {-diff:g} 份" if diff < -0.01 else "，一致"))
+            elif k in unread:
+                line += "｜记录？（预挂或规则吃单这一边的成交还没读完，无法对照）"
+            elif blind:
+                line += f"｜记录？（{blind}，无法对照）"
             else:
                 ended = [(tid, t) for tid, t in mine if int(t.get("opened") or 0) >= now_ms - 2 * core.DAY_MS and float(t.get("shares") or 0) <= 1e-9]
                 line += "｜⚠️ 无记录" + (f"（这一边有 {len(ended)} 张没成交就结束的订单：{'、'.join(tag(tid, t) for tid, t in ended[:5])}，可能撤单前成交了没读到，每分钟自动核对补记）"
@@ -11351,7 +11403,7 @@ class LiveBot(core.Bot):
 
     def positions_text(self, rows: list[dict], now_ms: int) -> str:
         """/live positions: Predict's positions against the records (position_lines), a count of the matches first."""
-        lines = self.position_lines(rows[:30], self.sim_trades(), now_ms)
+        lines = self.position_lines(rows[:30], self.sim_trades(), now_ms, whole=rows)
         if not lines:
             return "Predict 上的持仓：无"
         missing, differ, dust = sum("⚠️ 无记录" in l for l in lines), sum("比记录" in l for l in lines), sum("｜零头（" in l for l in lines)
@@ -11388,8 +11440,9 @@ class LiveBot(core.Bot):
             lines.append(f"🧹 24 小时内自动撤掉 {len(recent)} 张无记录挂单（丢失跟踪的单；最近：{recent[-1]['brief']}）")
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         since = int(today.timestamp() * 1000)
-        placed_today = sum(int(t["opened"]) >= since for t in live)
-        failed_today = sum(int(t["opened"]) >= since and (t["live"].get("final") == "failed") for t in live)
+        gone_placed, gone_failed = self.live_gone_today(now_ms)
+        placed_today = sum(int(t["opened"]) >= since for t in live) + gone_placed
+        failed_today = sum(int(t["opened"]) >= since and (t["live"].get("final") == "failed") for t in live) + gone_failed
         # the stop (live_check_kill / live_send_block) compares the model trader's day plus the pre-open mode's against
         # LIVE_MAX_DAILY_LOSS_USD (1.125.0), so the line shows the same number (and the split when the pre-open part is non-zero):
         # showing only the model trader's part read e.g. −$15 of a −$50 cap while the stop had tripped at a combined −$55
@@ -12537,7 +12590,38 @@ class LiveBot(core.Bot):
         own = getattr(self.preopen, "unverified_outcomes", None)
         if callable(own):
             return own()  # 1.154.22: the controller's, from its ledger's index — not a walk of every record's orders, once a minute
+        if self.preopen is None:
+            with contextlib.suppress(Exception):  # (not read: none known, as preopen_rows' [] says)
+                return set(self.preopen_file_sides()[1])
         return unverified_outcomes(self.preopen_rows(), self.market.now_ms())
+
+    PREOPEN_SIDES_MS = 3_600_000  # preopen_file_sides: read again after this long though the file stands (its windows' ages move on)
+    preopen_sides_kept: tuple | None = None
+
+    def preopen_file_sides(self) -> tuple[dict[tuple[str, int], float], set[tuple[str, int]]]:
+        """The mode off: what the records on its file filled by outcome (the windows of thirty days: preopen_filled) and the outcomes
+        whose fills are not known for certain (preopen_unverified), off one read of it — kept while the file stands as it was (its own and
+        its WAL's size and time; what the last controller could not write: preopen_unsaved). Its error is raised, nothing kept.
+        1.155.50: the minute's check of the positions read the whole file for each of the two, every minute the mode was off — 3.8 s of the
+        event loop a minute with a ledger of the owner's size (44,742 records)."""
+        from preopen import fills_by_outcome, unverified_outcomes
+
+        def size(path: str) -> tuple:
+            try:
+                st = os.stat(path)
+            except OSError:
+                return ()
+            return (st.st_mtime_ns, st.st_size) if st.st_size else ()  # (an empty WAL comes and goes with a reader)
+        path, now = self.config.preopen.db, self.market.now_ms()
+        left = getattr(self, "preopen_unsaved", None) or {}
+        mark = (path, size(path), size(path + "-wal"), id(left) if left else 0, len(left))
+        kept = self.preopen_sides_kept
+        if mark[1] and kept is not None and kept[0] == mark and 0 <= now - kept[1] < self.PREOPEN_SIDES_MS:
+            return kept[2]
+        rows = self.preopen_file_rows()
+        got = fills_by_outcome(rows, now, 30), unverified_outcomes(rows, now)
+        self.preopen_sides_kept = (mark, now, got)
+        return got
 
     def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None, lean: bool = False) -> dict:
         out = super().sim_analysis(trades, marks, flt, lean=lean)  # (1.155.29: lean — summary.csv's; today's pre-open lines below it still writes)
@@ -12600,6 +12684,8 @@ class LiveBot(core.Bot):
         if self.preopen is not None:
             return dict(self.preopen.filled_by_outcome(days))  # its ledger, running or stopped
         try:
+            if days == 30:
+                return dict(self.preopen_file_sides()[0])
             return fills_by_outcome(self.preopen_file_rows(), self.market.now_ms(), days)
         except Exception as error:
             self.preopen_fills_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_fills_unknown

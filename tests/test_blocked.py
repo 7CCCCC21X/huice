@@ -11,6 +11,10 @@ shares bought at 2¢ (+$294.00) — and the 6 takers' rows together +$159: the t
   P&L what SIM_SHARES filled in full would have made, summed apart and said to be a bound; never in the total;
 - the page's fold, the head line of 复盘分析 and summary.csv's lines say which is which.
 
+1.155.50 (the walk-through of 12-24, item 8): every buy that was not made stood under the group cap — "⛔ 组上限 $300 一周内拦下 104 笔" in
+a week it had refused none: 48 were the quiet times', 37 waited for the order before to be withdrawn. The refusals are counted by what
+their own text says refused them (sim_block_kind), and those made after all within ten minutes (sim_blocks_went) are no missed buy.
+
 Run: python tests/test_blocked.py — the browser part needs Python Playwright and Chromium, skipped without.
 """
 import asyncio
@@ -70,6 +74,50 @@ def the_outcomes() -> dict:
     assert [r["shares"] for r in odd["rows"]] == [300, 300, 300] and odd["taker"]["unsized"] == 3, odd
     print("THE_OUTCOMES_OK")
     return out
+
+
+def the_kinds() -> None:
+    """What refused a buy, by its text; made soon after: late, not missed."""
+    kind = m.sim_block_kind
+    texts = {
+        "group": ("收涨时这组仓位合计将亏 $350.00，超过组上限 $300（恒生指数 已有 3 笔，SIM_GROUP_USD 调整）",
+                  "缩到 163 份（$70.00）仍被拦：收跌时这组仓位合计将亏 $301.00，超过组上限 $300（长鑫 CXMT 已有 2 笔，SIM_GROUP_USD 调整）"),
+        "busy": ("这个市场这一边还有同类订单在发送中、撤单中或对账中，等它结束（#12 64.0¢×300 份，撤单待 Predict 确认，自 11-27 14:02；撤单原因：结束前 2 分钟不交易）",),
+        "time": ("已到结束时间，等结果出来：不开新单，挂单撤掉", "结束前 2 分钟不交易", "开盘后 5 分钟内不开新单，挂单撤掉（SIM_OPEN_QUIET_MINUTES）",
+                 "15 分钟涨跌结束前 90 秒不挂新单（内测，SIM_CRYPTO_15M_MAKER_QUIET_SECONDS）", "Predict 市场状态 CLOSED，不再交易"),
+        "move": ("今日已跌 2.1%、0.4 个日 σ，不买涨、挂着的撤掉（SIM_AGAINST_MOVE_SIGMAS）", "今日已涨 0.6%、0.12 个日 σ，盘中不吃跌（SIM_AGAINST_MOVE_SIGMAS，只管盘中吃单）"),
+        "hold": ("净优势要连续保持 30 秒才吃（SIM_TAKER_HOLD_RANGE_SECONDS）",),
+        "money": ("USDT 余额 $12.00 不足本单 $150.00", "未授权交易所使用 USDT（python main.py --approve）", "交易所的 USDT 授权额度只有 $0.00，不够本单 $1.00"),
+        "off": ("LIVE=pause：只做登录、自检、挂单测试和撤单，不开新仓（改成 LIVE=on 才会下单）", "真实交易已暂停（手动暂停；/live resume 恢复）", "今日停止开新仓：触发日亏损上限",
+                "余额尚未读到，暂不开新仓", "账户订单已 200 秒没有同步成功，暂不开新仓", "安全模式：不下单（SIM_EDGE_CENTS 有问题，在 Railway 改对后自动恢复）",
+                "预挂记录读不出来，今天的亏损算不准，先不开新单（能读出来后自动恢复）：disk"),
+        "cap": ("单笔 $231.00 超过 LIVE_MAX_ORDER_USD $100", "持仓+挂单 $990.00 加本单 $20.00 超过 LIVE_MAX_OPEN_USD $1000", "盘后这一边持仓 300 份，达到上限 300 份（SIM_AFTER_HOURS_MAX_SHARES）",
+                "盘后这一边只剩 3 份额度，封顶价之下买不到一份", "本单 $0.60 低于 Predict 最低订单金额 $1（提高 SIM_SHARES）",
+                "这一边只剩 40 份额度，托底单要 100 份（1.0¢×100 份 = Predict 最低订单金额）才挂得上", "单边上限"),
+        "other": ("市场信息（结果代币、费率）尚未读到，稍后再试", "吃单未成交（吃单 5 秒未全部成交），30 秒后再试", "", None)}
+    for want, whys in texts.items():
+        assert [kind(w) for w in whys] == [want] * len(whys), (want, [(w, kind(w)) for w in whys if kind(w) != want])
+    assert set(texts) == {key for key, _, _ in m.BLOCK_KINDS}
+    # made after all: the same market, side and way within ten minutes of the refusal — a taker's that filled, a bid's that was placed
+    mm = 60_000
+    blocks = [{"at": 100 * mm, "market": "m-hsi", "label": "吃涨", "price": 0.5, "why": texts["hold"][0], "shares": 10.0},
+              {"at": 100 * mm, "market": "m-hsi", "label": "挂涨", "price": 0.4, "why": texts["busy"][0]},
+              {"at": 100 * mm, "market": "m-hsi", "label": "吃跌", "price": 0.5, "why": texts["time"][0], "shares": 10.0},
+              {"at": 100 * mm, "market": "m-hsi", "label": "挂跌", "price": 0.4, "why": texts["time"][1]}]
+    made = lambda label, opened, shares, market="m-hsi", **more: {"market": market, "label": label, "maker": label[0] == "挂", "opened": opened * mm, "shares": shares,
+                                                                  "status": "settled", "payout": float(label[1] == "涨"), **more}
+    went = m.sim_blocks_went
+    assert went(blocks, [made("吃涨", 101, 5.0), made("挂涨", 110, 0.0)]) == [True, True, False, False]
+    assert went(blocks, [made("吃涨", 101, 0.0), made("挂涨", 111, 0.0), made("吃跌", 99, 5.0), made("挂跌", 101, 5.0, market="m-other")]) == [False] * 4
+    assert went(blocks, [made("挂跌", 100, 0.0), made("吃跌", 100, 5.0)]) == [False, False, True, True] and went([], []) == [] and went(blocks, []) == [False] * 4
+    out = m.sim_blocked_outcomes(blocks, [made("吃涨", 101, 5.0)], 300)  # 涨 won: the refused 吃涨 was bought a minute later
+    assert (out["n"], out["went"], out["settled"], out["taker"]["n"], out["maker"]["n"]) == (3, 1, 3, 1, 2) and near(out["pnl"], -5.0), out
+    assert [(k["key"], k["n"], k["taker"], k["settled"], round(k["pnl"], 6)) for k in out["kinds"]] == [("time", 2, 1, 1, -5.0), ("busy", 1, 0, 0, 0)], out["kinds"]
+    # the group cap's line leads however few there are; the counts add up to the total's
+    out = m.sim_blocked_outcomes(BLOCKS + [{**b, "market": "m-x"} for b in blocks], TRADES, 300)
+    assert [(k["name"], k["n"]) for k in out["kinds"]] == [("组上限", 6), ("这个时段不交易", 2), ("上一张单还没了结", 1), ("优势没保持够久", 1), ("份数或金额限制", 1)], out["kinds"]
+    assert sum(k["n"] for k in out["kinds"]) == out["n"] == 11 and near(sum(k["pnl"] for k in out["kinds"]), out["pnl"])
+    print("THE_KINDS_OK")
 
 
 def book(bids, asks, at, mid):
@@ -149,6 +197,8 @@ def the_file(bot) -> None:
     assert line(rows[0]) == ("最近一周 5 次，市场已出结果 4 次（盈亏只算吃单：挂单能成交多少无从知道）", "5", "4", "2", "2", "0", "65.9"), rows[0]
     assert line(rows[1]) == ("其中吃单：按当时盘口能买到的份数算（1 次是 1.155.42 之前记的，按 300 份）", "3", "2", "1", "1", "0", "65.9"), rows[1]
     assert line(rows[2]) == ("其中挂单：盈亏是每次 300 份全部成交才有的数（上限，不是预期）", "2", "2", "1", "1", "0", "291.0"), rows[2]
+    assert line(rows[3]) == ("原因：组上限（吃单 3、挂单 2；结果和盈亏只算吃单）", "5", "2", "1", "1", "0", "65.9"), rows[3]
+    rows = rows[:3] + rows[4:]
     labels = [r[col["行"]] for r in rows[3:]]
     assert labels == ["2026-12-23 09:59:40 上证指数 挂跌 @1.0¢（挂单，300 份全部成交才有）", "2026-12-23 09:59:30 KOSPI 挂跌 @2.0¢（挂单，300 份全部成交才有）",
                       "2026-12-23 09:59:20 恒生指数 吃涨 @76.5¢ × 300 份", "2026-12-23 09:59:10 恒生指数 吃跌 @9.2¢ × 50 份"], labels
@@ -159,6 +209,16 @@ def the_file(bot) -> None:
                                               {"key": "HSI", "target": "2026-12-23"}, {}), "吃涨", 0.765, "另一个原因", NOW, shares=40.0)
     text = bot.journal_summary_csv()
     assert "其中吃单：按当时盘口能买到的份数算," in text and "之前记的" not in text and "恒生指数 吃涨 @76.5¢ × 40 份" in text, [x for x in text.split("\n") if "吃单" in x]
+    # another reason: its own line; one made after all: a count, nowhere else
+    mk0 = m.SimMarket("m0", "恒生指数", "close", "HSI", 0.55, m.PredictBook("HSI", "m0", "500", "t", (), (), NOW, 200), 0.03, "", ("涨", "跌"), {"key": "HSI", "target": "2026-12-23"}, {})
+    bot.sim_note_block("m0|down|挂", mk0, "挂跌", 0.30, "结束前 2 分钟不交易", NOW)
+    rec = next(t for t in bot.sim_trades().values() if t["market"] == "m0")
+    b0 = next(b for b in bot.sim_blocks() if b["id"] == "m0|up|吃")
+    bot.sim_save([("m0|up|吃#9", {**rec, "opened": b0["at"] + 5_000})])
+    got = [r[col["行"]] for r in csv.reader(io.StringIO(bot.journal_summary_csv().lstrip("\ufeff"))) if r and r[0] == "被拦下的机会"]
+    assert got[0].startswith("最近一周 5 次") and got[3:6] == ["原因：组上限（吃单 2、挂单 2；结果和盈亏只算吃单）", "原因：这个时段不交易（吃单 0、挂单 1；结果和盈亏只算吃单）",
+                                                                "几分钟内就买成或挂上了的（不算在上面）"], got
+    assert not any("恒生指数 吃涨" in x for x in got), got
     print("THE_FILE_OK")
 
 
@@ -168,6 +228,8 @@ def the_code() -> None:
     assert 'hd.append(" · 被拦下的吃单若买入 ",pn(bl.pnl))' in page and "if((bl.taker||{}).settled)hd.append" in page
     assert "挂单：要等别人来卖才成交，这些能成交多少无从知道，所以只列出来、不计入盈亏" in page and "是个上限，不是预期" in page
     assert "按每笔份数（SIM_SHARES）算若当时买入的盈亏——长期为正说明上限偏紧" not in page
+    assert "哪个原因长期为正，说明那条规则偏紧" in page and "最近一周被上限拦下、没下的买入" not in page  # 1.155.50
+    assert 's.blocks.length+" 笔；最近 "' not in m.WEB_PAGE and "/组上限/.test" in m.WEB_PAGE and "/组上限/.test" in page, "the group cap's own count"
     print("THE_CODE_OK")
 
 
@@ -181,8 +243,9 @@ async def the_page(browser, url: str) -> None:
     await page.evaluate("openAnaFold('blocked')")
     await page.wait_for_function("document.querySelectorAll('#a-blocked table tr').length>1")
     r = await page.evaluate("""() => { const b = document.getElementById('a-blocked'), ps = [...b.querySelectorAll('p')].map(p => [p.textContent, p.className]);
-        const rows = [...b.querySelectorAll('table tr')].map(tr => [...tr.cells].map(c => c.textContent));
-        return {ps, rows, head: document.getElementById('anahead') ? document.getElementById('anahead').textContent : '', keys: [...b.querySelectorAll('table tr')].slice(1).map(tr => tr.cells[6].dataset.k)} }""")
+        const [kt, rt] = [...b.querySelectorAll('table')].map(t => [...t.querySelectorAll('tr')]), rows = rt.map(tr => [...tr.cells].map(c => c.textContent));
+        return {ps, rows, kinds: kt.map(tr => [...tr.cells].map(c => c.textContent)), keys: rt.slice(1).map(tr => tr.cells[6].dataset.k)} }""")
+    assert r["kinds"] == [["原因", "次数", "吃单", "挂单", "吃单已出结果", "若当时买入（吃单）"], ["组上限", "5", "3", "2", "赢 1 输 1", "+$65.90"]], r["kinds"]  # 1.155.50
     ps = r["ps"]
     assert ps[0][0] == "最近一周被拦下 5 次（吃单 3、挂单 2），其中市场已出结果的 4 次", ps
     assert ps[1][0] == "吃单 2 次：赢 1 输 1，若当时买入 +$65.90（按当时盘口能买到的份数；其中 1 次是 1.155.42 之前记的、没有份数，按 300 份）", ps[1]
@@ -207,7 +270,19 @@ async def the_page(browser, url: str) -> None:
         data.analysis.blocked = keep; analysis(); return {one, none, head, empty} }""")
     assert r["one"] == ["最近一周被拦下 1 次（吃单 1、挂单 0），其中市场已出结果的 1 次", "吃单 1 次：赢 0 输 1，若当时买入 −$4.60（按当时盘口能买到的份数）"], r["one"]
     assert r["none"] == ["最近一周被拦下 2 次（吃单 1、挂单 1），其中市场已出结果的 0 次"] and r["head"] is False, r
-    assert r["empty"] == "最近一周没有被组上限拦下的买入", r["empty"]
+    assert r["empty"] == "最近一周没有被拦下的买入", r["empty"]
+    # 1.155.50: those made after all said apart; 统计与风险 counts the group cap's own
+    r = await page.evaluate("""() => { const keep = data.analysis.blocked, none = {n: 0, settled: 0, wins: 0, losses: 0, ties: 0, pnl: 0};
+        data.analysis.blocked = {n: 1, went: 2, settled: 0, shares: 300, taker: {...none, n: 1}, maker: none, kinds: [{key: 'hold', name: '优势没保持够久', n: 1, taker: 1, settled: 0, pnl: 0}], rows: []};
+        analysis(); const one = document.querySelector('#a-blocked p').textContent, row = [...document.querySelectorAll('#a-blocked table tr')].pop().textContent;
+        data.analysis.blocked = {n: 0, went: 2, settled: 0, shares: 300, rows: []}; analysis(); const late = document.getElementById('a-blocked').textContent;
+        data.analysis.blocked = keep; analysis();
+        const kb = data.blocks, risks = [[{why: '超过组上限 $300'}, {why: '结束前 2 分钟不交易'}], [{why: '结束前 2 分钟不交易'}], []].map(b => { data.blocks = b; risk();
+          return (document.getElementById('risk').textContent.match(/最近一周[^：]*：/) || [''])[0] });
+        data.blocks = kb; risk(); return {one, row, late, risks} }""")
+    assert r["one"] == "最近一周被拦下 1 次（吃单 1、挂单 0），其中市场已出结果的 0 次；另有 2 次几分钟内就买成或挂上了，不算" and r["row"] == "优势没保持够久110——", r
+    assert r["late"] == "最近一周没有被拦下的买入（2 次几分钟内就买成或挂上了）", r["late"]
+    assert r["risks"] == ["最近一周被组上限拦下 1 次，因别的原因没下成 1 次：", "最近一周没有被组上限拦下的买入，因别的原因没下成 1 次：", ""], r["risks"]
     assert not errors, errors
     await ctx.close()
 
@@ -237,6 +312,7 @@ async def browser_part(bot) -> None:
 
 def main() -> None:
     the_outcomes()
+    the_kinds()
     asyncio.run(the_note())
     the_code()
     bot = journal_bot()

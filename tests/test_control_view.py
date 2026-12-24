@@ -284,7 +284,7 @@ async def browser_check() -> None:
     lines = ["恒生指数 10-05｜Down 100 份｜≈$100.00｜记录 1 笔 100 份（#11），一致",
              "someone else's｜No 3 份｜⚠️ 无记录（本机器人近两天没有这一边的订单：手动买的或旧持仓，到期照常自动领取）",
              "BTC 15分｜Up 20 份｜记录 1 笔 19 份（#12），比记录多 1 份", "ETH｜Up 0.05 份｜零头（不到 0.1 份），不计"]
-    lbot.position_lines = lambda rows, trades, now_ms: (lines * 10)[:len(rows)]
+    lbot.position_lines = lambda rows, trades, now_ms, **kw: (lines * 10)[:len(rows)]
     st = lbot.live_status(NOW)
     assert st["positions_total"] == 35 and len(st["positions"]) == 30, (st["positions_total"], len(st["positions"]))
     assert st["daily_pnl"] == -47.0 and st["day_pnl"] == st["daily_pnl"] + st["preopen_pnl"] + st["rules_pnl"] and st["resting"] == 2, st
