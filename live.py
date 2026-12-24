@@ -12214,6 +12214,8 @@ class LiveBot(core.Bot):
             unsaved = await self.preopen_pause_kept(mode, unsaved)
             if unsaved or line:
                 return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
+            if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
+                return "开盘前预挂模式已关闭"
         elif action:
             return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速｜/preopen 排队"
         return self.preopen.status() + self.preopen_share_line()

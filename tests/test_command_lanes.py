@@ -13,11 +13,13 @@ Run: python tests/test_command_lanes.py
 """
 import asyncio
 import contextlib
+import json
 import logging
 import pathlib
 import sys
 import tempfile
 import time
+import types
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -304,21 +306,22 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
         await until(lambda: again.telegram.offsets)
         self.assertEqual(again.telegram.offsets[0], 4)
 
-    async def test_no_moment_with_a_report_acknowledged_and_nowhere(self):
-        """On its list before Telegram is told it was taken: a process killed between the two runs it twice at the most, never not at all."""
-        bot, (begun, go), put, seen = self.bot, self.slow_samples(), self.store.put, []
+    async def test_a_report_is_on_its_list_with_the_write_that_acknowledges_it(self):
+        """One transaction for the two: a process killed at any moment neither loses it nor makes it twice."""
+        bot, (begun, go), write, seen = self.bot, self.slow_samples(), self.store._write, []
 
-        def noted(key, value):
-            if key == "telegram_offset":
-                seen.append((value, [u["update_id"] for u in self.store.get(bot.REPORTS_DUE) or []]))
-            put(key, value)
-        self.store.put = noted
+        def noted(rows):
+            if "telegram_offset" in (kept := dict(rows)):
+                due = kept.get(bot.REPORTS_DUE)
+                seen.append((int(kept["telegram_offset"]), None if due is None else [u["update_id"] for u in json.loads(due)]))
+            write(rows)
+        self.store._write = noted
         self.begin()
         bot.telegram.say("/samples")
         await asyncio.wait_for(begun.wait(), 2)
-        bot.telegram.say("/journal", "/calib 文字")
-        await until(lambda: len(seen) == 3)
-        self.assertEqual(seen, [(2, [1]), (3, [2]), (4, [2, 3])])
+        bot.telegram.say("/journal", "/calib 文字", "/id")
+        await until(lambda: len(seen) == 4)
+        self.assertEqual(seen, [(2, [1]), (3, [2]), (4, [2, 3]), (5, None)])
         go.set()
 
     async def test_the_loop_cut_off_takes_its_commands_with_it(self):
@@ -356,6 +359,27 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
             self.bot.stopping.set()
             await asyncio.wait_for(loop, 2)
             self.bot.stopping.clear()
+
+    async def test_the_mode_switched_off_while_a_pause_of_it_is_answered(self):
+        """/preopen off sent behind /preopen pause (or the control page): the mode is gone by the time the pause has withdrawn what rested."""
+        bot, line = self.bot, ""
+
+        class Mode:
+            manual_pause = False
+            ledger = types.SimpleNamespace(pause=lambda value=None: bool(value))
+
+            async def withdraw_all(self, why):
+                bot.preopen = None
+                return line
+
+            def status(self):
+                return "开盘前预挂：已暂停"
+        try:
+            for line, says in (("", "开盘前预挂模式已关闭"), ("预挂单已撤 2 张", "预挂单已撤 2 张\n开盘前预挂：已暂停")):
+                bot.preopen = Mode()
+                self.assertEqual(await bot.cmd_preopen(m.Request("/preopen", ["pause"], ADMIN, 0, ADMIN)), says)
+        finally:
+            bot.preopen = None
 
     # --- one that fails ----------------------------------------------------------------------------------------------------------
     async def test_one_that_raises_ends_nothing(self):

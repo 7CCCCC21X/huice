@@ -2720,22 +2720,46 @@ class Store:
         """A record's key as a message can carry it."""
         return key[:60].encode("utf-8", "backslashreplace").decode("utf-8")
 
+    @staticmethod
+    def _moves(rows: dict[str, str | None]) -> bool:
+        """Whether a write both saves and deletes (replace: a record moved from one key to another)."""
+        return len({text is None for text in rows.values()}) > 1
+
+    @classmethod
+    def _shortened(cls, batches: list) -> list:
+        """Batches that failed, as they wait for the next try. 1.154.33 (an outside review, R14): a disk that stays full holds a row per
+        key here, not every write made meanwhile (each of them kept, the queue grew without end and each retry walked it all) — a row
+        that a later one of these writes again is left out: in one transaction the last one wins anyway (_apply). 1.155.47: each batch
+        keeps its own version and a move stays whole, the row it follows with it. They were merged into one batch: one record in it that
+        no database takes (_apply_apart), one delete, and all of them were set aside for it — then forgotten, under a version none of
+        them had."""
+        later: set[str] = set()
+        kept = []
+        for version, rows in reversed(batches):
+            last = dict(rows)
+            if not cls._moves(last):
+                last = {key: text for key, text in last.items() if key not in later}
+                later.update(last)
+            if last:
+                kept.append((version, list(last.items())))
+        return kept[::-1]
+
     def _apply_apart(self, conn: sqlite3.Connection, batch: list) -> list[tuple[int, dict[str, str | None], str, float]]:
         """``batch`` with a record in it that fails by itself (ROW_FAULTS): each record on its own, in one transaction all the same; what
-        does not go in is returned (``aside``). A write that both saves and deletes (replace: a record moved) goes whole or not at
-        all — with the new record left out and the old one deleted, a restart would find neither."""
+        does not go in is returned (``aside``). A move (_moves) goes whole or not at all — with the new record left out and the old one
+        deleted, a restart would find neither."""
         out = []
         with conn:
             conn.execute("BEGIN")
             for version, rows in batch:
                 last = dict(rows)  # (the last row of a key wins, as in _apply)
-                whole = len({text is None for text in last.values()}) > 1
-                for unit in ([last] if whole else [{key: text} for key, text in last.items()]):
+                for unit in ([last] if self._moves(last) else [{key: text} for key, text in last.items()]):
                     conn.execute("SAVEPOINT one")
                     try:
-                        # (a key that has no UTF-8 is not in the table: nothing of it to delete)
-                        self._apply(conn, [(key, text if text is None else self._text(text)) for key, text in unit.items()
-                                           if text is not None or self.shown(key) == key[:60]])
+                        for key in [key for key, text in unit.items() if text is None]:
+                            with contextlib.suppress(*self.ROW_FAULTS):  # (a key that fails by itself is not in the table: nothing of it to delete)
+                                self._apply(conn, [(key, None)])
+                        self._apply(conn, [(key, self._text(text)) for key, text in unit.items() if text is not None])
                     except self.ROW_FAULTS as error:
                         conn.execute("ROLLBACK TO one")
                         why = "名字里有存不下的字，比如半个表情符号" if isinstance(error, UnicodeError) else "太长，超过数据库的上限"
@@ -2747,7 +2771,8 @@ class Store:
         """(Under the lock, once the batch up to ``through`` is written.) ``left`` joins what is set aside. A record of it whose later
         write is on disk is over; one whose later write does not go in either has its place there, as old as the first. What stood
         in one write with it (a move: the old record's delete) goes to the writer again once that later write is on disk, and
-        waits until it is — the old record deleted and the new one nowhere, a restart would find neither."""
+        waits until it is — the old record deleted and the new one nowhere, a restart would find neither. A record that goes to the
+        writer again stays in its place here until that is over: who waits for it is not told meanwhile that it is on disk."""
         every, kept, since = [*self.aside, *left], [], {}
         out = {(key, version) for version, rows, _, _ in every for key in rows}
         for version, rows, why, at in every:
@@ -2762,6 +2787,8 @@ class Store:
                     self.version += 1
                     self.pending.update({key: (self.version, text) for key, text in rest})
                     self.queue.append((self.version, rest))
+                if new:
+                    kept.append((version, rows, why, at))
             elif rest or any(now[key] > through for key in rows):  # (else each one's later write is set aside in its own place)
                 kept.append((version, rows, why, at))
         self.aside = kept
@@ -2904,20 +2931,14 @@ class Store:
             except Exception as error:
                 with self.lock:
                     self.write_error = f"{type(error).__name__}: {str(error)[:80]}"
-                    # 1.154.33 (an outside review, R14): the failed batches merged into one — the last row of each key, what _apply
-                    # writes of them anyway (they go in one transaction) — so a disk that stays full holds one row per key here, not
-                    # every write made meanwhile (each of them kept, the queue grew without end and each retry walked it all)
-                    merged: dict[str, str | None] = {}
-                    for _, batch_rows in self.queue[:len(batch)]:
-                        for key, text in batch_rows:
-                            merged[key] = text
-                    self.queue[:len(batch)] = [(through, list(merged.items()))]
+                    kept = self._shortened(batch)
+                    self.queue[:len(batch)] = kept
                     self.lock.notify_all()
                     if self.closing:
                         # 1.154.76 (an outside audit, P1-11): closing with the write still failing — given up, said in the log, not
                         # retried each second until the process is killed: close() waited its five seconds, then closed this
                         # thread's connection under it from another thread
-                        LOG.error("关闭时数据库仍写不进（%s）：放弃没写入的 %d 条", self.write_error, len(merged))
+                        LOG.error("关闭时数据库仍写不进（%s）：放弃没写入的 %d 条", self.write_error, len({key for _, rows in kept for key, _ in rows}))
                         return
                 time.sleep(1.0)
                 continue
@@ -38492,11 +38513,10 @@ class Bot:
                     # it again — a /live resume, a setting, a button tap (taps have no age limit) — over whatever the owner had decided
                     # meanwhile on the control page. Now each update is acted on once at most: one cut by a stop is not run again (its
                     # sender saw no answer; the updates not reached before the stop are still the next process's)
-                    if report := self.command_report(update):  # (on its list first: no moment with it acknowledged and nowhere)
-                        self.reports_due.append(update)
-                        self.store.put(self.REPORTS_DUE, self.reports_due)
-                    self.store.put("telegram_offset", int(update["update_id"]) + 1)
                     offset = int(update["update_id"]) + 1
+                    if report := self.command_report(update):  # (on its list with the same write: never acknowledged and nowhere, never made twice)
+                        self.reports_due.append(update)
+                    self.store.put_many([*([(self.REPORTS_DUE, self.reports_due)] if report else []), ("telegram_offset", offset)])
                     await self.offset_kept()
                     if report:
                         self.reports_begin()

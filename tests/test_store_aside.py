@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tests"))
@@ -46,6 +47,16 @@ gone = [0.0]
 _mono, _wall = time.monotonic, time.time
 time.monotonic = lambda: _mono() + gone[0]
 time.time = lambda: _wall() + gone[0]
+
+
+class Quick:
+    """main's ``time``, the writer's second between two tries a few milliseconds."""
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        time.sleep(min(seconds, 0.005))
 
 
 def on_disk(path: str) -> dict:
@@ -221,6 +232,31 @@ class Stores(unittest.TestCase):
         self.settled()
         self.assertEqual(self.disk(), {"sim:done:1": {"n": 11}, "other": 1})
 
+    def quick(self) -> None:
+        """The writer's tries follow each other at once, for the rest of the test."""
+        patch = unittest.mock.patch.object(m, "time", Quick())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def breaks(self) -> None:
+        """The whole database takes nothing from here on, until ``works``."""
+        self.tried = 0
+
+        def broken(conn, rows):
+            self.tried += 1
+            raise sqlite3.OperationalError("database is locked")
+        self.store._apply = broken
+
+    def refused(self) -> None:
+        """The writer has tried what waits twice since, and left it as it does."""
+        until, deadline = self.tried + 3, _mono() + 5  # (one may be under way; the last one's batch is as it left it once the next has begun)
+        while self.tried < until:
+            self.assertLess(_mono(), deadline)
+            time.sleep(0.001)
+
+    def works(self) -> None:
+        del self.store._apply
+
     def settled(self) -> None:
         """Nothing queued, nothing set aside, within five seconds (what waited for a record is written after it)."""
         deadline = _mono() + 5
@@ -234,10 +270,14 @@ class Stores(unittest.TestCase):
         good, bad = ["a:1", "a:2", "b:1", "b:2"], [f"a:{HALF}", f"b:{HALF}"]
         store = self.store
         store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 400)
-        for seed in range(12):
-            rnd, want = random.Random(seed), {}
+        self.quick()
+        for seed in range(24):
+            rnd, want, down = random.Random(seed), {}, False
             value = lambda: {"n": rnd.random(), "t": "x" * (900 if rnd.random() < 0.25 else 3)}
             for step in range(30):
+                if seed >= 12 and rnd.random() < 0.3:  # ...the second half with a database that takes nothing now and then
+                    self.works() if down else self.breaks()
+                    down = not down
                 olds, news = rnd.sample(good + bad, rnd.randint(1, 2)), rnd.sample(good + bad, rnd.randint(1, 2))
                 kind = rnd.random()
                 pairs = [(k, value()) for k in news if kind < 0.45 or k not in olds]
@@ -251,13 +291,18 @@ class Stores(unittest.TestCase):
                 for k in olds if kind >= 0.45 else ():
                     want.pop(k, None)
                 want.update(pairs)
-                if rnd.random() < 0.6:
+                if down:
+                    self.assertEqual({k: store.get(k) for k in good + bad}, {k: want.get(k) for k in good + bad}, (seed, step))
+                    self.assertFalse(store.reached(store.mark(), 0.001, ()), (seed, step))
+                elif rnd.random() < 0.6:
                     self.written()
                     with store.lock:
                         waits = {*store.pending, *(k for _, rows, _, _ in store.aside for k in rows)}
                     disk = self.disk()
                     self.assertEqual({k: store.get(k) for k in good + bad}, {k: want.get(k) for k in good + bad}, (seed, step))
                     self.assertEqual({k: disk.get(k) for k in good + bad if k not in waits}, {k: want.get(k) for k in good + bad if k not in waits}, (seed, step))
+            if down:
+                self.works()
             store.delete_keys(bad)
             store.put_many([(k, {"n": k}) for k in good])
             self.settled()
@@ -282,6 +327,29 @@ class Stores(unittest.TestCase):
         self.assertTrue(self.store.flush(5.0), self.store.fault())
         self.assertEqual((self.disk(), self.store.aside_rows(), self.store.pending), ({"notice:good": 1}, {}, {}))
 
+    def test_a_key_of_any_length(self):
+        """...nor one whose half an emoji stands far behind (a message shows a key's first sixty characters): its delete was tried for ever,
+        nothing was on disk any more to whoever asked, and the close waited its time out."""
+        key, longer = "wsample:" + "a-market-with-a-long-name-" * 4 + f"{HALF}:900", "y" * 2000
+        store = self.store
+        store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
+        store.put_many([("a", 1), (key, 1), (longer, 1)])
+        self.written()
+        self.assertEqual(list(store.aside_rows()), [key, longer])
+        store.delete_keys([key, longer])
+        store.put("b", 2)
+        self.assertTrue(store.flush(5.0), store.fault())
+        self.assertEqual((self.disk(), store.aside, store.pending, store.queue), ({"a": 1, "b": 2}, [], {}, []))
+        store.replace([key, "a"], [("c", 3)])  # ...and among the old records of a move
+        store.put(BAD, 1)
+        self.written()
+        self.assertEqual((self.disk(), list(store.aside_rows())), ({"b": 2, "c": 3}, [BAD]))
+        began = _mono()
+        store.close()
+        self.assertLess(_mono() - began, 2.0)
+        self.assertFalse(store.writer.is_alive())
+        self.store = m.Store(self.path)
+
     # --- who waits for its own record -----------------------------------------------------------------------------------------------
     def test_who_waits_is_told_of_its_own_record(self):
         store = self.store
@@ -300,6 +368,37 @@ class Stores(unittest.TestCase):
         self.assertLess(_mono() - began, 2.0, "none of them waits its time out")
         self.assertEqual(store.fault(("sim:1",)), "")
         self.assertIn("notice:\\ud83d:1", store.fault((BAD,)))
+
+    def test_who_waits_for_a_record_moved_to_a_key_that_fails(self):
+        """Its old key written again by another record in the same batch: the new one tried once more by itself, and at no moment said to be on
+        disk."""
+        store, real, go = self.store, self.store._apply, threading.Event()
+
+        def slow(conn, rows):
+            go.wait(5)
+            time.sleep(0.02)
+            real(conn, rows)
+        store.put("sim:1", {"n": 0})
+        self.assertTrue(store.flush(5.0))
+        store._apply = slow
+        store.put("x", 1)
+        new, told, done = f"sim:{HALF}#2", [], threading.Event()
+        store.replace(["sim:1"], [(new, {"hash": "0xabc"})])
+        mine = store.mark()
+        store.put("sim:1", {"n": 2})
+
+        def asks():
+            while not done.is_set():
+                told.append(store.reached(mine, 5.0, (new,)))
+        asking = threading.Thread(target=asks)
+        asking.start()
+        go.set()
+        time.sleep(0.3)
+        done.set()
+        asking.join(5)
+        self.assertEqual(set(told), {False})
+        self.assertEqual((self.disk(), list(store.aside_rows()), store.queue), ({"x": 1, "sim:1": {"n": 2}}, [new], []))
+        self.assertEqual(store.get(new), {"hash": "0xabc"})
 
     # --- a disk that takes nothing ---------------------------------------------------------------------------------------------------
     def failing(self, error: Exception):
@@ -327,6 +426,80 @@ class Stores(unittest.TestCase):
             self.assertEqual((store.write_error, store.behind_s(), list(store.aside_rows())), ("", 0.0, [BAD]))
             store.delete_keys([BAD])
             self.assertTrue(store.flush(5.0))
+
+    def test_what_waits_while_the_database_takes_nothing_is_written_whatever_fails_by_itself(self):
+        """What failed was merged into one write: with one delete among it (an old record pruned) and one record no database takes, all of it was
+        set aside for that one as if it were a move — then forgotten: a pause and an order's record in this process's memory alone, who
+        waited for them told that they were on disk."""
+        store = self.store
+        store.put_many([("old:1", 1), ("sim:0", {"n": 0}), ("sim:5", {"n": 5})])
+        self.assertTrue(store.flush(5.0))
+        self.quick()
+        self.breaks()
+        store.put("live:paused", {"why": "要停"})
+        store.put("sim:1", {"n": 1})
+        mine = store.mark()
+        store.delete_keys(["old:1"])
+        store.replace(["sim:5"], [("sim:5#1", {"n": 5})])
+        store.put(BAD, 1)
+        self.refused()
+        store.put("sim:1", {"n": 2})
+        self.refused()
+        self.assertFalse(store.reached(mine, 0.01, ("live:paused",)))
+        self.works()
+        self.assertTrue(store.reached(mine, 5.0, ("live:paused", "sim:1")), store.fault())
+        self.written()
+        on_file = {"sim:0": {"n": 0}, "sim:1": {"n": 2}, "sim:5#1": {"n": 5}, "live:paused": {"why": "要停"}}
+        self.assertEqual((self.disk(), list(store.aside_rows()), list(store.pending)), (on_file, [BAD], [BAD]))
+        store.put("sim:1", {"n": 3})
+        self.written()
+        self.assertEqual(self.disk(), {**on_file, "sim:1": {"n": 3}})
+        store.delete_keys([BAD])
+        self.settled()
+
+    def test_a_record_moved_while_the_database_takes_nothing(self):
+        """The move goes whole or not at all here too, and what it follows with it: the old record as it was last saved, until the new one can be."""
+        store = self.store
+        store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
+        store.put_many([("sim:1", {"n": 1}), ("sim:2", {"n": 1}), ("sim:3", {"n": 1})])
+        self.assertTrue(store.flush(5.0))
+        self.quick()
+        self.breaks()
+        store.put("sim:1", {"n": 2})
+        self.refused()
+        store.replace(["sim:1"], [(BAD, {"n": 2})])
+        store.put("sim:2", {"n": 2})
+        store.replace(["sim:2"], [("sim:2#1", {"n": 2})])
+        self.refused()
+        store.replace(["sim:3"], [("sim:3#1", {"n": 2})])
+        store.put("sim:2#1", {"n": 3})  # (saved again under its new key)
+        store.put("sim:3#1", "x" * 2000)  # (...so that no database takes it: as it was moved, then)
+        self.refused()
+        self.works()
+        self.written()
+        self.assertEqual((self.disk(), sorted(store.aside_rows())), ({"sim:1": {"n": 2}, "sim:2#1": {"n": 3}, "sim:3#1": {"n": 2}}, [BAD, "sim:3#1"]))
+        self.assertEqual((store.get("sim:1"), store.get("sim:2"), store.get(BAD), store.get("sim:3#1")), (None, None, {"n": 2}, "x" * 2000))
+        store.replace([BAD], [("sim:1#1", {"n": 2})])
+        store.put("sim:3#1", {"n": 3})
+        self.settled()
+        self.assertEqual((self.disk(), store.aside), ({"sim:1#1": {"n": 2}, "sim:2#1": {"n": 3}, "sim:3#1": {"n": 3}}, []))
+
+    def test_what_waits_does_not_grow(self):
+        """...a row a record however often it is saved meanwhile (1.154.33), a delete with it; a move as it is."""
+        store = self.store
+        self.quick()
+        self.breaks()
+        for n in range(40):
+            store.put_many([(f"sim:{i}", {"n": n, "i": i}) for i in range(50)])
+            store.delete_keys(["sim:7"])
+        store.replace(["sim:8"], [("sim:8#1", {"n": 39, "i": 8})])
+        self.refused()
+        with store.lock:
+            waits = [(len(rows), rows[0][1] is None) for _, rows in store.queue]
+        self.assertEqual(waits, [(49, False), (1, True), (2, True)])
+        self.works()
+        self.settled()
+        self.assertEqual(self.disk(), {("sim:8#1" if i == 8 else f"sim:{i}"): {"n": 39, "i": i} for i in range(50) if i != 7})
 
     def test_the_disk_failing_in_the_middle_of_the_records_one_by_one(self):
         """The batch taken apart for a record's sake, and the disk failing then: nothing of it written, nothing set aside, all of it tried again."""
