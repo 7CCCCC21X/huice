@@ -289,10 +289,22 @@ def the_row() -> None:
         assert unread({**good, "amount": amount, "outcome": {"indexSet": "YES"}}) == "", amount
 
 
+async def the_list() -> None:
+    """/live positions: an odd row that names no token either is listed as one that cannot be set against the records."""
+    bot, t = await taker()
+    ended(bot, t, 40)
+    positions(bot, up=40)
+    before = bot.positions_text(list(bot.live.api.positions_rows), TNOW)
+    for bad in BAD:
+        row = {**odd(bad), "market": {"id": 101, "title": "恒生指数"}, "outcome": {"name": "Up", "indexSet": bad}}
+        text = bot.positions_text([*bot.live.api.positions_rows, row], TNOW)
+        assert "记录？（读不出结果代币，无法对照）" in text and len(text.splitlines()) == len(before.splitlines()) + 1, (bad, text)
+
+
 async def run() -> None:
     the_row()
     for part in (late_fill_beside, late_fill_own_row, trim_beside, price_held, said_once, whole_step, unknown_beside, unknown_other_side, unknown_here, unknown_second_read,
-                 fills_report, review_page):
+                 fills_report, review_page, the_list):
         try:
             await part()
         except Exception as error:

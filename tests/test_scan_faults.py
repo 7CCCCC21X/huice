@@ -477,6 +477,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
                     p.REREAD_WAIT_S = was
                 self.assertEqual({slug(n, s) for s in ("btc", "eth") for n in range(1, 25)} - self.queued(), {slug(1)})
                 self.assertEqual((held, ctl.error, list(ctl.reads_apart), ctl.faults_line()), (1, "", [slug(1)], ""))
+                self.assertEqual(self.asked.count(slug(1)), 2, "one read of it under way beside them, whatever passes meanwhile")
                 await self.asyncTearDown()
                 self.ctl = None
 

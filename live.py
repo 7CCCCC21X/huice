@@ -10866,7 +10866,7 @@ class LiveBot(core.Bot):
         info = self.live.markets.get(str(market.get("id") or row.get("marketId") or ""))
         if info is None:
             return ""
-        with contextlib.suppress(TypeError, ValueError):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
             index = int(outcome.get("indexSet"))
             return next((str(o.get("token") or "") for o in info.outcomes if int(o.get("index_set") or 0) == index), "")
         return ""
