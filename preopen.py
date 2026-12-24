@@ -7111,7 +7111,7 @@ class Controller:
     def faults_over(self) -> None:
         """The failures of the windows nobody asks for any more — begun, or no level of theirs wanted — let go."""
         now = self.now()
-        for slug in [k for k, f in self.read_faults.items() if (f["start"] <= now or now - f["at"] > 5 * SKIP_RETRY_MS) and k not in self.reads_apart]:
+        for slug in [k for k, f in self.read_faults.items() if f["start"] <= now or now - f["at"] > 5 * SKIP_RETRY_MS]:
             del self.read_faults[slug]
 
     def faults_line(self) -> str:
@@ -7138,7 +7138,7 @@ class Controller:
 
     def apart_full(self) -> bool:
         """Whether half the reads a client has in flight (fast_reads) are such windows' already: the passes' own do not queue behind more."""
-        return len(self.reads_apart) >= max(1, self.fast_reads() // 2)
+        return len(self.reads_apart) >= self.fast_reads() // 2
 
     def read_apart(self, rolling: Any, start: int, slug: str, probe: bool) -> None:
         """A window whose last read failed, asked beside the passes (passed_over): none waits for its answer, however long that takes.

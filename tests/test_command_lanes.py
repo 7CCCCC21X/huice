@@ -31,7 +31,7 @@ _src = (ROOT / "tests" / "test_trading.py").read_text(encoding="utf-8").split("\
 T: dict = {"__file__": str(ROOT / "tests" / "test_trading.py")}
 exec(compile(_src, "test_trading_head", "exec"), T)
 ADMIN = 4242
-logging.getLogger("tg-bot").setLevel(logging.CRITICAL)
+m.LOG.setLevel(logging.CRITICAL)
 
 
 class Chat:
@@ -187,6 +187,22 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot.live_paused())
         self.assertEqual([(e["action"], "以后发的" in e["message"]) for e in self.store.get("control:log")], [("/live pause", False), ("/live resume", False)])
 
+    async def test_a_command_that_changes_nothing_overtakes_nothing(self):
+        """...and one that only asked, answered meanwhile, puts no doubt on it."""
+        bot, go = self.bot, asyncio.Event()
+
+        async def kept(preopen, unsaved):
+            await go.wait()
+            return unsaved
+        bot.preopen_pause_kept = kept
+        self.begin()
+        bot.telegram.say("/live resume", "/id", "/live")
+        await until(lambda: len(bot.telegram.sent) == 2)
+        go.set()
+        await until(lambda: len(bot.telegram.sent) == 3)
+        said = bot.telegram.texts()[2]
+        self.assertTrue(said.startswith("▶️ 真实交易已恢复") and "以后发的" not in said, said)
+
     # --- the reports -----------------------------------------------------------------------------------------------------------
     async def test_reports_are_made_one_at_a_time_in_their_order(self):
         bot, order, now = self.bot, [], []
@@ -257,9 +273,11 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
     async def test_a_stop_finishes_what_is_under_way_and_leaves_the_rest_to_the_next_process(self):
         bot, (begun, go) = self.bot, self.slow_samples()
         loop = self.begin()
-        bot.telegram.say("/samples", "/journal 甲", "/calib 文字")
+        bot.telegram.say("/samples")
         await asyncio.wait_for(begun.wait(), 2)
-        await until(lambda: len(bot.reports_due) == 2)
+        bot.telegram.say("/journal 甲", "/calib 文字")
+        await until(lambda: self.store.get("telegram_offset") == 4)
+        self.assertEqual([u["message"]["text"] for u in self.store.get(bot.REPORTS_DUE)], ["/journal 甲", "/calib 文字"], "kept as they come: a stop may come before the next is begun")
         bot.stopping.set()
         await asyncio.sleep(0.2)
         self.assertFalse(loop.done(), "the one under way is waited for")
@@ -285,6 +303,23 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get(again.REPORTS_DUE), [])
         await until(lambda: again.telegram.offsets)
         self.assertEqual(again.telegram.offsets[0], 4)
+
+    async def test_no_moment_with_a_report_acknowledged_and_nowhere(self):
+        """On its list before Telegram is told it was taken: a process killed between the two runs it twice at the most, never not at all."""
+        bot, (begun, go), put, seen = self.bot, self.slow_samples(), self.store.put, []
+
+        def noted(key, value):
+            if key == "telegram_offset":
+                seen.append((value, [u["update_id"] for u in self.store.get(bot.REPORTS_DUE) or []]))
+            put(key, value)
+        self.store.put = noted
+        self.begin()
+        bot.telegram.say("/samples")
+        await asyncio.wait_for(begun.wait(), 2)
+        bot.telegram.say("/journal", "/calib 文字")
+        await until(lambda: len(seen) == 3)
+        self.assertEqual(seen, [(2, [1]), (3, [2]), (4, [2, 3])])
+        go.set()
 
     async def test_the_loop_cut_off_takes_its_commands_with_it(self):
         """run()'s grace over: the loop is cancelled, and every command with it (none runs on into the closing of the pools)."""
@@ -314,9 +349,10 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
         for wrong in (None, "x", {"a": 1}, [None, 3, {"update_id": 1}, {"message": {"text": 5}}]):
             self.store.put(self.bot.REPORTS_DUE, wrong)
             loop = self.begin()
-            self.bot.telegram.say("/id")
             before = len(self.bot.telegram.sent)
-            await until(lambda: len(self.bot.telegram.sent) == before + 1)
+            self.bot.telegram.say("/id", "/calib 文字")
+            await until(lambda: len(self.bot.telegram.sent) == before + 2)  # (the report asked for now too)
+            self.assertEqual(self.store.get(self.bot.REPORTS_DUE), [])
             self.bot.stopping.set()
             await asyncio.wait_for(loop, 2)
             self.bot.stopping.clear()
@@ -336,6 +372,25 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(bot.telegram.sent) == 1)
         self.assertFalse(loop.done())
         self.assertEqual(self.store.get("telegram_offset"), 4)
+
+    async def test_a_report_that_raises_leaves_the_ones_after_it(self):
+        bot, process, begun, go = self.bot, self.bot.process_update, asyncio.Event(), asyncio.Event()
+
+        async def raises(update):
+            if update["message"]["text"] == "/samples":
+                begun.set()
+                await go.wait()
+                raise RuntimeError("no")
+            await process(update)
+        bot.process_update = raises
+        self.begin()
+        bot.telegram.say("/samples")
+        await asyncio.wait_for(begun.wait(), 2)
+        bot.telegram.say("/calib 文字", "/id")
+        await until(lambda: len(bot.telegram.sent) == 1)
+        go.set()
+        await until(lambda: len(bot.telegram.sent) == 2)
+        self.assertEqual(self.store.get(bot.REPORTS_DUE), [])
 
     async def test_the_real_samples_file_is_made_in_its_lane(self):
         """Not a stand-in: /samples with samples in the database, and /journal, /summary, /markout, /calib without any — each answered."""

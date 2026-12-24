@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import pathlib
+import random
 import sqlite3
 import sys
 import tempfile
@@ -38,7 +39,7 @@ exec(compile(_src, "test_trading_head", "exec"), T)
 ADMIN = 4242
 HALF = "\ud83d"            # half of 😀, as json.loads reads "\\ud83d" cut from its other half
 BAD = f"notice:{HALF}:1"   # a key no database takes
-logging.getLogger("tg-bot").setLevel(logging.CRITICAL)
+m.LOG.setLevel(logging.CRITICAL)
 
 # --- the machine's clocks: the real ones, moved on by hand (``gone`` seconds)
 gone = [0.0]
@@ -127,9 +128,11 @@ class Stores(unittest.TestCase):
         store.put("long", "y" * 3000)  # ...and one that does not go in stands over the one on disk: read as put
         self.written()
         self.assertEqual((self.disk(), store.get("long")), ({"long": "short"}, "y" * 3000))
+        gone[0] += 40
         store.put("long", "z" * 3000)
         self.written()
         self.assertEqual((store.get("long"), len(store.aside)), ("z" * 3000, 1), "one place a record")
+        self.assertGreaterEqual(store.aside_rows()["long"][1], 40.0, "since the first: one saved again and again is told as well")
         store.delete_keys(["long"])
         self.assertTrue(store.flush(5.0))
         self.assertEqual((self.disk(), store.aside_rows(), store.pending, store.get("long")), ({}, {}, {}, None))
@@ -165,6 +168,112 @@ class Stores(unittest.TestCase):
             self.assertLess(_mono(), deadline)
             time.sleep(0.01)
         self.assertEqual(self.disk(), {"sim:done:1": {"n": 1}, "sim:done:2": {"n": 2}, "other": 1})
+
+    def test_a_record_moved_whose_new_copy_is_refused_again(self):
+        """...nor deleted when a later save of the new copy is refused as well: whatever is written of it meanwhile, the old one stays on disk
+        until the new one is — and it has waited since the first."""
+        store = self.store
+        store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
+        store.put_many([("sim:open:1", {"n": 1}), ("sim:open:2", {"n": 2})])
+        self.assertTrue(store.flush(5.0))
+        store.replace(["sim:open:1", "sim:open:2"], [("sim:done:1", "x" * 2000), ("sim:done:2", {"n": 2})])
+        self.written()
+        gone[0] += 40
+        for n in range(3):
+            store.put("sim:done:1", f"{n}" * 2000)
+            store.put("other", n)
+            self.written()
+            self.assertEqual(self.disk(), {"sim:open:1": {"n": 1}, "sim:open:2": {"n": 2}, "other": n})
+            self.assertEqual((store.get("sim:done:1"), store.get("sim:open:1"), store.get("sim:done:2")), (f"{n}" * 2000, None, {"n": 2}))
+            self.assertEqual(sorted(store.aside_rows()), ["sim:done:1", "sim:done:2"])
+            self.assertGreaterEqual(store.aside_rows()["sim:done:1"][1], 40.0, "since the first")
+            self.assertLessEqual(len(store.aside), 2, "two places at the most, whatever is written")
+        store.put("sim:done:2", {"n": 22})  # the other record of the move saved again: with it or by itself, never without the first
+        self.written()
+        self.assertEqual({k for k in self.disk() if k.startswith("sim:open")}, {"sim:open:1", "sim:open:2"})
+        store.put("sim:done:1", {"n": 11})
+        self.settled()
+        self.assertEqual(self.disk(), {"sim:done:1": {"n": 11}, "sim:done:2": {"n": 22}, "other": 2})
+
+    def test_a_record_moved_and_saved_again_while_the_writer_is_at_work(self):
+        """A later save of the new copy still queued says nothing yet: refused in its turn, the old record must be there, and it has waited
+        since the first."""
+        store, real, done = self.store, self.store._apply, []
+        store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1000)
+        store.put("sim:open:1", {"n": 1})
+        store.replace(["sim:open:1"], [("sim:done:1", "x" * 2000)])
+        store.put("long", "x" * 2000)
+        self.written()
+        gone[0] += 40
+
+        def during(conn, rows):
+            real(conn, rows)
+            if not done:
+                done.append(store.put_many([("sim:done:1", "y" * 2000), ("long", "y" * 2000)]))
+        store._apply = during
+        store.put("other", 1)
+        self.written()
+        self.assertTrue(done)
+        self.assertEqual((self.disk(), store.get("sim:done:1")), ({"sim:open:1": {"n": 1}, "other": 1}, "y" * 2000))
+        self.assertGreaterEqual(min(s for _, s in store.aside_rows().values()), 40.0)
+        store.delete_keys(["long"])
+        store.put("sim:done:1", {"n": 11})
+        self.settled()
+        self.assertEqual(self.disk(), {"sim:done:1": {"n": 11}, "other": 1})
+
+    def settled(self) -> None:
+        """Nothing queued, nothing set aside, within five seconds (what waited for a record is written after it)."""
+        deadline = _mono() + 5
+        while not self.store.flush(5.0) or self.store.pending:
+            self.assertLess(_mono(), deadline, (self.store.aside, self.store.pending))
+            time.sleep(0.005)
+
+    def test_any_order_of_writes_moves_and_deletes(self):
+        """Random ones, among them keys and values no database takes: after each look the process reads what was written last, the file has
+        everything that waits for nothing, and once the bad ones are gone or written well, all of it."""
+        good, bad = ["a:1", "a:2", "b:1", "b:2"], [f"a:{HALF}", f"b:{HALF}"]
+        store = self.store
+        store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 400)
+        for seed in range(12):
+            rnd, want = random.Random(seed), {}
+            value = lambda: {"n": rnd.random(), "t": "x" * (900 if rnd.random() < 0.25 else 3)}
+            for step in range(30):
+                olds, news = rnd.sample(good + bad, rnd.randint(1, 2)), rnd.sample(good + bad, rnd.randint(1, 2))
+                kind = rnd.random()
+                pairs = [(k, value()) for k in news if kind < 0.45 or k not in olds]
+                if kind < 0.45:
+                    store.put_many(pairs)
+                elif kind < 0.8:
+                    store.replace(olds, pairs)
+                else:
+                    store.delete_keys(olds)
+                    pairs = []
+                for k in olds if kind >= 0.45 else ():
+                    want.pop(k, None)
+                want.update(pairs)
+                if rnd.random() < 0.6:
+                    self.written()
+                    with store.lock:
+                        waits = {*store.pending, *(k for _, rows, _, _ in store.aside for k in rows)}
+                    disk = self.disk()
+                    self.assertEqual({k: store.get(k) for k in good + bad}, {k: want.get(k) for k in good + bad}, (seed, step))
+                    self.assertEqual({k: disk.get(k) for k in good + bad if k not in waits}, {k: want.get(k) for k in good + bad if k not in waits}, (seed, step))
+            store.delete_keys(bad)
+            store.put_many([(k, {"n": k}) for k in good])
+            self.settled()
+            self.assertEqual((self.disk(), store.aside), ({k: {"n": k} for k in good}, []), seed)
+            store.delete_keys(good)
+            self.settled()
+
+    def test_it_is_logged_once(self):
+        with self.assertLogs(m.LOG, "ERROR") as logs:
+            for n in range(3):
+                self.store.put(BAD, n)
+                self.written()
+            self.store.put(f"seen:{HALF}", 1)
+            self.written()
+        self.assertEqual([r.getMessage() for r in logs.records], [f"数据库：记录 {k} 本身写不进（名字里有存不下的字，比如半个表情符号），单独放着，别的照常写入"
+                                                                  for k in ("notice:\\ud83d:1", "seen:\\ud83d")])
 
     def test_a_record_moved_away_from_a_key_that_was_never_on_disk(self):
         self.store.put(BAD, 1)
@@ -255,6 +364,26 @@ class Stores(unittest.TestCase):
         self.assertGreaterEqual(store.behind_s(), 40.0, "a writer that hangs says no error: its time does")
         self.assertLess(store.behind_s(), 45.0)
         go.set()
+        self.written()
+        self.assertEqual(store.behind_s(), 0.0)
+        # ...the batch before it written, the one queued meanwhile hanging: counted from when that one was queued at the earliest
+        go.clear()
+        store.put("a", 2)
+        first = store.mark()
+        time.sleep(0.05)
+        store.put("b", 2)
+        hang = threading.Event()
+
+        def second(conn, rows):
+            if ("b", "2") in rows:
+                hang.wait(5)
+            real(conn, rows)
+        store._apply = second
+        go.set()
+        self.assertTrue(store.reached(first, 5.0))
+        gone[0] += 40
+        self.assertGreaterEqual(store.behind_s(), 40.0, "the one behind it is not on disk")
+        hang.set()
         self.written()
         self.assertEqual(store.behind_s(), 0.0)
 
@@ -390,6 +519,72 @@ class Bots(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bot.live_paused(), "in force all the same")
         stop = await self.bot.live_control("stop", {})
         self.assertNotIn("还没写进数据库", stop["message"], "the stop's own record is short")
+        self.store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 30)
+        stop = await self.bot.live_control("stop", {})
+        self.assertTrue(not stop["ok"] and "还没写进数据库（记录 live:paused 本身写不进：太长" in stop["message"], stop)
+
+    async def test_the_stop_says_what_is_not_on_disk(self):
+        """The process's last words on the database name the record, not a writer that did not answer."""
+        class Market(m.Binance):
+            def now_ms(self): return int(time.time() * 1000)
+            async def sync_clock(self): pass
+            async def prices(self): return {"UNITREEUSDT": {"symbol": "UNITREEUSDT", "price": "73.13", "time": self.now_ms()}}
+            async def get(self, path, **p): return []
+
+        class Tg:
+            async def call(self, method, payload=None, timeout=15):
+                if method == "getUpdates":
+                    await asyncio.sleep(0.2)
+                return {"getWebhookInfo": {"url": ""}, "getMe": {"username": "Bot"}, "getUpdates": []}.get(method, True)
+
+            async def send(self, *a, **k): pass
+        cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": str(ADMIN), "SYMBOLS": "UNITREEUSDT", "BASELINE_MODE": "manual", "HSI_FUTURES": "off",
+                                 "KOSPI_INDEX": "off", "SSE_INDEX": "off", "PREDICT": "off", "BNB_TOUCH": "off", "SIM": "off", "PROBABILITY": "off", "WEB": "off"})
+        path = str(pathlib.Path(self.dir.name) / "stop.db")
+        store = m.Store(path)
+        self.addCleanup(store.close)
+        bot = m.Bot(cfg, store, Market(cfg), Tg())
+        with self.assertLogs(m.LOG, "WARNING") as logs:
+            runner = asyncio.create_task(bot.run())
+            await asyncio.sleep(0.3)
+            store.put_many([(BAD, 1), ("last", 2)])
+            bot.stopping.set()
+            await asyncio.wait_for(runner, 20)
+        said = [r.getMessage() for r in logs.records if r.getMessage().startswith("停止时还有内容没写进数据库")]
+        self.assertEqual(said, [f"停止时还有内容没写进数据库（最多等 {m.SHUTDOWN_FLUSH_SECONDS:.0f} 秒）：记录 notice:\\ud83d:1 本身写不进：名字里有存不下的字，比如半个表情符号"])
+        self.assertEqual(on_disk(path)["last"], 2)
+
+    async def test_a_redemption_goes_out_beside_anothers_record_and_not_without_its_own_note(self):
+        """The transaction's hash is on disk before it is sent (live_redeem_pass): another's record set aside does not hold it back."""
+        bot, raw = self.bot, {**T["market_json"]("500", status="RESOLVED"), "conditionId": "0x" + f"{500:064x}"}
+        raw["outcomes"] = [{**o, "status": "WON" if o["indexSet"] == 1 else "LOST"} for o in raw["outcomes"]]
+
+        class Node(L.Chain):  # the real chain client over a node that takes every transaction and mines it at once
+            def __init__(self, wallet):
+                super().__init__("https://rpc.invalid", wallet)
+                self.sent = []
+
+            async def rpc(self, method, params):
+                if method == "eth_sendRawTransaction":
+                    self.sent.append(params[0])
+                    return "0x" + f"{len(self.sent):064x}"
+                return {"eth_getTransactionCount": "0x1", "eth_gasPrice": "0x3b9aca00", "eth_estimateGas": "0x5208", "eth_getBalance": hex(10 ** 17),
+                        "eth_call": "0x" + "0" * 63 + "1", "eth_getTransactionReceipt": {"blockNumber": "0x10", "status": "0x1"}}[method]
+        bot.live.api.markets["500"] = raw
+        bot.live.api.positions_rows = [{"id": "p500:1", "market": {"id": 500, "title": "window 500"}, "outcome": {"name": "Up", "indexSet": 1}, "amount": str(10 ** 19)}]
+        NOW = bot.market.now_ms()
+        node = bot.live.chain = Node(bot.live.wallet)
+        self.store.put(BAD, 1)
+        self.written()
+        self.store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 60)  # (its own note is longer)
+        self.assertEqual((await bot.live_redeem(NOW), node.sent), ([], []))
+        self.assertIn(f"领取记录没写进数据库（记录 {bot.REDEEM_SENT}500:1 本身写不进：太长", bot.live_redeem_errors["live:redeemed:500:1"])
+        self.store.writer_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+        bot.live_redeem_failed.clear()
+        await bot.live_redeem(NOW + 60_000)
+        self.assertEqual(len(node.sent), 1)
+        self.assertTrue(self.store.get("live:redeemed:500:1")["tx"])
+        self.assertEqual(list(self.store.aside_rows()), [BAD])
 
     async def test_the_orders_go_out_beside_anothers_record_and_not_without_their_own(self):
         """A real order waits for its own record (its hash on disk before the request): one set aside elsewhere does not hold it back."""

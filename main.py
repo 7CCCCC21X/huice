@@ -2744,17 +2744,26 @@ class Store:
         return out
 
     def _set_aside(self, through: int, left: list) -> None:
-        """(Under the lock, once the batch up to ``through`` is written.) ``left`` joins what is set aside; a record written since
-        takes the place of the one set aside, and what stood in one write with that one goes to the writer again."""
-        kept = []
-        for version, rows, why, at in [*self.aside, *left]:
-            later = {key for key in rows if self.pending[key][0] > version}  # written anew since...
-            if not any(self.pending[key][0] <= through for key in later):  # ...and none of it on disk yet
+        """(Under the lock, once the batch up to ``through`` is written.) ``left`` joins what is set aside. A record of it whose later
+        write is on disk is over; one whose later write does not go in either has its place there, as old as the first. What stood
+        in one write with it (a move: the old record's delete) goes to the writer again once that later write is on disk, and
+        waits until it is — the old record deleted and the new one nowhere, a restart would find neither."""
+        every, kept, since = [*self.aside, *left], [], {}
+        out = {(key, version) for version, rows, _, _ in every for key in rows}
+        for version, rows, why, at in every:
+            at = min([at, *(since[key] for key in rows if key in since)])
+            since.update(dict.fromkeys(rows, at))
+            now = {key: self.pending[key][0] if key in self.pending else 0 for key in rows}  # each one's latest write (0: on disk, some time ago)
+            rows = {key: text for key, text in rows.items() if now[key] > through or (key, now[key]) in out}  # (its latest write not on disk)
+            rest = [(key, text) for key, text in rows.items() if now[key] == version]
+            new = [key for key, text in rows.items() if text is not None]
+            if not new or len(rows) < len(now) and all(now[key] == version for key in new):
+                if rest:  # nothing keeps it back any more, or it is another write than the one that did not go in
+                    self.version += 1
+                    self.pending.update({key: (self.version, text) for key, text in rest})
+                    self.queue.append((self.version, rest))
+            elif rest or any(now[key] > through for key in rows):  # (else each one's later write is set aside in its own place)
                 kept.append((version, rows, why, at))
-            elif rest := [(key, text) for key, text in rows.items() if key not in later]:
-                self.version += 1
-                self.pending.update({key: (self.version, text) for key, text in rest})
-                self.queue.append((self.version, rest))
         self.aside = kept
 
     def _overlay(self, prefix: str) -> dict[str, str | None]:
@@ -2921,8 +2930,8 @@ class Store:
                 self.written, self.write_error = through, ""
                 if left or self.aside:
                     self._set_aside(through, left)
-                held = {key: version for version, unit, _, _ in self.aside for key in unit}
-                for key in [k for k, (ver, _) in self.pending.items() if ver <= through and ver > held.get(k, -1)]:
+                held = {key for _, unit, _, _ in self.aside for key in unit}
+                for key in [k for k, (ver, _) in self.pending.items() if ver <= through and k not in held]:
                     del self.pending[key]
                 self.behind = began if self.queue else None  # (what is queued now came after this batch was taken)
                 self.lock.notify_all()

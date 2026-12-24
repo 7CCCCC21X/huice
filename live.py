@@ -1423,7 +1423,7 @@ class PredictApi:
         async with self.auth_lock:
             if self.usable():  # 1.150.0: signed in by the caller ahead in the queue — its token serves this one too
                 return
-            if patient and self.auth_error and time.monotonic() < self.auth_hold:
+            if patient and time.monotonic() < self.auth_hold:
                 raise core.RemoteError(self.auth_error)
             tries = SIGN_IN_TRIES.get()
             if tries is not None and tries["error"] is not None and time.monotonic() >= tries["until"]:
@@ -6442,7 +6442,7 @@ class LiveBot(core.Bot):
         for row in rows:
             k = position_side(row)
             if gap := position_unread(row):
-                murky.setdefault(k[0], f"{position_name(row)}：{gap}")
+                murky[k[0]] = f"{position_name(row)}：{gap}"
                 continue
             shares = self.position_shares(row)
             held[k] = held.get(k, 0.0) + shares

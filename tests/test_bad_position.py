@@ -19,7 +19,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
-import main as m
 import live as L
 
 _src = (ROOT / "tests" / "test_audit7_c.py").read_text(encoding="utf-8").split("\nasync def run() -> None:")[0]
@@ -77,6 +76,18 @@ async def late_fill_beside() -> None:
             assert list(bot.live_murky) == ["555"], bot.live_murky
             said = [x for x in bot.live_errors if "读不懂" in x]
             assert len(said) == 1 and "甲市场 / Yes" in said[0] and "恒生指数" not in said[0], bot.live_errors  # once, not every minute
+
+
+async def late_fill_own_row() -> None:
+    """A row of the very outcome whose amount cannot be read says nothing of it: what the other row shows beyond the records is booked,
+    whatever time the odd one bears (a holding changed after every order's end is no fill of theirs)."""
+    bot, t = await taker()
+    ended(bot, t, 0)
+    positions(bot, up=30)
+    bot.live.api.positions_rows.append({**odd(1, 1, 101, "Up", "恒生指数"), "amount": "一份", "updatedAt": TNOW + 9 * MIN})
+    assert bot.position_time(bot.live.api.positions_rows[-1]) == TNOW + 9 * MIN, bot.live.api.positions_rows[-1]
+    await checks(bot, TNOW + 11 * MIN)
+    assert t["shares"] == 30.0 and list(bot.live_murky) == ["101"], (t["shares"], bot.live_murky)
 
 
 async def trim_beside() -> None:
@@ -171,6 +182,18 @@ async def unknown_beside() -> None:
         bot.live.api.positions_rows.append(odd())
         await bot.live_recheck(MID, u, {}, {}, None, now)
         assert (u["live"]["state"], u["status"], u["shares"]) == end, (held, u["live"]["state"], u["status"], u["shares"], u["live"].get("last_error"))
+
+
+async def unknown_other_side() -> None:
+    """What the account holds on the market's other side is not this order's."""
+    bot, t = await taker()
+    ended(bot, t, 0)
+    now = TNOW + 15 * MIN
+    bot.market.now = now
+    u = unknown_maker(bot, t, now)
+    bot.live.api.positions_rows = [odd(2, 40, 101, "Down", "恒生指数")]
+    await bot.live_recheck(MID, u, {}, {}, None, now)
+    assert (u["live"]["state"], u["status"], u["shares"]) == ("done", "cancelled", 0.0), (u["live"]["state"], u["status"], u["shares"], u["live"].get("last_error"))
 
 
 async def unknown_here() -> None:
@@ -268,7 +291,7 @@ def the_row() -> None:
 
 async def run() -> None:
     the_row()
-    for part in (late_fill_beside, trim_beside, price_held, said_once, whole_step, unknown_beside, unknown_here, unknown_second_read,
+    for part in (late_fill_beside, late_fill_own_row, trim_beside, price_held, said_once, whole_step, unknown_beside, unknown_other_side, unknown_here, unknown_second_read,
                  fills_report, review_page):
         try:
             await part()

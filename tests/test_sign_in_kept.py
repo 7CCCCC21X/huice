@@ -20,6 +20,7 @@ import sys
 import time
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -176,6 +177,39 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.predict.asked), 1)
         self.assertEqual(L.PredictApi.RENEWALS, set())
 
+    async def test_one_renewal_at_a_time(self):
+        """However long Predict leaves it hanging, and whoever else has the client signed in ahead meanwhile."""
+        api = self.client(left=290)
+        self.predict.signing = "hangs"
+        await self.reads(api)
+        renewing = api.renewing
+        for _ in range(3):
+            self.clock.ahead += 61
+            await self.reads(api, 2)
+            self.assertIs(api.renewing, renewing)
+        self.assertEqual(L.PredictApi.RENEWALS, {renewing})
+        keepers = [asyncio.create_task(api.sign_ahead(900)) for _ in range(2)]
+        await asyncio.sleep(0.01)
+        self.predict.signing = "ok"
+        self.predict.let.set()
+        await asyncio.wait_for(asyncio.gather(renewing, *keepers), 5)
+        self.assertEqual((len(self.predict.asked), api.lasts(80_000)), (1, True), "one sign-in serves all three")
+        # nothing to renew with no token at all: the request that needs one signs in
+        api = self.client()
+        api.renew_beside(900)
+        self.assertIsNone(api.renewing)
+
+    async def test_a_renewal_that_fails_ends_quietly(self):
+        api = self.client(left=290)
+        for signing in ("down", "empty"):
+            self.predict.signing = signing
+            with self.assertLogs(m.LOG, "WARNING") as logs:
+                await self.reads(api)
+                await self.settled(api)
+            self.assertIsNone(api.renewing.exception())
+            self.assertIn("Predict 登录续期没成功（旧登录用到 ", logs.records[0].getMessage())
+            self.clock.ahead += 61
+
     async def test_a_token_with_time_to_go_is_left_alone(self):
         for left, asked in ((301, 0), (299, 1), (6, 1)):
             api = self.client(left=left)
@@ -321,10 +355,13 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(line().startswith("API：已登录（token 至 ") and said in line(), line())
         self.assertTrue(said in row()["v"] and row()["tone"] == "warn", row())
         self.assertTrue(trader.ready and trader.signed_in)
-        self.predict.signing, self.clock.ahead = "ok", self.clock.ahead + 61
+        self.clock.ahead += 400  # (run out: nothing "先用这个旧登录" about it any more)
+        self.assertEqual((api.usable(), trader.auth_note(), line().count("续期")), (False, "", 0))
+        self.give(api, 400)
+        self.predict.signing = "ok"
         bot.live_renew_auth()
         await self.settled(api)
-        self.assertEqual((line().count("续期"), row()["tone"]), (0, "ok"))
+        self.assertEqual((api.lasts(80_000), line().count("续期"), row()["tone"]), (True, 0, "ok"))
         # (a stand-in without a word for it: none)
         trader.api = types.SimpleNamespace(jwt_exp=0)
         self.assertEqual(trader.auth_note(), "")
@@ -332,8 +369,11 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
     async def test_a_read_that_may_go_to_the_lent_key_is_held_too(self):
         bot = self.bot(RULE_API_KEY="rule-key")
         api = bot.live.api
-        bot.live_relief.WAIT_S = 0.02
+        relief, bot.live_relief.WAIT_S = bot.live_relief, 0.02
         bot.rules = types.SimpleNamespace(alive=True, api=types.SimpleNamespace(blocked_until=0.0), now=lambda: 0, busy_in=lambda now: None)
+        pacing = mock.patch.object(m, "PREDICT_PACING", True)  # (off in the tests: a key would always have a token)
+        pacing.start()
+        self.addCleanup(pacing.stop)
         self.predict.signing = "down"
         for key, tokens in (("main-key", -5.0), ("rule-key", 1e6)):  # (no token on the bot's key: the reads may go out on the lent one)
             m.predict_pacer(key).tokens, m.predict_pacer(key).at = tokens, time.monotonic()
@@ -344,11 +384,22 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         await self.reads(api)
         m.predict_pacer("main-key").tokens = -5.0
         asked = len(self.predict.asked)
+        self.assertEqual((asked, relief.home_token(), relief.lane()), (1, False, lent))
         for _ in range(3):
             with self.assertRaises(m.RemoteError) as caught:
                 await L.relieved(api, "/orders?status=OPEN")
             self.assertEqual(str(caught.exception), DOWN)
         self.assertEqual(len(self.predict.asked), asked)
+        # the lent key's own token about to run out: nothing goes there, its renewal is asked for and waited for in a task of its own —
+        # and what became of it said (/diag)
+        self.give(lent, 200)
+        self.assertIsNone(relief.lane())
+        await relief.warm_task
+        self.assertEqual((self.predict.asked[asked:], relief.warm_error, lent.renewing, lent.usable()), (["rule-key"], DOWN, None, True))
+        self.predict.signing, relief.warmed = "ok", -1e9
+        self.assertIsNone(relief.lane())
+        await relief.warm_task
+        self.assertEqual((relief.warm_error, relief.lane(), lent.lasts(80_000)), ("", lent, True))
 
     # --- the pre-open mode's clients ---------------------------------------------------------------------------------------------
     async def controller(self, **env):
@@ -403,6 +454,21 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
                                                                 f"批量撤单、挂单、账户快照用的登录续期没成功（旧登录还能用，每分钟再试）：{DOWN}"])
             self.assertEqual([c.usable() for c in self.own(ctl)], [False, True, True, True])
             self.assertEqual(await self.cancel(ctl.bulk_api), "ok")
+        finally:
+            await TP.PreopenTests.finish(self, ctl)
+
+    async def test_one_that_hangs_is_not_asked_for_twice(self):
+        ctl = await self.controller()
+        self.predict.signing = "hangs"
+        try:
+            ctl.own_keep_warm()
+            warm = ctl.own_warm
+            await asyncio.sleep(0.01)
+            for _ in range(3):
+                self.clock.ahead += 61
+                ctl.own_keep_warm()
+                self.assertIs(ctl.own_warm, warm)
+            self.assertEqual(len(self.predict.asked), 1)
         finally:
             await TP.PreopenTests.finish(self, ctl)
 

@@ -165,8 +165,7 @@ class Scan(unittest.IsolatedAsyncioTestCase):
             if slug(1) in await self.step(500, probe_only=True):
                 times.append(self.clock.ms)
         gaps = [b - a for a, b in zip(times, times[1:])]
-        self.assertEqual(gaps[:p.READ_APART_TRIES], [500] * p.READ_APART_TRIES)
-        self.assertEqual(gaps[p.READ_APART_TRIES + 1:], [2_000, 4_000, 8_000, 16_000, 32_000] + [60_000] * (len(gaps) - p.READ_APART_TRIES - 6), gaps)
+        self.assertEqual((gaps[:11], gaps[11:]), ([500] * 11, [2_000, 4_000, 8_000, 16_000, 32_000] + [60_000] * (len(gaps) - 16)), "ten tries as its own, the one before told nothing")
         self.assertGreaterEqual(gaps.count(60_000), 3)
         self.assertTrue(ctl.faulty(slug(1)))
 
@@ -200,9 +199,50 @@ class Scan(unittest.IsolatedAsyncioTestCase):
             began = time.monotonic()
             await ctl.discover(probe_only=True)
             took.append(time.monotonic() - began >= 0.35)
+            await asyncio.sleep(0.01)
         self.assertEqual(took, [True, False, False, False])
         self.assertEqual((list(ctl.reads_apart), self.asked.count(slug(1))), ([slug(1)], 2))
         self.assertEqual(self.queued(), {slug(n) for n in range(2, 25)})
+
+    async def alone(self, how, **env):
+        """A card with one window in the range, that one known to fail on its own, and what its read does now."""
+        ctl = self.scan(1, PREOPEN_AHEAD_MINUTES="20", **env)
+        ctl.read_faults[slug(1)] = {"own": 1, "answered": 0, "until": 0, "at": NOW, "start": NOW + QUARTER, "why": "w", "name": "n"}
+        if how is not None:
+            self.bad[slug(1)] = how
+        return ctl
+
+    async def test_passes_with_nothing_else_to_ask_wait_for_it(self):
+        """The discovery's own mark (scanned_ms: what the stall watch reads) moves by an answer, or with nothing left to ask — a window
+        asked beside the passes is something asked, and its answer an answer."""
+        there = asyncio.Event()
+        ctl = await self.alone(there.wait)
+        before, went = ctl.scanned_ms, []
+        real_first, ctl.first = ctl.first, lambda: (went.append(1), real_first())[1]
+        self.assertEqual(await self.step(500), [slug(1)])
+        self.assertEqual((ctl.scanned_ms, len(went), ctl.scan_state["asked"]), (before, 1, 1), "asked as a listing's probe is: ahead of the mode's low traffic")
+        there.set()
+        await self.beside()
+        self.assertEqual((ctl.scanned_ms, self.queued()), (self.clock.ms, {slug(1)}))
+        await self.step(500)
+        self.assertEqual(ctl.scanned_ms, self.clock.ms, "nothing left to ask")
+
+    async def test_it_is_not_listed_at_last(self):
+        """Beside the passes as in them: when it was asked is kept — the listing came after that (miss_ms)."""
+        ctl = await self.alone(None)
+        self.api.unlisted.add(slug(1))
+        await self.step(500, probe_only=True)
+        self.assertEqual((ctl.listing_miss, ctl.read_faults, ctl.skipped), ({slug(1): self.clock.ms}, {}, {}))
+
+    async def test_what_is_no_longer_wanted_is_not_queued(self):
+        """Its card stopped for the day while the read was out: the answer queues nothing."""
+        there = asyncio.Event()
+        ctl = await self.alone(there.wait)
+        await self.step(500)
+        ctl.card_stop_until["BTC-15M"] = NOW + 24 * 60 * MIN
+        there.set()
+        await self.beside()
+        self.assertEqual((self.queued(), ctl.reads_apart, ctl.error), (set(), {}, ""))
 
     async def test_the_modes_end_ends_them(self):
         ctl = self.scan(1, stems=("btc", "eth"))
@@ -251,11 +291,18 @@ class Scan(unittest.IsolatedAsyncioTestCase):
 
     async def test_what_the_card_waits_for_stays(self):
         """A single failure of the next listing's probe: the fast probes go on for it (awaiting), whatever the window after it answers."""
-        ctl = self.scan(1, 2, 3, known=1, PREOPEN_AHEAD_MINUTES="30")
+        for ahead in (30, 45):  # (the window after it not in the range yet; in it, and not listed either)
+            with self.subTest(ahead=ahead):
+                await self.waits_on(ahead)
+                await self.asyncTearDown()
+                self.ctl = None
+
+    async def waits_on(self, ahead: int) -> None:
+        ctl = self.scan(1, 2, 3, known=1, PREOPEN_AHEAD_MINUTES=str(ahead))
         self.api.unlisted |= {slug(2), slug(3)}
         self.clock.ms = NOW + 30_000
         await self.step(500, probe_only=True)
-        entered = NOW + 2 * QUARTER - 30 * MIN
+        entered = NOW + 2 * QUARTER - ahead * MIN
         self.assertEqual(ctl.awaiting, {"BTC-15M": entered})
         self.bad[slug(2)] = BOOM
         await self.step(500, probe_only=True)
@@ -267,7 +314,8 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         self.api.unlisted.clear()
         await self.step(500, probe_only=True)
         self.assertIn(slug(2), self.queued())
-        self.assertEqual(list(ctl.listing_lags), [self.clock.ms - entered])
+        lag = self.clock.ms - entered
+        self.assertEqual(list(ctl.listing_lags), [lag] if lag <= 600_000 else [])
 
     async def test_a_late_answer_leaves_a_later_wait_alone(self):
         """A window bad on its own is no wait of its card's: the next one is, probed fast as it enters the range — and goes on being so
@@ -314,6 +362,34 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         await self.step(2_000)
         await self.step(2_000)
         self.assertLessEqual({slug(k, s) for s in cards for k in range(1, 25)}, self.queued())
+
+    async def test_predict_down_between_two_answered_passes(self):
+        """Down after a pass that was answered: judged by the pass itself — the known windows are left alone, the note says where it stopped."""
+        ctl = self.scan(stems=("btc", "eth"), known=4)
+        self.api.unlisted |= {slug(n, s) for n in range(5, 25) for s in ("btc", "eth")}
+        await self.step(500, probe_only=True)
+        self.assertNotIn("停在", ctl.scan_note)
+        self.bad["*"] = m.RemoteError("HTTP 502: Bad Gateway")
+        asked = await self.step(6_000)
+        self.assertFalse(set(asked) & {slug(n, s) for n in range(1, 5) for s in ("btc", "eth")}, asked)
+        self.assertIn("；停在 ", ctl.scan_note)
+
+    async def test_predict_down_says_nothing_more_of_a_bad_one(self):
+        """A window that failed on its own, then nobody answered: its failures count no further — it is not put off for them, and is found
+        by the first pass answered."""
+        ctl = self.scan(1, stems=("btc", "eth"))
+        self.bad[slug(1)] = BOOM
+        for _ in range(3):
+            await self.step(500)
+        self.bad["*"] = m.RemoteError("HTTP 502: Bad Gateway")
+        await self.step(500)
+        own = ctl.read_faults[slug(1)]["own"]
+        for _ in range(3 * p.READ_APART_TRIES):
+            self.assertIn(slug(1), await self.step(500))
+        self.assertEqual((ctl.read_faults[slug(1)]["own"], ctl.read_faults[slug(1)]["until"]), (own, 0))
+        self.bad.clear()
+        await self.step(500)
+        self.assertIn(slug(1), self.queued())
 
     async def test_a_rate_limit_ends_the_pass(self):
         """A 429, or the wait after one: the key's, not the window's — the pass ends, nothing is noted on the window."""
@@ -482,6 +558,18 @@ class Scan(unittest.IsolatedAsyncioTestCase):
             ctl.read_faults[slug(n)] = {"own": 1, "answered": 0, "until": 0, "at": self.clock.ms, "start": NOW + n * QUARTER, "why": f"w{n}", "name": f"n{n}"}
         self.assertTrue(ctl.faults_line().startswith("\n⚠️ 单独读不到的场次：4 场（BTC 15分 ") and "；n2：w2；n3：w3；…）" in ctl.faults_line(), ctl.faults_line())
 
+    async def test_two_of_them_are_said_once_each(self):
+        """(The words of the one are not the words said last: two in turn would be said at every try of either.)"""
+        ctl = self.scan(stems=("btc", "eth"))
+        self.api.unlisted |= {slug(n, "eth") for n in range(3, 25)}  # (its next listing awaited: an answer at every pass)
+        self.bad.update({slug(1): BOOM, slug(2): m.RemoteError("HTTP 500: two")})
+        for _ in range(8):
+            await self.step(500)
+        said = len(ctl.errors)
+        for _ in range(4):
+            await self.step(500)
+        self.assertEqual((said, len(ctl.errors), sorted(ctl.read_faults)), (4, 4, [slug(1), slug(2)]))
+
     async def test_a_window_begun_or_no_longer_wanted_is_forgotten(self):
         ctl = self.scan(stems=("btc", "eth"))
         self.bad[slug(1)] = BOOM
@@ -496,10 +584,9 @@ class Scan(unittest.IsolatedAsyncioTestCase):
         ctl.read_faults[slug(1)] = {"own": 1, "answered": 0, "until": 0, "at": self.clock.ms, "start": NOW + QUARTER, "why": "w", "name": "n"}
         ctl.faults_over()
         self.assertIn(slug(1), ctl.read_faults)
-        self.clock.ms = NOW + QUARTER
-        ctl.read_faults[slug(1)]["at"] = self.clock.ms
-        ctl.faults_over()
-        self.assertEqual(ctl.read_faults, {}, "begun")
+        ctl.read_faults[slug(1)]["at"] = NOW + QUARTER
+        await self.step(NOW + QUARTER - self.clock.ms)
+        self.assertEqual(ctl.read_faults, {}, "begun: the first pass after that forgets it")
 
     async def test_a_trouble_after_the_answer_is_noted(self):
         """The answer beside the passes sets a write going that is refused: noted as the discovery's own trouble, nothing left hanging."""
