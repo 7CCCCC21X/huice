@@ -5407,6 +5407,8 @@ class Controller:
                      + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
+        if unguarded := self.unguarded_text():
+            lines.append(unguarded)
         if card_line:
             lines.append(card_line)
         lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{len(stuck)} 场"
@@ -6140,6 +6142,29 @@ class Controller:
             if quiet > HALT_MS:
                 return f"{rolling.coin} 交易时段里成交时间 {quiet // 60_000} 分钟没动（临停或 VI）"
         return ""
+
+    def unguarded_text(self) -> str:
+        """1.155.49 (audit P2-023): the stock cards quoted here that have no exchange quote to be judged by, in words ("" for none):
+        card_hold judges nothing without one, so a halt — or the day's limit — is not seen and their bids stay up through it, and
+        nothing said so. Either EXCHANGE_TICKERS is set without the stock (the templates' had no 智谱 till now: the built-in
+        value has), or its feed is quiet right now, while the stock trades. Told only (/preopen, its check): what the mode quotes
+        and withdraws is as it was. The US cards are not among them: they have no exchange quote by design."""
+        if not float(self.settings.limit_gap_pct):
+            return ""  # the guard is off: said by its setting
+        now, out = self.now(), []
+        for rolling in core.preopen_cards():
+            if rolling.key not in self.settings.markets or not getattr(rolling, "exchange", ""):
+                continue
+            kind = "涨跌停和临停" if getattr(rolling, "limit_pct", 0) else "临停"
+            if rolling.symbol not in self.owner.config.tickers:
+                known = core.parse_tickers(core.DEFAULT_TICKERS, (rolling.symbol,)).get(rolling.symbol)
+                add = f"{rolling.symbol}={known.market}:{known.code}" if known is not None else f"{rolling.symbol}=市场:代码"
+                out.append(f"{rolling.coin}——环境变量 EXCHANGE_TICKERS 里没有它，读不到交易所行情，{kind}时照样挂、不会撤；"
+                           f"在 Railway 的 EXCHANGE_TICKERS 末尾加上 ,{add}（或删掉这个变量，用内置的）")
+            elif (self.in_continuous_trading(rolling, now) and rolling.key not in self.card_holds
+                  and ((q := self.exchange_quote(rolling)) is None or now - int(getattr(q, "fetched_ms", 0) or 0) > 60_000)):
+                out.append(f"{rolling.coin}——交易时段里超过 1 分钟没读到交易所行情，读到之前判断不了{kind}")
+        return "⚠️ 没有临停保护的股票卡：" + "；".join(out) if out else ""
 
     def exchange_quote(self, rolling: Any) -> Any:
         """The stock's exchange quote as the bot last fetched it (StockMarket.live: its newest print, with the time it was
@@ -10117,6 +10142,7 @@ class Controller:
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
                    + ("；其中挂在本机器人市场上的，原策略 2 分钟后自动撤掉（LIVE_ORPHAN_CANCEL）" if getattr(self.owner.config, "live_orphan_cancel", True) else "") if self.unmanaged else "")
                 + ("\n股票卡暂停：" + "；".join(self.card_holds.values()) if self.card_holds else "")
+                + (f"\n{unguarded}" if (unguarded := self.unguarded_text()) else "")
                 + ("\n发布节奏（每张卡一场一次：15 分钟卡每刻钟、5 分钟卡每 5 分钟、小时卡每小时、日卡每天；预计前后每秒扫一次）：" + "；".join(f"{key} 上次 {hms(at)}，下次预计 {hms(at + cycle_ms(key))}" for key, at in sorted(self.listed_at.items()))
                    if self.listed_at else "")
                 + (f"\n没挂的已发布场次：" + "；".join(f"{k.rsplit('-', 1)[-1]} {v}" for k, v in list(self.skipped.items())[-3:]) if self.skipped else "")

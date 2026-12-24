@@ -4066,6 +4066,140 @@ def quote_in(feed: Any) -> None:
         hook()
 
 
+@dataclass
+class PriceDoubt:
+    """A live price far from the one in hand, not taken yet (JumpGuard)."""
+    price: D
+    source: str
+    quoted_ms: int  # the market's time of the print it was first seen in
+    at: float       # when that was (monotonic)
+    said: float     # ...and when the source last gave it
+    text: str       # what the card says meanwhile
+
+
+class JumpGuard:
+    """1.155.49 (audit P2-026): a live price that suddenly stands far from the one in hand is not traded on one source's word.
+
+    Each feed takes the first source that answers with a current quote, whatever the figure (pick_quote): one wrong record was the
+    card's price that very second, and the trader bought on it. Now a step over the limit (``limits``: % for an "index", for a
+    "stock") is not stored before it is borne out:
+      - by another source that has it too: at once. That is what every real jump comes to (an open far from yesterday's close, a
+        gap after lunch): the price of one more request, some 0.2 s;
+      - while another source's quote, stamped no earlier than the print in doubt, still stands at the old price: not at all — until
+        the two agree, or the first is back;
+      - with no other source to ask, or none newer than the print: by itself, once the source has printed there anew and ALONE_S has
+        passed; OLDER_S after it was first seen in any case.
+    Meanwhile the card holds (Bot.odds_items: nothing new is sent, a resting order is withdrawn) and the price in hand stays.
+    A feed on its own (no Bot) has no guard and takes what it reads, as before."""
+    ASK_S = 2.5       # another source's answer is waited for this long
+    ALONE_S = 3.0
+    OLDER_S = 20.0    # (Sina's KOSPI, the slowest second source: a print every 10 s, first seen 6 s after its time)
+    FRESH_MS = 2_000  # two feeds' stamps of one moment differ by this much at the most
+    LAPSE_S = 10.0    # a doubt its source has not repeated for this long is over (the source fails, or is not asked any more)
+
+    def __init__(self, limits: Any, changed: Any = None):
+        self.limits, self.changed = limits, changed or (lambda stream: None)
+        self.doubts: dict[str, PriceDoubt] = {}
+        self.day, self.seen, self.refused, self.last = "", 0, 0, ""
+
+    def far(self, kind: str, price: D, base: D | None) -> bool:
+        limit = self.limits(kind)
+        return bool(limit and base and base > 0 and abs(percent(price, base)) > limit)
+
+    def why(self, stream: str) -> str:
+        """What a card priced on ``stream`` says while its price is in doubt ("" = it is not)."""
+        doubt = self.doubts.get(stream)
+        return doubt.text if doubt is not None and time.monotonic() - doubt.said <= self.LAPSE_S else ""
+
+    def note(self, stream: str, what: str, kind: str, q: Any, base: D | None) -> PriceDoubt | None:
+        """The doubt q's price is held back for (the card holds from here on), or None: it may be taken. ``base``: the price in hand."""
+        old, now = self.doubts.get(stream), time.monotonic()
+        if old is not None and now - old.said > self.LAPSE_S:
+            del self.doubts[stream]
+            old = None
+        if not self.far(kind, q.last, base):
+            if old is not None and old.source == q.source:
+                self.over(stream, what, f"{q.source} 又回到 {fmt(q.last)}，没有采用那一笔", refused=True)
+                self.changed(stream)
+            return None
+        if old is None or old.source != q.source or abs(q.last - old.price) > abs(q.last - base):  # (a move further the same way is the same doubt)
+            text = f"{what} {q.source} 突然报 {fmt(q.last)}（刚才 {fmt(base)}，差 {percent(q.last, base):+.2f}%），正在核对，先不下单"
+            old = self.doubts[stream] = PriceDoubt(q.last, q.source, q.quoted_ms, now, now, text)
+            day = beijing_day()
+            if day != self.day:
+                self.day, self.seen, self.refused = day, 0, 0
+            self.seen += 1
+            LOG.warning("%s", text)
+            self.changed(stream)
+        old.said = now
+        return old
+
+    def over(self, stream: str, what: str, how: str, refused: bool = False) -> None:
+        """The doubt on ``stream`` is settled, ``how`` in words."""
+        doubt = self.doubts.pop(stream, None)
+        if doubt is None:
+            return
+        self.refused += refused
+        self.last = (f"{dt.datetime.now(BEIJING):%H:%M:%S} {what} {doubt.source} 报 {fmt(doubt.price)}：{how}"
+                     f"（停了 {time.monotonic() - doubt.at:.1f} 秒）")
+        LOG.info("行情突跳核对：%s", self.last)
+
+    def judge(self, stream: str, what: str, doubt: PriceDoubt, q: Any, base: D, others: list) -> Any:
+        """q, borne out; another source's quote to stand in for the price in hand; or None (it stays, the doubt too)."""
+        waited = time.monotonic() - doubt.at
+        for other in others:
+            if abs(other.last - q.last) <= abs(other.last - base):
+                self.over(stream, what, f"{other.source} 也是 {fmt(other.last)}，已采用")
+                return q
+        for other in others:
+            if other.quoted_ms >= doubt.quoted_ms - self.FRESH_MS:
+                doubt.text = f"{what} {q.source} 报 {fmt(q.last)}、{other.source} 同时报 {fmt(other.last)}，对不上，先不下单"
+                return other
+        if waited >= self.OLDER_S or (not others and waited >= self.ALONE_S and q.quoted_ms > doubt.quoted_ms):
+            self.over(stream, what, "没有别的行情源能核对，它一直这样报，已采用")
+            return q
+        return None
+
+    def alone(self, stream: str, what: str, kind: str, q: Any, base: D | None) -> bool:
+        """Whether q's price may be taken now, of a source no other can be asked beside (the futures: each family is an instrument of its own)."""
+        doubt = self.note(stream, what, kind, q, base)
+        return doubt is None or self.judge(stream, what, doubt, q, base, []) is q
+
+    async def take(self, stream: str, what: str, kind: str, q: Any, base: D | None, ask: Any) -> Any:
+        """The quote to store: q itself; another source's while q is refused; None = keep what is in hand. ``ask``: () -> the other
+        sources' current quotes."""
+        doubt = self.note(stream, what, kind, q, base)
+        if doubt is None:
+            return q
+        others: list = []
+        with contextlib.suppress(Exception):
+            others = await asyncio.wait_for(ask(), self.ASK_S)
+        if self.doubts.get(stream) is not doubt:
+            return None  # settled meanwhile, by a read beside this one: the next round looks again
+        got = self.judge(stream, what, doubt, q, base, others)
+        return got if got is q or got is not None and not self.far(kind, got.last, base) else None
+
+    def line(self) -> str:
+        """/diag's line ("" while there was nothing)."""
+        now = [doubt.text for stream, doubt in sorted(self.doubts.items()) if self.why(stream)]
+        if not (now or self.last):
+            return ""
+        today = f"今天 {self.seen} 次，其中 {self.refused} 次没有采用" if self.day == beijing_day() else "今天没有"
+        return "🔎 行情突然跳很多先核对：" + today + (f"；正在核对：{'；'.join(now)}" if now else "") + (f"；最近一次 {self.last}" if self.last else "")
+
+
+async def other_quotes(sources: Any, used: str, parse: Any, problem: Any) -> list:
+    """The first current quote of the sources other than ``used`` (JumpGuard's second word), in a list; [] when none has one."""
+    for name, url, extra in SOURCE_HEALTH.order(sources):
+        if name == used:
+            continue
+        with contextlib.suppress(Exception):
+            quote = parse(name, await fetch_source(url, extra))
+            if not problem(quote):
+                return [quote]
+    return []
+
+
 @dataclass(frozen=True)
 class Refreshed:
     """What one background refresh achieved. ok: valid new data for every part; partial: for some parts; failed:
@@ -4655,6 +4789,7 @@ class StockMarket:
 
     LIVE_STALE_MS = 10 * 60_000
 
+    jumps: "JumpGuard | None" = None  # 1.155.49
     LIVE_DUE_SLACK = 0.05  # a round asked for this much before its second is up is due (the loop that asks comes round on the second)
 
     async def refresh_live(self, now_ms: int, force: bool = False, only: str = "") -> Refreshed | bool:
@@ -4677,6 +4812,16 @@ class StockMarket:
         fresh: set[str] = set()
         newest: dict[str, IndexQuote] = {}
         held = {symbol: self.live[symbol] for symbol in due if symbol in self.live}  # the quotes from the rounds before
+        doubted: set[str] = set()  # 1.155.49 (JumpGuard): this round's print is far from the one in hand
+
+        def in_hand(symbol: str, q: IndexQuote) -> D | None:
+            return held[symbol].last if symbol in held else q.prev_close
+
+        def put_back(symbol: str) -> None:
+            if symbol in held:
+                self.live[symbol] = held[symbol]
+            else:
+                self.live.pop(symbol, None)
 
         def consider(symbol: str, name: str, q: IndexQuote) -> None:
             q = q if q.fetched_ms else dataclasses.replace(q, fetched_ms=now_ms)  # 1.131.2: the A-share parsers stamp no fetch time; the pre-open stock guard reads it
@@ -4687,6 +4832,10 @@ class StockMarket:
                 failures[symbol].append(f"{name}: " + (f"报价停在 {stamp(q.quoted_ms, seconds=False)}" if q.quoted_ms else "缺少报价时间"))
             else:
                 fresh.add(symbol)
+                if self.jumps is not None and self.jumps.note(self.stream(symbol), self.called(symbol), "stock", newest[symbol],
+                                                              in_hand(symbol, newest[symbol])) is not None:
+                    doubted.add(symbol)  # (nothing is awaited in between: no card is priced on it)
+                    put_back(symbol)
 
         batch = {symbol: ticker for symbol, ticker in due.items() if ticker.market != "kr"}
         for name, _, extra in SOURCE_HEALTH.order(self.live_batch_sources(list(batch.values()))) if batch else []:
@@ -4719,7 +4868,15 @@ class StockMarket:
                 consider(symbol, name, q)
                 if symbol in fresh:
                     break
+        for symbol in sorted(doubted):
+            q = newest[symbol]
+            got = await self.jumps.take(self.stream(symbol), self.called(symbol), "stock", q, in_hand(symbol, q),
+                                        lambda symbol=symbol, q=q: self.second_word(symbol, due[symbol], q.source, now_ms))
+            if got is not None and (symbol not in held or got.quoted_ms >= held[symbol].quoted_ms):
+                self.live[symbol] = got if got.fetched_ms else dataclasses.replace(got, fetched_ms=now_ms)
         for symbol, q in newest.items():
+            if symbol in doubted:
+                continue  # (settled above: what is in place stands)
             # 1.155.10 (outside audits, 12-04: B P1-09): a later source's older print never replaces the quote held from a
             # round before while that one is newer and still current (live_quote judges it, put back in place): Tencent
             # missing one round, Sina's two-minute-old print was served as current, the card stepping back by its lag.
@@ -4734,6 +4891,29 @@ class StockMarket:
             else:
                 self.live_errors[symbol] = "；".join(failures[symbol])
         return refreshed([f"{symbol}：{self.live_errors[symbol]}" for symbol in due if symbol in self.live_errors], len(fresh))
+
+    @staticmethod
+    def stream(symbol: str) -> str:
+        """The stock's own price among JumpGuard's streams."""
+        return f"个股:{symbol}"
+
+    @staticmethod
+    def called(symbol: str) -> str:
+        return f"{NAMES.get(symbol, symbol)}现货"
+
+    async def second_word(self, symbol: str, ticker: StockTicker, used: str, now_ms: int) -> list[IndexQuote]:
+        """1.155.49: the stock's print of a source other than ``used``, for JumpGuard ([] = none: a Korean stock has Naver alone) —
+        today's and current; the opening's placeholder, still yesterday's close, says nothing about a jump."""
+        if ticker.market == "kr":
+            return []
+        window = stock_live_window(ticker.market, now_ms, self.config.holidays.get(ticker.market, frozenset()))
+
+        def problem(q: IndexQuote) -> str:
+            if not window or q.quoted_ms < window[0] - 30 * 60_000 or opening_print_pending(q.last, q.prev_close, now_ms, window[0]):
+                return "不是今天的成交"
+            return "太旧" if now_ms - q.quoted_ms > self.LIVE_STALE_MS else ""
+        return await other_quotes(self.live_batch_sources([ticker]), used, lambda name, raw: parse_stock_record(
+            name, ticker.market, split_quote_records(name, raw).get(self.live_code(name, ticker), ""), now_ms), problem)
 
     def live_quote(self, symbol: str, now_ms: int) -> tuple[IndexQuote | None, str]:
         """(today's fresh realtime quote, why not) while the stock trades; (None, "") outside its session."""
@@ -5294,6 +5474,11 @@ class IndexFutures:
                     ("腾讯", "https://qt.gtimg.cn/q=r_hkHSI", {"Referer": "https://gu.qq.com/"}))
     # Sina's 5-minute bars of the same hf_HSI record the CFD quote comes from: its 16:10 price when no print was recorded
     CFD_FIVE_MINUTES = "https://gu.sina.cn/ft/api/jsonp.php/var%20_HSI_5=/GlobalService.getMink?symbol=HSI&type=5"
+    # 1.155.49 (audit P2-019): etnet's page prints no time, so its own cash index is dated by the bot's first sight of it
+    # (dated) — and what it shows then is already seconds old: read beside Sina's and Tencent's own stamps through a whole
+    # session (12-24), PAGE_LAG_NOTE. This long before that sight is when the market showed it, as near as can be told
+    PAGE_BEHIND_MS = 8_000
+    jumps: "JumpGuard | None" = None  # 1.155.49 (set by Bot, as the other feeds'): a price far from the one in hand is borne out first
     SPOT_SECONDS = 1         # the cash index alone, between the futures page's refreshes, while the cash session runs (1.145.2: 3 s before)
     SPOT_RETRY_SECONDS = 27  # ... but 30 seconds after a round in which no timed feed answered with a current figure
 
@@ -5587,10 +5772,32 @@ class IndexFutures:
         live = self.cash_open(now_ms) or hk_futures_session(now_ms, self.holidays) != "休市"
         return self.SESSION_SECONDS if live else self.REFRESH_SECONDS
 
+    def spot_market_ms(self, q: FuturesQuote) -> int:
+        """When the market showed q's cash index, as near as can be told — to choose the newer of two sources' figures by
+        (0 = none): a timed feed's own stamp; the futures page's own index (untimed, dated by the bot's first sight of it)
+        PAGE_BEHIND_MS before that sight. Where a figure's AGE is judged (spot_problem) spot_time stands as it was.
+
+        1.155.49 (audit P2-019): compared by spot_time alone, the page's index — several seconds old, but "just seen" at every
+        change — was the newer of the two at each of its changes: it took the place of Sina's, a second and a half behind the
+        market, until Sina's next read a second or two later, and again at the page's next change, all through the session.
+        The card's price went back by those seconds each time."""
+        if q.spot is None:
+            return 0
+        return q.spot_time - (self.PAGE_BEHIND_MS if q.spot_source == q.source else 0)
+
     def with_spot(self, quote: FuturesQuote, s: IndexQuote) -> FuturesQuote:
         """``quote`` carrying another feed's cash index: etnet's published premium (水位) belonged to its own spot."""
         return dataclasses.replace(quote, spot=s.last, spot_prev=s.prev_close, spot_source=s.source, spot_ms=s.quoted_ms,
                                    water=None)
+
+    async def vetted_spot(self, on: FuturesQuote, spot: IndexQuote, base: D | None, now_ms: int) -> IndexQuote | None:
+        """The cash index to go by where ``spot`` was just read, to stand on ``on``, and ``base`` is the figure in hand
+        (JumpGuard.take): the timed feeds other than its own are asked about a jump. None = the one in hand stays."""
+        if self.jumps is None or not self.cash_open(now_ms):
+            return spot
+        return await self.jumps.take("恒指现货", "恒指现货", "index", spot, base, lambda: other_quotes(
+            self.SPOT_SOURCES, spot.source, lambda n, r: self.parse_spot_quote(n, r, now_ms),
+            lambda s: self.spot_problem(self.with_spot(on, s), now_ms)))
 
     async def refresh_spot(self, now_ms: int) -> Refreshed:
         """The cash index alone (Tencent / Sina, each with its own quote time) every SPOT_SECONDS during the cash session,
@@ -5604,7 +5811,10 @@ class IndexFutures:
             if self.quote is not None and not self.spot_problem(self.quote, now_ms):
                 return Refreshed("ok")  # the futures page's own cash index still stands
             return Refreshed("partial", f"恒指现货：{error or '无报价'}")
-        if self.quote is not None and spot.quoted_ms >= self.quote.spot_time:
+        if self.quote is not None and spot.quoted_ms >= self.spot_market_ms(self.quote):
+            spot = await self.vetted_spot(self.quote, spot, self.quote.spot or spot.prev_close, now_ms)
+            if spot is None or self.quote is None or spot.quoted_ms < self.spot_market_ms(self.quote):
+                return Refreshed("ok")  # (1.155.49: in doubt; or the page's round, beside this one, has brought a newer one meanwhile)
             self.quote = self.with_spot(self.quote, spot)
             self.spot_at, self.spot_error = time.monotonic(), ""
             quote_in(self)  # the card's price while the cash session runs: told as it arrives (beside the page: refresh)
@@ -5615,6 +5825,10 @@ class IndexFutures:
         family = hsi_anchor_key(q)
         old = self.families.get(family)
         if old is None or q.quoted_ms >= old.quoted_ms:
+            if self.jumps is not None and not self.jumps.alone(  # 1.155.49: each family is an instrument of its own, with one source
+                    f"恒指期货:{family}", "恒指期货" if family == "HSI" else "恒指期货（新浪CFD）", "index", q,
+                    old.last if old is not None and old.contract == q.contract else q.prev_settle):
+                return
             self.families[family] = q
 
     async def read_families(self, now_ms: int, attempted: set[str], parse: Any) -> None:
@@ -5693,9 +5907,14 @@ class IndexFutures:
             quote_in(self)
             return Refreshed("failed", error)
         prev = self.quote
+        if self.jumps is not None and self.jumps.why(f"恒指期货:{hsi_anchor_key(quote)}") and (kept := self.families.get(hsi_anchor_key(quote))) is not None:
+            # 1.155.49: this family's print is in doubt (remember) — the quote in use keeps the future it had: the 16:10 anchor
+            # (note_hsi_close_print) is taken from it, and a wild print there would misplace the whole night's card
+            quote = dataclasses.replace(quote, last=kept.last, quoted_ms=kept.quoted_ms)
         if (self.cash_open(now_ms) and prev is not None and prev.spot is not None and prev.spot_source != quote.source
-                and prev.spot_time > (quote.spot_time if quote.spot is not None else 0)):
-            # the 3-second cash index is newer than the one on the futures page: keep it
+                and prev.spot_time > self.spot_market_ms(quote)):
+            # the timed feeds' cash index is newer than the one on the futures page (1.155.49: by the market's time,
+            # spot_market_ms — the page's takes over once the timed one is older than the page runs behind): keep it
             # (while the session runs only: after the close refresh_spot reads the timed feeds no more, so a figure kept
             # here would never be looked at again. A page figure from before the close's random end is refused by
             # spot_problem below instead — 1.150.0, FEED-HSI-SPOT-AFTER-CLOSE — and the timed feeds are asked afresh.)
@@ -5703,10 +5922,23 @@ class IndexFutures:
                                         spot_ms=prev.spot_time, water=None)
         why = self.spot_problem(quote, now_ms)
         self.spot_error = ""
+        if not why and quote.spot_source == quote.source:  # (1.155.49: the page's own index is about to be the card's price)
+            page = IndexQuote("恒生指数", quote.spot, quote.spot_prev, None, None, None, quote.spot_time, quote.source)
+            in_hand = prev.spot if prev is not None and prev.spot is not None else quote.spot_prev
+            got = await self.vetted_spot(quote, page, in_hand, now_ms)
+            if got is None and prev is not None and prev.spot is not None:
+                got = IndexQuote("恒生指数", prev.spot, prev.spot_prev, None, None, None, prev.spot_time, prev.spot_source or prev.source)
+            if got is not page:
+                quote = (self.with_spot(quote, got) if got is not None
+                         else dataclasses.replace(quote, spot=None, spot_prev=None, spot_source="", spot_ms=0, water=None))
         if why:  # no cash index with the futures (Eastmoney, CFD), or etnet's cannot be trusted now: ask the timed feeds
             base = quote
             spot, _, spot_error = await pick_quote(self.SPOT_SOURCES, lambda n, r: self.parse_spot_quote(n, r, now_ms),
                                                    lambda s: self.spot_problem(self.with_spot(base, s), now_ms))
+            if spot is not None and not spot_error:
+                spot = await self.vetted_spot(quote, spot, prev.spot if prev is not None and prev.spot is not None else spot.prev_close, now_ms)
+                if spot is None and prev is not None and prev.spot is not None:  # (1.155.49: in doubt — the one in hand stays)
+                    spot = IndexQuote("恒生指数", prev.spot, prev.spot_prev, None, None, None, prev.spot_time, prev.spot_source or prev.source)
             if spot is not None and (not spot_error or quote.spot is None):
                 quote = self.with_spot(quote, spot)
             elif (quote.spot is None and prev is not None and prev.spot is not None
@@ -6394,6 +6626,7 @@ class CnIndex:
     REFRESH_SECONDS = 60      # between sessions
     SESSION_SECONDS = 1       # while Shanghai trades (its own index) or an A50 session runs (the after-hours proxy) — 1.145.2 (/speed 11-09:
     #                           Tencent and Sina answer in 0.3 s, the Composite moves every ~3 s; 5 s before)
+    jumps: "JumpGuard | None" = None  # 1.155.49
     DAILY_SECONDS = 600       # re-read the daily bars this often once the expected close is confirmed
     PENDING_SECONDS = 60      # ...and this often while the close the calendar expects is not confirmed yet
     STALE_MS = 10 * 60_000    # an A50 quote older than this is not used for new probabilities (the Composite: index_stale_ms)
@@ -6537,8 +6770,14 @@ class CnIndex:
             # 1.155.10 (outside audits, 12-04: B P1-09): nor, with a current answer, does it replace the quote held from the round
             # before while that one is newer and still current: Tencent missing one round, Sina's print from 90 s earlier stood
             held = self.quote
-            self.quote = (newer(quote, held) if self.error or (held is not None and not self.sse_problem(held, now_ms))
-                          else quote)
+            quote = (newer(quote, held) if self.error or (held is not None and not self.sse_problem(held, now_ms))
+                     else quote)
+            if self.jumps is not None and not self.error and quote is not None and quote is not held and self.sse_session(now_ms)[0]:
+                got = await self.jumps.take("上证", "上证指数", "index", quote, held.last if held is not None else quote.prev_close,  # 1.155.49
+                                            lambda: other_quotes(self.SSE_SOURCES, quote.source, lambda n, r: parse_cn_index(n, r, now_ms),
+                                                                 lambda q: self.sse_problem(q, now_ms)))
+                quote = held if got is None else got
+            self.quote = quote
             self.note_minute(now_ms)
             quote_in(self)  # the session's price: told as it arrives, whatever the A50's answer takes
 
@@ -6550,7 +6789,12 @@ class CnIndex:
             held = self.a50
             keep = (held is not None and a50 is not None and a50_family(held.source) == a50_family(a50.source)
                     and not self.a50_problem(held, now_ms))
-            self.a50 = newer(a50, held) if self.a50_error or keep else a50
+            a50 = newer(a50, held) if self.a50_error or keep else a50
+            if self.jumps is not None and not self.a50_error and a50 is not None and a50 is not held:
+                same = held is not None and a50_family(held.source) == a50_family(a50.source)
+                if not self.jumps.alone("A50", "A50", "index", a50, held.last if same else a50.prev_close):  # 1.155.49: one source of its kind
+                    a50 = held
+            self.a50 = a50
             self.a50_skipped = "" if self.a50_error else "；".join(skipped)  # why earlier sources were passed over
             if self.a50_skipped:
                 LOG.info("A50 fell back to %s: %s", self.a50.source if self.a50 else "-", self.a50_skipped)
@@ -6802,6 +7046,7 @@ class KospiIndex:
     SESSION_ONLY = "新浪"  # the source sources() leaves out while the regular session is not running
     SOURCES_200 = (("Naver", "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200",
                     {"Referer": "https://finance.naver.com/"}),)
+    jumps: "JumpGuard | None" = None  # 1.155.49
     K200_SECONDS = 5       # KOSPI200 — shown beside Hyperliquid's KR200, no card is taken on it — this often at the most (1.154.32: the
     #                        index's own round now comes on the second; Naver is asked about as often as before, for the index alone)
 
@@ -6910,7 +7155,14 @@ class KospiIndex:
         self.refreshed = time.monotonic()
 
         async def index() -> None:
-            self.quote, self.error = await self._fetch(self.sources(now_ms), now_ms, self.quote)
+            held = self.quote
+            quote, self.error = await self._fetch(self.sources(now_ms), now_ms, held)
+            if self.jumps is not None and not self.error and quote is not None and quote is not held and self.session(now_ms)[0]:
+                got = await self.jumps.take("KOSPI", "KOSPI", "index", quote, held.last if held is not None else quote.prev_close,  # 1.155.49
+                                            lambda: other_quotes(self.sources(now_ms), quote.source, lambda n, r: self.parse(n, r, now_ms),
+                                                                 lambda q: self.problem(q, now_ms)))
+                quote = held if got is None else got
+            self.quote = quote
             quote_in(self)  # the card's price: told as it arrives, whatever KOSPI200's answer takes
 
         async def kospi200() -> None:
@@ -8706,6 +8958,11 @@ class LentBack(RemoteError):
     """A read that waited for its token on a lent key, and the key is no longer lent (PredictFeed.fetch_with): never sent there."""
 
 
+class FeedCooling(RemoteError):
+    """The orderbook feed's own cooldown (PredictFeed.blocked_until: its own key's 429) turned a read back before it was sent —
+    whichever key it was to go out on (1.155.49: no refusal of the lent key's)."""
+
+
 PREDICT_PACERS: dict[str, PredictPacer] = {}
 PREDICT_RATE = {"per_min": 220.0}  # PREDICT_RATE_PER_MIN, set by Config (Bot.apply_config): every key's pace
 # ...but a key with a figure of its own (1.154.57): the pre-open mode's key, PREOPEN_RATE_PER_MIN — the user: "怎么测试速度，看看最多可以挂
@@ -9909,6 +10166,11 @@ class PredictFeed:
                 return await self.fetch_with(url, lent)
             except LentBack:
                 pass  # (1.154.47: the key was taken back while this read waited for its token there: on the feed's own)
+            except FeedCooling:
+                # 1.155.49 (audit P2-015): the feed's own key was limited while this read waited for its token or its slot, and it
+                # was never sent. Its retry_after read as the lent key's refusal (lent_refusal): the borrowing stopped for ten
+                # minutes and the rule taker's client paused with it — for a limit that was the other key's
+                raise
             except RemoteError as error:
                 if not self.lent_refusal(error, lent):
                     raise
@@ -9951,7 +10213,7 @@ class PredictFeed:
             # Raised outside the try below, so the refusal itself does not push blocked_until further out; and counted only
             # once it really goes out, so /diag's rate is the requests sent, not the ones refused
             if (left := self.blocked_until - time.monotonic()) > 0:
-                raise RemoteError(f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）", int(left) + 1)
+                raise FeedCooling(f"Predict 接口限流冷却中（{int(left) + 1} 秒后重试）", int(left) + 1)
             if rest:
                 self.calls += 1
                 self.__dict__.setdefault("rest_kinds", collections.deque(maxlen=4096)).append((time.monotonic(), predict_rest_kind(url)))  # 1.154.22: what the reads are of (/diag)
@@ -10586,6 +10848,8 @@ PREDICT_WS_STAMP_SLACK_MS = 1_000           # 1.155.10 (A R07): a changed push s
 #                                             its market is older content arriving late: dropped (server stamps against server stamps alone)
 PREDICT_WS_LAG_LIVE_MS = 5_000              # 1.155.10 (A R07): the recent pushes' lag (stamp to arrival) at this median or more: the stream keeps no book
 PREDICT_WS_LAG_RECENT = 20                  # current (pushing, pushed_rows) — the REST rounds read them as without it; over this many latest pushes
+#                                             1.155.49 (audit P2-016): and one push that late counts from the server's stamp on it, not from its arrival
+#                                             (PredictStream.book): it does not take the place of a book read since
 
 
 async def ws_connect(url: str, headers: dict[str, str]) -> Any:
@@ -10621,7 +10885,8 @@ class PredictStream:
     round. The REST rounds go on unchanged: the stream is an accelerator, never the only source. Between the two the
     later read wins, as between two REST reads (book_asked): a REST answer asked for before the last push is dropped,
     one asked for after it replaces the pushed book and is compared with it (note_rest: a steady difference would be a
-    stream missing changes, shown in /diag). While the connection lives (its heartbeat echoed) every pushed book whose
+    stream missing changes, shown in /diag) — a push arriving PREDICT_WS_LAG_LIVE_MS or more after the server's stamp on it
+    counted from that stamp (1.155.49: the read made since is the later one, whichever landed first). While the connection lives (its heartbeat echoed) every pushed book whose
     topic still brings frames (heard within PREDICT_WS_SILENT_SECONDS) is as current as it was, so its age restarts at
     each heartbeat and a quiet market's book is not stale for being quiet; a topic gone silent on a live connection gets
     no such restart, and its book ages as a REST book whose reads fail does (touch, 1.149.x).
@@ -10658,6 +10923,7 @@ class PredictStream:
         self.repeated = 0             # the same levels pushed again — the server does so every second or so: the book's age restarts
         self.lag: list[int] = []      # ms from the server's stamp on a pushed book (updateTimestampMs) to its arrival, the last 300
         self.lag_fresh = 0            # ...of which on this connection (lagging)
+        self.late = 0                 # pushes that arrived too late to take the place of a book read since the server's stamp on them (1.155.49)
         self.replaced = 0             # pushed books a later REST read replaced...
         self.mismatch = 0             # ...of which with another top of book
         self.last_mismatch = ""
@@ -10863,6 +11129,7 @@ class PredictStream:
             self.dropped += 1
             return
         feed, now_ms, asked = self.feed, int(time.time() * 1000), time.monotonic()
+        arrived, late = asked, 0  # (late: ms, a push well behind the server's stamp on it — 1.155.49, below)
         row = (feed.ladder_rows.get(key) or {}).get(mid) if level else None
         old = row.book if row is not None else None if level else feed.books.get(key)
         if old is None or str(old.market_id) != str(mid):
@@ -10882,9 +11149,11 @@ class PredictStream:
             return
         stamp = data.get("updateTimestampMs")
         if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and 0 < stamp <= now_ms + 60_000:
-            self.lag.append(now_ms - int(stamp))
+            behind = now_ms - int(stamp)
+            self.lag.append(behind)
             del self.lag[:-300]
             self.lag_fresh += 1
+            late = behind if behind >= PREDICT_WS_LAG_LIVE_MS else 0
             # 1.155.10 (outside audits, 12-04: A R07): new levels stamped well before the last change applied to this market are
             # older content arriving late (the version does not count every change, 1.104.4): applied, they put the book back
             # to how it stood seconds before, stamped fresh and the express lane woken on it. Compared with the server's own
@@ -10894,8 +11163,20 @@ class PredictStream:
                 self.dropped += 1
                 return
             self.stamps[mid] = max(int(stamp), last or 0)
+        if late:
+            # 1.155.49 (audit P2-016): a stream fallen behind (lagging) sends the REST rounds to read the pushed markets — and then
+            # its next push, seconds old, took the place of what they had just read, and a read still in the air as it landed was
+            # dropped for being "asked for before the push": the card stood on levels of five seconds ago and more, stamped fresh,
+            # for as long as the stream lagged. Such a push is of the server's stamp, not of its arrival: dropped where the book in
+            # hand was asked for since, giving way to a read asked for since, its levels taken then (content_ms: own_on_book)
+            asked -= late / 1000
+            if asked < ((feed.row_asked.get(key) or {}).get(mid, -1e18) if level else feed.book_asked.get(key, -1e18)):
+                self.late += 1
+                self.live.add(mid)
+                self.heard[mid] = arrived  # (the topic still brings this market's book)
+                return
         book = dataclasses.replace(old, bids=old.bids if bids is None else bids, asks=old.asks if asks is None else asks, fetched_ms=now_ms,
-                                   content_ms=now_ms)  # new levels: taken now (FEED-FETCHED-MS; a re-send or a heartbeat keeps this)
+                                   content_ms=now_ms - late)  # new levels: taken now (FEED-FETCHED-MS; a re-send or a heartbeat keeps this)
         if level:
             feed.ladder_rows[key][mid] = dataclasses.replace(row, book=book, error="")
             feed.row_asked.setdefault(key, {})[mid] = asked
@@ -10906,7 +11187,7 @@ class PredictStream:
             feed.errors.pop(key, None)
             self.pushed.add(key)
         self.live.add(mid)
-        self.heard[mid] = asked
+        self.heard[mid] = arrived
         self.books += 1
         feed.updated(key)
 
@@ -10998,6 +11279,8 @@ class PredictStream:
             text += f"；重复 {self.repeated} 帧（档位没变的盘口再推一次，只当作还活着）"
         if self.dropped:
             text += f"；丢弃 {self.dropped} 帧"
+        if self.late:
+            text += f"；迟到 {self.late} 帧（晚了 {PREDICT_WS_LAG_LIVE_MS // 1000} 秒以上，期间已读到更新的盘口，不用它）"
         if self.replaced:
             text += f"；REST 覆盖推送 {self.replaced} 次，其中盘口不同 {self.mismatch} 次" + (f"（{self.last_mismatch}）" if self.mismatch else "")
         return text
@@ -16658,6 +16941,17 @@ def own_on_book(trade: Mapping, book: Any) -> float:
     if answered and book is not None and book_content_ms(book) < answered:
         return 0.0
     return max(float(trade.get("order") or 0) - float(trade.get("shares") or 0), 0.0)
+
+
+def own_level(trade: Mapping) -> float:
+    """The price our own real order stands at on the book (1.155.49): a resting order's as it was signed (``live.want``; its
+    record's where that is not known — the record's becomes what it cost once it ends: live_took_cost), a taker's limit — a real
+    taker is a LIMIT order, and what it did not fill rests there (as LiveBot.live_unit_cap has it)."""
+    st = trade.get("live") if isinstance(trade.get("live"), Mapping) else {}
+    want = st.get("want") if isinstance(st.get("want"), Mapping) else {}
+    if trade.get("maker"):
+        return float(want.get("price") or trade.get("price") or 0)
+    return float(want.get("limit") or want.get("cap") or trade.get("cap") or trade.get("price") or 0)
 
 
 def own_unsure(trade: Mapping, book: Any) -> bool:
@@ -25528,6 +25822,9 @@ class Bot:
         self.hl = Hyperliquid(hl_markets(config), config.hl_refresh)
         self.kospi = KospiIndex(config.kospi_index, config.holidays.get("kr", frozenset()))
         self.cn = CnIndex(config.sse_index, config.holidays.get("sh", frozenset()))
+        self.jumps = JumpGuard(lambda kind: self.config.quote_jump[kind == "stock"], self.quote_doubted)  # 1.155.49 (audit P2-026)
+        for feed in (self.stocks, self.hsi, self.kospi, self.cn):
+            feed.jumps = self.jumps
         self.web_token = config.web_token or self.store.get("web_token") or ""
         if config.web_port and not self.web_token:
             self.web_token = secrets.token_urlsafe(18)
@@ -28908,8 +29205,13 @@ class Bot:
         """KOSPI_PROXIES' contracts as the KOSPI card can use them now — every one quoted within HL_STALE_MS and holding
         its own anchor at ``close_ms`` — or ([], why): with one missing KR200 stands alone, as it did before 1.155.8 (never
         a pause the card did not have; a median of two would be their mean). ([], "") = KOSPI_PROXIES off, or the KOSPI
-        card's KR200 not quoted at all (hl_markets)."""
+        card's KR200 not quoted at all (hl_markets).
+
+        1.155.49 (audit P2-020): nor is one HL_HOLD_MS older than KR200's own quote: the three are read together, so that
+        one stopped while KR200 went on (its pushes alone, the reads failing) — two such, standing where they were, are two of
+        three and the median itself. All of them stopped at once stay together: the card is held for it (kospi_stale)."""
         parts, missing = [], []
+        kr200 = self.hl.quotes.get("KR200")
         for name, (_, _, scale) in self.config.kospi_proxies.items():
             key = kospi_part_key(name)
             if key not in self.hl.tickers:
@@ -28918,7 +29220,7 @@ class Bot:
             if hl is None:
                 why = self.hl.notes.get(key, "").replace("，可用 HL_TICKERS 指定", "")
                 missing.append(f"{label} 没有报价" + (f"（{brief_error(why, 50)}）" if why else ""))
-            elif now_ms - hl.fetched_ms > self.HL_STALE_MS:
+            elif now_ms - hl.fetched_ms > self.HL_STALE_MS or (kr200 is not None and kr200.fetched_ms - hl.fetched_ms > self.HL_HOLD_MS):
                 missing.append(f"{label} 报价停在 {stamp(hl.fetched_ms, seconds=False)}")
             elif not (anchor and anchor[0] == close_ms):
                 why = self.kospi_part_errors.get(name, "")
@@ -29156,6 +29458,8 @@ class Bot:
         close_ms = int(dt.datetime.combine(today, CALENDAR.close_time(ticker.market, today), tz).timestamp() * 1000)
         if now_ms < close_ms + CLOSE_SETTLE_MS.get(ticker.market, 60_000):
             return
+        if self.jumps.why(self.stocks.stream(symbol)):
+            return  # 1.155.49: the closing auction's print is being borne out — the one before it is not the close
         live, why = self.stocks.live_quote(symbol, now_ms)  # None once the close is final (+15 min): keep the last one
         if live is None:
             if why:  # (outside the window there is no reason: the last one seen stands, for the card to show)
@@ -29487,6 +29791,11 @@ class Bot:
 
     A50_SOFT_STALE_MS = 60 * 60_000  # A50 silent longer than this: no odds at all (shorter: odds with a warning)
     HL_STALE_MS = 10 * 60_000  # an HL mark older than this (refresh failing) is not used for new probabilities
+    # 1.155.49 (audit P2-020): ...and one this old holds the KOSPI card (kospi_stale): the estimate stays on it with the reason,
+    # nothing is suggested or bought from it and its resting orders are withdrawn — as the HSI card's futures do after three
+    # minutes (IndexFutures.futures_stale). Until now the card went on for ten: Hyperliquid read every 10 s and pushed as it
+    # changes, so minutes without either are an outage, and an order stood at the price of before it for whoever saw the market move
+    HL_HOLD_MS = INDEX_STALE_MS
 
     def kospi_ref(self, day: dt.date, live: D | None) -> tuple[D, str]:
         """The close a KOSPI up/down market compares with: the dated daily-chart close of ``day``, else the
@@ -29572,7 +29881,7 @@ class Bot:
         kr200 = f"KR200 {kind} {fmt(price)} / {base_note} {fmt(base)} → {percent(price, base):+.3f}%"
         # 1.155.31: the close priced is the ex-dividend day's (KOSPI_EXDIV_DAYS) — held as an outlier KR200 is (below): the estimate
         # shown with the reason, nothing suggested, resting orders withdrawn (stale); in the session the index carries the drop itself
-        remark, hold = "", self.kospi_exdiv_hold(target, holidays)
+        remark, hold = "", self.kospi_exdiv_hold(target, holidays) or self.kospi_stale(now_ms)  # (1.155.49: a quote three minutes old)
         if parts:
             pct = lambda x: (math.exp(x) - 1) * 100
             proxy_note = (f"HL 三合约中间值 {pct(move):+.3f}%（{kr200}｜{'｜'.join(p.text() for p in parts)}）"
@@ -29601,9 +29910,18 @@ class Bot:
         odds = close_odds("KOSPI", ref, effective, sigma, remaining, target, D("0.01"), ref_note, proxy_note,
                           sigma_note, beta=beta, mode="盘后", sigma_day=sigma_day, big_move=self.config.big_move_sigmas)
         if not parts:
-            return dataclasses.replace(odds, warn=hold, stale=hold) if hold else odds  # (1.155.31: the ex-dividend evening's hold)
+            return dataclasses.replace(odds, warn=hold, stale=hold) if hold else odds  # (1.155.31: the ex-dividend evening's hold; 1.155.49: a quote's)
         return dataclasses.replace(odds, remark=remark, warn=hold or odds.warn, stale=hold or odds.stale,
                                    parts=(("KR200", own), *((p.name, p.move) for p in parts)))
+
+    def kospi_stale(self, now_ms: int) -> str:
+        """1.155.49 (audit P2-020): why KR200's quote is too old to trade the KOSPI card on after hours ("" while it is not):
+        neither read nor pushed for HL_HOLD_MS (fetched_ms is the bot's own clock at its arrival: a market that merely stands
+        still is read afresh every HL_REFRESH_SECONDS all the same)."""
+        hl = self.hl.quotes.get("KR200")
+        if hl is None or now_ms - hl.fetched_ms <= self.HL_HOLD_MS:
+            return ""
+        return f"HL KR200 报价停在 {stamp(hl.fetched_ms, seconds=False)}，已超 {self.HL_HOLD_MS // 60_000} 分钟未更新"
 
     def kospi_exdiv_hold(self, target: dt.date, holidays: frozenset) -> str:
         """1.155.31: why the KOSPI card holds after hours ("" none) — the close it prices is an ex-dividend day's (KOSPI_EXDIV_DAYS:
@@ -29644,11 +29962,35 @@ class Bot:
                 odds = thunk()
                 if odds is not None:
                     odds = self.settle_on_strike(title, odds)
+                if isinstance(odds, CloseOdds) and (doubt := self.price_doubt(key, odds)):
+                    odds = dataclasses.replace(odds, warn=odds.warn or doubt, stale=odds.stale or doubt)  # 1.155.49: nothing sent on it, what rests withdrawn
             if look.why:
                 odds = f"计算出错（{look.why}）"  # (a card with no odds: said on the page, nothing suggested or bought from it)
             if odds is not None:
                 items.append((title, odds))
         return items
+
+    def price_doubt(self, key: str, odds: CloseOdds) -> str:
+        """1.155.49 (audit P2-026): why the live price this card stands on is not traded on right now ("" = it is): the source
+        gives a figure far from it that nothing has borne out yet (JumpGuard) — the exchange's own price in session, the futures
+        behind the Hang Seng's and Shanghai's after hours. (KOSPI's proxies and the Binance pairs have rules of their own.)"""
+        if key == "HSI":
+            used = self.hsi_used
+            stream = "恒指现货" if odds.direct else f"恒指期货:{hsi_anchor_key(used)}" if used is not None else ""
+        elif key == "SSE":
+            stream = "上证" if odds.direct else "A50"
+        else:
+            stream = "" if not odds.direct else "KOSPI" if key == "KOSPI" else StockMarket.stream(key)
+        return self.jumps.why(stream) if stream else ""
+
+    def quote_doubted(self, stream: str) -> None:
+        """A live price came into doubt, or its source took it back (JumpGuard): its card is looked at now — the price in hand did not
+        move, so nothing else would wake it, and what rests at that price is to come off."""
+        key = "HSI" if stream.startswith("恒指") else "SSE" if stream in ("上证", "A50") else stream.rpartition(":")[2]
+        try:
+            self.priced({key}, now=True)
+        except Exception as error:
+            self.log_limited("quote-doubt", f"{stream} 的报价在核对，当场看这张卡时出错：{clean_error(error) or type(error).__name__}")
 
     def settle_on_strike(self, title: str, odds: CloseOdds | str) -> CloseOdds | str:
         """Measure the odds against the Predict market's own target price (the close it settles against,
@@ -31727,16 +32069,25 @@ class Bot:
 
     def sim_own_book(self, mk: SimMarket) -> list[tuple[str, float, float]]:
         """Our own real orders ``mk``'s book shows, (side, price, shares), for market_view to take out (1.154.82, an outside audit,
-        11-28): each side's resting order — or the one whose cancel Predict confirmed after the book was read (sim_own_order, the
-        order maker_level takes out of the level it joins) — at the unfilled shares the book can show (own_on_book: none while it
-        is on its way, nor on a book read before Predict's answer). [] on paper: a paper order is on no book."""
+        11-28), at the unfilled shares the book can show (own_on_book: none while an order is on its way, nor on a book read
+        before Predict's answer). [] on paper: a paper order is on no book.
+
+        1.155.49 (audit P2-014): every one of them. Until now each side's one resting order, or the one last cancelled
+        (sim_own_order: the order maker_level takes out of the level it joins) — not what a taker left unfilled, which rests at its
+        limit for LIVE_TAKER_WAIT_SECONDS and is the best bid there once it has eaten the asks up to it; nor an order whose cancel
+        is still on its way to Predict; nor, beside a new order, the one just cancelled in the levels of before. Each was read as
+        somebody's price, and four fifths of 上证's fair price is the market's: our own bid said what it was worth to bid."""
         if self.sim_paper():
             return []
-        trades, out = self.sim_trades(), []
-        for side in ("up", "down"):
-            t = self.sim_own_order(trades, mk.market, side, mk.book)
-            if t is not None and (shares := own_on_book(t, mk.book)) > 1e-9:
-                out.append((side, float(t.get("price") or 0), shares))
+        out, taken = [], book_content_ms(mk.book)
+        for t in trades_of_market(self.sim_trades(), mk.market):
+            st = t.get("live")
+            if t.get("side") not in ("up", "down") or not isinstance(st, dict):
+                continue
+            if t.get("status") != "resting" and st.get("state") in (None, "done") and not taken <= int(st.get("cancel_done_ms") or 0):
+                continue  # at its end, and not cancelled after these levels were taken: the book does not show it
+            if (shares := own_on_book(t, mk.book)) > 1e-9:
+                out.append((str(t["side"]), own_level(t), shares))
         return out
 
     def sim_blend_note(self, mk: SimMarket, side: str) -> str:
