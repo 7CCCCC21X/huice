@@ -23705,14 +23705,18 @@ function heldSay(done){const L=(data&&data.live)||{};  // what holds every strat
     +(L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）："+done+"后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
 // 1.155.46: LIVE=on starts them too, where they are on — said of each as it will be (after: what the same step makes of them, 清除全部's),
 // not 开着的话: one switched off here, on again since (a 清除全部 that ended real trading, another device), was not named by any question
-function othersSay(after){const does={on:"开着，也开始下单",paper:"只记录，不下单"};
-  return [["PREOPEN_15M","开盘前预挂"],["RULE_TAKER","规则吃单"]].map(([k,n])=>n+(does[after&&k in after?after[k]:settingOf(k).value]||"没开")).join("；")+"。"}
+// 1.155.50 (the second walk-through): the pre-open mode paused by hand (撤掉挂单 does it too) places nothing until 恢复, whatever is turned on
+const PRE_HELD="手动暂停着（撤单或 /preopen pause 时暂停的），要点“恢复”才会挂单";
+function othersSay(after){const does={on:"开着，也开始下单",paper:"只记录，不下单"},held=!!(data&&data.live&&data.live.preopen_paused);
+  return [["PREOPEN_15M","开盘前预挂"],["RULE_TAKER","规则吃单"]].map(([k,n])=>{const v=after&&k in after?after[k]:settingOf(k).value;
+    return n+(k==="PREOPEN_15M"&&v==="on"&&held?"开着，但"+PRE_HELD:does[v]||"没开")}).join("；")+"。"}
 function modeAsk(to,after){const L=(data&&data.live)||{};
   return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")+(to==="on"?othersSay(after)+heldSay("切过去"):"")}
 // 1.155.45 (the owner: "加上确认框"): a strategy's own switch, the same words wherever it is turned — its 开 (pick) and 恢复环境变量 (backAct)
 function switchAsk(s,to){const L=(data&&data.live)||{};
   return s.label+"\n现在："+askValue(s,s.value)+"\n之后："+askValue(s,to)+"\n\n"+(SWITCH_DOES[s.key][to]||"")
-    +(to!=="on"||!L.mode?"":(L.mode!=="on"?"\n\n真实交易模式现在是 LIVE="+L.mode+"：开启后先不下单，切到 LIVE=on 以后才开始。":"")+heldSay("开启"))}
+    +(to!=="on"||!L.mode?"":(L.mode!=="on"?"\n\n真实交易模式现在是 LIVE="+L.mode+"：开启后先不下单，切到 LIVE=on 以后才开始。":"")+heldSay("开启")
+      +(s.key==="PREOPEN_15M"&&L.preopen_paused&&!L.paused?"\n\n预挂现在"+PRE_HELD+"。":""))}  // (paused in all: 恢复 said already, and it lifts both)
 function modeNo(v){return !data||!data.live?"":data.safe?"安全模式里不能切换：先在 Railway 把填错的变量改对"
   :v==="on"&&data.live.allowed===false?"部署变量 LIVE_TRADING_ALLOWED=off：在 Railway 改成 on 并重新部署后才能切到 on":""}  // why the server would refuse it: asked nothing then
 async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;

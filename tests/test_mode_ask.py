@@ -637,6 +637,16 @@ async def the_strategies_own_switches() -> None:
                 word = {"on": "开着，也开始下单", "off": "没开", "paper": "只记录，不下单"}
                 assert lines == [[a, b, *[f"开盘前预挂{word[a]}；规则吃单{word[b]}。"] * 2, "开盘前预挂开着，也开始下单；规则吃单没开。"]
                                  for a in ("on", "off") for b in ("on", "paper", "off")], lines
+                # 1.155.50: ...and the pre-open mode paused by hand (撤掉挂单 pauses it too): on, it places nothing before 恢复 — said, not 也开始下单
+                got = await page.evaluate("""() => { const was = [data.settings, data.live]; const out = [], P = v => was[0].map(s => s.key === 'PREOPEN_15M' ? {...s, value: v} : s);
+                    data.live = {...was[1], mode: 'on', paused: '', killed: '', preopen_paused: true};
+                    data.settings = P('on'); out.push(othersSay()); data.settings = P('off'); out.push(othersSay(), othersSay({PREOPEN_15M: 'on'}));
+                    out.push(switchAsk(settingOf('PREOPEN_15M'), 'on'), switchAsk(settingOf('PREOPEN_15M'), 'off'), switchAsk(settingOf('RULE_TAKER'), 'on'));
+                    data.live = {...data.live, paused: '午休'}; out.push(switchAsk(settingOf('PREOPEN_15M'), 'on')); [data.settings, data.live] = was; return out }""")
+                hold = "手动暂停着（撤单或 /preopen pause 时暂停的），要点“恢复”才会挂单"
+                assert got[:3] == [f"开盘前预挂开着，但{hold}；规则吃单没开。", "开盘前预挂没开；规则吃单没开。", f"开盘前预挂开着，但{hold}；规则吃单没开。"], got[:3]
+                assert got[3].endswith(f"之后：on\n\n开盘前预挂会开始真实挂单。\n\n预挂现在{hold}。") and "暂停" not in got[4] + got[5], got[3:6]
+                assert got[6].endswith("现在还在“暂停开新仓”（午休）：开启后要再点“恢复”才会下单。") and hold not in got[6], got[6]
                 # where it starts nothing, nothing asked: the safe mode (the server refuses every save, and says why), no real trading here
                 # (...said here on the page alone: the server, which can trade, turns nothing on that was not asked about — 1.155.46)
                 n = len(sent)
