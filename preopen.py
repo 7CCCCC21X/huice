@@ -6188,9 +6188,14 @@ class Controller:
         it off, and None once the last trade is ten minutes old (live_quote, LIVE_STALE_MS). A halt's hold lifted itself at its
         tenth minute — the fetches still fresh, the trade time where the halt left it — and the next hour's windows were bid
         again through the halt; with LEAD_QUOTE off it never engaged; a stock locked at its limit and not trading lifted the
-        limit's hold the same way. The quote as fetched has neither cut: held while it is fetched and its trade time stands still."""
-        live = getattr(getattr(self.owner, "stocks", None), "live", None)
-        return live.get(getattr(rolling, "symbol", "")) if isinstance(live, dict) else None
+        limit's hold the same way. The quote as fetched has neither cut: held while it is fetched and its trade time stands still.
+        1.155.49: a print the cards hold back as doubtful (core.JumpGuard: ``live`` keeps the one before it) is judged here as it
+        was read, as ever: a stock that opens at its limit, or that stands still after a jump, is one to stay away from at once."""
+        stocks, symbol = getattr(self.owner, "stocks", None), getattr(rolling, "symbol", "")
+        live, doubted = getattr(stocks, "live", None), getattr(stocks, "doubted", None)
+        if isinstance(doubted, dict) and symbol in doubted:
+            return doubted[symbol]
+        return live.get(symbol) if isinstance(live, dict) else None
 
     def in_continuous_trading(self, rolling: Any, now_ms: int) -> bool:
         """Whether the stock trades continuously now — inside a session segment, past its first five minutes (the first

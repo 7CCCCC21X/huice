@@ -86,7 +86,8 @@ class Clock:
 
 
 def hsi_bot(close_ms, close_day, anchor=True):
-    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "STATE_DB": ":memory:"})
+    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "ADMIN_USER_ID": "42", "STATE_DB": ":memory:",
+                             "QUOTE_JUMP_PERCENT": "off"})  # (its futures step 0.8% in two seconds: test_quote_jump has that)
     store = m.Store(":memory:")
     if anchor:  # the exact 16:10 prints, recorded that afternoon (HKEX contract 24,600; Sina CFD 24,603.5)
         store.put("anchor:HSI", [close_ms, "24600", "16:10 现货收市时", "10/2026", close_ms + 3_000, close_ms + 3_000])

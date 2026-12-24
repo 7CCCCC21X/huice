@@ -318,8 +318,11 @@ def one_missing() -> None:
     bot = night(); three(bot, "980", "148.5", "990")
     quote(bot, "SKHX", "990", age_s=601)  # over ten minutes old (HL_STALE_MS), KR200's own fresh
     alone(bot, f"海力士 报价停在 {m.stamp(NOW - 601_000, seconds=False)}")
-    quote(bot, "SKHX", "990", age_s=599)
-    assert bot.kospi_odds(NOW).parts, "ten minutes not yet over: used"
+    # 1.155.49 (P2-020): the three are read together, so one more than three minutes behind KR200's own (20 s old here) has stopped
+    quote(bot, "SKHX", "990", age_s=201)
+    alone(bot, f"海力士 报价停在 {m.stamp(NOW - 201_000, seconds=False)}")
+    quote(bot, "SKHX", "990", age_s=200)
+    assert bot.kospi_odds(NOW).parts, "three minutes behind it, not more: used"
     bot = night(); three(bot, "980", "148.5", "990")
     del bot.anchors[SKHX]
     alone(bot, "海力士 缺 15:30 锚点")
@@ -514,8 +517,8 @@ def kept() -> None:
     assert ev1["proxy"]["proxy"] == "Hyperliquid KR200 永续（跟踪 KOSPI200）"
     numbers = bot.odds_numbers("KOSPI", "KOSPI", o)
     assert numbers["remark"] == o.remark and numbers["warn"] == "" and numbers["source"] == "代理估算", numbers
-    quote(bot, "SKHX", "981.9", age_s=300)
-    assert bot.odds_numbers("KOSPI", "KOSPI", bot.kospi_odds(NOW))["quote_ms"] == NOW - 300_000, "the oldest of the three it priced from"
+    quote(bot, "SKHX", "981.9", age_s=200)
+    assert bot.odds_numbers("KOSPI", "KOSPI", bot.kospi_odds(NOW))["quote_ms"] == NOW - 200_000, "the oldest of the three it priced from"
     assert alone.odds_numbers("KOSPI", "KOSPI", alone.kospi_odds(NOW))["quote_ms"] == NOW - 20_000
     # measured against Predict's own target price the remark and the parts go along (settle_on_strike rebuilds the odds)
     pbot = night(PREDICT="on", KOSPI_PROXIES_HOLD="0"); three(pbot, "933.5", "148.575", "981.9")

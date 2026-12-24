@@ -26,7 +26,8 @@ class FakeMarket(m.Binance):
 
 
 def bot(symbols):
-    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": symbols})
+    # (its first prints stand 2% off yesterday's close: a second source is asked about those, test_quote_jump — not counted here)
+    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": symbols, "QUOTE_JUMP_PERCENT": "off"})
     return m.Bot(cfg, m.Store(":memory:"), FakeMarket(cfg), None)
 
 

@@ -4148,6 +4148,8 @@ class PriceDoubt:
     at: float       # when that was (monotonic)
     said: float     # ...and when the source last gave it
     text: str       # what the card says meanwhile
+    first: bool = False  # no price was in hand: it is measured by yesterday's close
+    told: bool = False   # not settled at once: the card was looked at for it, and what rests on it is withdrawn (JumpGuard.tell)
 
 
 class JumpGuard:
@@ -4156,15 +4158,19 @@ class JumpGuard:
     Each feed takes the first source that answers with a current quote, whatever the figure (pick_quote): one wrong record was the
     card's price that very second, and the trader bought on it. Now a step over the limit (``limits``: % for an "index", for a
     "stock") is not stored before it is borne out:
-      - by another source that has it too: at once. That is what every real jump comes to (an open far from yesterday's close, a
-        gap after lunch): the price of one more request, some 0.2 s;
+      - by another source that has it too: at once. That is what every real jump comes to (news, a gap after lunch): the price of
+        one more request, some 0.2 s;
       - while another source's quote, stamped no earlier than the print in doubt, still stands at the old price: not at all — until
         the two agree, or the first is back;
       - with no other source to ask, or none newer than the print: by itself, once the source has printed there anew and ALONE_S has
         passed; OLDER_S after it was first seen in any case.
-    Meanwhile the card holds (Bot.odds_items: nothing new is sent, a resting order is withdrawn) and the price in hand stays.
+    Meanwhile the price in hand stays and the card sends nothing new (Bot.odds_items); what rests on it is withdrawn too unless the
+    second source settles it within SOON_S (an order pulled and placed again a moment later has lost its place for nothing).
+    With no current price in hand — a start, the day's first print, after an outage — nothing has jumped: the print is measured by
+    yesterday's close where another source can be asked, and held back only while that one contradicts it; else taken, as before.
     A feed on its own (no Bot) has no guard and takes what it reads, as before."""
     ASK_S = 2.5       # another source's answer is waited for this long
+    SOON_S = 0.6
     ALONE_S = 3.0
     OLDER_S = 20.0    # (Sina's KOSPI, the slowest second source: a print every 10 s, first seen 6 s after its time)
     FRESH_MS = 2_000  # two feeds' stamps of one moment differ by this much at the most
@@ -4184,9 +4190,31 @@ class JumpGuard:
         doubt = self.doubts.get(stream)
         return doubt.text if doubt is not None and time.monotonic() - doubt.said <= self.LAPSE_S else ""
 
-    def note(self, stream: str, what: str, kind: str, q: Any, base: D | None) -> PriceDoubt | None:
-        """The doubt q's price is held back for (the card holds from here on), or None: it may be taken. ``base``: the price in hand."""
-        old, now = self.doubts.get(stream), time.monotonic()
+    def gone(self, stream: str) -> str:
+        """why, where what rests on the card is to be withdrawn as well: the doubt was not settled at once."""
+        doubt = self.doubts.get(stream)
+        return self.why(stream) if doubt is not None and doubt.told else ""
+
+    def tell(self, stream: str, doubt: PriceDoubt) -> None:
+        """The doubt is not settled at once: its card is looked at now, once a doubt."""
+        if doubt.told or self.doubts.get(stream) is not doubt:
+            return
+        doubt.told = True
+        if doubt.first:
+            self.count()
+        self.changed(stream)
+
+    def count(self) -> None:
+        """One more doubt today (/diag; a first print that was settled at once is none)."""
+        if (day := beijing_day()) != self.day:
+            self.day, self.seen, self.refused = day, 0, 0
+        self.seen += 1
+
+    def note(self, stream: str, what: str, kind: str, q: Any, base: D | None, close: D | None = None) -> PriceDoubt | None:
+        """The doubt q's price is held back for (the card holds from here on), or None: it may be taken. ``base``: the price in hand,
+        None where none is current; q is measured by ``close`` then (yesterday's; None: not at all)."""
+        old, now, first = self.doubts.get(stream), time.monotonic(), base is None
+        base = close if first else base
         if old is not None and now - old.said > self.LAPSE_S:
             del self.doubts[stream]
             old = None
@@ -4196,29 +4224,28 @@ class JumpGuard:
                 self.changed(stream)
             return None
         if old is None or old.source != q.source or abs(q.last - old.price) > abs(q.last - base):  # (a move further the same way is the same doubt)
-            text = f"{what} {q.source} 突然报 {fmt(q.last)}（刚才 {fmt(base)}，差 {percent(q.last, base):+.2f}%），正在核对，先不下单"
-            old = self.doubts[stream] = PriceDoubt(q.last, q.source, q.quoted_ms, now, now, text)
-            day = beijing_day()
-            if day != self.day:
-                self.day, self.seen, self.refused = day, 0, 0
-            self.seen += 1
-            LOG.warning("%s", text)
-            self.changed(stream)
+            text = (f"{what} {q.source} {'报' if first else '突然报'} {fmt(q.last)}（{'昨收' if first else '刚才'} {fmt(base)}，"
+                    f"差 {percent(q.last, base):+.2f}%），正在核对，先不下单")
+            old = self.doubts[stream] = PriceDoubt(q.last, q.source, q.quoted_ms, now, now, text, first)
+            if not first:
+                self.count()
+            LOG.log(logging.INFO if first else logging.WARNING, "%s", text)
         old.said = now
         return old
 
     def over(self, stream: str, what: str, how: str, refused: bool = False) -> None:
         """The doubt on ``stream`` is settled, ``how`` in words."""
         doubt = self.doubts.pop(stream, None)
-        if doubt is None:
-            return
+        if doubt is None or doubt.first and not doubt.told:
+            return  # (a first print the second source bore out at once, or nobody could be asked about: nothing to tell)
         self.refused += refused
         self.last = (f"{dt.datetime.now(BEIJING):%H:%M:%S} {what} {doubt.source} 报 {fmt(doubt.price)}：{how}"
                      f"（停了 {time.monotonic() - doubt.at:.1f} 秒）")
         LOG.info("行情突跳核对：%s", self.last)
 
     def judge(self, stream: str, what: str, doubt: PriceDoubt, q: Any, base: D, others: list) -> Any:
-        """q, borne out; another source's quote to stand in for the price in hand; or None (it stays, the doubt too)."""
+        """q, borne out; another source's quote to stand in for the price in hand; or None (it stays, the doubt too). ``base``: the
+        price q was measured by."""
         waited = time.monotonic() - doubt.at
         for other in others:
             if abs(other.last - q.last) <= abs(other.last - base):
@@ -4228,28 +4255,39 @@ class JumpGuard:
             if other.quoted_ms >= doubt.quoted_ms - self.FRESH_MS:
                 doubt.text = f"{what} {q.source} 报 {fmt(q.last)}、{other.source} 同时报 {fmt(other.last)}，对不上，先不下单"
                 return other
-        if waited >= self.OLDER_S or (not others and waited >= self.ALONE_S and q.quoted_ms > doubt.quoted_ms):
-            self.over(stream, what, "没有别的行情源能核对，它一直这样报，已采用")
+        if doubt.first or waited >= self.OLDER_S or (not others and waited >= self.ALONE_S and q.quoted_ms > doubt.quoted_ms):
+            self.over(stream, what, "没有别的行情源能核对，" + ("手里也没有价，已采用" if doubt.first else "它一直这样报，已采用"))
             return q
         return None
 
     def alone(self, stream: str, what: str, kind: str, q: Any, base: D | None) -> bool:
-        """Whether q's price may be taken now, of a source no other can be asked beside (the futures: each family is an instrument of its own)."""
+        """Whether q's price may be taken now, of a source no other can be asked beside (the futures: each family is an instrument of
+        its own). ``base``: the price in hand, None where none is current — it is taken then."""
         doubt = self.note(stream, what, kind, q, base)
-        return doubt is None or self.judge(stream, what, doubt, q, base, []) is q
+        if doubt is None or self.judge(stream, what, doubt, q, base, []) is q:
+            return True
+        self.tell(stream, doubt)
+        return False
 
-    async def take(self, stream: str, what: str, kind: str, q: Any, base: D | None, ask: Any) -> Any:
-        """The quote to store: q itself; another source's while q is refused; None = keep what is in hand. ``ask``: () -> the other
-        sources' current quotes."""
-        doubt = self.note(stream, what, kind, q, base)
+    async def take(self, stream: str, what: str, kind: str, q: Any, base: D | None, ask: Any, close: D | None = None) -> Any:
+        """The quote to store: q itself; another source's while q is refused; None = keep what is in hand. ``base``, ``close``: as in
+        note. ``ask``: () -> the other sources' current quotes."""
+        doubt = self.note(stream, what, kind, q, base, close)
         if doubt is None:
             return q
-        others: list = []
-        with contextlib.suppress(Exception):
-            others = await asyncio.wait_for(ask(), self.ASK_S)
+        base = close if base is None else base
+        asking = asyncio.ensure_future(ask())
+        try:
+            if not (await asyncio.wait({asking}, timeout=self.SOON_S))[0]:
+                self.tell(stream, doubt)
+                await asyncio.wait({asking}, timeout=self.ASK_S - self.SOON_S)
+        finally:
+            asking.cancel()  # (nothing to a request that has ended)
+        others = asking.result() if asking.done() and not asking.cancelled() and asking.exception() is None else []
         if self.doubts.get(stream) is not doubt:
             return None  # settled meanwhile, by a read beside this one: the next round looks again
         got = self.judge(stream, what, doubt, q, base, others)
+        self.tell(stream, doubt)  # (nothing to do once it is settled)
         return got if got is q or got is not None and not self.far(kind, got.last, base) else None
 
     def longest(self) -> tuple[float, str]:
@@ -4778,6 +4816,7 @@ class StockMarket:
         self.notes: dict[str, str] = {}  # ticker code -> a caveat about the close that is not a failure (KRX correction)
         self.refreshed = -1e9
         self.live: dict[str, IndexQuote] = {}   # realtime stock quote while its session runs
+        self.doubted: dict[str, IndexQuote] = {}  # 1.155.49: ...and the newest print as read, while it is in doubt (JumpGuard) and ``live`` keeps the one before
         self.live_errors: dict[str, str] = {}
         self.still = Stillness()                # when each stock's price last changed (closure_problem)
         self.live_refreshed = -1e9
@@ -4891,9 +4930,12 @@ class StockMarket:
         newest: dict[str, IndexQuote] = {}
         held = {symbol: self.live[symbol] for symbol in due if symbol in self.live}  # the quotes from the rounds before
         doubted: set[str] = set()  # 1.155.49 (JumpGuard): this round's print is far from the one in hand
+        current = {symbol for symbol in held if self.jumps is not None and self.live_quote(symbol, now_ms)[0] is not None}
 
-        def in_hand(symbol: str, q: IndexQuote) -> D | None:
-            return held[symbol].last if symbol in held else q.prev_close
+        def measured(symbol: str, q: IndexQuote) -> tuple[D | None, D | None]:
+            """What q is measured by: the price in hand while a card would still use it; else yesterday's close, where another
+            source can be asked about it (a Korean stock has Naver alone)."""
+            return held[symbol].last if symbol in current else None, None if due[symbol].market == "kr" else q.prev_close
 
         def put_back(symbol: str) -> None:
             if symbol in held:
@@ -4911,9 +4953,12 @@ class StockMarket:
             else:
                 fresh.add(symbol)
                 if self.jumps is not None and self.jumps.note(self.stream(symbol), self.called(symbol), "stock", newest[symbol],
-                                                              in_hand(symbol, newest[symbol])) is not None:
+                                                              *measured(symbol, newest[symbol])) is not None:
                     doubted.add(symbol)  # (nothing is awaited in between: no card is priced on it)
+                    self.doubted[symbol] = newest[symbol]
                     put_back(symbol)
+                    return
+            self.doubted.pop(symbol, None)
 
         batch = {symbol: ticker for symbol, ticker in due.items() if ticker.market != "kr"}
         for name, _, extra in SOURCE_HEALTH.order(self.live_batch_sources(list(batch.values()))) if batch else []:
@@ -4948,10 +4993,13 @@ class StockMarket:
                     break
         for symbol in sorted(doubted):
             q = newest[symbol]
-            got = await self.jumps.take(self.stream(symbol), self.called(symbol), "stock", q, in_hand(symbol, q),
-                                        lambda symbol=symbol, q=q: self.second_word(symbol, due[symbol], q.source, now_ms))
+            base, close = measured(symbol, q)
+            got = await self.jumps.take(self.stream(symbol), self.called(symbol), "stock", q, base,
+                                        lambda symbol=symbol, q=q: self.second_word(symbol, due[symbol], q.source, now_ms), close)
             if got is not None and (symbol not in held or got.quoted_ms >= held[symbol].quoted_ms):
                 self.live[symbol] = got if got.fetched_ms else dataclasses.replace(got, fetched_ms=now_ms)
+            if got is q:
+                self.doubted.pop(symbol, None)
         for symbol, q in newest.items():
             if symbol in doubted:
                 continue  # (settled above: what is in place stands)
@@ -4977,7 +5025,7 @@ class StockMarket:
 
     @staticmethod
     def called(symbol: str) -> str:
-        return f"{NAMES.get(symbol, symbol)}现货"
+        return f"{NAMES.get(symbol) or next((w.coin for w in WINDOW_UPDOWN_MARKETS if w.symbol == symbol), symbol)}现货"
 
     async def second_word(self, symbol: str, ticker: StockTicker, used: str, now_ms: int) -> list[IndexQuote]:
         """1.155.49: the stock's print of a source other than ``used``, for JumpGuard ([] = none: a Korean stock has Naver alone) —
@@ -5868,14 +5916,15 @@ class IndexFutures:
         return dataclasses.replace(quote, spot=s.last, spot_prev=s.prev_close, spot_source=s.source, spot_ms=s.quoted_ms,
                                    water=None)
 
-    async def vetted_spot(self, on: FuturesQuote, spot: IndexQuote, base: D | None, now_ms: int) -> IndexQuote | None:
-        """The cash index to go by where ``spot`` was just read, to stand on ``on``, and ``base`` is the figure in hand
+    async def vetted_spot(self, on: FuturesQuote, spot: IndexQuote, held: FuturesQuote | None, now_ms: int) -> IndexQuote | None:
+        """The cash index to go by where ``spot`` was just read, to stand on ``on``, and ``held`` is the quote in hand
         (JumpGuard.take): the timed feeds other than its own are asked about a jump. None = the one in hand stays."""
         if self.jumps is None or not self.cash_open(now_ms):
             return spot
+        base = held.spot if held is not None and held.spot is not None and not self.spot_problem(held, now_ms) else None
         return await self.jumps.take("恒指现货", "恒指现货", "index", spot, base, lambda: other_quotes(
             self.SPOT_SOURCES, spot.source, lambda n, r: self.parse_spot_quote(n, r, now_ms),
-            lambda s: self.spot_problem(self.with_spot(on, s), now_ms)))
+            lambda s: self.spot_problem(self.with_spot(on, s), now_ms)), spot.prev_close)
 
     async def refresh_spot(self, now_ms: int) -> Refreshed:
         """The cash index alone (Tencent / Sina, each with its own quote time) every SPOT_SECONDS during the cash session,
@@ -5890,7 +5939,7 @@ class IndexFutures:
                 return Refreshed("ok")  # the futures page's own cash index still stands
             return Refreshed("partial", f"恒指现货：{error or '无报价'}")
         if self.quote is not None and spot.quoted_ms >= self.spot_market_ms(self.quote):
-            spot = await self.vetted_spot(self.quote, spot, self.quote.spot or spot.prev_close, now_ms)
+            spot = await self.vetted_spot(self.quote, spot, self.quote, now_ms)
             if spot is None or self.quote is None or spot.quoted_ms < self.spot_market_ms(self.quote):
                 return Refreshed("ok")  # (1.155.49: in doubt; or the page's round, beside this one, has brought a newer one meanwhile)
             self.quote = self.with_spot(self.quote, spot)
@@ -5898,14 +5947,14 @@ class IndexFutures:
             quote_in(self)  # the card's price while the cash session runs: told as it arrives (beside the page: refresh)
         return Refreshed("ok")
 
-    def remember(self, q: FuturesQuote) -> None:
+    def remember(self, q: FuturesQuote, now_ms: int) -> None:
         """Keep the newest quote of each anchor family, current or not (the odds pick a family that has its 16:10 price)."""
         family = hsi_anchor_key(q)
         old = self.families.get(family)
         if old is None or q.quoted_ms >= old.quoted_ms:
+            in_hand = old is not None and old.contract == q.contract and not self.futures_problem(old, now_ms)
             if self.jumps is not None and not self.jumps.alone(  # 1.155.49: each family is an instrument of its own, with one source
-                    f"恒指期货:{family}", "恒指期货" if family == "HSI" else "恒指期货（新浪CFD）", "index", q,
-                    old.last if old is not None and old.contract == q.contract else q.prev_settle):
+                    f"恒指期货:{family}", "恒指期货" if family == "HSI" else "恒指期货（新浪CFD）", "index", q, old.last if in_hand else None):
                 return
             self.families[family] = q
 
@@ -5968,7 +6017,7 @@ class IndexFutures:
         def parse(name: str, raw: bytes) -> FuturesQuote:
             q = self.dated(self.parse_futures(name, raw, now_ms, self.holidays), now_ms)
             parsed.append(q)
-            self.remember(q)
+            self.remember(q, now_ms)
             return q
         # a source whose answer parses but is stale (or undated) does not end the search
         quote, skipped, error = await pick_quote(self.FUTURES_SOURCES, parse, lambda q: self.futures_problem(q, now_ms))
@@ -6002,8 +6051,7 @@ class IndexFutures:
         self.spot_error = ""
         if not why and quote.spot_source == quote.source:  # (1.155.49: the page's own index is about to be the card's price)
             page = IndexQuote("恒生指数", quote.spot, quote.spot_prev, None, None, None, quote.spot_time, quote.source)
-            in_hand = prev.spot if prev is not None and prev.spot is not None else quote.spot_prev
-            got = await self.vetted_spot(quote, page, in_hand, now_ms)
+            got = await self.vetted_spot(quote, page, prev, now_ms)
             if got is None and prev is not None and prev.spot is not None:
                 got = IndexQuote("恒生指数", prev.spot, prev.spot_prev, None, None, None, prev.spot_time, prev.spot_source or prev.source)
             if got is not page:
@@ -6014,7 +6062,7 @@ class IndexFutures:
             spot, _, spot_error = await pick_quote(self.SPOT_SOURCES, lambda n, r: self.parse_spot_quote(n, r, now_ms),
                                                    lambda s: self.spot_problem(self.with_spot(base, s), now_ms))
             if spot is not None and not spot_error:
-                spot = await self.vetted_spot(quote, spot, prev.spot if prev is not None and prev.spot is not None else spot.prev_close, now_ms)
+                spot = await self.vetted_spot(quote, spot, prev, now_ms)
                 if spot is None and prev is not None and prev.spot is not None:  # (1.155.49: in doubt — the one in hand stays)
                     spot = IndexQuote("恒生指数", prev.spot, prev.spot_prev, None, None, None, prev.spot_time, prev.spot_source or prev.source)
             if spot is not None and (not spot_error or quote.spot is None):
@@ -6848,12 +6896,12 @@ class CnIndex:
             # 1.155.10 (outside audits, 12-04: B P1-09): nor, with a current answer, does it replace the quote held from the round
             # before while that one is newer and still current: Tencent missing one round, Sina's print from 90 s earlier stood
             held = self.quote
-            quote = (newer(quote, held) if self.error or (held is not None and not self.sse_problem(held, now_ms))
-                     else quote)
+            current = held is not None and not self.sse_problem(held, now_ms)
+            quote = newer(quote, held) if self.error or current else quote
             if self.jumps is not None and not self.error and quote is not None and quote is not held and self.sse_session(now_ms)[0]:
-                got = await self.jumps.take("上证", "上证指数", "index", quote, held.last if held is not None else quote.prev_close,  # 1.155.49
+                got = await self.jumps.take("上证", "上证指数", "index", quote, held.last if current else None,  # 1.155.49
                                             lambda: other_quotes(self.SSE_SOURCES, quote.source, lambda n, r: parse_cn_index(n, r, now_ms),
-                                                                 lambda q: self.sse_problem(q, now_ms)))
+                                                                 lambda q: self.sse_problem(q, now_ms)), quote.prev_close)
                 quote = held if got is None else got
             self.quote = quote
             self.note_minute(now_ms)
@@ -6869,8 +6917,7 @@ class CnIndex:
                     and not self.a50_problem(held, now_ms))
             a50 = newer(a50, held) if self.a50_error or keep else a50
             if self.jumps is not None and not self.a50_error and a50 is not None and a50 is not held:
-                same = held is not None and a50_family(held.source) == a50_family(a50.source)
-                if not self.jumps.alone("A50", "A50", "index", a50, held.last if same else a50.prev_close):  # 1.155.49: one source of its kind
+                if not self.jumps.alone("A50", "A50", "index", a50, held.last if keep else None):  # 1.155.49: one source of its kind
                     a50 = held
             self.a50 = a50
             self.a50_skipped = "" if self.a50_error else "；".join(skipped)  # why earlier sources were passed over
@@ -7236,9 +7283,10 @@ class KospiIndex:
             held = self.quote
             quote, self.error = await self._fetch(self.sources(now_ms), now_ms, held)
             if self.jumps is not None and not self.error and quote is not None and quote is not held and self.session(now_ms)[0]:
-                got = await self.jumps.take("KOSPI", "KOSPI", "index", quote, held.last if held is not None else quote.prev_close,  # 1.155.49
+                got = await self.jumps.take("KOSPI", "KOSPI", "index", quote,  # 1.155.49
+                                            held.last if held is not None and not self.problem(held, now_ms) else None,
                                             lambda: other_quotes(self.sources(now_ms), quote.source, lambda n, r: self.parse(n, r, now_ms),
-                                                                 lambda q: self.problem(q, now_ms)))
+                                                                 lambda q: self.problem(q, now_ms)), quote.prev_close)
                 quote = held if got is None else got
             self.quote = quote
             quote_in(self)  # the card's price: told as it arrives, whatever KOSPI200's answer takes
@@ -30221,41 +30269,40 @@ class Bot:
                 odds = thunk()
                 if odds is not None:
                     odds = self.settle_on_strike(title, odds)
-                if isinstance(odds, CloseOdds) and (doubt := self.price_doubt(key, odds)):
-                    odds = dataclasses.replace(odds, warn=odds.warn or doubt, stale=odds.stale or doubt)  # 1.155.49: nothing sent on it, what rests withdrawn
+                if isinstance(odds, CloseOdds) and (doubt := self.doubted(stream := self.price_stream(key, odds))):  # 1.155.49: nothing sent on it...
+                    odds = dataclasses.replace(odds, warn=odds.warn or doubt, stale=odds.stale or self.doubted(stream, gone=True))  # ...what rests withdrawn
             if look.why:
                 odds = f"计算出错（{look.why}）"  # (a card with no odds: said on the page, nothing suggested or bought from it)
             if odds is not None:
                 items.append((title, odds))
         return items
 
-    def price_doubt(self, key: str, odds: CloseOdds) -> str:
-        """1.155.49 (audit P2-026): why the live price this card stands on is not traded on right now ("" = it is): the source
-        gives a figure far from it that nothing has borne out yet (JumpGuard) — the exchange's own price in session, the futures
-        behind the Hang Seng's and Shanghai's after hours. (KOSPI's proxies and the Binance pairs have rules of their own.)"""
+    def price_stream(self, key: str, odds: CloseOdds) -> str:
+        """1.155.49 (audit P2-026): which of JumpGuard's live prices this card stands on ("" = none of them) — the exchange's own
+        price in session, the futures behind the Hang Seng's and Shanghai's after hours. (KOSPI's proxies and the Binance pairs
+        have rules of their own.) While a source gives a figure far from it that nothing has borne out yet, it is not traded on."""
         if key == "HSI":
             used = self.hsi_used
-            stream = "恒指现货" if odds.direct else f"恒指期货:{hsi_anchor_key(used)}" if used is not None else ""
-        elif key == "SSE":
-            stream = "上证" if odds.direct else "A50"
-        else:
-            stream = "" if not odds.direct else "KOSPI" if key == "KOSPI" else StockMarket.stream(key)
-        return self.doubted(stream)
+            return "恒指现货" if odds.direct else f"恒指期货:{hsi_anchor_key(used)}" if used is not None else ""
+        if key == "SSE":
+            return "上证" if odds.direct else "A50"
+        return "" if not odds.direct else "KOSPI" if key == "KOSPI" else StockMarket.stream(key)
 
-    def lead_doubt(self, mkt: "UpDownMarket", now_ms: int) -> str:
-        """1.155.49 (JumpGuard): why the exchange price leading a 15-minute stock card (LEAD_QUOTE) is not traded on right now ("" = it
-        is, or the index alone prices the card): the card stands on the print before the one in doubt."""
-        if not isinstance(mkt, IndexUpDownMarket) or not mkt.effective(now_ms)[1]:
+    def lead_stream(self, mkt: "UpDownMarket", now_ms: int) -> str:
+        """1.155.49 (JumpGuard): the exchange price leading a 15-minute stock card (LEAD_QUOTE; "" = the index alone prices it) — while
+        a new print of it is in doubt the card stands on the one before."""
+        return StockMarket.stream(mkt.spec.symbol) if isinstance(mkt, IndexUpDownMarket) and mkt.effective(now_ms)[1] else ""
+
+    def doubted(self, stream: str, gone: bool = False) -> str:
+        """JumpGuard.why of ``stream`` ("" = its price stands, or nothing is checked): nothing new is sent on it. ``gone``: what
+        rests on it is withdrawn as well — not while the second source is still being asked, a fraction of a second (JumpGuard.gone)."""
+        if not stream or self.jumps is None:
             return ""
-        return self.doubted(StockMarket.stream(mkt.spec.symbol))
-
-    def doubted(self, stream: str) -> str:
-        """JumpGuard.why of ``stream`` ("" = its price stands, or nothing is checked)."""
-        return self.jumps.why(stream) if stream and self.jumps is not None else ""
+        return self.jumps.gone(stream) if gone else self.jumps.why(stream)
 
     def quote_doubted(self, stream: str) -> None:
-        """A live price came into doubt, or its source took it back (JumpGuard): its card is looked at now — the price in hand did not
-        move, so nothing else would wake it, and what rests at that price is to come off."""
+        """A live price is in doubt and the second source did not settle it at once, or its source took it back (JumpGuard): its card
+        is looked at now — the price in hand did not move, so nothing else would wake it, and what rests at that price is to come off."""
         key = "HSI" if stream.startswith("恒指") else "SSE" if stream in ("上证", "A50") else stream.rpartition(":")[2]
         led = {name for name, mkt in self.updowns.items() if getattr(mkt, "lead_code", "") and mkt.spec.symbol == key}  # (its 15-minute cards)
         try:
@@ -30626,7 +30673,7 @@ class Bot:
         hold = mkt.advice_problem(odds, now_ms)
         index = isinstance(mkt, IndexUpDownMarket)
         if index and not hold and not odds.settled:
-            hold = self.lead_doubt(mkt, now_ms)  # 1.155.49
+            hold = self.doubted(self.lead_stream(mkt, now_ms))  # 1.155.49
         if index and not hold:
             hold = self.window_title_problem(mkt.spec)  # the window Predict names must be the one the slug was read as
         if index and not hold and not odds.settled:
@@ -31203,7 +31250,7 @@ class Bot:
                                      self.edge_need(mkt.model_swing(odds)), self.updown_hold(mkt, odds, now_ms)[0], ("涨", "跌"),
                                      self.updown_settle(mkt.spec),
                                      self.evidence(lambda mkt=mkt, odds=odds: self.market_evidence("updown", now_ms, mkt=mkt, odds=odds)),
-                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.lead_doubt(mkt, now_ms)
+                                     price_problem="" if odds.settled else (mkt.price_problem(now_ms) or self.doubted(self.lead_stream(mkt, now_ms), gone=True)
                                                                             or self.updown_line_problem(mkt, odds))))
         for fm in self.flips.values():
             if only is not None and fm.spec.key != only:

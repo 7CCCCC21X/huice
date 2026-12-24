@@ -282,14 +282,14 @@ async def run():
     world.update(wait={}, kospi="3,371.89", sse="3850.12", a50=14120, hsi="24600.00", at=NOW)
     await b.kospi.refresh(NOW); await b.cn.refresh(NOW); await b.refresh_hsi(NOW)
     assert looked == [], looked
-    world.update(kospi="3,372.50", sse="3851.00", hsi="24610.00", at=NOW + 1000)
+    world.update(kospi="3,372.50", sse="3851.00", hsi="24515.00", at=NOW + 1000)  # (the futures page's own index: 24,510.09)
     await b.kospi.refresh(NOW + 1000, force=True)
     assert looked == ["KOSPI"]
     await b.cn.refresh(NOW + 1000, force=True)
     assert looked == ["KOSPI", "SSE"]
     b.hsi.spot_refreshed -= 1.0
     await b.refresh_hsi(NOW + 1000)
-    assert looked == ["KOSPI", "SSE", "HSI"] and b.hsi.quote.spot == D("24610.00")
+    assert looked == ["KOSPI", "SSE", "HSI"] and b.hsi.quote.spot == D("24515.00")
 
     # --- the jobs come round on the second, a hair past it; a job that was not due waits the plain tick --------------------------------
     assert m.Bot.ON_THE_SECOND == frozenset({"股票实时", "恒指期货", "KOSPI", "上证/A50"}) and 0 < m.Bot.ON_THE_SECOND_EDGE <= 0.05

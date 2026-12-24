@@ -4,9 +4,11 @@ Each feed took the first source that answered, whatever the figure: one wrong re
 the trader bought on it. Now a step over QUOTE_JUMP_PERCENT (an index 0.3%, a stock 1%) is asked of a second source (JumpGuard).
 
 Checked: the setting; the guard's own rules (another source has it too: at once; another still at the old price: refused, however long;
-nobody newer to ask: by itself after a while; back again; a doubt nobody repeats); each feed — the Hang Seng's cash index and futures,
-Shanghai's Composite and A50, KOSPI, an A-share, a Korean stock; the card held meanwhile, only the one standing on that price; orders end
-to end: a print 3% off buys nothing and withdraws what rests, and without the check it buys; what /diag and the private chat say.
+nobody newer to ask: by itself after a while; back again; a doubt nobody repeats; with no current price in hand only a second source's
+word against it holds a print back); each feed — the Hang Seng's cash index and futures, Shanghai's Composite and A50, KOSPI, an A-share, a
+Korean stock; the card held meanwhile, only the one standing on that price; orders end to end: a print 3% off buys nothing and withdraws
+what rests — which stays while a second source that answers quickly is being asked — and without the check it buys; the pre-open mode's
+halt guard still sees the print as read; what /diag and the private chat say.
 
 Run: python tests/test_quote_jump.py
 """
@@ -24,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 import offline  # noqa: F401  (blocks real HTTP)
 import live
 import main as m
+import preopen
 
 D = m.D
 tz8, tz9 = m.BEIJING, dt.timezone(dt.timedelta(hours=9))
@@ -184,16 +187,16 @@ async def guard(clock) -> None:
         q = quote(price)
         assert await take(q) is q
     assert not asked and not told and g.why("s") == "" and g.line() == "" and g.longest() == (0.0, "")
-    assert await take(quote("150"), None) is not None and await take(quote("150"), D("0")) is not None, "nothing in hand to measure by: taken"
-    # another source has it too: at once
+    assert await take(quote("150"), None) is not None and await take(quote("150"), D("0")) is not None and not asked, "nothing to measure by: taken"
+    # another source has it too: at once — and no card is disturbed for it
     q, others[:] = quote("103"), [quote("102.9", "乙")]
-    assert await take(q) is q and len(asked) == 1 and told == ["s"] and g.why("s") == ""
+    assert await take(q) is q and len(asked) == 1 and not told and g.why("s") == g.gone("s") == ""
     assert "乙 也是 102.9，已采用" in g.line() and "今天 1 次，其中 0 次没有采用" in g.line(), g.line()
     # ...nearer the new price than the old is enough (it is on its way there); as near the old one is not
     q, others[:] = quote("104"), [quote("102", "乙")]
     assert await take(q) is q
     others[:] = [quote("101.9", "乙")]
-    assert await take(quote("104")) is None and "对不上" in g.why("s")
+    assert await take(quote("104")) is None and "对不上" in g.why("s") and g.gone("s") == g.why("s")
     g.doubts.clear()
     # another source, printed since, still at the old price: refused — however long it goes on
     told.clear()
@@ -234,18 +237,36 @@ async def guard(clock) -> None:
     assert await take(quote("97")) is others[0]
     g.doubts.clear()
     # the second source slow to answer: not waited for beyond ASK_S; failing: as if there were none
-    m.JumpGuard.ASK_S, kept = 0.05, m.JumpGuard.ASK_S
+    kept, ended = (m.JumpGuard.SOON_S, m.JumpGuard.ASK_S), []
+    assert kept == (0.6, 2.5)
+    m.JumpGuard.SOON_S, m.JumpGuard.ASK_S = 0.1, 0.3
     try:
-        async def slow():
-            await asyncio.sleep(5)
+        async def slow(seconds=5.0, says=()):
+            try:
+                await asyncio.sleep(seconds)
+                return list(says)
+            finally:
+                ended.append(seconds)
         began = time.monotonic()
-        assert await g.take("s", "某指数", "index", quote("97"), D("100"), slow) is None and time.monotonic() - began < 2
+        told.clear()
+        assert await g.take("s", "某指数", "index", quote("97"), D("100"), slow) is None and 0.25 < time.monotonic() - began < 2 and told == ["s"]
+        await asyncio.sleep(0)
+        assert ended == [5.0], "...and its request does not run on"
+        # what rests stays while it is being asked, SOON_S at the most; nothing new is sent from the first moment
+        g.doubts.clear()
+        told.clear()
+        asking = asyncio.ensure_future(g.take("s", "某指数", "index", quote("97"), D("100"), lambda: slow(0.2, [quote("97.1", "乙")])))
+        await asyncio.sleep(0.03)
+        assert "正在核对，先不下单" in g.why("s") and g.gone("s") == "" and not told, "asked a moment ago"
+        await asyncio.sleep(0.12)
+        assert g.gone("s") == g.why("s") != "" and told == ["s"], "not settled at once: the card is looked at, and what rests comes off"
+        assert (await asking).last == D("97") and g.why("s") == g.gone("s") == "" and told == ["s"]
     finally:
-        m.JumpGuard.ASK_S = kept
+        m.JumpGuard.SOON_S, m.JumpGuard.ASK_S = kept
 
     async def broken():
         raise RuntimeError("x")
-    assert kept == 2.5 and await g.take("s", "某指数", "index", quote("97"), D("100"), broken) is None and g.why("s")
+    assert await g.take("s", "某指数", "index", quote("97"), D("100"), broken) is None and g.why("s")
     # a doubt nobody repeats is over by itself (its source failing, or not asked any more): the card goes on at the price in hand
     clock.t += 10
     assert g.why("s")
@@ -269,6 +290,23 @@ async def guard(clock) -> None:
         g.over("s", "某指数", "已采用")
         return [quote("97", "乙")]
     assert await g.take("s", "某指数", "index", quote("97"), D("100"), beside) is None and "s" not in g.doubts
+    # no current price in hand (a start, the day's first print, after an outage): nothing has jumped. By yesterday's close the second source
+    # is asked — it has it too, or nobody answers: taken at once, and nothing is said of it; only its word against the print holds it back
+    seen, before, said = g.seen, len(asked), g.line()
+    told.clear()
+    first = lambda q, close=D("100"): g.take("f", "某指数", "index", q, None, ask, close)
+    for word in ([quote("102.8", "乙")], [], [quote("100", "乙", NOW - 60_000)]):  # borne out; nobody; a word from before the print
+        q, others[:] = quote("103"), word
+        assert await first(q) is q and "f" not in g.doubts and not told and (g.seen, g.line()) == (seen, said), (word, g.line())
+    assert len(asked) == before + 3 and await first(quote("100.2")) is not None and await first(quote("200"), None) is not None and len(asked) == before + 3
+    others[:] = [quote("100.1", "乙")]
+    assert await first(quote("103")) is others[0] and told == ["f"] and g.seen == seen + 1, "...the other's own quote stands in: it is about where the close was"
+    assert g.gone("f") == g.why("f") == "某指数 甲 报 103、乙 同时报 100.1，对不上，先不下单"
+    others[:] = [quote("101", "乙")]
+    assert await first(quote("103")) is None and g.seen == seen + 1, "two sources, two moves: neither is a price to trade on"
+    others[:] = [quote("102.9", "乙")]
+    assert (await first(quote("103"))).last == D("103") and "已采用" in g.line() and g.why("f") == ""
+    others.clear()
     # a stock's own limit; off: nothing is ever held back; alone(): the same rules with nobody to ask
     assert g.note("t", "某股", "stock", quote("100.9"), D("100")) is None and g.note("t", "某股", "stock", quote("101.1"), D("100")) is not None
     g.doubts.clear()
@@ -276,8 +314,10 @@ async def guard(clock) -> None:
     q = quote("500")
     assert await off.take("s", "某指数", "index", q, D("100"), ask) is q and off.alone("s", "某指数", "index", q, D("100")) and off.line() == ""
     assert not g.alone("s", "A50", "index", quote("97"), D("100"))
+    assert g.gone("s") == g.why("s") != "", "nobody to ask: what rests comes off at once"
     clock.t += 3
     assert g.alone("s", "A50", "index", quote("97", ms=NOW + 3000), D("100")) and g.why("s") == ""
+    assert g.alone("s", "A50", "index", quote("97"), None) and not g.doubts, "nothing current in hand: taken"
 
 
 # --- each feed ---------------------------------------------------------------------------------------------------------------------------------
@@ -330,11 +370,17 @@ async def feed_hsi(clock) -> None:
             break
         assert hsi.quote.spot == D("25092")
     assert 12 <= took <= 16 and hsi.quote.spot == D(f"24300.{10 + took // 2 - 1}"), (took, hsi.quote.spot)
-    # the day's first figure, with nothing in hand: against yesterday's close — Sina has it too, or it waits
-    bot, w = fresh(clock)
-    w.say(页=("24650", "24300.01"), 恒指新浪="24305", 恒指腾讯="24304")
-    await bot.hsi.refresh(w.now, True)
-    assert bot.hsi.quote.spot == D("24300.01") and bot.jumps.why("恒指现货") == "" and "已采用" in bot.jumps.line()
+    # the day's first figure, with nothing in hand: against yesterday's close — Sina has it too, or neither timed feed answers: taken
+    for sina, tencent in (("24305", "24304"), (None, None)):
+        bot, w = fresh(clock)
+        w.say(页=("24650", "24300.01"), 恒指新浪=sina, 恒指腾讯=tencent)
+        await bot.hsi.refresh(w.now, True)
+        assert bot.hsi.quote.spot == D("24300.01") and bot.jumps.why("恒指现货") == bot.jumps.line() == "", (sina, bot.jumps.line())
+    # ...and after an outage the figure in hand is no price any more: nothing has jumped from it
+    w.on(45 * 60)
+    w.say(页=("24650", "24299.50"), 恒指新浪="24110", 恒指腾讯="24111")
+    await bot.hsi.refresh_spot(w.now)
+    assert (bot.hsi.quote.spot, bot.hsi.quote.spot_source) == (D("24110"), "新浪") and bot.jumps.line() == "", (bot.hsi.quote, bot.jumps.line())
     bot, w = fresh(clock)
     w.say(页=("24650", "21300.01"), 恒指新浪="24760", 恒指腾讯="24759")
     await bot.hsi.refresh(w.now, True)
@@ -357,6 +403,15 @@ async def feed_hsi(clock) -> None:
     # ...one that stays and goes on moving there is the price, three seconds later
     got = [await page(price, f"24750.{20 + n}") for n, price in enumerate(("24550", "24551", "24552"))]
     assert got == [(D("24652"), D("24652"))] * 2 + [(D("24552"), D("24552"))] and not bot.jumps.doubts, got
+    # ...and the first one since a start, or after an outage, is taken as it comes: one source, and nothing it could have jumped from
+    bot, w = fresh(clock)
+    w.say(页=("24350", "24750.09"), 恒指新浪="24740", 恒指腾讯="24739")  # yesterday 24,691
+    await bot.hsi.refresh(w.now, True)
+    assert bot.hsi.families[family].last == bot.hsi.quote.last == D("24350") and bot.jumps.line() == ""
+    w.on(20 * 60)
+    w.say(页=("24600", "24750.10"), 恒指新浪="24740", 恒指腾讯="24739")
+    await bot.hsi.refresh(w.now, True)
+    assert bot.hsi.families[family].last == D("24600") and bot.jumps.line() == "", (bot.hsi.families, bot.jumps.line())
 
 
 async def feed_sse(clock) -> None:
@@ -380,11 +435,12 @@ async def feed_sse(clock) -> None:
     assert (await look(A50新浪="14600", 上证腾讯="3860.1", 上证新浪="3860"))[2] == D("14203") and "A50 新浪CFD 突然报" in bot.jumps.why("A50")
     assert (await look(A50新浪="14601", 上证腾讯="3860.2", 上证新浪="3860"))[2] == D("14203") and bot.jumps.why("上证") == ""
     assert (await look(A50新浪="14602", 上证腾讯="3860.3", 上证新浪="3860"))[2] == D("14602") and bot.jumps.why("A50") == ""
-    # the open, far from yesterday's close with nothing in hand: borne out like any other step
-    bot, w = fresh(clock)
-    w.say(上证腾讯="3750", 上证新浪="3751", A50新浪="14200")  # 昨收 3830
-    await bot.cn.refresh(w.now, True)
-    assert bot.cn.quote.last == D("3750") and "已采用" in bot.jumps.line()
+    # the open, far from yesterday's close with nothing in hand: Sina has it too, or does not answer — taken; the A50's first, whatever it is
+    for sina in ("3751", None):
+        bot, w = fresh(clock)
+        w.say(上证腾讯="3750", 上证新浪=sina, A50新浪="13900")  # 昨收 3830; 14190
+        await bot.cn.refresh(w.now, True)
+        assert (bot.cn.quote.last, bot.cn.a50.last) == (D("3750"), D("13900")) and bot.jumps.line() == "", (sina, bot.jumps.line())
     bot, w = fresh(clock)
     w.say(上证腾讯="3750", 上证新浪="3831", A50新浪="14200")
     await bot.cn.refresh(w.now, True)
@@ -445,15 +501,35 @@ async def feed_stocks(clock) -> None:
     # a Korean stock has Naver alone
     got = [await look(宇树腾讯="79.52", 宇树新浪="79.52", 海力士Naver=p) for p in ("630,000", "630,500", "631,000")]
     assert [g[1][0] for g in got] == [D("650000"), D("650000"), D("631000")] and "海力士" in bot.jumps.line(), got
-    # the very first print of the day, with nothing in hand: against yesterday's close (75.20)
+    # the very first print of the day, with nothing in hand: against yesterday's close (75.20) — a second source's word against it holds it
+    # back; none, or a Korean stock's (649,000 → 720,000, Naver alone): taken, as ever
     bot, w = fresh(clock)
-    w.say(宇树腾讯="90.24", 宇树新浪="75.30", 海力士Naver="650,000")
+    w.say(宇树腾讯="90.24", 宇树新浪="75.30", 海力士Naver="720,000")
     await bot.stocks.refresh_live(w.now, True)
     assert price_of(bot, "UNITREEUSDT") == D("75.30") and bot.jumps.why("个股:UNITREEUSDT")
-    bot, w = fresh(clock)
-    w.say(宇树腾讯="90.24", 宇树新浪=None, 海力士Naver="650,000")
+    assert price_of(bot, "SKHYNIXUSDT") == D("720000") and not bot.jumps.why("个股:SKHYNIXUSDT")
+    for sina in ("90.20", None):
+        bot, w = fresh(clock)
+        w.say(宇树腾讯="90.24", 宇树新浪=sina, 海力士Naver="650,000")
+        await bot.stocks.refresh_live(w.now, True)
+        assert price_of(bot, "UNITREEUSDT") == D("90.24") and bot.jumps.line() == "", (sina, bot.jumps.line())
+    # ...as the first after an outage is: the price in hand is one no card would use any more
+    w.on(m.StockMarket.LIVE_STALE_MS / 1000 + 60)
+    w.say(宇树腾讯="86.10", 宇树新浪="86.12", 海力士Naver="610,000")
     await bot.stocks.refresh_live(w.now, True)
-    assert "UNITREEUSDT" not in bot.stocks.live and bot.jumps.why("个股:UNITREEUSDT"), "nothing in hand and nobody to ask: no price yet"
+    assert (price_of(bot, "UNITREEUSDT"), price_of(bot, "SKHYNIXUSDT")) == (D("86.10"), D("610000")) and bot.jumps.line() == "", bot.jumps.line()
+    # the pre-open mode's halt and price-limit guard judges what the exchange's feed says, in doubt or not
+    sees = lambda symbol: preopen.Controller.exchange_quote(types.SimpleNamespace(owner=bot), types.SimpleNamespace(symbol=symbol))
+    w.on(2)
+    w.say(宇树腾讯="90.24", 宇树新浪="86.10", 海力士Naver="650,000")
+    await bot.stocks.refresh_live(w.now, True)
+    assert (price_of(bot, "UNITREEUSDT"), price_of(bot, "SKHYNIXUSDT")) == (D("86.10"), D("610000")) and len(bot.jumps.doubts) == 2
+    assert (sees("UNITREEUSDT").last, sees("SKHYNIXUSDT").last) == (D("90.24"), D("650000"))
+    w.on(2)
+    w.say(宇树腾讯="86.11", 宇树新浪="86.10", 海力士Naver="610,500")
+    await bot.stocks.refresh_live(w.now, True)
+    assert (sees("UNITREEUSDT").last, sees("SKHYNIXUSDT").last) == (D("86.11"), D("610500")) and not bot.stocks.doubted
+    assert [m.StockMarket.called(s) for s in ("UNITREEUSDT", "SKHYNIXUSDT", "ZHIPUUSDT")] == ["宇树 UNITREE现货", "SK 海力士现货", "智谱现货"]
     # the check off: the first source's figure, whatever it is, and nobody else is asked
     bot, w = fresh(clock, QUOTE_JUMP_PERCENT="off")
     w.say(宇树腾讯="75.50", 宇树新浪="75.51", 海力士Naver="650,000", 上证腾讯="3850", 上证新浪="3850", A50新浪="14200", 韩指Naver="3370", 韩指新浪="3370")
@@ -566,6 +642,26 @@ async def orders(clock) -> None:
     for _ in range(3):
         await desk.look(seconds=61)
     assert resting() == set(CARDS), bot.sim_trades()
+    # a second source that answers quickly: what rests keeps its place, nothing new is sent while it is asked; one that does not: it comes off
+    for wait, off in ((0.1, set()), (0.9, {"HSI"})):
+        desk.on(2)
+        desk.say(**{**PLAIN, "恒指新浪": "24900", "恒指腾讯": "24898"})  # (+0.65%, both have it)
+        desk.slow["恒指腾讯"] = wait
+        desk.woken.clear()
+        asking = asyncio.ensure_future(bot.hsi.refresh_spot(desk.now))
+        await asyncio.sleep(wait - 0.05)
+        mk, = [x for x in bot.sim_markets(desk.now) if x.key == "HSI"]
+        assert "正在核对，先不下单" in mk.hold and bool(mk.price_problem) == bool(off), (wait, mk.hold, mk.price_problem)
+        assert [keys for keys, now in desk.woken if now] == ([["HSI"]] if off else []), (wait, desk.woken)
+        bot.sim_ran = -1e9
+        await bot.sim_step(desk.now)
+        assert resting() == set(CARDS) - off, (wait, bot.sim_trades())
+        await asking
+        assert bot.hsi.quote.spot == D("24900") and bot.jumps.why("恒指现货") == ""
+        desk.slow.clear()
+        for _ in range(3):
+            await desk.look(seconds=61)
+        assert resting() == set(CARDS), (wait, bot.sim_trades())
 
 
 async def windows(clock) -> None:
@@ -589,7 +685,7 @@ async def windows(clock) -> None:
         card.priced_ms = card.index_ms = w.now
         card.note_lead(bot.stocks.live["UNITREEUSDT"], w.now)
         odds = card.odds(w.now)
-        return card.effective(w.now), bot.lead_doubt(card, w.now), bot.updown_hold(card, odds, w.now)[0] if isinstance(odds, m.UpDownOdds) else odds
+        return card.effective(w.now), bot.doubted(bot.lead_stream(card, w.now)), bot.updown_hold(card, odds, w.now)[0] if isinstance(odds, m.UpDownOdds) else odds
     first = await read("75.33", "75.33")
     assert first[0][1].startswith("交易所现价先行") and first[1] == "", first
     led = await read("77.60", "75.34")
@@ -619,23 +715,23 @@ async def after_hours(clock) -> None:
     quote = lambda last, ms: m.FuturesQuote("恒指期货(09/2026)夜市", D(last), D("24691"), None, None, None, ms, "etnet", D("24740"), "etnet", D("24761.13"), None,
                                             session="夜市", fetched_ms=ms)
     hsi = bot.hsi
-    hsi.remember(quote("24660", at))
+    hsi.remember(quote("24660", at), at)
     hsi.quote = hsi.families["HSI"]
     odds = bot.hsi_odds(at)
-    assert isinstance(odds, m.CloseOdds) and odds.mode == "盘后" and bot.price_doubt("HSI", odds) == "", odds
+    assert isinstance(odds, m.CloseOdds) and odds.mode == "盘后" and bot.doubted(bot.price_stream("HSI", odds)) == "", odds
     w.on(2)
-    hsi.remember(quote("25400", w.now))
+    hsi.remember(quote("25400", w.now), w.now)
     assert hsi.families["HSI"].last == D("24660")
     items = dict((bot.predict_key(title), o) for title, o in bot.odds_items(w.now, only="HSI"))
     assert "恒指期货 etnet 突然报" in items["HSI"].stale and items["HSI"].warn, items["HSI"]
     bot.jumps.note("恒指现货", "恒指现货", "index", quote_("25000", w.now), D("24740"))
     bot.jumps.over("恒指期货:HSI", "恒指期货", "x")
-    assert bot.price_doubt("HSI", bot.hsi_odds(w.now)) == "", "the cash index's doubt is not the futures' card's"
+    assert bot.doubted(bot.price_stream("HSI", bot.hsi_odds(w.now))) == "", "the cash index's doubt is not the futures' card's"
     direct, proxy = types.SimpleNamespace(direct=True), types.SimpleNamespace(direct=False)
     bot.jumps.doubts.clear()
     for stream in ("上证", "A50", "KOSPI", "个股:UNITREEUSDT", "恒指现货"):
         bot.jumps.note(stream, stream, "index", quote_("103", w.now), D("100"))
-        got = {(key, kind) for key in CARDS for kind, o in (("盘中", direct), ("盘后", proxy)) if bot.price_doubt(key, o)}
+        got = {(key, kind) for key in CARDS for kind, o in (("盘中", direct), ("盘后", proxy)) if bot.doubted(bot.price_stream(key, o))}
         assert got == {{"上证": ("SSE", "盘中"), "A50": ("SSE", "盘后"), "KOSPI": ("KOSPI", "盘中"), "个股:UNITREEUSDT": ("UNITREEUSDT", "盘中"), "恒指现货": ("HSI", "盘中")}[stream]}, (stream, got)
         bot.jumps.doubts.clear()
 

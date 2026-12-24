@@ -46,7 +46,8 @@ async def run():
     class FakeMarket(m.Binance):
         def __init__(self, c): super().__init__(c); self.now = bj(9, 28, 10, 1)
         def now_ms(self): return self.now
-    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "PROB_VOL": "UNITREEUSDT=3.5"})
+    cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "PROB_VOL": "UNITREEUSDT=3.5",
+                             "QUOTE_JUMP_PERCENT": "off"})  # (its prices step by 2%, one source answering: test_quote_jump has the second one's word)
     bot = m.Bot(cfg, m.Store(":memory:"), FakeMarket(cfg), None)
     sh = m.STOCK_MARKETS["sh"]
     bot.stocks.closes["UNITREEUSDT"] = m.StockMarket.baseline(m.StockTicker("sh", "688836"), sh, "腾讯", dt.date(2026, 9, 24), D("76.50"))
@@ -202,7 +203,7 @@ async def run():
     assert m.split_quote_records("新浪", 'var hq_str_sh688836="x,1";\nvar hq_str_rt_hk00625="";'.encode("gbk")) == {"sh688836": "x,1", "rt_hk00625": ""}
     assert m.StockMarket.live_batch_sources([m.StockTicker("sh", "688836"), m.StockTicker("hk", "00625")])[0][1].endswith("q=sh688836,r_hk00625")
     assert m.StockMarket.live_batch_sources([m.StockTicker("sh", "688836"), m.StockTicker("hk", "00625")])[1][1].endswith("list=sh688836,rt_hk00625")
-    bcfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT,CXMTUSDT,HK0625USDT"})
+    bcfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT,CXMTUSDT,HK0625USDT", "QUOTE_JUMP_PERCENT": "off"})
     bbot = m.Bot(bcfg, m.Store(":memory:"), FakeMarket(bcfg), None)
     hk_rec = lambda when: ('v_r_hk00625="100~希音~00625~35.20~35.10~35.00~' + "~".join(["0"] * 24) + f'~{when}~x";').encode("gbk")
     three = tencent("sh688836", "78.00", "76.50", "20260928100003") + tencent("sh688825", "54.00", "55.00", "20260928100002") + hk_rec("2026/09/28 10:00:01")
