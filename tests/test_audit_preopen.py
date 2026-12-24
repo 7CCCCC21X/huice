@@ -716,6 +716,8 @@ async def _ledger_growth(folder):
     again.ledger.archive_old = real_pass
     after = _p.review(everything(), clock2.ms)
     again.ledger.close()
+    assert bot.preopen_review() == after, "(1.155.49) the archive's counts in hand are of the archive as it is: nothing is read of it for them"
+    bot.preopen_share = None
     assert bot.preopen_review() is None, "an archive that cannot be read (the ledger closed here): no figures rather than short ones"
     # ...the mode off: the review and the fills read off the file, the archive with it
     bot.preopen = None

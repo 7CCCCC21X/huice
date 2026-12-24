@@ -52,6 +52,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal as D
@@ -107,6 +108,12 @@ ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, th
 WRITE_PROBE_KEY = "write_probe"  # 1.155.43: the ledger's own value written to see whether the file takes a write again (Ledger.writable)
 WRITE_RETRY_MS, WRITE_RETRY_MAX_MS = 500, 10_000  # 1.155.43: a ledger that could not be written is tried again this long on (the loop's next turn), doubling to the cap (Controller.write_again)
 WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another program's lock on the file before it is refused (sqlite3's own 5 seconds each stood the whole bot still, its withdrawals with it: 10 and 15 seconds on end measured). 1.155.46 (the tenth outside review, P1-005): the first one too — it still waited those 5 seconds, and a withdrawal at its cancel time went out behind it, 5.0 s late
+# 1.155.49 — a commit puts its pages in the ledger's log (WAL) and is done; the one that takes the log past this many pages also folds it into the
+# file, and waits for the disk to have it: up to 1.3 s of the event loop in one save on the volume the bot runs on (/diag, 12-24 14:09; it takes
+# 3,000 writes a second), at SQLite's own thousand. A tenth as many, ten times as often — on a stand-in for that disk the longest save 1.35 s -> 0.15 s,
+# all of them together 6% more. Not in a thread: a second connection that folds while this one writes can damage the file (SQLite's
+# WAL-reset bug, every version before 3.51.3)
+LOG_FOLD_PAGES = 100
 LOCK_WAIT_MS = 5_000  # ...and how long such a lock goes on before it is told (Controller.wrote): what that one write waited out in silence before
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
 STALE_HOLD = "（行情超过 1 分钟没更新，先不恢复）"  # 1.155.30: a hold kept while the stock's feed is quiet in session (card_hold)
@@ -274,6 +281,7 @@ class Ledger:
             # a file made before keeps its own setting (a change needs a VACUUM of it all) and reuses them for what it writes next
             self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute(f"PRAGMA wal_autocheckpoint={LOG_FOLD_PAGES}")
         # 1.155.18 (the sixth outside audit, P2-13): NORMAL, as the bot's own store — under WAL a commit is then kept through a crash or a
         # kill of the process (the case a redeploy is), only a power loss of the host may take the last ones back (never the file's
         # integrity); this mode's records of orders lost that way are its account's at the next start (unmanaged: the orphans' sweep).
@@ -314,6 +322,8 @@ class Ledger:
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
         self.unsure: dict[str, dict] = {}  # the records with an order sent whose fills were not known for certain when last saved
         self.filled: dict[str, dict] = {}  # the records an order of which had filled something when last saved, or has since (note_filled)
+        self.moved: collections.deque = collections.deque(maxlen=3)  # 1.155.49: the keys each of the last passes moved to the archive (index: one that comes back)
+        self.archived_at = 0  # ...and when the last pass that ended was made (Controller: a start's is made as the file is read, opened_ledger)
         self.unordered = False  # a record put back among the working ones out of its place (never by this code: a test's): sorted again at the next walk
         self.unsaved: dict[str, None] = {}  # 1.155.43: the keys whose copy in the file is not what memory holds: a write of theirs failed (keep, drop, move)
         self.owed: dict[str, Any] = {}  # ...and the settings rows the file did not take, by name: an operator's pause or resume, a loss line's trip (put)
@@ -359,6 +369,8 @@ class Ledger:
             elif kept != "":
                 self.by_hash[digest] = slug
         if slug not in self.seq:  # (its place in ``rows``: entered now, or loaded — a record saved again keeps its place there, and here)
+            if any(slug in keys for keys in self.moved):
+                Ledger.rewrites += 1  # (1.155.49: back from the archive, saved by a task that still had it: in both tables now, and counted there no more)
             self.seq[slug] = self.seq_next
             self.seq_next += 1
         if row.get("accounted"):
@@ -880,6 +892,7 @@ class Ledger:
             key = str(p.get("key") or "")
             latest[key] = max(latest.get(key, 0), int(p.get("start_ms") or 0))
         before = now_ms - ARCHIVE_AFTER_MS
+        self.moved.append(set())
         gone = [slug for slug, p in self.rows.items() if archivable(p, before) and int(p.get("start_ms") or 0) < latest[str(p.get("key") or "")]]
         if gone:  # the table is made by the first move, not at a start: opening a ledger writes nothing it did not write before
             with self.conn:
@@ -902,9 +915,11 @@ class Ledger:
                 self.conn.executemany("DELETE FROM pairs WHERE slug=?", ((slug,) for slug in part))
             for slug in part:  # (on disk first: a chunk that could not be written leaves its records where they were)
                 self.unindex(slug, self.rows.pop(slug))
+            self.moved[-1].update(part)
             self.archived_count += added
             if added != len(part):
                 Ledger.rewrites += 1
+        self.archived_at = now_ms
         return len(gone)
 
     def purge_archive(self, now_ms: int, budget_s: float = PURGE_BUDGET_S) -> int:
@@ -3702,6 +3717,18 @@ class ArchiveShare:
         self.sent = {"up": 0, "down": 0}  # the records counted with an order sent on the side
         self.known: dict[str, tuple] = {}  # window -> the lines its archived records are counted on: the working records' windows (every window of the archive while it is read whole)
 
+    def twin(self) -> ArchiveShare:
+        """These counts once more, to be brought up to date in another thread while these stay in use (1.155.49: LiveBot.preopen_share_round)."""
+        out = ArchiveShare(self.path)
+        out.top, out.count, out.last, out.skip, out.rewrites, out.plain, out.sent = self.top, self.count, self.last, self.skip, self.rewrites, self.plain, dict(self.sent)
+        same: dict[int, ArchiveLine] = {}
+        for kind, lines in self.lines.items():
+            for key, line in lines.items():
+                same[id(line)] = copied = out.lines[kind][key] = ArchiveLine()
+                copied.records, copied.windows, copied.latest = line.records, line.windows, line.latest
+        out.known = {window: tuple(same[id(line)] for line in lines) for window, lines in self.known.items()}
+        return out
+
     def quote(self, slug: str, pair: dict) -> dict | None:
         """An archived record as the review counts it (quote_of); None for one not counted here: no order of it ever placed
         (review passes those by), a working record too (``skip``), or no plain withdrawn quote under its own key — which
@@ -3827,6 +3854,21 @@ class ArchiveShare:
         return r
 
 
+MOVED_WORD = "开盘前预挂：%d 条早已结束、已撤且没成交的记录移入归档（复盘页照常统计），工作记录 %d 条"
+
+
+def opened_ledger(path: str, now_ms: int) -> Ledger:
+    """A start's ledger, opened and read in a thread (LiveBot.preopen_open, 1.155.49), its old finished quotes moved to the archive on the way
+    (Controller.archive). A move that fails is that controller's to make again, and to say."""
+    ledger = Ledger(path, True)
+    try:
+        if moved := ledger.archive_old(now_ms):
+            LOG.info(MOVED_WORD, moved, len(ledger.rows))
+    except Exception as error:
+        LOG.warning("开盘前预挂旧记录归档没做成，启动预挂时再做：%s", core.clean_error(error) or type(error).__name__)
+    return ledger
+
+
 class ShareBehind(Exception):
     """ArchiveShare.read(whole=False): bringing the share up to date is more than a call on the event loop may do. ``total``:
     the archive's records."""
@@ -3941,6 +3983,62 @@ class ShareWork:
                 share.known = {window: share.known[window] for window in self.windows}
                 self.stage = "done"
         return not self.done
+
+
+class ShareReader:
+    """ShareWork beside the event loop (1.155.49): its look-ups are reads of the archive all over the disk, waited for one by one — 49.8 s of the
+    event loop's first ten minutes after the start of 12-24 (/diag), a step up to 2.1 s. On a connection of its own, in the threads
+    begin and step are called in, one at a time.
+
+    Made on the event loop, beside the records the counts are to go with (``rows``; None: the file's own, the mode off): the archive is
+    looked over as it is at that moment (a read begun here), so no pass falls between the two. The rows it reads after that are
+    those of the moment they are read, as ShareWork's steps always were."""
+    def __init__(self, path: str, rows: list[dict] | None, kept: ArchiveShare | None) -> None:
+        self.path, self.rows, self.kept = path, rows, kept
+        self.lock, self.over = threading.Lock(), False
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.execute("BEGIN")
+        self.conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+    def turn(self, what: Any) -> Any:
+        """``what``, in the calling thread, the connection its alone; let go here when the reader was closed meanwhile."""
+        try:
+            with self.lock:
+                return what()
+        finally:
+            if self.over:
+                self.close()
+
+    def begin(self) -> ShareWork:
+        return self.turn(self.first)
+
+    def first(self) -> ShareWork:
+        try:
+            rows = self.rows if self.rows is not None else read_rows(self.path)
+            self.work = ShareWork(self.conn, self.path, rows, self.kept if self.kept is not None else share_load(self.conn, self.path))
+        finally:
+            self.conn.execute("COMMIT")
+        self.rows = None
+        return self.work
+
+    def step(self) -> bool:
+        return self.turn(lambda: self.work.step(budget_s=SHARE_STEP_S))
+
+    def rest(self) -> None:
+        """All that is left, where that is little (ShareWork.heavy)."""
+        def all_of_it() -> None:
+            while self.work.step(SHARE_READ_STEP):
+                pass
+        self.turn(all_of_it)
+
+    def close(self) -> None:
+        """Never under a statement another thread is in the middle of (a round cut short): that thread closes it then."""
+        self.over = True
+        if self.lock.acquire(blocking=False):
+            try:
+                self.conn.close()
+            finally:
+                self.lock.release()
 
 
 def share_gen(conn: sqlite3.Connection) -> int:
@@ -4613,8 +4711,9 @@ class Controller:
         self.next_cancel_ms: float = float("inf")  # 1.155.41: the soonest cancel time still ahead among the resting pairs (due notes it; the cancellation loop wakes for it: cancel_nap)
         self.windows_kept: dict = {}  # 1.155.41: window_starts' verdicts, kept across the discovery passes (its ``kept``)
         self.mark_card_stops()
-        self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
-        self.archive(self.now())
+        self.archived_ms = self.ledger.archived_at  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
+        if not self.archived_ms:  # (1.155.49: else moved as a start read the file, beside the event loop: opened_ledger)
+            self.archive(self.now())
         self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
         self.account_at = 0
         self.balance = 0.0
@@ -4993,7 +5092,7 @@ class Controller:
             self.error = f"旧记录归档失败：{why}（记录原样保留，不影响挂单和撤单，{ARCHIVE_EVERY_MS // 60_000} 分钟后再试）"
             return
         if moved:
-            LOG.info("开盘前预挂：%d 条早已结束、已撤且没成交的记录移入归档（复盘页照常统计），工作记录 %d 条", moved, len(self.ledger.rows))
+            LOG.info(MOVED_WORD, moved, len(self.ledger.rows))
 
     def purge(self, now_ms: int) -> None:
         """1.155.10 (outside audits, 12-04: B P2-07): the archive's records of windows over PURGE_AFTER_MS old deleted, their counts
