@@ -733,7 +733,12 @@ class SettingsWords(Case):
         self.assertEqual(bot.config.sim_skip, frozenset({"ABC", "HSI"}) if isinstance(bot.config.sim_skip, frozenset) else bot.config.sim_skip)
         self.assertNotIn("现在没有这些市场", bot.control_set({"SIM_SHARES": "120"})["message"], "another setting saved: that list was not this save's")
         for names, shown in ((("ABC", "BCD", "CDE", "DEF", "EFG"), "ABC、BCD、CDE、DEF、EFG（"), (("ABC", "BCD", "CDE", "DEF", "EFG", "FGH", "HSI"), "ABC、BCD、CDE、DEF、EFG…（")):
+            bot.control_set({"SIM_SKIP": "HSI"})
             self.assertIn("⚠️ 现在没有这些市场：" + shown, bot.control_set({"SIM_SKIP": ",".join(names)})["message"])
+        # 1.155.51: named there before this save — a card taken off since, or one said at its own save: not asked about again; another is
+        self.assertNotIn("现在没有这些市场", bot.control_set({"SIM_SKIP": "ABC,HSI"})["message"])
+        self.assertIn("⚠️ 现在没有这些市场：NEW（", bot.control_set({"SIM_SKIP": "ABC,HSI,NEW"})["message"])
+        self.assertIn("现在没有这些市场：ABC（", bot.control_set({"SIM_MAKER_FLOOR_MARKETS": "ABC"})["message"], "in another list: as new there")
         self.assertNotIn("现在没有这些市场", bot.control_set({"SIM_SKIP": "HSI,UNITREEUSDT"})["message"])
         self.assertNotIn("现在没有这些市场", bot.control_set({"SIM_SKIP": ",".join(m.DEFAULT_SIM_SKIP) or "HSI"})["message"])
         self.assertNotIn("现在没有这些市场", bot.control_set({"SIM_SKIP": ""})["message"])

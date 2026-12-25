@@ -1179,6 +1179,36 @@ async def rounds_alone():
             await bot.live_redeem(NOW + at * MIN)
             await bot.drain_deliveries()
         assert len(said(bot)) == 1 and bot.live_unlisted_notes()
+        # ...nor by another process (that limit was this one's memory alone): its note let go here, missing again there; past the day it is told
+        when = bot.live_unlisted_notes()[KEY1]["told"]
+        bot.live.api.positions_rows = [dict(ROW)]
+        await bot.live_redeem(NOW + 71 * MIN)
+        assert not bot.live_unlisted_notes() and bot.store.get(bot.UNLISTED_TOLD) == {KEY1: when}, bot.store.get(bot.UNLISTED_TOLD)
+        for later, told_again in ((80, 0), (24 * 60 + 80, 1)):
+            again = L.LiveBot(bot.config, bot.store, bot.market, Chat())
+            assert again.live_unlisted_told == {KEY1: when}
+            again.live, again.live.api.positions_rows, again.live_market_filter = bot.live, [], False
+            for at in (0, 10, 20, 30, 40):
+                await again.live_redeem(NOW + (later + at) * MIN)
+                await again.drain_deliveries()
+            assert len(said(again)) == told_again and again.live_unlisted_notes()[KEY1]["told"] == (NOW + (later + 10) * MIN if told_again else when), (later, said(again), again.live_unlisted_notes())
+            again.live_unlisted_put(KEY1, None)
+        # (a day's are kept: older ones go as the next is written; what does not read as one is left out)
+        bot.market.now, was = bot.market.now + 3 * m.DAY_MS, bot.market.now
+        bot.store.put(bot.UNLISTED_TOLD, {KEY1: when, "x": "y", "z": None})
+        third = L.LiveBot(bot.config, bot.store, bot.market, Chat())
+        assert third.live_unlisted_told == {KEY1: when}
+        third.live_unlisted_notes()["k"] = {"told": bot.market.now}
+        third.live_unlisted_put("k", None)
+        assert bot.store.get(bot.UNLISTED_TOLD) == third.live_unlisted_told == {"k": bot.market.now}
+        bot.store.put(bot.UNLISTED_TOLD, [1])
+        assert L.LiveBot(bot.config, bot.store, bot.market, Chat()).live_unlisted_told == {}
+        bot.market.now = was
+        bot.store.delete_keys([bot.UNLISTED_TOLD])
+        bot.live.api.positions_rows = []
+        for at in (72, 82):
+            await bot.live_redeem(NOW + at * MIN)
+        assert bot.live_unlisted_notes()[KEY1]["told"] == when and len(said(bot)) == 1
         # no chat could be given it: the next round tries again
         bot.live_unlisted_put(KEY1, {**bot.live_unlisted_notes()[KEY1], "told": 0})
         plain, bot.live_notify = bot.live_notify, lambda *a, **k: False

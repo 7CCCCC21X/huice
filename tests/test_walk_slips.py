@@ -79,7 +79,9 @@ async def typed_close() -> None:
     own = m.Baseline(D("720"), "k", "l", now + 3_600_000, currency="CNY", source="腾讯")
     bot.stocks.closes["UNITREEUSDT"] = own
     assert bot.reference_for("exchange", "UNITREEUSDT", now) is own
-    refused(lambda: m.manual_baseline(store.get(f"exchange:UNITREEUSDT:{today}"), now, "exchange"), "证券交易所收盘价 1E+400 不像真的价格")
+    said = refused(lambda: m.manual_baseline(store.get(f"exchange:UNITREEUSDT:{today}"), now, "exchange"), "证券交易所收盘价 1E+400 不像真的价格")
+    assert said.endswith("；是以前存的，现在不用它：请用 /setexchange 重新设置"), said  # (it said "没有保存" of one that is)
+    assert refused(lambda: m.manual_baseline({"value": "1E-30", "valid_date": today}, now), "手动参考价 1E-30").endswith("请用 /setclose 重新设置")
     store.put(f"exchange:UNITREEUSDT:{today}", {"value": "721", "valid_date": today, "currency": "CNY"})
     assert bot.reference_for("exchange", "UNITREEUSDT", now).value == 721
 

@@ -624,6 +624,34 @@ async def the_status() -> None:
     many = types.SimpleNamespace(**{**ctl.settings.__dict__}) if hasattr(ctl.settings, "__dict__") else None
     assert many is None or many.markets == {"BTC-15M"} or many.markets == frozenset({"BTC-15M"}), many
     pair["start_ms"] -= m.DAY_MS
+    # ...and every other time /preopen and /preopen check say that may be of another day
+    old, line = now - 10 * 3_600_000, lambda head: next(x for x in ctl.status().split("\n") if x.startswith(head))
+    assert p.other_day(now, now) == "" and p.other_day(old, now) == "11-05 " and p.day_hms(old, now) == "11-05 23:00:20"
+    for at, said in ((now - 1000, "09:00:19"), (old, "11-05 23:00:20")):
+        ctl.recon.last_ms, ctl.started_ms, ctl.fastest = at, now - 4 * m.DAY_MS, (412, at)
+        assert f"：{said} 对过；" in ctl.recon.line() and f"本次启动后最快的一分钟 412 张（{said}）" in line("速度："), (ctl.recon.line(), line("速度："))
+        ctl.limited_at.clear()
+        ctl.limited_at.append(at)
+        ctl.parked = {"btc-updown-15m-1": (at, {"name": "一场"})}
+        assert f"24 小时内触发 1 次，最近 {said}" in ctl.check() and f"一场 等到 {said}" in ctl.check() and ctl.check().startswith("开盘前预挂体检 09:00:20："), ctl.check()
+        clock.ms = at
+        api.why = m.RemoteError("x")
+        ctl.cooldown = lambda: "冷却中"
+        await ctl.discover()
+        clock.ms = now
+        assert ctl.scan_note == f"{p.hms(at)} 没扫：冷却中" and line("扫描：").startswith(f"扫描：{said} 没扫：冷却中（"), line("扫描：")
+        ctl.sniff_stats.update(reads=1, error="x", error_at=at)
+        assert f"；{said} 出错：x，" in ctl.sniff_note(), ctl.sniff_note()
+        p.SPEED_LAST.update(at=at, line="够用")
+        assert ctl.speed_stop() == f"现在没有在跑的测速。上次（{said}）：够用", ctl.speed_stop()
+        assert ctl.speed_report({"began_ms": at, "took": 60, "steps": []})[0].startswith(f"🧪 预挂专用 Key 测速（{said} 开始，")
+        ctl.speed_state = {"began_ms": at, "paces": [60]}
+        assert ctl.speed_progress().startswith(f"{said} 开始，"), ctl.speed_progress()
+        del ctl.cooldown
+    p.SPEED_LAST.clear()
+    ctl.limited_at.clear()
+    ctl.parked, ctl.scan_note, ctl.speed_state = {}, "", {}
+    assert line("扫描：").startswith("扫描：还没扫过（")
     # 没挂的已发布场次
     assert ctl.skipped_line() == "" and "没挂的已发布场次" not in ctl.status()
     slug = lambda k: f"btc-updown-15m-{(TP.NOW + k * 15 * MIN) // 1000}"

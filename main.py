@@ -89,12 +89,14 @@ def number(value: Any, label: str = "数值", *, zero_ok: bool = False) -> D:
 CLOSE_PRICES = D("0.00000001"), D(100_000_000)  # 1.155.51: what a close typed in may be (close_price) — far past either end of any contract's or share's price
 
 
-def close_price(value: Any, label: str) -> D:
-    """A close typed in (/setclose, /setexchange), or one kept from before: a price, not any number. 1.155.51 (the third walk, 36):
-    1e400 was taken, and the probability page's data, /status and /prob failed whole until the right one was typed."""
+def close_price(value: Any, label: str, kept: str = "") -> D:
+    """A close typed in (/setclose, /setexchange), or one kept from before (``kept``: the command it was typed with): a price, not any
+    number. 1.155.51 (the third walk, 36): 1e400 was taken, and the probability page's data, /status and /prob failed whole until the right
+    one was typed."""
     price = number(value, label)
     if not CLOSE_PRICES[0] <= price <= CLOSE_PRICES[1]:
-        raise ValueError(f"{label} {brief_error(str(value), 24)} 不像真的价格（只收 {fmt(CLOSE_PRICES[0])}～{fmt(CLOSE_PRICES[1])}）；没有保存，核对后再发一次")
+        raise ValueError(f"{label} {brief_error(str(value), 24)} 不像真的价格（只收 {fmt(CLOSE_PRICES[0])}～{fmt(CLOSE_PRICES[1])}）；"
+                         + (f"是以前存的，现在不用它：请用 {kept} 重新设置" if kept else "没有保存，核对后再发一次"))
     return price
 
 
@@ -4638,7 +4640,7 @@ def manual_baseline(record: dict | None, now_ms: int, kind: str = "manual") -> B
     today = beijing_day(now_ms / 1000)
     if not record or record.get("valid_date") != today:
         raise ValueError(f"缺少 {today} 的{label}；请用 {command} 设置，不能沿用过期价格")
-    value = close_price(record.get("value"), label)
+    value = close_price(record.get("value"), label, command)
     until = dt.datetime.combine(dt.date.fromisoformat(today) + dt.timedelta(days=1),
                                 dt.time(), BEIJING)
     close_ms = 0
@@ -37886,7 +37888,7 @@ class Bot:
         if page is not None and (why := self.control_unasked(page, config)):
             return {"ok": False, "message": why}
         before = self.control_values()  # (1.155.17: once — every value was worked out afresh for each key)
-        was_picked = self.config.preopen.own_picked
+        was_picked, was_named = self.config.preopen.own_picked, self.control_named_markets()
         self.store.put("control:env", saved)
         self.apply_config(config)
         after = self.control_values()
@@ -37896,7 +37898,7 @@ class Bot:
         tabs = lambda keys: "、".join(tally_name(card) if (card := tally_card(key)) else name for key, _, name, _ in preopen_own_table() if key in keys)
         if gained := tabs(self.config.preopen.own_picked - was_picked):
             words.append(f"多出标签页：{gained}（在“预挂”后面）")
-        if unknown := self.control_unknown(values):
+        if unknown := self.control_unknown(values, was_named):
             words.append(f"⚠️ 现在没有这些市场：{'、'.join(unknown[:5])}{'…' if len(unknown) > 5 else ''}（代码写错了？照存了，但不起作用）")
         if lost := tabs(was_picked - self.config.preopen.own_picked):
             words.append(f"收起：{lost}（这几张卡全部跟所有卡一样；它们存的单独设置留着、不起作用，再点亮就恢复）")
@@ -37906,13 +37908,16 @@ class Bot:
                     "SIM_MAKER_FLOOR_MARKETS": "sim_maker_floor_markets", "SIM_TAKER_AFTER_HOURS_MARKETS": "sim_taker_after_hours_markets",
                     "SIM_MAKER_DEEP_ONLY_MARKETS": "sim_maker_deep_only_markets", "SIM_MARKET_BLEND": "sim_market_blend"}
 
-    def control_unknown(self, values: Mapping) -> list[str]:
+    def control_named_markets(self) -> dict[str, set[str]]:
+        """The markets named in each list of MARKET_LISTS now."""
+        return {key: {str(x[0] if isinstance(x, tuple) else x).upper() for x in getattr(self.config, field)} for key, field in self.MARKET_LISTS.items()}
+
+    def control_unknown(self, values: Mapping, before: Mapping[str, set[str]]) -> list[str]:
         """The markets named in the lists just saved (MARKET_LISTS) that the bot has no card of now (1.155.50, the walkthrough of 1.155.49,
-        31: SIM_SKIP=abc was answered 已保存并生效 and left nothing out). Saved all the same: a card may be back tomorrow."""
-        named: dict[str, None] = {}
-        for key, field in self.MARKET_LISTS.items():
-            if values.get(key):
-                named.update(dict.fromkeys(str(x[0] if isinstance(x, tuple) else x).upper() for x in getattr(self.config, field)))
+        31: SIM_SKIP=abc was answered 已保存并生效 and left nothing out). Saved all the same: a card may be back tomorrow. 1.155.51: those
+        this save names anew (``before``: control_named_markets until then) — a card taken off since stays in the lists that named it, and
+        every save of one asked whether its code was mistyped."""
+        named = set().union(*(names - before.get(key, set()) for key, names in self.control_named_markets().items() if values.get(key)))
         if not named:
             return []
         known = {str(row["key"]).upper() for row in self.sim_catalog(self.market.now_ms())}

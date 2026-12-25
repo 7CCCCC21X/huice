@@ -1618,8 +1618,13 @@ def hms(ms: int) -> str:
 
 def day_hms(ms: int, now_ms: int) -> str:
     """HH:MM:SS (Beijing), with the date when it is not today's (1.155.51: a daily card's next listing read as today's)."""
+    return other_day(ms, now_ms) + hms(ms)
+
+
+def other_day(ms: int, now_ms: int) -> str:
+    """"12-24 " when ``ms`` is of another Beijing day than ``now_ms``; "" when it is of the same."""
     at = dt.datetime.fromtimestamp(ms / 1000, core.BEIJING)
-    return at.strftime("%H:%M:%S" if at.date() == dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date() else "%m-%d %H:%M:%S")
+    return "" if at.date() == dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date() else at.strftime("%m-%d ")
 
 
 def usd_short(x: float) -> str:
@@ -2012,7 +2017,7 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
     lines.append("最近几场：")
     for ps in recent[:shown]:
         p = ps[0]
-        bits = [f"{hms(int(p['placed_ms']))} 挂上"]
+        bits = [f"{day_hms(int(p['placed_ms']), now_ms)} 挂上"]
         if p.get("miss_ms") and p.get("seen_ms"):
             bits.append(f"查到离上次查 {(int(p['seen_ms']) - int(p['miss_ms'])) / 1000:.1f} 秒")
         if p.get("seen_ms"):
@@ -4730,7 +4735,7 @@ class Reconcile:
         if not self.last_ms:
             return head + (f"还没对成：{self.error}" if self.error else f"还没对过（启动 {RECONCILE_FIRST_S // 60} 分钟后第一次，之后每小时一次）")
         day = [j for j in self.judged if j["at"] >= self.last_ms - core.DAY_MS]
-        text = head + f"{hms(self.last_ms)} 对过；近 24 小时对了 {len(day)} 场、{sum(j['ok'] for j in day)} 张单"
+        text = head + f"{day_hms(self.last_ms, self.ctl.now())} 对过；近 24 小时对了 {len(day)} 场、{sum(j['ok'] for j in day)} 张单"
         if self.found:
             shown = "；".join(mismatch_text(x) for x in self.found[-RECONCILE_SHOW:])
             text += f"，有 {len(self.found)} 处对不上（近 3 天，最近的：{shown}" + ("…" if len(self.found) > RECONCILE_SHOW else "") + "）"
@@ -4831,6 +4836,7 @@ class Controller:
         self.apart_task: asyncio.Task | None = None
         self.scan_no, self.scanning = 0, False
         self.scan_note = ""  # what the last discovery pass did (the status line): windows read, levels found, what waits, what stopped it
+        self.scan_note_ms = 0  # ...and when (1.155.51: the status puts the day before a note of another one)
         self.scan_state: dict = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}  # ...its counts
         self.rescan_ms = 0  # when the known-listed windows were last re-read (reread_known: at the poll's pace, between listings)
         self.scanned_ms = 0  # 1.155.43: when a listing's probe was last answered, or a pass had none to ask (LiveBot.stall_watch: a scan that gets no answer)
@@ -5535,7 +5541,7 @@ class Controller:
         if not st["reads"]:
             return "还没开始（等下一场新场次进入 24 小时范围）"
         return (f"按编号读了 {st['reads']} 次（{st['rounds']} 轮），读到 {st['found']} 个新市场（最新编号 {self.id_top}）"
-                + (f"；{hms(int(st['error_at']))} 出错：{st['error']}，停了 {SNIFF_REST_S / 60:.0f} 分钟再读" if st["error"] else ""))
+                + (f"；{day_hms(int(st['error_at']), self.now())} 出错：{st['error']}，停了 {SNIFF_REST_S / 60:.0f} 分钟再读" if st["error"] else ""))
 
     def queue_report(self) -> str:
         """/preopen 排队 (1.154.90): queue_text over the ledger's records."""
@@ -5735,7 +5741,7 @@ class Controller:
         new is placed, the stock cards held, the cards their own loss line stopped today (1.155.24), the candidates waiting, the
         pairs not cleared long after their cancel time, the orders in doubt, the last problems."""
         now = self.now()
-        hms = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S")
+        hms = lambda ms: day_hms(ms, now)
         hold = (self.hold() or self.budget_problem()) if self.alive else ""
         cooldown = self.cooldown()
         limited = [t for t in self.limited_at if now - t <= core.DAY_MS]
@@ -7351,7 +7357,8 @@ class Controller:
         if full:
             self.full_scan_ms = self.now()
         if why := self.cooldown():
-            self.scan_note = f"{hms(self.now())} 没扫：{why}"
+            self.scan_note_ms = self.now()
+            self.scan_note = f"{hms(self.scan_note_ms)} 没扫：{why}"
             return
         st = self.scan_state
         st.update(reads=0, asked=0, found=0, deferred=0, pending=0, stopped="", probed=0, answered=0, failed="", passed=0, past=self.goes_past())
@@ -7380,7 +7387,8 @@ class Controller:
             if self.apart_task is not None:
                 self.apart_task.cancel()
                 self.apart_task = None
-            self.scan_note = (f"{hms(self.now())} 探 {st['probed']} 卡、读 {st['asked']} 场，找到 {st['found']} 档"
+            self.scan_note_ms = self.now()
+            self.scan_note = (f"{hms(self.scan_note_ms)} 探 {st['probed']} 卡、读 {st['asked']} 场，找到 {st['found']} 档"
                               + (f"，还有 {st['deferred']} 场下次再读" if st["deferred"] else "") + (f"，{st['pending']} 档在等撤单核对" if st["pending"] else "")
                               + (f"；停在 {st['stopped']}" if st["stopped"] else ""))
 
@@ -8243,7 +8251,7 @@ class Controller:
             why = core.clean_error(error) or type(error).__name__
             kept = self.allowance_cache.get(exchange)  # (there: a read beside is begun only to keep one fresh)
             age = f"{max(0, self.now() - kept[0]) // 60_000} 分钟前" if kept else "之前"
-            self.allowance_notes[exchange] = (f"授权额度：{hms(self.now())} 后台重读没成（{why}），先按 {age}读到的挂；"
+            self.allowance_notes[exchange] = (f"授权额度：{core.stamp(self.now())} 后台重读没成（{why}），先按 {age}读到的挂；"
                                               f"超过 {ALLOWANCE_STALE_MS // 60_000} 分钟还没读成，挂单前就停下来等链上读数")
             LOG.warning("开盘前授权额度后台重读没成（%s）：%s；先按 %s读到的挂", exchange, why, age)
         task.add_done_callback(done)
@@ -9636,7 +9644,7 @@ class Controller:
         if lately and minutes >= 1.5:
             parts.append(f"最近 {minutes:.0f} 分钟 {len(lately)} 张、{len(set(lately))} 场（每分钟 {len(lately) / minutes:.0f} 张 ≈ {len(set(lately)) / minutes:.1f} 场）")
         if self.fastest[0]:
-            parts.append(f"本次启动后最快的一分钟 {self.fastest[0]} 张（{hms(self.fastest[1])}）")
+            parts.append(f"本次启动后最快的一分钟 {self.fastest[0]} 张（{day_hms(self.fastest[1], now)}）")
         key = str(getattr(self.api, "api_key", "") or "")
         pacer = core.PREDICT_PACERS.get(key)
         own = bool(key) and key != str(getattr(self.owner.config, "predict_api_key", "") or "")
@@ -9979,7 +9987,7 @@ class Controller:
         key = self.speed_key()
         now_pace = core.predict_rate(key)
         steps, marks = state.get("steps") or [], "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮"
-        lines = [f"🧪 预挂专用 Key 测速（{hms(int(state.get('began_ms') or self.now()))} 开始，用时 {max(1, round(float(state.get('took') or 0) / 60))} 分钟；"
+        lines = [f"🧪 预挂专用 Key 测速（{day_hms(int(state.get('began_ms') or self.now()), self.now())} 开始，用时 {max(1, round(float(state.get('took') or 0) / 60))} 分钟；"
                  f"读的是{state.get('reads') or '——'}，排在预挂自己的请求后面）"]
         held = [s for s in steps if s["verdict"] == "held"]
         refused = next((s for s in steps if s["verdict"] == "refused"), None)
@@ -10050,7 +10058,7 @@ class Controller:
         state = self.speed_state
         done = "、".join(f"{s['pace']} {'通过' if s['verdict'] == 'held' else '被拒绝' if s['verdict'] == 'refused' else '别的 Key 被拒绝' if s['verdict'] == 'elsewhere' else '没测成'}"
                         for s in state.get("steps") or ())
-        return (f"{hms(int(state.get('began_ms') or self.now()))} 开始，要测每分钟 " + "、".join(str(p) for p in state.get("paces") or ()) + " 次这几档"
+        return (f"{day_hms(int(state.get('began_ms') or self.now()), self.now())} 开始，要测每分钟 " + "、".join(str(p) for p in state.get("paces") or ()) + " 次这几档"
                 + (f"；已完成：{done}" if done else "") + (f"；现在：{state['note']}" if state.get("note") else ""))
 
     def speed_start(self, top: int = 0) -> tuple[Any, str]:
@@ -10084,7 +10092,7 @@ class Controller:
         """/preopen 测速 停: the test under way ended, the key's pace as configured at once."""
         task = self.speed_task
         if task is None or task.done():
-            return "现在没有在跑的测速。" + (f"上次（{hms(int(SPEED_LAST['at']))}）：{SPEED_LAST['line']}" if SPEED_LAST.get("line") else "")
+            return "现在没有在跑的测速。" + (f"上次（{day_hms(int(SPEED_LAST['at']), self.now())}）：{SPEED_LAST['line']}" if SPEED_LAST.get("line") else "")
         self.speed_state["ended"] = "手动停止"
         core.PREDICT_RATE_TEST.pop(self.speed_key(), None)
         core.predict_pacer(self.speed_key())
@@ -10565,7 +10573,7 @@ class Controller:
                 + (f"，⚠️ 快到一次能读完的 {self.pages_near:,} 页，超过就不能挂新单" if self.pages_near else "")
                 + (f"，上次读了 {self.account_read_s:.0f} 秒" if self.account_read_s >= 1 else "")
                 + (f"，{self.snapshot_where}" if self.snapshot_where else "") + "）"
-                + f"\n扫描：{self.scan_note or '还没扫过'}（发布探测每 {LISTING_PROBE_S:g} 秒，预计发布前后每 {FAST_POLL_S:g} 秒；"
+                + f"\n扫描：{other_day(self.scan_note_ms, self.now()) + self.scan_note if self.scan_note else '还没扫过'}（发布探测每 {LISTING_PROBE_S:g} 秒，预计发布前后每 {FAST_POLL_S:g} 秒；"
                 + ("分类应答自带下单字段，发现即下单" if self.category_full else "分类应答不带下单字段，每场多读一次详情" if self.category_full is False else "还没读过发布")
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"

@@ -3355,7 +3355,8 @@ class LiveBot(core.Bot):
         self.live_late_checked = -1e9    # when the ended orders were last set against the account's positions (live_late_fills)
         self.live_murky: dict[str, str] = {}  # market id -> what a position row of it left unsaid at the last look (live_late_fills, 1.155.47)
         self.live_unlisted_seen: dict[str, dict] = {}  # 1.155.51: redeem key -> a holding the positions list lacks, as this process knows it (live_unlisted_mark)
-        self.live_unlisted_told: dict[str, int] = {}   # ...when the owner was told of one whose note was let go since
+        kept = self.store.get(self.UNLISTED_TOLD)      # ...when the owner was told of one whose note was let go since (a day's: live_unlisted_put)
+        self.live_unlisted_told: dict[str, int] = {str(k): int(at) for k, at in (kept if isinstance(kept, dict) else {}).items() if isinstance(at, int)}
         self.live_unlisted_noted = -1e9                # ...when a look at them that raised was last said (hourly at most)
         self.live_unlisted_task: asyncio.Task | None = None  # ...the chain asked for them (live_unlisted_ask)
         self.live_cost_task: asyncio.Task | None = None  # 1.155.50: the takers' real prices being read (live_cost_round)...
@@ -8427,6 +8428,7 @@ class LiveBot(core.Bot):
     # Every redeem round goes by that list: a win there was never collected, and nothing was said of it. The bot's own records say what
     # was bought (the token, its condition, its contracts), the chain what the account still holds of it and what that pays.
     UNLISTED = "live:unlisted:"                 # + <market>:<index set>:<token>: such a holding, as the owner was told of it
+    UNLISTED_TOLD = "live:unlisted-told"        # ...and when, of the last day's let go since: a restart told of one listed on and off once more
     LIVE_UNLISTED_MS = 5 * 60_000               # missing from the list, its records unchanged, for this long: the chain is asked...
     LIVE_UNLISTED_ODD_MS = 30 * 60_000          # ...or this long, where the market is not known to have moved (a list that lags or lacks a day's)
     LIVE_UNLISTED_AGAIN_MS = 10 * 60_000        # ...and again after this: one found on the chain, or not read; nothing left there, by two reads this far apart
@@ -8452,7 +8454,10 @@ class LiveBot(core.Bot):
             self.store.put(at, note)
         elif (note := kept.pop(key, None)) is not None:
             self.store.delete_keys([at])
-            self.live_unlisted_told[key] = note["told"]
+            told = self.live_unlisted_told = {k: ms for k, ms in {**self.live_unlisted_told, key: int(note["told"])}.items()
+                                              if self.market.now_ms() - ms < self.LIVE_UNLISTED_TOLD_MS}
+            if told or self.store.get(self.UNLISTED_TOLD):
+                self.store.put(self.UNLISTED_TOLD, told)
 
     def live_unlisted_mark(self, key: str, now_ms: int) -> dict:
         """What this process knows of one: missing ``since``, asked for again at ``next`` (the minute's looks), last ``read`` by a redeem
