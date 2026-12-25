@@ -217,6 +217,16 @@ async def run():
         ftg.flood[7] = 1
         answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.8, "x", after=0.1))
         assert answer and not got and 0.7 < took < 1 and ftg.sent == [(7, "the answer")], (answer, got, took, ftg.sent)
+        # ...its time up with no cool-down known — what is before it slow, not refused: it waits on in its place. Asked for anew, it went
+        # behind what had come after it (the second independent read): "stopped" after "goes on", the wrong last word in the chat
+
+        async def each_slow(method, payload=None, timeout=15):
+            await asyncio.sleep(0.15)
+            return await real(method, payload, timeout)
+        ftg.call = each_slow
+        ftg.flood[7] = 0
+        got = await cooling(0, *(fbot.tell(7, 0, f"answer {i}") for i in range(4)), by(0.3, "stopped", after=0.05), by(3, "goes on", after=0.2))
+        assert [x for _, x in ftg.sent] == [*(f"answer {i}" for i in range(4)), "stopped", "goes on"] and all(x is True or x[0] for x in got), (ftg.sent, got)
         ftg.call = real
         assert not ftg.chat_locks[7].locked()
         # ...cut off while it waits its turn: the turn is not taken
@@ -319,8 +329,18 @@ async def run():
         assert bot.last_send_error.endswith("chat 7：Telegram 限流中，进程停止前发不出去"), bot.last_send_error
         assert await bot.tell(8, 0, "in the stop's grace") and not await bot.tell(7, 0, "still cooling"), "the other chats' go on"
         # ...one that ends within the grace is waited for
+        turns = 0
+
+        async def others_go_on():
+            nonlocal turns
+            while True:
+                await asyncio.sleep(0.01)
+                turns += 1
+        ticking = asyncio.create_task(others_go_on())
         got, took, _ = await stopped(lambda b, t: (b.tell(7, 0, "the answer"), b.tell(7, 0, "the next one")), 1)
+        ticking.cancel()
         assert got == [True, True] and 0.5 < took < 2 and [x for _, x in ftg.sent] == ["the answer", "the next one"], (got, took, ftg.sent)
+        assert turns > 30, f"the wait holds nobody up: {turns} turns of the loop meanwhile"
         grace, m.SHUTDOWN_GRACE_SECONDS = m.SHUTDOWN_GRACE_SECONDS, 0.5
         try:
             got, took, _ = await stopped(lambda b, t: (b.tell(7, 0, "x"),), 1)

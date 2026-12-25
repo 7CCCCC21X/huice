@@ -26004,15 +26004,28 @@ class Telegram:
     @contextlib.asynccontextmanager
     async def turn(self, chat: Any) -> Any:
         """A chat's messages one after another, in the order they came. 1.155.51: one not to be waited with (SEND_BY) stands behind another only
-        so long — a command's answer waits a cool-down out with the chat held, and what came behind it was in this process's memory alone."""
-        lock, by, held = self.chat_locks.setdefault(chat, asyncio.Lock()), SEND_BY.get(), False
+        so long — a command's answer waits a cool-down out with the chat held, and what came behind it was in this process's memory alone. Its
+        time up with no cool-down known, it waits on in its place: asked for anew it went behind what came after it, a 🛑 after its ▶️."""
+        lock, by, refused = self.chat_locks.setdefault(chat, asyncio.Lock()), SEND_BY.get(), []
         if by and lock.locked():
             self.not_now(self.chat_next.get(chat, 0))
-            with contextlib.suppress(asyncio.TimeoutError):
-                held = await asyncio.wait_for(lock.acquire(), max(0.0, by - time.monotonic()))
-            if not held:
-                self.not_now(self.chat_next.get(chat, 0))
-        if not held:
+            loop = asyncio.get_running_loop()
+            try:
+                async with asyncio.timeout(None) as wait:
+                    def time_up() -> None:
+                        try:
+                            self.not_now(self.chat_next.get(chat, 0))
+                        except RemoteError as error:
+                            refused.append(error)
+                            wait.reschedule(loop.time())
+                    look = loop.call_later(max(0.0, by - time.monotonic()), time_up)
+                    try:
+                        await lock.acquire()
+                    finally:
+                        look.cancel()
+            except TimeoutError:
+                raise refused[0] from None
+        else:
             await lock.acquire()
         try:
             yield
@@ -27566,17 +27579,25 @@ class Bot:
         ref, ticker = self.stocks.closes.get(symbol), self.config.tickers.get(symbol)
         if ref is None or ticker is None or not ref.value > 0:
             return ""
-        own = STOCK_MARKETS[ticker.market].currency if ticker.same_unit else ""  # (no currency typed: in the contract's own unit)
-        units = entry.currency or own, ref.currency or own
-        typed, theirs = (D(1), D(1)) if units[0] == units[1] else map(self.fx.rate, units)
-        if not typed or not theirs:
-            return ""  # (another currency, and no rate for it)
-        ratio = float(entry.value / typed * theirs / ref.value)
-        if abs(ratio - 1) < 0.2:
+        home = STOCK_MARKETS[ticker.market].currency
+        own = home if ticker.same_unit else ""  # (no currency typed: in the contract's own unit)
+        said, base, ratios = entry.currency or own, ref.currency or own, {}
+        for unit in (said,) if said else ("USD", home):  # (neither typed nor the contract's own: the card's odds take it in the exchange's, 相对交易所 in dollars)
+            typed, theirs = (D(1), D(1)) if unit == base else map(self.fx.rate, (unit, base))
+            if typed and theirs:  # (else: another currency, and no rate for it)
+                ratios[unit] = float(entry.value / typed * theirs / ref.value)
+        if not ratios:
             return ""
-        gap = f"是它的 {ratio:,.0f} 倍" if ratio >= 2 else f"只有它的 {1 / ratio:,.0f} 分之一" if ratio <= 0.5 else f"和它差 {abs(ratio - 1):.0%}"
+        unit, ratio = min(ratios.items(), key=lambda kv: abs(math.log(kv[1])))
         meta = "·".join(x for x in (close_when(ref), short_source(ref.source)) if x)
-        return f"⚠️ {symbol} 行情源的收盘价是 {fmt(ref.value)}{f' {ref.currency}' if ref.currency else ''}（{meta}），你填的{gap}：是不是填错了？"
+        theirs = f"⚠️ {symbol} 行情源的收盘价是 {fmt(ref.value)}{f' {ref.currency}' if ref.currency else ''}（{meta}），你填的"
+        if abs(ratio - 1) < 0.2:
+            return "" if said or unit == "USD" else f"{theirs}对得上，但没写币种，“相对交易所”会拿它当美元比：请在价格后面加上 {unit} 再发一次"
+        if not said and "USD" not in ratios:
+            return ""  # (dollars, as a rule, and no rate to tell by)
+        gap = f"是它的 {ratio:,.0f} 倍" if ratio >= 2 else f"只有它的 {1 / ratio:,.0f} 分之一" if ratio <= 0.5 else f"和它差 {abs(ratio - 1):.0%}"
+        taken_for = "" if said else "（没写币种，按美元算）" if unit == "USD" else f"（没写币种，按 {unit} 算）"
+        return f"{theirs}{taken_for}{gap}：是不是填错了？"
 
     def reference_for(self, kind: str, symbol: str, now_ms: int) -> Baseline | None:
         """Today's reference close of ``kind`` for ``symbol``: a manual record wins over the fetched one."""

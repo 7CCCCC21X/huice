@@ -4822,7 +4822,7 @@ class Controller:
         self.taken_again()
         self.left_list: dict[str, int] = {}  # the ids that were on the account's list and are not any more -> when (LEFT_LIST_MS)
         if getattr(last := getattr(owner, "preopen_handed", None), "keep_on_stop", False):  # (the one a saved setting ended, its orders left resting: it saw them there)
-            self.left_list = {**last.left_list, **dict.fromkeys(last.listed_ids, self.now())}
+            self.left_list = {**last.left_list, **dict.fromkeys(last.listed_ids, self.off_since(self.now()))}
         self.skipped_at: dict[str, int] = {}  # slug -> when it was last judged so (asked again SKIP_RETRY_MS on)
         # 1.155.47 (the read-only audit, P2-032): the windows whose reads failed and have not been answered since (read_failed) — how many of
         # those failures were the window's own, since when, when it is asked again; the discovery's reads answered so far, and those that
@@ -5632,6 +5632,11 @@ class Controller:
                     if at > off["upto_ms"]:
                         off["since_ms"] = off["last_ms"] = now
 
+    def off_since(self, at: int) -> int:
+        """When an order now found off the account's list left it: ``at`` — after the last notice at the earliest: that one spoke of those known
+        gone by then (tell_taken_off), and a read begun before it that ends after it (minutes, with a full book) brings ones withdrawn since."""
+        return max(at, self.taken_off["upto_ms"] + 1)
+
     def note_taken_off(self, pair: dict, order: dict) -> None:
         """1.155.51 (the third walk-through, 33): an order of a round still resting found withdrawn (monitor_pair) — on Predict's website,
         as a rule: this mode closes a round's record before it withdraws its orders (``pair``: closed while the order was being
@@ -5641,7 +5646,7 @@ class Controller:
         if (pair["phase"] != "active" or order.get("taken_off") or oid not in self.left_list and oid not in self.listed_ids
                 or self.withdrawing() or self.winding):
             return  # (paused, or winding up: nothing is placed again, nothing to say)
-        order["taken_off"] = at = now if oid in self.listed_ids else self.left_list[oid]  # (saved with what the look read: monitor_pair)
+        order["taken_off"] = at = self.off_since(now) if oid in self.listed_ids else self.left_list[oid]  # (saved with what the look read: monitor_pair)
         self.taken[oid] = (at, pair)
         off = self.taken_off
         if at > off["upto_ms"]:  # (else: among those the last notice said were being looked at — taken_off_unread)
@@ -6898,7 +6903,7 @@ class Controller:
             self.unmanaged, self.open_reserved, self.balance, self.unmanaged_detail = unmanaged, reserved, balance, detail
             self.balance_wall = balance_wall
             listed = {str(r.get("id")) for r in rows}
-            self.left_list.update(dict.fromkeys(self.listed_ids - listed, fetched))
+            self.left_list.update(dict.fromkeys(self.listed_ids - listed, self.off_since(fetched)))
             while self.left_list and (old := next(iter(self.left_list.items())))[1] < fetched - LEFT_LIST_MS:
                 del self.left_list[old[0]]
             self.listed_ids = listed

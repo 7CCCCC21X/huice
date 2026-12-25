@@ -9053,6 +9053,7 @@ class LiveBot(core.Bot):
                         bnb = None
         low_gas = bnb is not None and bnb < self.LIVE_REDEEM_MIN_BNB_WEI
         markets: dict[str, dict | None] = {}  # this round's reads, one per market (None: the read failed)
+        decided: set[str] = set()  # ...of those the ones a listed position won on
         read_errors: dict[str, str] = {}
         limited = False
         errors = self.__dict__.setdefault("live_redeem_errors", {})
@@ -9314,6 +9315,7 @@ class LiveBot(core.Bot):
                     seen.append({**entry, "kind": "lost"})
                     continue
                 share = 0.5 if resolved.get("split") else 1.0
+                decided.add(mid)
             entry["value"] = entry["shares"] * share
             if not info.condition_id:
                 seen.append({**entry, "kind": "fields", "error": "市场没写 conditionId，领取交易填不出来"})
@@ -9442,7 +9444,9 @@ class LiveBot(core.Bot):
         for gone in [k for k in untold if k not in listed]:
             del untold[gone]
         claimable = [s for s in seen if s["kind"] == "claimable"]
-        self.live_redeem_known = {s["market_id"]: raw for s in claimable if (raw := markets.get(s["market_id"])) is not None}
+        # (a listed winner's market alone: read as over. A holding the list does not have is judged by its contracts — on a market of both, what
+        # Predict had said before the result was kept, and the listed win stood as 未结算 until the other was collected)
+        self.live_redeem_known = {s["market_id"]: markets[s["market_id"]] for s in claimable if s["market_id"] in decided}
         if gas_high and claimable:
             self.live_redeem_note("gasprice", f"⛽ {gas_high}：{len(claimable)} 个已结算的持仓（约 ${sum(s['value'] for s in claimable):,.2f}）"
                                               "这一轮先不领，下一轮再看")

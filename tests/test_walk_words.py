@@ -670,8 +670,19 @@ class TypedCloses(Case):
         self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 8.47 USD {last} 14:30")), [], "no rate for the won")
         bot.fx.rates = {"KRW": D("1390"), "HKD": D("7.8")}
         self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 847 USD {last} 14:30")), [])
-        for typed in ("8.47 USD", "8.47"):
-            self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX {typed} {last} 14:30")), [said + "只有它的 100 分之一：是不是填错了？"], typed)
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 8.47 USD {last} 14:30")), [said + "只有它的 100 分之一：是不是填错了？"])
+        # (none typed: the odds take it in won, 相对交易所 in dollars — said is what it comes nearest to, and which that is)
+        for typed, words in (("8.47", "（没写币种，按美元算）只有它的 100 分之一"), ("1700", "（没写币种，按美元算）是它的 2 倍"),
+                             ("11780000", "（没写币种，按 KRW 算）是它的 10 倍"), ("117800", "（没写币种，按 KRW 算）只有它的 10 分之一")):
+            self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX {typed} {last} 14:30")), [said + words + "：是不是填错了？"], typed)
+        for rates in (bot.fx.rates, {}):  # ...right in won, the won not said: 1,400 times too high it was called
+            bot.fx.rates, kept = rates, bot.fx.rates
+            text = await ask(bot, f"/setexchange SKHYNIX 1178000 {last} 14:30")
+            self.assertEqual(text.split("\n")[1], said + "对得上，但没写币种，“相对交易所”会拿它当美元比：请在价格后面加上 KRW 再发一次", text)
+            self.assertEqual(doubt(text), [])
+            for near in ("847", "1178000 KRW"):
+                self.assertNotIn("行情源的收盘价是", await ask(bot, f"/setexchange SKHYNIX {near} {last} 14:30"), (near, rates))
+            bot.fx.rates = kept
         feed("HK0625USDT", "35.56", "", "港交所00625·新浪")
         self.assertEqual(doubt(await ask(bot, f"/setexchange SHEIN 35.6 {last} 16:00")) + doubt(await ask(bot, f"/setexchange SHEIN 35.6 HKD {last} 16:00")), [])
         self.assertEqual(doubt(await ask(bot, f"/setexchange SHEIN 3.56 {last} 16:00")),

@@ -379,6 +379,58 @@ async def what_becomes_of_them() -> None:
     await finish(ctl)
 
 
+async def read_meanwhile() -> None:
+    """The second independent read of 1.155.51: with a full book the account's list takes minutes to read. One begun before a notice and
+    ended after it brings orders withdrawn in between — dated when it began, they stood as told of by that notice, and were never said."""
+    with tempfile.TemporaryDirectory() as folder:
+        ctl, api, clock, told = await book(6, PREOPEN_DB=str(Path(folder) / "pre.sqlite3"))
+        sides = lambda pair: [o["id"] for o in pair["orders"].values()]
+        pairs = list(ctl.ledger.rows.values())
+        withdraw(api, sides(pairs[0]))
+        await look(ctl, clock)
+        clock.ms += p.TAKEN_OFF_QUIET_MS - 5_000
+        plain = api.orders
+
+        async def slow(status="OPEN", *a, **k):
+            clock.ms += 5_000
+            ctl.tell_taken_off(clock.ms)
+            clock.ms += 5_000
+            withdraw(api, sides(pairs[1]) + sides(pairs[2]))
+            clock.ms += 10_000
+            return await plain(status, *a, **k)
+        api.orders = slow
+        await ctl.account()
+        api.orders = plain
+        said = ctl.taken_off["said_ms"]
+        assert len(told) == 1 and told[0][1].startswith(HEAD.format(2)) and "正在逐张核对" not in told[0][1] and ctl.account_started_ms < said, told
+        assert ctl.taken_off_unread() == 4 and all(at > said for oid, at in ctl.left_list.items() if oid not in sides(pairs[0])), ctl.left_list
+        for pair in pairs:
+            await ctl.monitor_pair(pair)
+        assert len(ctl.taken) == 6 and fresh(ctl) == 4, ctl.taken
+        clock.ms = said + p.TAKEN_OFF_AGAIN_MS - 1
+        ctl.tell_taken_off(clock.ms)
+        assert len(told) == 1, "half an hour after the last one"
+        clock.ms += 1
+        ctl.tell_taken_off(clock.ms)
+        assert len(told) == 2 and told[1][1].startswith(HEAD.format(4)) and fresh(ctl) == 0, told
+        # ...found gone in the very moment of a notice: by its own record, its id still on the list; by the controller a saved setting begins then
+        said = clock.ms
+        assert ctl.taken_off["upto_ms"] == said and set(sides(pairs[3])) <= ctl.listed_ids
+        withdraw(api, sides(pairs[3]))
+        ctl.account_at = said - ctl.account_stale_ms() - 1  # (a list too old to go by: each order's own record read)
+        await ctl.monitor_pair(pairs[3])
+        assert fresh(ctl) == 2 and [ctl.taken[oid][0] for oid in sides(pairs[3])] == [said + 1] * 2, ctl.taken
+        ctl.taken_off["since_ms"] = 0
+        ctl.keep_times(p.TAKEN_OFF_KEY, {"said_ms": said, "upto_ms": said})
+        ctl.keep_on_stop, last = True, ctl
+        ctl.ledger.close()
+        ctl.owner.preopen_handed = last
+        ctl = p.Controller(ctl.owner)
+        ctl.owner.preopen_handed = None
+        assert set(sides(pairs[4])) <= last.listed_ids and {ctl.left_list[oid] for oid in sides(pairs[4])} == {said + 1} and ctl.taken_off["upto_ms"] == said, ctl.left_list
+        await finish(ctl)
+
+
 async def the_next_controller() -> None:
     """Each saved setting and each start makes a new controller: it goes on from what the last one was told of and told — the day's line, the
     orders found and not told of yet, the half hour's pace; and a withdrawal long unsettled is not said again by each."""
@@ -728,7 +780,7 @@ def before_the_open() -> None:
 
 async def main() -> None:
     before_the_open()
-    for check in (by_hand, pace, a_large_one, what_becomes_of_them, the_next_controller, not_these, the_list, in_the_loop, the_status, in_words):
+    for check in (by_hand, pace, a_large_one, what_becomes_of_them, read_meanwhile, the_next_controller, not_these, the_list, in_the_loop, the_status, in_words):
         await check()
     print("TAKEN_OFF_OK")
 

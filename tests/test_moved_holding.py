@@ -899,6 +899,27 @@ async def two_on_one_side():
             assert len(said(bot, words)) == times and bot.live_redeem_last["counts"]["open"] == 1, (words, said(bot), bot.live_redeem_last)
         finally:
             type(bot).LIVE_REDEEM_UNCLEAR_SECONDS, type(bot).LIVE_NOTE_EVERY = unclear, every
+    # no BNB: the legacy one waits, its contracts have settled; the listed one's market has not yet at Predict. What Predict says of it then
+    # is not kept with the one that waits: settled a round later, both are waiting and both are tried once there is BNB (the second read)
+    bot, node = await told()
+    api, node.payouts[(tokens, COND)], node.bnb, tried = bot.live.api, [1, 0], 10 ** 14, []
+    api.positions_rows, api.markets["101"] = [MOVED(30)], {**market_json("101"), "conditionId": NEW_COND}
+
+    async def gateway(position, amount, sent=None):
+        tried.append(amount)
+        raise L.TxNotSent("stub")
+    bot.live_gateway_redeem = gateway
+    with node:
+        await bot.live.refresh_balance()
+        await bot.live_redeem(NOW + 20 * MIN)
+        assert bot.live_redeem_last["counts"] == {"open": 1, "claimable": 1} and bot.live_redeem_known == {}, bot.live_redeem_last
+        api.markets["101"] = {**WON(), "conditionId": NEW_COND}
+        for i in (3, 4):
+            await bot.live_redeem(NOW + 10 * i * MIN)
+            assert bot.live_redeem_last["counts"] == {"claimable": 2} and list(bot.live_redeem_known) == ["101"], (i, bot.live_redeem_last)
+        node.bnb = 10 ** 17
+        await bot.live_redeem(NOW + 50 * MIN)
+        assert tried == [30 * WEI] and bot.live_redeem_last["counts"] == {"failed": 1, "redeemed": 1}, (tried, bot.live_redeem_last)
     # what is shown
     bot, node = await told()
     bot.live.api.positions_rows = rows = [MOVED(30)]
