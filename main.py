@@ -36504,7 +36504,7 @@ class Bot:
             st["alert"] = {"seq": st["seq"], "at": now_ms, "kind": kind, "side": side, "market": mk.market, "item": mk.item,
                            "driver": market_driver(mk.kind, mk.key, mk.settle, mk.item)[1],
                            "url": predict_url(mk.book.slug or mk.market.partition("#")[0], self.config.predict_ref),
-                           "text": self.edge_alert_text(kind, side, mk, edges, sides, best, note, maker_only, bar)}
+                           "text": self.edge_alert_text(kind, side, mk, edges, sides, best, note, maker_only, bar, now_ms)}
             if kind == "appear" and best is not None:
                 st["alert"]["offer"] = {**self.edge_note(mk, best, now_ms), "fair": mk.fair_up if best.side == "涨" else 1 - mk.fair_up}
             if maker_only:
@@ -36550,7 +36550,7 @@ class Bot:
                  for key, side in (("up", "涨"), ("down", "跌"))}
         # An appearance was confirmed on this side: a wider spread must not switch its direction at send time.
         best = sides[alert["side"]]
-        return self.edge_alert_text(alert["kind"], alert["side"], mk, edges, sides, best, alert.get("note"), True)
+        return self.edge_alert_text(alert["kind"], alert["side"], mk, edges, sides, best, alert.get("note"), True, now_ms=now_ms)
 
     @staticmethod
     def edge_note(mk: SimMarket, edge: BookEdge, now_ms: int) -> dict:
@@ -36559,7 +36559,7 @@ class Bot:
                 "edge": edge.edge, "at": now_ms}
 
     def edge_alert_text(self, kind: str, side: str, mk: SimMarket, edges: list[BookEdge], sides: dict, best: BookEdge | None,
-                        note: dict | None, maker_only: bool = False, bar: float | None = None) -> str:
+                        note: dict | None, maker_only: bool = False, bar: float | None = None, now_ms: int | None = None) -> str:
         """新机会 (side: the suggested one), 方向反转 (side: the one suggested now) or 建议失效 (side: the one announced)."""
         default = self.edge_default()
         bar = default if bar is None else bar
@@ -36581,6 +36581,10 @@ class Bot:
                      f"（这个市场的提醒门槛 {cents(bar)}，/edge 设置）" if abs(bar - default) > 1e-9 else ""]
         elif kind == "flip":
             lines = [f"🔄 {bold('方向反转')}｜{name}", told, "现在建议另一边：" + offer(sides[side]), check]
+        elif now_ms is not None and (end := sim_end_ms(mk.settle)) is not None and now_ms >= end:
+            # 1.155.51 (its walk-through): over — every level of a ladder said 没有挂单可比 at its deadline and sent the reader to look for an
+            # order, which nothing can fill any more
+            lines = [f"⚪ {bold('建议失效')}｜{name}", told, f"市场已经结束（{stamp(end, seconds=False)}），不再建议"]
         else:
             near = max((e for e in edges if (e.side == "涨") == (side == "up")), key=lambda e: e.edge, default=None)
             lines = [f"⚪ {bold('建议失效')}｜{name}", told,

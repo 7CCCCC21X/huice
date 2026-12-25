@@ -875,6 +875,42 @@ class SettingsWords(Case):
         self.assertEqual(bot.live_fit_why({}, 0.5), "LIVE_MAX_ORDER_USD $0.5 不够一份")
 
 
+class Over(Case):
+    """1.155.51 (its walk-through): a market past its end takes its suggestion back for that reason."""
+
+    async def test_an_ended_market_says_so(self):
+        bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: NOW, book={}, quotes={}), None)
+        end = NOW + 10 * 60_000
+        asks = ((D("0.47"), D("9000")),)
+        book = lambda bids=((D("0.45"), D("1000")),), at=NOW: m.PredictBook("K", "some-ladder", "7", "t", bids, asks, at, 200)
+        make = lambda settle, b: m.SimMarket("some-ladder#7", "BTC 2027前价格 ↓ $53k", "range", "K", 0.99, b, 0.10, "", ("Yes", "No"), settle, maker_alerts=True)
+        for settle in ({"end": end}, {"deadline": end}, {"close_ms": end}):
+            for maker_only in (False, True):
+                state, t = {}, NOW
+                mk = make(settle, book(at=end + 5 * 60_000))
+                watch = lambda at: bot.edge_observe(state, "k", mk, bot.edge_costs(), 0.10, at, maker_only=maker_only)
+                while not (state.get("k") or {}).get("alert"):
+                    watch(t)
+                    t += 30_000
+                self.assertEqual(state["k"]["alert"]["kind"], "appear")
+                step = bot.config.edge_alert_confirm * 1000
+                for at in range(end, end + 3 * step + 1, step):
+                    watch(at)
+                alert = state["k"]["alert"]
+                said = alert["text"].replace(m.B0, "").replace(m.B1, "").splitlines()
+                self.assertEqual((alert["kind"], said[0], said[2]), ("gone", "⚪ 建议失效｜BTC 2027前价格 ↓ $53k", f"市场已经结束（{m.stamp(end, seconds=False)}），不再建议"), said)
+                self.assertTrue(said[1].startswith("之前提醒：") and said[-1].startswith("https://predict.fun/") and len(said) == 4, said)
+                if maker_only:  # (a maker's stream is worded again as it is sent)
+                    with mock.patch.object(bot, "sim_markets", lambda now: [mk]):
+                        again = bot.edge_maker_text({**alert, "market": mk.market}, end + 3 * step)
+                    self.assertIn(f"市场已经结束（{m.stamp(end, seconds=False)}），不再建议", again)
+        # not over: what is on that side now, and the reader's own order, as ever
+        said = bot.edge_alert_text("gone", "up", make({"end": end}, book()), [], {"up": None, "down": None}, None, None, now_ms=end - 1)
+        self.assertIn("现在这一边没有挂单可比，不到建议门槛 10.0¢，不再建议\n⚠️ 如果按之前的提醒挂了单，请检查是否撤单或改价", said)
+        for settle, at in (({"end": end}, None), ({}, end), (None, end)):  # (no time known: never said to be over)
+            self.assertIn("现在这一边没有挂单可比", bot.edge_alert_text("gone", "up", make(settle, book()), [], {"up": None, "down": None}, None, None, now_ms=at))
+
+
 class Ending(Case):
     """The process is over once the bot has stopped."""
 
