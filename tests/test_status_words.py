@@ -158,8 +158,10 @@ class Weekend(unittest.IsolatedAsyncioTestCase):
                            ({}, "周末照挂（跟平时挂一样的卡）")):
             bot = type("Bot", (), {"config": m.Config.from_env({"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_MARKETS": "btc,btc5,eth", **env})})()
             self.assertEqual(L.LiveBot.preopen_weekend_said(bot), words)
-        for text in (*hints.values(), (ROOT / "PREOPEN.md").read_text(encoding="utf-8")):
+        guide = ROOT / "PREOPEN.md"  # (the image holds the code and the tests alone: its build runs this suite without the guide)
+        for text in (*hints.values(), *([guide.read_text(encoding="utf-8")] if guide.exists() else [])):
             self.assertNotIn("周一 08:00 起恢复", text)
+            self.assertNotIn("周一 08:00 起照常", text)
 
 
 class Listed(unittest.IsolatedAsyncioTestCase):
