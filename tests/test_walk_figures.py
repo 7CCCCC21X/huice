@@ -273,6 +273,7 @@ async def not_booked() -> None:
     await read(bot, at + 900_000_000)
     assert t["cost_confirmed"] is True and digest not in bot.live_cost_waits and not bot.live_cost_error
     # /diag's line, whole: nothing read and nothing to read, none
+    bot.live_cost_apart_n = 0  # (1.155.52: the old ones the matches do not account for are said apart — tests/test_status_words.py)
     for kept, left, error, line in (
             (None, 0, "", ""), ({"n": 0, "less": 0.0}, 0, "Predict 接口超时", ""), (None, 1, "", "吃单成本：0 笔已按 Predict 成交记录改成真实成交价（合计少 $0.00），还有 1 笔按限价记、等读成交记录"),
             ({"n": 1318, "less": 228.17}, 0, "", "吃单成本：1,318 笔已按 Predict 成交记录改成真实成交价（合计少 $228.17）"),

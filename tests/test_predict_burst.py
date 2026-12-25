@@ -102,7 +102,7 @@ class Burst(unittest.TestCase):
         self.assertIsNone(m.preopen_writes_uncapped(config))
         # the status's words: the window said, the given figure going on
         line = m.predict_buckets_line("pre-key", (2000, 2000))
-        self.assertIn("Trading：下单撤单 每秒 320 次（突发上限，不是每分钟的）、订单 每分钟 4000 次——", line)
+        self.assertIn("Trading：下单撤单 每秒 320 次（突发上限，不是每分钟的）、读订单 每分钟 4000 次——", line)  # (1.155.52: 读订单, it said 订单)
         self.assertTrue(line.endswith("。→ 填的 Trading 2000 照跑：Predict 应答里下单撤单只报了每秒 320 次的突发上限，不是每分钟的"), line)
         self.assertNotIn("按 Predict 报的 320 跑", line)
         line = m.predict_buckets_line("pre-key", (0, 0))
@@ -111,7 +111,7 @@ class Burst(unittest.TestCase):
         self.assertTrue(m.predict_buckets_line("pre-key", (0, 2000)).endswith(
             "。→ 还没填 Trading（两项都填了才生效）：照 Predict 开发者后台 Rate limits 页上每分钟的数填（Predict 应答里下单撤单只报了每秒 320 次的突发上限，不是每分钟的）"))
         say("pre-key", "POST", "/v1/orders/remove", BURST)  # (the latest of the orders' kind: /diag says its window)
-        self.assertEqual(m.predict_buckets_short("pre-key"), "Predict 报：General 每分钟 2000 次（剩 1883）、Trading（含读订单） 每秒 320 次（突发上限，不是每分钟的）（剩 317）")
+        self.assertEqual(m.predict_buckets_short("pre-key"), "Predict 报：General 每分钟 2000 次（剩 1883）、Trading（下单撤单） 每秒 320 次（突发上限，不是每分钟的）（剩 317）")
         # auto (no figures given): no minute's figure for the orders said — not taken for one
         auto = m.Config.from_env({k: v for k, v in BASE.items() if not k.startswith("PREOPEN_APP_")})
         self.assertFalse(m.preopen_auto_freeze(auto))

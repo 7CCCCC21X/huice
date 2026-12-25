@@ -107,7 +107,7 @@ class WeekendCardsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("；周末只挂 BTC 5分（北京时间周六 00:00 到周一 08:00 开始的场次只挂这几张卡）", ctl.status())
         self.assertNotIn("现在是周末", ctl.status())
         clock.ms = SAT + 3600_000
-        self.assertIn("\n周末只挂 BTC 5分：现在是周末，其他卡不挂新场次，周一 08:00（北京时间）起恢复", ctl.status())
+        self.assertIn("\n周末只挂 BTC 5分：现在是周末，其他卡周一 08:00（北京时间）前开始的场次不挂；之后开始的照常提前挂，最早从周日 08:00 起\n", ctl.status() + "\n")
         btc15 = tp.market(stem="btc", at=SAT + 2 * 3600_000, mid=777)
         self.assertEqual(p.candidate_problem(btc15, clock.ms, ctl.owner.config, ctl.settings), "周末只挂 BTC 5分（PREOPEN_WEEKEND_MARKETS）")
         btc5 = tp.market(stem="btc", at=SAT + 2 * 3600_000, mid=778, minutes=5)
@@ -118,7 +118,7 @@ class WeekendCardsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(p.on_weekend(s) for _, s in p.window_starts(tp.NOW, ctl.owner.config, ctl.settings)))
         self.assertIn("；周末一张都不挂（北京时间周六 00:00 到周一 08:00 开始的场次：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮）", ctl.status())
         clock.ms = SAT + 3600_000
-        self.assertIn("\n周末一张都不挂：现在是周末，不挂新场次，周一 08:00（北京时间）起恢复", ctl.status())
+        self.assertIn("\n周末一张都不挂：现在是周末，周一 08:00（北京时间）前开始的场次不挂；之后开始的照常提前挂，最早从周日 08:00 起\n", ctl.status() + "\n")
         ctl.ledger.close()
         # none: as PREOPEN_WEEKEND=off
         ctl, api, clock = tp.controller(PREOPEN_MARKETS="btc", PREOPEN_AHEAD_MINUTES="1440", PREOPEN_WEEKEND_MARKETS="none")

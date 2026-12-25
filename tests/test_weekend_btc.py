@@ -58,7 +58,7 @@ class WeekendBtcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(weekday, {"BTC-15M", "ETH-15M"}, "Friday's windows: both cards")
         self.assertIn("周末只挂 BTC（北京时间周六 00:00 到周一 08:00 开始的场次只挂 BTC 的卡）", ctl.status())
         clock.ms = SAT + 3600_000
-        self.assertIn("周末只挂 BTC：现在是周末，其他卡不挂新场次", ctl.status())
+        self.assertIn("\n周末只挂 BTC：现在是周末，其他卡周一 08:00（北京时间）前开始的场次不挂；之后开始的照常提前挂，最早从周日 08:00 起\n", ctl.status() + "\n")
         eth = tp.market(stem="eth", at=SAT + 2 * 3600_000, mid=777)
         self.assertEqual(p.candidate_problem(eth, clock.ms, ctl.owner.config, ctl.settings), "周末只挂 BTC（PREOPEN_WEEKEND）")
         self.assertEqual(p.candidate_problem(tp.market(at=SAT + 2 * 3600_000, mid=778), clock.ms, ctl.owner.config, ctl.settings), "")

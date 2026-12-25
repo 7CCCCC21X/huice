@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.51"
+VERSION = "1.155.52"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1822,11 +1822,11 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "00:00-06:00 = 00:00 到 05:59 开始的场次一张都不挂，06:00 开始的照挂。每天都生效，管预挂的全部卡（15 分钟、5 分钟、小时、日卡都按各自的开始时间）；这段时间里已经挂着的单会撤掉（不算再报价次数）；"
      "已经成交了一边的，另一边也撤、之后不再补挂。BTC 日、ETH 日、BNB 日每天只有一场，北京时间 01:00（美国夏令时 00:00）开始：时间段盖住那一刻，日卡就一场都不挂。"
      "改了时间段，不在新时间段里的场次按平时的规则自动挂回来。哪几个小时赚、哪几个小时亏，看复盘页的“预挂按开始小时”（1.155.48）"),
-    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂（只挂下面“周末挂哪几张卡”点亮的，默认全部）；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
+    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂（只挂下面“周末挂哪几张卡”点亮的，默认全部）；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常提前挂，周日 08:00 起就会陆续挂上。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
     ("PREOPEN_WEEKEND_MARKETS", "周末挂哪几张卡", "北京时间周六 00:00 到周一 08:00 开始的场次只挂这里点亮的卡，可多选，全选 = all（默认：周末跟平时挂一样的卡）；“一键全关”= none：周末一张都不挂。"
      "比如周末只挂 BTC 5分和 BTC 15分：先点“一键全关”，再点亮 BTC 和 BTC 5分。只有在上面“预挂哪几张卡”里也点亮的卡才会挂；“周末也挂”选 btc 时只算这里点亮的 BTC 卡，选 off 时这里不起作用。"
-     "周末里没点亮的卡不挂新场次、已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起照常（1.154.87）"),
+     "没点亮的卡在这段时间里开始的场次不挂、已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常（1.154.87）"),
     ("PREOPEN_US_HOURS", "美股卡挂哪些时段", "美股 12 张卡（美光、闪迪、博通、SPCX、英伟达、谷歌、Meta、台积电、亚马逊、纳指ETF、标普ETF、微软）挂哪些时段。"
      "23h（默认）= Predict 开的 23 小时：2026-12-06（周日）起 Predict 每天从纽约时间 21:00 到次日 20:00 每 15 分钟一场（北京时间冬令时 10:00 到次日 09:00，"
      "夏令时 09:00 到次日 08:00），夜盘、盘前、盘后的场次一样分涨跌、指数一样在动，都挂。不挂的：每天 20:00–21:00、周五 20:00 到周日 21:00、"
@@ -3608,6 +3608,12 @@ def bucket_settled(sample: Mapping) -> bool:
             or int(sample.get("resets") or 0) >= BURST_RESETS)
 
 
+def bucket_name(group: str) -> str:
+    """A group of requests (predict_group) as the texts name it (1.155.52): 订单 is the reads of orders — "Trading（订单）每分钟 4000 次"
+    passed for the limit of placing them."""
+    return "读订单" if group == "订单" else group
+
+
 def burst_span(seconds: int) -> str:
     """每秒 / 每 10 秒 — a shorter window's words (1.154.98)."""
     return "每秒" if int(seconds) <= 1 else f"每 {int(seconds)} 秒"
@@ -3635,12 +3641,14 @@ def predict_buckets_short(key: str) -> str:
     now = time.time()
     # (1.155.30, the eighth outside audit: a copy taken first — a pool thread adds a group to this dict (predict_bucket_sample),
     # and a loop-side walk over it that moment raised "dictionary changed size during iteration"; list() of a view runs whole under the GIL)
-    groups = [s for s in list((PREDICT_BUCKETS_SAID.get(key) or {}).values()) if now - s["at"] <= BUCKET_FRESH_S]
+    groups = [(g, s) for g, s in list((PREDICT_BUCKETS_SAID.get(key) or {}).items()) if now - s["at"] <= BUCKET_FRESH_S]
     words = []
-    for kind, title in (("read", "General"), ("trade", "Trading（含读订单）")):
-        seen = sorted((s for s in groups if s["kind"] == kind), key=lambda s: s["at"])
+    for kind, title in (("read", "General"), ("trade", "Trading")):
+        seen = sorted((gs for gs in groups if gs[1]["kind"] == kind), key=lambda gs: gs[1]["at"])
         if seen:
-            words.append(f"{title} {bucket_words(seen[-1])}（剩 {seen[-1]['remaining']}）")
+            group, last = seen[-1]
+            # (1.155.52: which of Trading's two — 含读订单 stood beside the order reads' figure and the orders' alike)
+            words.append(f"{title}{f'（{bucket_name(group)}）' if kind == 'trade' else ''} {bucket_words(last)}（剩 {last['remaining']}）")
     return ("Predict 报：" + "、".join(words)) if words else ""
 
 
@@ -3665,16 +3673,16 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
         group, last = seen[-1]
         used = int(last["limit"]) - int(last["remaining"])
         if len(labels) == 1:
-            head = f"{title}（{'、'.join(g for g, _ in seen)}）{labels[0]}"
+            head = f"{title}（{'、'.join(bucket_name(g) for g, _ in seen)}）{labels[0]}"
         else:
-            head = f"{title}：" + "、".join(f"{g} {bucket_words(s)}" for g, s in seen)
+            head = f"{title}：" + "、".join(f"{bucket_name(g)} {bucket_words(s)}" for g, s in seen)
         title = count
         whose = predict_bucket_whose(last)
         if apart and whose in ("机器人几把 Key 合在一起算（同一个 App）", ""):
             whose = "只算这把 Key 自己的——别的 Key 报的限额和它不一样，不在同一个 App"
         mine_n = last["mine"] if abs(last["mine"] - used) <= abs(last["mine_clock"] - used) else last["mine_clock"]
         all_n = last["all"] if abs(last["all"] - used) <= abs(last["all_clock"] - used) else last["all_clock"]
-        parts.append(f"{head}——{hms(last['at'])} 那次（{group}）已算 {used} 次、剩 {last['remaining']}"
+        parts.append(f"{head}——{hms(last['at'])} 那次（{bucket_name(group)}）已算 {used} 次、剩 {last['remaining']}"
                      + (f"、{last['reset']} 秒后重置" if last.get("reset") is not None else "")
                      + f"；同期这把 Key 发了 {mine_n} 次{title}、机器人所有 Key {all_n} 次" + (f"→{whose}" if whose else ""))
     text = "Predict 应答里报的限额：" + "；".join(parts)
@@ -3683,8 +3691,12 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
         said_trade, said_read = predict_said_limits(key)
         burst = predict_burst_said(key)
         burst_said = f"Predict 应答里下单撤单只报了{burst_span(burst[1])} {burst[0]} 次的突发上限，不是每分钟的" if burst else ""
+        # 1.155.52 (the owner's /preopen of 12-26 01:00, a weekend's): half an hour with nothing placed or withdrawn, and the Trading figure said
+        # is the order reads' alone — 4,000, the orders' 2,000 on Predict's page: "填的 Trading 2000 比 Predict 报的 4000 小，可以改大", which would
+        # have had orders refused. A figure to hold a higher one to all the same (preopen_app_capped); none to fill in, or to raise one to
+        reads_alone = bool(said_trade) and "下单撤单" not in groups
         if not any(app):
-            if said_trade and said_read:
+            if said_trade and said_read and not reads_alone:
                 text += f"。→ 控制台“开盘前预挂”里的“Predict 限额”两项可以照这个填：Trading {said_trade}、General {said_read}"
             elif said_read and burst:
                 text += f"。→ “Predict 限额”的 General 可以填 {said_read}；Trading 照 Predict 开发者后台 Rate limits 页上每分钟的数填（{burst_said}）"
@@ -3695,6 +3707,10 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
                 and not predict_refused_lately(PREDICT_TRADE_PACERS, key) else 0
             notes = []
             for name, mine, said in (("Trading", app[0], said_trade), ("General", app[1], said_read)):
+                if name == "Trading" and reads_alone and mine <= said:
+                    if mine < said and all(app):
+                        notes.append(f"填的 Trading {mine} 照跑：报的 {said} 是读订单的限额，下单撤单的近半小时没报")
+                    said = 0
                 if name == "Trading" and burst and not said:
                     # 1.154.98: no minute's figure said for the orders — nothing to hold the given one to
                     notes.append(f"填的 Trading {mine} 照跑：{burst_said}" if mine else f"还没填 Trading（两项都填了才生效）：照 Predict 开发者后台 Rate limits 页上每分钟的数填（{burst_said}）")
