@@ -290,7 +290,8 @@ async def first_in_the_check():
     with node:
         report = (await bot.live_redeem_report(NOW + 8 * MIN)).split("\n")
         at = report.index("未结算：")
-        assert report[at + 1] == "  · 恒生指数（旧合约） / 涨 100 份（链上还没结算）" and report[at + 4] == "  …另有 3 个", report[at:at + 6]
+        assert report[at + 1:at + 5] == ["  · 恒生指数（旧合约） / 涨 100 份（链上还没结算）", "  · Other 0 / Up 9 份（市场状态 REGISTERED）",
+                                          "  · Other 1 / Up 9 份（市场状态 REGISTERED）", "  …另有 3 个"], report[at:at + 6]
 
 
 async def over_a_restart():
@@ -1301,6 +1302,10 @@ async def none_holds_another():
         bot.live_unlisted_noted -= 3601
         await minute(bot, NOW + 45 * MIN)
         assert len(bot.live_errors) == 2
+        # ...by a redeem round as well, which goes on without it
+        bot.live_unlisted_noted -= 3601
+        assert await bot.live_redeem(NOW + 46 * MIN) == [] and bot.live_redeem_last["counts"] == {"kept": 1}, bot.live_redeem_last
+        assert len(bot.live_errors) == 3 and bot.live_errors[-1].endswith("核对 Predict 没列出的持仓出错，这次跳过：'slug'"), bot.live_errors
     # the listed ones first: their redeems wait for no question about these
     bot, node = await bought(moved=False)
     more(bot, 12, status="settled", payout=1.0, settled=NOW + MIN)

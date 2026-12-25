@@ -1199,6 +1199,9 @@ async def whose_position() -> None:
     # a row that does not say which side it is of: its own token's records are compared, nothing "merged" is worked out
     blank = lambda token, shares: {**position(906, 2, shares), "outcome": {"name": "Up", "onChainId": token}}
     assert said(blank("9062", 20.0)) == "｜记录 1 笔 50 份（#9062），比记录少 30 份" and said(blank("9062", 50.0)) == "｜记录 1 笔 50 份（#9062），一致"
+    # ...of a token no record has: not a record's of that market that does not say its side either
+    sideless = {"a": ours("9062", 50.0, index_set=0), "b": ours("9068", 4.0, index_set=None)}
+    assert said(blank("9067", 20.0), of=sideless).startswith("｜⚠️ 无记录（") and said(blank("9062", 50.0), of=sideless) == "｜记录 1 笔 50 份（#9062），一致"
     # looked up once in ten seconds, whatever the number of rows and builds
     looks.clear()
     bot.side_seen = None

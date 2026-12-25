@@ -2773,6 +2773,11 @@ async def fields_told_unread():
     await round_at(80)
     fake.positions_rows = [held(701)]
     assert await round_at(90) == {"fields": 1} and len(said()) == 2, said()
+    # (e) judged otherwise by a round (its market open again), then 缺字段 once more: told again
+    fake.markets["701"] = mk(701)
+    assert await round_at(100) == {"open": 1} and len(said()) == 2, said()
+    fake.markets["701"] = raw
+    assert await round_at(110) == {"fields": 1} and len(said()) == 3, said()
     assert bot.live.chain.redeemed == [] and bot.store.get("live:redeemed:701:1") is None and bot.live_redeem_failed == {}
     print("RDM_FIELDS_TOLD_UNREAD_OK")
 

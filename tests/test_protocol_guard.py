@@ -172,6 +172,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）。/diag 里的", m.protocol_notice(["eth-updown-5m"], {"规则吃单"}))
         for i in range(60):
             m.protocol_skip(f"coin{i:02d}-updown-1d-1797640200", "原策略", 10 + i)
+        # ...forty of them all by name, one more: forty and how many there are
+        stems, shown = list(m.PROTOCOL_SKIPS), m.PROTOCOL_SERIES_SHOWN
+        self.assertEqual((shown, len(stems)), (40, 63))
+        exact, over = m.protocol_notice(stems[:shown]), m.protocol_notice(stems[:shown + 1])
+        self.assertIn(f"、coin{shown - 4:02d}-updown-1d 有场次改走", exact)
+        self.assertNotIn("个系列", exact)
+        self.assertIn(f"、coin{shown - 4:02d}-updown-1d 等 {shown + 1} 个系列 有场次改走", over)
         many = m.protocol_notice(m.PROTOCOL_SKIPS)
         self.assertIn(f"、coin{m.PROTOCOL_SERIES_SHOWN - 4:02d}-updown-1d 等 63 个系列 有场次改走", many)
         self.assertNotIn(f"coin{m.PROTOCOL_SERIES_SHOWN - 3:02d}-", many)

@@ -623,6 +623,8 @@ async def the_status() -> None:
     """The day beside a time that is not today's; each reason for a round not placed once, with the rounds it holds for."""
     ctl, api, clock, told = await book(1)
     now = clock.ms
+    ctl.listed_at.clear()
+    assert "发布节奏" not in ctl.status(), "nothing listed yet: no line of it"
     later = now + 25 * 3_600_000
     assert p.day_hms(now, now) == p.hms(now) == "09:00:20" and p.day_hms(later, now) == "11-07 10:00:20" and p.day_hms(now, later) == "11-06 09:00:20", p.day_hms(later, now)
     ctl.listed_at = {"BTC-1D": now - 3_600_000, "BTC-15M": now - 60_000}
