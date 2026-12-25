@@ -1141,8 +1141,18 @@ async def listed_again():
         report = await bot.live_fills_report(NOW + 33 * MIN)
         assert "对不上的 0 个方向，一致的 1 个" in report and "Predict 没列出" not in report, report
         assert bot.live_unrecorded_positions() == []
-        text = bot.positions_text([dict(ROW)], NOW + 33 * MIN)
-        assert "1 个与记录一致" in text and "📦" not in text, text
+        for row in (dict(ROW), {**ROW, "outcome": {"name": "Up", "indexSet": 1}}):  # (a row that names no token: matched by its side)
+            text = bot.positions_text([row], NOW + 33 * MIN)
+            assert "1 个与记录一致" in text and "📦" not in text, text
+            bot.live_positions = ([row], time.time())
+            lines = bot.live_status(NOW + 33 * MIN)["positions"]
+            assert len(lines) == 1 and "📦" not in lines[0], lines
+        # (...where the market's own read names another token by now: the record of that side all the same)
+        named = {**market_json("101"), "outcomes": [{**o, "onChainId": NEW if o["indexSet"] == 1 else "9"} for o in market_json("101")["outcomes"]]}
+        was, bot.live.markets["101"] = bot.live.markets["101"], L.parse_market(named, bot.config.predict_fee_bps)
+        text = bot.positions_text([row], NOW + 33 * MIN)
+        assert bot.position_token(row) == NEW and "1 个与记录一致" in text and bot.live_unlisted_notes(), text
+        bot.live.markets["101"] = was
         # (30 more than the records there: those)
         bot.live_positions = ([{**ROW, "amount": str(130 * WEI)}], time.time())
         assert [r["shares"] for r in bot.live_unrecorded_positions()] == [30]
