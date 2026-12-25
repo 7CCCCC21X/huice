@@ -26101,14 +26101,19 @@ class Telegram:
         doc = await document_fit(doc)
         fields = {"chat_id": str(chat), **({"message_thread_id": str(thread)} if thread else {}),
                   **({"caption": doc.caption[:1024]} if doc.caption else {})}
-        for left in range(self.FLOOD_TRIES - 1, -1, -1):  # (1.155.51: as paced)
+        for left in range(self.FLOOD_TRIES - 1, -1, -1):  # (1.155.51: as paced, by the chat's own clock: a cool-down is the chat's, whatever met it)
+            await self.cooled(self.chat_next.get(chat, 0))
+            pause = self.CHAT_GAP
             try:
                 data = await http_multipart(self.root + "sendDocument", fields, {"document": (doc.filename, doc.data, doc.mime)}, DOCUMENT_TIMEOUT_S)
                 break
             except RemoteError as error:
-                if not left or not telegram_flood(error):
+                flood = telegram_flood(error)
+                pause = max(pause, error.retry_after) if flood else pause
+                if not left or not flood:
                     raise
-                await self.cooled(time.monotonic() + error.retry_after)
+            finally:
+                self.chat_next[chat] = max(self.chat_next.get(chat, 0), time.monotonic() + pause)
         if not isinstance(data, dict) or not data.get("ok"):
             msg = data.get("description", "未知错误") if isinstance(data, dict) else "响应格式异常"
             raise RemoteError(f"Telegram: {clean_error(msg)}")
@@ -26366,6 +26371,17 @@ async def document_fit(doc: Document) -> Document:
     if len(fit.data) > DOCUMENT_MAX_BYTES:
         raise RemoteError(f"{doc.filename} 压缩后还有 {len(fit.data) / 1e6:.0f} MB，超过 Telegram 机器人能发的 50 MB；加筛选或范围分几次导出")
     return fit
+
+
+FILES_SENT = "已发 {} 个文件"  # how an answer of several files says so (Bot.answer_files puts in what did not arrive)
+
+
+def files_lost(lost: list[tuple[str, str]]) -> str:
+    """The files that did not arrive, (name, why) each, a reason they share said once."""
+    by: dict[str, list[str]] = {}
+    for name, why in lost:
+        by.setdefault(why, []).append(name)
+    return f"{len(lost)} 个没发出去：" + "；".join(f"{'、'.join(names)}——{why}" for why, names in by.items())
 
 
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -27265,24 +27281,42 @@ class Bot:
     async def answer(self, req: Request, reply: Any, markup: dict | None = None, html_mode: bool = False) -> None:
         """A command's answer sent: a text, a file (Document: sent with sendDocument, queued like a text reply), or several of
         them one after another (a list — /export's files and the line that says what they are, 1.154.51)."""
-        for part in reply if isinstance(reply, list) else [reply]:
+        parts = reply if isinstance(reply, list) else [reply]
+        if any(isinstance(part, Document) for part in parts):
+            await self.background("reply", functools.partial(self.answer_files, req, parts, markup, html_mode))
+            return
+        for part in parts:
+            if part or not isinstance(reply, list):  # (a single answer goes as it always did; an empty part of several is none)
+                await self.reply(req, part, markup, html_mode)
+
+    async def answer_files(self, req: Request, parts: list, markup: dict | None = None, html_mode: bool = False) -> None:
+        """An answer with files: each part once the one before it is out. 1.155.51 (an independent read of it): each went out on its own, all
+        at once — a chat that takes about one message a second refused most of /export 全部's nine again and again, some never arrived, and
+        the line with them said nine had been sent. What did not arrive is said: in that line (FILES_SENT), else in one of its own."""
+        files, lost, said = sum(isinstance(part, Document) for part in parts), [], 0
+        for part in parts:
             if isinstance(part, Document):
                 try:
-                    part = await document_fit(part)  # (1.154.51: a large one gzipped here, off the loop; one too large even so is said)
-                except RemoteError as error:
-                    await self.reply(req, "❌ " + clean_error(error))
-                    continue
-                await self.background("reply", functools.partial(self.telegram.send_document, req.chat, req.thread, part))
-            elif part or not isinstance(reply, list):  # (a single answer goes as it always did; an empty part of several is none)
-                await self.reply(req, part, markup, html_mode)
+                    await self.telegram.send_document(req.chat, req.thread, part)
+                except Exception as error:
+                    lost.append((part.filename, clean_error(error) or type(error).__name__))
+                    LOG.warning("%s 的文件 %s 没发出去：%s", req.command, *lost[-1], exc_info=not isinstance(error, RemoteError))
+            elif part:
+                if lost and (whole := FILES_SENT.format(files)) in part:
+                    part, said = part.replace(whole, FILES_SENT.format(files - len(lost)) + f"（共 {files} 个，{files_lost(lost)}）", 1), len(lost)
+                await self.tell(req.chat, req.thread, self.headed(part), markup, html_mode)
+        if lost[said:]:
+            await self.tell(req.chat, req.thread, self.headed(f"❌ {files_lost(lost[said:])}"))
+
+    def headed(self, text: Any) -> Any:
+        """1.155.44: in the safe mode on every answer — what the figures under it are worth, and why nothing trades."""
+        return f"⚠️ {self.config.safe_head}\n{text}" if self.config.safe and isinstance(text, str) else text
 
     async def reply(self, req: Request, text: str, markup: dict | None = None, html_mode: bool = False) -> None:
         """Answer a command. While the background loops run the answer is queued like any other message, so a
         Telegram cool-down never stalls the command poll (the next command is read at once); one-off runs and tests
         send inline."""
-        if self.config.safe and isinstance(text, str):
-            text = f"⚠️ {self.config.safe_head}\n{text}"  # 1.155.44: on every answer — what the figures under it are worth, and why nothing trades
-        await self.background("reply", functools.partial(self.tell, req.chat, req.thread, text, markup, html_mode))
+        await self.background("reply", functools.partial(self.tell, req.chat, req.thread, self.headed(text), markup, html_mode))
 
     async def background(self, kind: str, job: Any) -> None:
         """Run one Telegram request from the command poll: queued (a delivery of its own) while the background loops run,
@@ -28779,7 +28813,7 @@ class Bot:
         later = isinstance(tally, str) and tally.startswith("统计中")
         parts.extend(x for x in (tally if isinstance(tally, list) else []) if isinstance(x, Document))
         words_of = [tally] if isinstance(tally, str) and not later else [x for x in (tally if isinstance(tally, list) else []) if not isinstance(x, Document)]
-        said = (f"已发 {len(parts)} 个文件" + ("；涨跌统计（全部卡，近 7 天）还在读 K 线，算完随后发来" if later else "")
+        said = (FILES_SENT.format(len(parts)) + ("；涨跌统计（全部卡，近 7 天）还在读 K 线，算完随后发来" if later else "")
                 + (f"；没有数据的：{'、'.join(nothing)}" if nothing else "") + "。每个文件是什么、怎么单独要：/export")
         return [*parts, said, *words_of]
 
@@ -30062,9 +30096,9 @@ class Bot:
                          f"日涨跌卡的模型快照 {n} 条（{scored} 条已有收盘）：每 30 分钟一条——当时的公平价、σ、β、盘口价，和后来的收盘")
         if full:
             return [Document(f"calib-report-{stamp}.txt", ("\ufeff" + text).encode("utf-8"), "概率模型回测报告全文（/calib all）", "text/plain"), snaps,
-                    f"已发 2 个文件：①回测报告全文 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。只看日涨跌卡的回测：/calib"]
+                    FILES_SENT.format(2) + f"：①回测报告全文 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。只看日涨跌卡的回测：/calib"]
         return [Document(f"calib-daily-{stamp}.txt", ("\ufeff" + text).encode("utf-8"), "日涨跌卡的概率模型回测报告（/calib）", "text/plain"), snaps,
-                f"已发 2 个文件：①日涨跌卡的回测报告 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。"
+                FILES_SENT.format(2) + f"：①日涨跌卡的回测报告 ②模型快照 {n} 条（其中 {scored} 条已有收盘结果）。"
                 "想在聊天里直接看文字：/calib 文字；全部市场的完整报告：/calib all"]
 
     async def kospi_anchor(self, kospi: IndexQuote, hl: HlQuote) -> None:

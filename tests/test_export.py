@@ -551,9 +551,13 @@ async def an_answer_in_parts() -> None:
     one too large even so said instead of sent."""
     bot = tally_bot()
     out: list = []
+    refused: dict = {}
 
     class Telegram:
         async def send_document(self, chat, thread, doc):
+            doc = await m.document_fit(doc)  # (as the real one)
+            if refused.get(doc.filename):
+                raise refused[doc.filename]
             out.append(("file", chat, thread, doc.filename, len(doc.data), doc.caption, doc.mime))
 
     async def tell(chat, thread, text, markup=None, html_mode=False, **more):
@@ -569,6 +573,44 @@ async def an_answer_in_parts() -> None:
     await bot.answer(request, small)
     await bot.answer(request, "")  # (a single answer, empty or not, goes as before)
     assert out == [("text", 1, 0, "一句话", {"k": 1}, True), ("file", 1, 0, "a.csv", 100, "小的", "text/csv"), ("text", 1, 0, "", None, False)], out
+    # 1.155.51: what did not arrive is said — in the line that says how many were sent, each reason once; else in one of its own
+    out.clear()
+    nine = [m.Document(f"f{k}.csv", b"x", "") for k in range(1, 5)]
+    refused.update({"f2.csv": m.RemoteError("HTTP 429: x", 3), "f3.csv": m.RemoteError("HTTP 429: x", 3), "f4.csv": KeyError("y")})
+    await bot.answer(request, [*nine, "已发 4 个文件；没有数据的：规则。", "📊 统计"], {"k": 1}, True)
+    assert out == [("file", 1, 0, "f1.csv", 1, "", "text/csv"),
+                   ("text", 1, 0, "已发 1 个文件（共 4 个，3 个没发出去：f2.csv、f3.csv——HTTP 429: x；f4.csv——'y'）；没有数据的：规则。", {"k": 1}, True),
+                   ("text", 1, 0, "📊 统计", {"k": 1}, True)], out
+    out.clear()
+    await bot.answer(request, nine[1])
+    await bot.answer(request, [nine[1], "已发 2 个文件", nine[3]])  # (one more after the line)
+    assert [x[3] for x in out] == ["❌ 1 个没发出去：f2.csv——HTTP 429: x", "已发 1 个文件（共 2 个，1 个没发出去：f2.csv——HTTP 429: x）", "❌ 1 个没发出去：f4.csv——'y'"], out
+    refused.clear()
+    # ...each once the one before it is out, in one delivery of its own: the commands behind it are read meanwhile
+    out.clear()
+    gate, begun, real = asyncio.Event(), [], bot.telegram.send_document
+
+    async def slow(chat, thread, doc):
+        begun.append(doc.filename)
+        await gate.wait()
+        await real(chat, thread, doc)
+    bot.telegram.send_document = slow
+    bot.reference_tasks = [object()]
+    await bot.answer(request, [*nine, "已发 4 个文件"])
+    await asyncio.sleep(0.01)
+    assert (begun, out, len([t for t in bot.deliveries.values() if not t.done()])) == (["f1.csv"], [], 1), (begun, out)
+    gate.set()
+    await bot.drain_deliveries()
+    assert [x[3] for x in out] == ["f1.csv", "f2.csv", "f3.csv", "f4.csv", "已发 4 个文件"], out
+    bot.reference_tasks = []
+    bot.telegram.send_document = real
+    # ...under the safe mode's head, as every answer
+    out.clear()
+    whole, bot.config = bot.config, types.SimpleNamespace(safe="变量", safe_head="安全模式")
+    await bot.answer(request, [small, "好了"])
+    await bot.answer(request, "好了")
+    bot.config = whole
+    assert [x[3] for x in out] == ["a.csv", "⚠️ 安全模式\n好了", "⚠️ 安全模式\n好了"], out
     # the command's own way: a handler's list reaches the chat
     out.clear()
     bot.handlers["/export"] = lambda r: [small, "好了"]
@@ -590,7 +632,7 @@ async def an_answer_in_parts() -> None:
         m.DOCUMENT_MAX_BYTES = 50
         out.clear()
         await bot.answer(request, [big, m.Document("c.csv", b"z", "")])
-        assert out[0][0] == "text" and out[0][3].startswith("❌ big.csv 压缩后还有 0 MB，超过 Telegram 机器人能发的 50 MB") and out[1][3] == "c.csv", out
+        assert out[0][3] == "c.csv" and out[1:] == [("text", 1, 0, "❌ 1 个没发出去：big.csv——big.csv 压缩后还有 0 MB，超过 Telegram 机器人能发的 50 MB；加筛选或范围分几次导出", None, False)], out
     finally:
         m.DOCUMENT_GZIP_BYTES, m.DOCUMENT_MAX_BYTES = old
     # the help and the menu name both commands

@@ -275,6 +275,26 @@ async def run():
             else:
                 raise AssertionError("a file never taken passed for sent")
 
+        # ...by the chat's own clock: a file waits a cool-down out that a text met, a text one that a file met; so do two files on end
+        m.Telegram.FLOOD_TRIES = 4
+        floods, others = set(), set()
+        for first, then in ((lambda: ftg.send(7, 0, "t"), lambda: ftg.send_document(7, 0, doc)), (lambda: ftg.send_document(7, 0, doc), lambda: ftg.send(7, 0, "t"))):
+            posts.clear(); ftg.sent.clear(); ftg.chat_next.clear()
+            ftg.wait, ftg.flood[7], floods = 1, 1, {1}
+            began, one = time.monotonic(), asyncio.create_task(first())
+            await asyncio.sleep(0.05)
+            asked = len(posts) + ftg.calls
+            two = asyncio.create_task(then())
+            await asyncio.sleep(0.2)
+            assert len(posts) + ftg.calls == asked, "nothing sent into the cool-down"
+            floods, ftg.flood[7] = set(), 0
+            await asyncio.gather(one, two)
+            assert 0.9 < time.monotonic() - began < 1.5 and ftg.sent == [(7, "t")] and len(posts) in (1, 2), (ftg.sent, posts)
+        ftg.chat_next.clear(); m.Telegram.CHAT_GAP = 0.3
+        began = time.monotonic()
+        await ftg.send_document(7, 0, doc); await ftg.send_document(7, 0, doc)
+        assert 0.25 < time.monotonic() - began < 0.6
+        m.Telegram.CHAT_GAP = 0.01
         # --- 1.155.51: the process stops while a chat cools down: what could go out only once it is gone is given up at once (what has to
         # be told is kept for the next start: test_walk_notices) — a stop stood its whole grace for it, the orders behind it
         assert m.SHUTDOWN_GRACE_SECONDS == 8 and m.Telegram("1:x").stopping is None

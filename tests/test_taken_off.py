@@ -633,9 +633,17 @@ async def the_status() -> None:
     ctl.note_skipped(slug(200), "理由丙")
     ctl.note_skipped(slug(5), "理由丁")
     ctl.note_skipped(slug(6), "理由甲")
-    # (the three latest reasons, the latest first; every round of theirs counted, however long ago)
-    assert ctl.skipped_line() == (f"\n没挂的已发布场次：BTC-15M {p.when(TP.NOW + 90 * MIN, now)}、BTC-15M {p.when(TP.NOW + 60 * MIN, now)}、BTC-15M {p.when(TP.NOW + 45 * MIN, now)} 等 6 场：理由甲；"
-                                  f"BTC-15M {p.when(TP.NOW + 75 * MIN, now)}：理由丁；BTC-15M {p.when(TP.NOW + 3000 * MIN, now)}：理由丙"), ctl.skipped_line()
+    # (the three latest reasons, the latest first; every round of theirs counted that is still to come and has no order resting: the first of
+    # 甲's five has begun, the fourth is the one hung above)
+    assert (pair["start_ms"], pair["phase"]) == (TP.NOW + 45 * MIN, "active") and slug(3) == p.window_of(pair), pair
+    said = (f"\n没挂的已发布场次：BTC-15M {p.when(TP.NOW + 90 * MIN, now)}、BTC-15M {p.when(TP.NOW + 60 * MIN, now)}、BTC-15M {p.when(TP.NOW + 30 * MIN, now)} 等 4 场：理由甲；"
+            f"BTC-15M {p.when(TP.NOW + 75 * MIN, now)}：理由丁；BTC-15M {p.when(TP.NOW + 3000 * MIN, now)}：理由丙")
+    assert ctl.skipped_line() == said, ctl.skipped_line()
+    # (one begun is let go for good; the one hung is said again once nothing of it rests)
+    assert slug(0) not in ctl.skipped and slug(3) in ctl.skipped and ctl.skipped_line() == said
+    pair["phase"] = "closed"
+    assert ctl.skipped_line() == said.replace(f"BTC-15M {p.when(TP.NOW + 30 * MIN, now)} 等 4 场", f"BTC-15M {p.when(TP.NOW + 45 * MIN, now)} 等 5 场"), ctl.skipped_line()
+    pair["phase"] = "active"
     assert "11-08 11:00" in ctl.skipped_line(), "the day of a round that is not today's"
     assert ctl.skipped_line() + "\n" in ctl.status() + "\n"
     clock.ms += 1000  # ...looked at again later: the latest now

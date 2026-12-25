@@ -164,6 +164,8 @@ REFUSAL_EXPECT = 5.0
 REFUSAL_PLACED_MIN = 20
 REFUSAL_ONE_SIDE = 0.05
 SKIP_RETRY_MS = 60_000    # a listed window that is no candidate (a missing field, a fee, a status) is asked again this often, not every poll
+SKIPPED_UNREAD = "已发布的场次读不到（404）"
+SKIPPED_MARKET = ("状态 ", "交易状态 ", "挂单费率 ", "缺少 id", "问题里的时间段")  # 1.155.51: ...the reasons its market gives (candidate_problem's words): such a window does not wait to be hung (unplaced)
 MONITOR_MS = 5_000        # an active pair's orders are looked at this often (monitor_pair), the first look 10 s after the placement
 # an order is not sent with less than this left to its expiry (1.155.13: Predict's two minutes and a second over them — HTTP 400 "expiry
 # is too soon (minimum 2 minutes from now)", rules.py 1.154.52 — where a minute was: one sent with 60–120 s left was refused, one of its
@@ -7697,7 +7699,7 @@ class Controller:
             if probe:
                 self.scanned_ms = self.now()
             if market is None:
-                return self.listing_missed(slug, asked_ms) if probe else self.note_skipped(slug, "已发布的场次读不到（404）")
+                return self.listing_missed(slug, asked_ms) if probe else self.note_skipped(slug, SKIPPED_UNREAD)
             if not (wanted := self.wanted_levels(slug, start, self.ledger.strikes(), st, rolling.key)):
                 return
             if probe:
@@ -7763,7 +7765,7 @@ class Controller:
                 continue
             self.read_answered(slug, st)
             if market is None:  # a window known listed answers 404: not asked again for a minute
-                self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
+                self.skipped[slug], self.skipped_at[slug] = SKIPPED_UNREAD, self.now()
                 continue
             if not again or (wanted := self.wanted_levels(slug, start, strikes, st, rolling.key)):  # (asked beside the passes too: not queued twice)
                 self.enqueue(market, slug, wanted, attempts, st)
@@ -7820,7 +7822,7 @@ class Controller:
                 self.read_answered(slug, st)
                 market = task.result()
                 if market is None:  # a window known listed answers 404: not asked again for a minute
-                    self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
+                    self.skipped[slug], self.skipped_at[slug] = SKIPPED_UNREAD, self.now()
                     continue
                 if slug not in again or (wanted := self.wanted_levels(slug, start, strikes, st, rolling.key)):  # (asked beside the passes too: not queued twice)
                     self.enqueue(market, slug, wanted, attempts, st)
@@ -7859,6 +7861,7 @@ class Controller:
             else:
                 self.note_skipped(slug, why)
             return
+        self.skipped.pop(slug, None)  # 1.155.51: hung after all (when it was last asked, skipped_at, stays): the status named it for days
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
@@ -7963,25 +7966,25 @@ class Controller:
         """A listed window not placed, and why (the status's 没挂的已发布场次; asked again SKIP_RETRY_MS on). 1.155.18 (the sixth outside audit,
         P2-16): past SKIPPED_KEEP the oldest half let go — every listing passed over was kept for good on a process up for weeks."""
         self.skipped[slug], self.skipped_at[slug] = why, self.now()
-        if len(self.skipped) > SKIPPED_KEEP:
-            for old in list(self.skipped)[:len(self.skipped) - SKIPPED_KEEP // 2]:
+        if len(self.skipped_at) > SKIPPED_KEEP:
+            for old in list(self.skipped_at)[:len(self.skipped_at) - SKIPPED_KEEP // 2]:
                 self.skipped.pop(old, None)
                 self.skipped_at.pop(old, None)
 
     def skipped_line(self) -> str:
         """The status's 没挂的已发布场次: the three latest reasons, each once, with the latest windows it holds for (1.155.51: the three latest
-        windows, each by the digits of its start and with the whole reason — on the new protocol the same long sentence three times)."""
-        by: dict[str, list[str]] = {}
+        windows, each by the digits of its start and with the whole reason — on the new protocol the same long sentence three times; and the
+        windows of the last days, long begun, were named and counted with those still to come, one with an order resting too)."""
+        now, by, named = self.now(), {}, {}
         for slug in sorted(reversed(self.skipped), key=lambda s: -self.skipped_at.get(s, 0)):
-            if (why := self.skipped[slug]) in by or len(by) < 3:
-                by.setdefault(why, []).append(slug)
-        if not by:
-            return ""
-        def named(slug: str) -> str:
             card, start = next(((c, at) for c in core.preopen_cards() if (at := c.start_of(slug)) is not None), (None, 0))
-            return f"{card.key} {when(start, self.now())}" if card is not None else slug
-        return "\n没挂的已发布场次：" + "；".join(
-            "、".join(map(named, slugs[:3])) + (f" 等 {len(slugs)} 场" if len(slugs) > 3 else "") + f"：{why}" for why, slugs in by.items())
+            if card is not None and start <= now:
+                del self.skipped[slug]
+            elif not any(row["phase"] == "active" for row in self.ledger.window_rows(slug)) and ((why := self.skipped[slug]) in by or len(by) < 3):
+                by.setdefault(why, []).append(slug)
+                named[slug] = f"{card.key} {when(start, now)}" if card is not None else slug
+        return ("\n没挂的已发布场次：" + "；".join("、".join(named[s] for s in slugs[:3]) + (f" 等 {len(slugs)} 场" if len(slugs) > 3 else "") + f"：{why}"
+                                         for why, slugs in by.items())) if by else ""
 
     async def place_pair(self, c: dict) -> str:
         """The pair for a queued candidate: "" when done with it (placed, refused, or not this window's any more), "held"
@@ -10445,6 +10448,8 @@ class Controller:
                 continue  # 1.155.4: kept as placed under another ladder (PREOPEN_KEEP_PLACED) — nothing more is to be placed in it
             if core.PROTOCOL_SKIPS and not self.settings.predict_protocol and core.protocol_of(slug) == core.PREDICT_PROTOCOL:
                 continue  # 1.155.51: on Predict's new protocol, its switch off — passed over (protocol_line says them), not waiting to be placed
+            if self.skipped.get(slug, "").startswith(SKIPPED_MARKET):
+                continue  # ...nor one passed over for what its market says: a fee, a question of another time, not open to orders (skipped_line says it)
             for level, (price, shares) in enumerate(self.settings.levels_for(rolling.key)):
                 if level and start - now > self.settings.deep_ahead_minutes * 60_000:
                     break

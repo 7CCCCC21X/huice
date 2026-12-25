@@ -937,6 +937,59 @@ def rounds_and_levels() -> None:
     print("ROUNDS_TEXT_OK")
 
 
+async def rounds_passed_over() -> None:
+    """1.155.51: a round whose market is not one to hang (a fee, a question of another time, closed to orders) is named with its reason — and
+    was counted as 补挂中 as well, to its start. One not read yet (404) waits, as before; one hung after all is not named any more."""
+    start = tp.NOW + 900_000
+    slug = lambda k: f"btc-updown-15m-{(start + k * 900_000) // 1000}"
+    markets = [tp.market(at=start + k * 900_000, mid=700 + k) for k in range(6)]
+    markets[1]["makerFeeBps"] = 200
+    markets[2].update(question="Bitcoin Up or Down - January 1, 1:00AM-1:15AM ET", title="x")
+    markets[4]["tradingStatus"] = "CANCEL_ONLY"
+    del markets[3]
+    ctl, api, clock = tp.controller(markets, PREOPEN_MARKETS="btc", PREOPEN_LEVELS="", PREOPEN_AHEAD_MINUTES="120")
+    ctl.listed_by_card["BTC-15M"] = start + 5 * 900_000
+    line = lambda head: next((x for x in ctl.status().split("\n") if x.startswith(head)), "")
+    at = lambda k: "BTC-15M " + P.when(start + k * 900_000, clock.ms)
+
+    async def hung() -> list[str]:
+        ctl.account_at, ctl.rescan_ms, done = ctl.now(), 0, []
+        await ctl.discover()
+        while not ctl.queue.empty():
+            c = ctl.queue.get_nowait()[2]
+            ctl.queued.discard(c["slug"])
+            assert await ctl.place_pair(c) == ""
+            done.append(c["slug"])
+        return done
+    assert await hung() == [slug(0), slug(5)]
+    assert ctl.skipped == {slug(1): "挂单费率 200 bps", slug(2): "问题里的时间段和链接对不上", slug(3): P.SKIPPED_UNREAD, slug(4): "交易状态 CANCEL_ONLY"}, ctl.skipped
+    assert ctl.unplaced()[:2] == (1, 1) and line("已发布未挂").startswith("已发布未挂：1 场 1 档，约 "), line("已发布未挂")
+    assert line("没挂的") == f"没挂的已发布场次：{at(4)}：交易状态 CANCEL_ONLY；{at(3)}：已发布的场次读不到（404）；{at(2)}：问题里的时间段和链接对不上", line("没挂的")
+    # its reason gone at the next look, a minute on: hung, and named no more; when it was last asked is kept (the pace of the looks)
+    markets[1]["makerFeeBps"] = 0
+    clock.ms += P.SKIP_RETRY_MS - 1
+    assert await hung() == [] and slug(1) in ctl.skipped
+    asked = ctl.skipped_at[slug(1)]
+    clock.ms += 1
+    assert await hung() == [slug(1)] and slug(1) not in ctl.skipped and ctl.skipped_at[slug(1)] == asked
+    # every reason a market gives is one of these; what passes with time, or with a setting, is not
+    why = lambda at=start + 5 * 900_000, **over: P.candidate_problem({**tp.market(at=at), **over}, clock.ms, ctl.owner.config, ctl.settings)
+    given = [why(**over) for over in ({"status": "RESOLVED"}, {"isVisible": False}, {"tradingStatus": "CLOSED"}, {"tradingStatus": None}, {"makerFeeBps": 20},
+                                      {"id": ""}, {"conditionId": None}, {"question": "Bitcoin Up or Down - January 1, 1:00AM-1:15AM ET"})]
+    assert given == ["状态 RESOLVED", "状态 REGISTERED、不可见", "交易状态 CLOSED", "交易状态 缺失", "挂单费率 20 bps", "缺少 id 或 conditionId", "缺少 id 或 conditionId",
+                     "问题里的时间段和链接对不上"] and all(x.startswith(P.SKIPPED_MARKET) for x in given), given
+    passing = [why(at=clock.ms // 900_000 * 900_000 + 9 * 900_000), why(at=clock.ms // 900_000 * 900_000), P.SKIPPED_UNREAD, m.PROTOCOL_WORDS]
+    assert passing[0] == "开始还在 120 分钟之外（之后再扫）" and not any(x.startswith(P.SKIPPED_MARKET) for x in passing), passing
+    assert ctl.unplaced()[:2] == (1, 1)
+    for n, words in enumerate(passing):
+        ctl.note_skipped(slug(4), words)
+        assert ctl.unplaced()[:2] == (2, 2), (words, ctl.unplaced())
+    # all of them begun: no line, nothing counted
+    clock.ms = start + 6 * 900_000
+    assert line("没挂的") == "" and ctl.skipped == {} and set(ctl.skipped_at) == {slug(k) for k in (1, 2, 3, 4)}, ctl.skipped
+    ctl.ledger.close()
+
+
 async def preopen_counts() -> None:
     start = tp.NOW + 900_000
     slugs = [f"btc-updown-15m-{(start + k * 900_000) // 1000}" for k in range(3)]
@@ -1270,6 +1323,7 @@ async def run() -> None:
     await rule_taker()
     await rule_taker_edges()
     rounds_and_levels()
+    await rounds_passed_over()
     await preopen_counts()
     await whose_position()
     await the_switched_off_ledger()
