@@ -3915,7 +3915,10 @@ class RuleTaker:
             mine = [r for r in recs.values() if r.get("mode") == mode and day_of(int(r.get("start_ms") or 0)) == today and filled(r) > DUST]
             if mine:
                 done = [r for r in mine if r.get("pnl") is not None]
+                # (1.155.51, its walk-through: not read in the hours it buys most — $166.00 stood for buys of $152.00 till 07:00)
+                unread = sum(any(map(self.cost_open, r.get("orders") or [])) for r in mine)
                 lines.append(f"{word}：{len(mine)} 场买到 {sum(filled(r) for r in mine):g} 份，成本 ${sum(cost(r) for r in mine):,.2f}"
+                             + (f"（{f'其中 {unread} 场' if unread < len(mine) else ''}先按限价算，读到真实成交价后自动改准）" if unread else "")
                              + (f"；已结算 {len(done)} 场 {money(sum(float(r['pnl']) for r in done))}" if done else ""))
         last = sorted((r for r in recs.values() if filled(r) > DUST), key=lambda r: -int(r.get("start_ms") or 0))[:5]
         for r in last:
