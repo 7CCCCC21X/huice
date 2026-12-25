@@ -127,7 +127,7 @@ class KeptAllowance(unittest.IsolatedAsyncioTestCase):
             await self.until(lambda: not self.ctl.allowance_tasks)
         self.assertEqual(len(self.api.sent), 4, "the node out of reach: placed all the same")
         self.assertEqual(self.ctl.allowance_cache[exchange], (kept_at, 10 ** 30), "the kept reading as it was")
-        self.assertIn("后台重读没成（RPC timeout），先按 5 分钟前读到的挂", self.ctl.allowance_note)
+        self.assertIn(f"授权额度：{m.stamp(self.clock.ms)} 后台重读没成（RPC timeout），先按 5 分钟前读到的挂", self.ctl.allowance_note)  # (with its day: 1.155.51)
         self.assertIn(f"超过 {P.ALLOWANCE_STALE_MS // 60_000} 分钟还没读成", self.ctl.allowance_note)
         self.assertIn("RPC timeout", "\n".join(logs.output))
         self.assertIn("\n" + self.ctl.allowance_note, self.ctl.status(), "/preopen says it")
