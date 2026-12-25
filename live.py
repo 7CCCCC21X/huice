@@ -9081,6 +9081,10 @@ class LiveBot(core.Bot):
         # first LIVE_REDEEM_UNSENT_NAMED redeems in a row that never left: the retry after the wait reads it first too — then the
         # rotation, so winners the chain keeps refusing never take every round's reads.
         first = self.__dict__.setdefault("live_redeem_first", {})
+        # 1.155.51 (its walk-through): what the markets of the winners the last round had to leave 可领取 — no gas, a gas price too high, an
+        # earlier redeem still out — said: over, and so for good. They were the ones read last, so read again last of all: with 175
+        # positions, /live redeem right after BNB had come read forty others and answered 没有可领取的, beside a ⛽ note of two waiting
+        known, asked = self.__dict__.setdefault("live_redeem_known", {}), 0  # (asked: this round's reads)
         # 1.150.0 (GAS-MIN-VALUE): the owner's floor on what a redeem transaction is worth sending for. A few hundred redeems a day,
         # each paid in BNB by the signer, and many of them pay the pre-open mode's ten-share wins: with LIVE_REDEEM_MIN_USD > 0 a
         # resolved winner worth less (shares × the payout per share, as below) is neither redeemed — by the automatic round or by
@@ -9248,11 +9252,15 @@ class LiveBot(core.Bot):
                 info, share = MarketInfo(mid, [], None, own["neg_risk"], own["yield_bearing"], own["condition_id"], "", 0.0), own["paid"] / own["whole"]
             else:
                 if mid not in markets:
-                    if limited or len(markets) >= self.LIVE_REDEEM_READS:
+                    if mid not in known and (limited or asked >= self.LIVE_REDEEM_READS):
                         seen.append({**entry, "kind": "unread", "error": "限流，这一轮不再读" if limited else "这一轮读满了，下一轮再看"})
                         continue
                     try:
-                        markets[mid] = await self.live.api.market(mid)
+                        if mid in known:
+                            markets[mid] = known[mid]
+                        else:
+                            asked += 1
+                            markets[mid] = await self.live.api.market(mid)
                     except Exception as error:
                         markets[mid] = None
                         read_errors[mid] = core.clean_error(error) or type(error).__name__
@@ -9426,6 +9434,7 @@ class LiveBot(core.Bot):
         for gone in [k for k in untold if k not in listed]:
             del untold[gone]
         claimable = [s for s in seen if s["kind"] == "claimable"]
+        self.live_redeem_known = {s["market_id"]: raw for s in claimable if (raw := markets.get(s["market_id"])) is not None}
         if gas_high and claimable:
             self.live_redeem_note("gasprice", f"⛽ {gas_high}：{len(claimable)} 个已结算的持仓（约 ${sum(s['value'] for s in claimable):,.2f}）"
                                               "这一轮先不领，下一轮再看")

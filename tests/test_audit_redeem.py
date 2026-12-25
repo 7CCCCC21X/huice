@@ -2514,12 +2514,13 @@ async def gas_min_value():
     assert len(gas) == 1 and "，1 个已结算的持仓（约 $20.00）等着领取" in gas[0], gas
     report = await bot.live_redeem_report(NOW + 31 * MIN)
     assert verdict_of(report)[0].startswith("结论：签名钱包的 BNB 不够付 gas") and "可领取：\n  · window 704 / Up 20 份，约 $20.00\n" in report, report
-    # (f) a position grown past the floor is read again and redeemed; the setting cleared, the last one is — each once
+    # (f) a position grown past the floor is read again and redeemed (704, left for want of BNB, is known: 1.155.51); the setting cleared,
+    # the last one is — each once
     bot.live.chain.bnb = 10 ** 17
     await bot.live.refresh_balance()
     fake.positions_rows = [held(701, shares=6), held(703, index_set=2, shares=8), held(704, shares=20)]
     asked.clear()
-    assert len(await bot.live_redeem(NOW + 40 * MIN)) == 2 and asked == ["701", "704"], asked  # (703: 8 × ½ = $4, still small)
+    assert len(await bot.live_redeem(NOW + 40 * MIN)) == 2 and asked == ["701"], asked  # (703: 8 × ½ = $4, still small)
     assert sorted(cid for cid, *_ in bot.live.chain.redeemed) == sorted([cond(702), cond(701), cond(704)])
     assert bot.live_redeem_last["counts"] == {"redeemed": 2, "small": 1} and bot.live_redeem_small == {"live:redeemed:703:2": 0.5}
     assert bot.control_set({"LIVE_REDEEM_MIN_USD": None})["ok"] and bot.config.live_redeem_min_usd == 0 and bot.store.get("control:env") == {}

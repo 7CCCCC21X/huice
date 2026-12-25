@@ -310,8 +310,72 @@ async def topped_up() -> None:
     assert bot.live.balance is kept
 
 
+async def topped_up_among_many() -> None:
+    """The walk-through of 1.155.51: more positions than a round reads. The winners the ⛽ note told of were read last, so read again last of
+    all: BNB sent, /live redeem answered "没有可领取的", and they went out rounds later."""
+    cond = lambda mid: "0x" + str(mid).rjust(64, "0")
+    won = lambda mid: {**market_json(str(mid), status="RESOLVED"), "conditionId": cond(mid),
+                       "outcomes": [{**o, "status": "WON" if o["indexSet"] == 1 else "LOST"} for o in market_json(str(mid))["outcomes"]]}
+    held = lambda mid: {"id": f"p{mid}", "market": {"id": int(mid), "title": f"window {mid}"}, "outcome": {"name": "Up", "indexSet": 1}, "amount": str(10 * WEI)}
+    for how in ("bnb", "gas price", "one out"):
+        bot = make_bot()
+        await bot.live_prepare()
+        notes: list = []
+        bot.live_notify = lambda text, key="", **kw: notes.append((key, text))
+        fake, chain, most = bot.live.api, bot.live.chain, L.LiveBot.LIVE_REDEEM_READS
+        ahead = [str(1000 + i) for i in range(3 * most)]
+        fake.markets.update({mid: market_json(mid) for mid in ahead} | {"51": won(51), "52": won(52)})
+        fake.positions_rows = [held(51), held(52), *(held(mid) for mid in ahead)]
+        read, asked = fake.market, []
+
+        async def market(mid, *a, **k):
+            asked.append(str(mid))
+            return await read(mid, *a, **k)
+        fake.market = market
+        low, enough = L.LiveBot.LIVE_REDEEM_MIN_BNB_WEI - 1, L.LiveBot.LIVE_REDEEM_MIN_BNB_WEI
+        plain = chain.redeem
+        if how == "bnb":
+            chain.bnb = low
+        elif how == "gas price":
+            async def dear(*a, **k):
+                raise L.GasPriceHigh("gas 9 gwei，高过上限")
+            chain.redeem = dear
+        else:  # an earlier redeem still out (its receipt not in yet)
+            async def out(now_ms, done, errors, unsent):
+                return {}, {"live:redeemed:9:1": {"tx": "0x99", "at": now_ms, "age_ms": 0}}
+            sent, bot.live_redeem_sent = bot.live_redeem_sent, out
+        await bot.live.refresh_balance()
+        bot.live_redeem_soon("51")
+        bot.live_redeem_soon("52")
+        assert await bot.live_redeem(NOW) == [] and len(asked) == most and asked[:2] == ["51", "52"], (how, asked[:4])
+        counts = bot.live_redeem_last["counts"]
+        assert counts == {"claimable": 2, "open": most - 2, "unread": 2 * most + 2}, (how, counts)
+        # a round more without it: still both of them, not read again, the others' turns as before
+        asked.clear()
+        assert await bot.live_redeem(NOW + 10 * MIN) == [] and len(asked) == most and not {"51", "52"} & set(asked), (how, asked[:4])
+        assert bot.live_redeem_last["counts"] == counts | {"open": most, "unread": 2 * most}, (how, bot.live_redeem_last)
+        assert [text for key, text in notes if key == "redeem:gas" and "，2 个已结算的持仓（约 $20.00）等着领取" in text] if how == "bnb" else True, notes
+        report = await bot.live_redeem_report(NOW + 11 * MIN)  # (the check's reads go to the others as well)
+        assert "可领取：\n  · window 51 / Up 10 份，约 $10.00\n  · window 52 / Up 10 份，约 $10.00\n" in report, (how, report)
+        # it is there: collected at once, by /live redeem and by the next round alike
+        chain.bnb, chain.redeem = enough, plain
+        if how == "one out":
+            bot.live_redeem_sent = sent
+        asked.clear()
+        said = await bot.live_redeem(NOW + 12 * MIN, manual=how == "bnb")
+        assert len(said) == 2 and len(asked) == most and not {"51", "52"} & set(asked), (how, said, asked[:4])
+        assert [bot.store.get(f"live:redeemed:{mid}:1") is not None for mid in (51, 52)] == [True, True] and bot.live_redeem_known == {}
+        # ...and nothing kept of one that is not left for such a cause: a redeem that failed waits, its market read again in its turn
+        fake.markets["53"], fake.positions_rows = won(53), [held(53)]
+
+        async def refused(*a, **k):
+            raise L.TxNotSent("execution reverted")
+        chain.redeem = refused
+        assert await bot.live_redeem(NOW + 20 * MIN) == [] and bot.live_redeem_last["counts"] == {"failed": 1} and bot.live_redeem_known == {}, (how, bot.live_redeem_last)
+
+
 async def main() -> None:
-    for check in (typed_close, one_card_fails, jobs_with_cards, slow_clock, slow_clock_in_a_cycle, topped_up):
+    for check in (typed_close, one_card_fails, jobs_with_cards, slow_clock, slow_clock_in_a_cycle, topped_up, topped_up_among_many):
         await check()
         print("ok", check.__name__)
     print("WALK_SLIPS_OK")
