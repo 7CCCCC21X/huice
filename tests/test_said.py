@@ -168,7 +168,7 @@ class Said(unittest.TestCase):
         self.assertIn("→只算这把 Key 自己的——别的 Key 报的限额和它不一样，不在同一个 App", m.predict_buckets_line("pre"))
         m.PREDICT_BUCKETS_SAID["pre"]["下单撤单"]["remaining"] = 1958
         # /diag's few words
-        self.assertEqual(m.predict_buckets_short("pre"), "Predict 报：General 每分钟 120 次（剩 100）、Trading（含读订单） 每分钟 2000 次（剩 1958）")
+        self.assertEqual(m.predict_buckets_short("pre"), "Predict 报：General 每分钟 120 次（剩 100）、Trading（下单撤单） 每分钟 2000 次（剩 1958）")
         # figures older than half an hour are not today's word
         for sample in m.PREDICT_BUCKETS_SAID["pre"].values():
             sample["at"] -= m.BUCKET_FRESH_S + 1

@@ -5294,17 +5294,21 @@ class Controller:
         return f"；每天北京时间 {core.day_spans_text(spans)} 开始的场次不挂" if (spans := self.settings.off_hours) else ""
 
     def weekend_now(self) -> str:
-        """The status's line while it is the weekend and the weekend holds cards back ("" else)."""
-        if not on_weekend(self.now()):
+        """The status's line while it is the weekend and the weekend holds back cards that are lit ("" else). 1.155.52: by when the rounds
+        start, as the rule goes (weekend_ok) — "不挂新场次，周一 08:00 起恢复" read as nothing placed until then, and Monday's rounds from
+        08:00 on are placed from Sunday 08:00, their usual day ahead (PREOPEN_AHEAD_MINUTES; the furthest of the cards held back)."""
+        now = self.now()
+        back = [key for key in self.settings.markets if not weekend_ok(self.settings, key, now)]
+        if not back:
             return ""
-        back = f"周一 {WEEKEND_END_HOUR:02d}:00（北京时间）起恢复"
+        end = dt.datetime(2026, 1, 5, WEEKEND_END_HOUR)  # (a Monday, any: the day of the week and the hour are what is said)
+        first = end - dt.timedelta(minutes=max(self.settings.timing(key).ahead_minutes for key in back))
+        held = f"周一 {end:%H:%M}（北京时间）前开始的场次不挂；之后开始的照常提前挂，最早从{core.WEEKDAYS[first.weekday()]} {first:%H:%M} 起"
         if not self.settings.weekend:
-            return f"\n周末不挂：现在是周末，不挂新场次，{back}"
-        if not self.settings.weekend_only:
-            return ""
+            return f"\n周末不挂：现在是周末，{held}"
         if self.settings.weekend_pick is not None and not weekend_cards(self.settings):
-            return f"\n周末一张都不挂：现在是周末，不挂新场次，{back}"
-        return f"\n{weekend_words(self.settings)}：现在是周末，其他卡不挂新场次，{back}"
+            return f"\n周末一张都不挂：现在是周末，{held}"
+        return f"\n{weekend_words(self.settings)}：现在是周末，其他卡{held}"
 
     def room_line(self) -> str:
         """1.154.83: the levels held back for the balance (PREOPEN_BALANCE_CAP), a line of the status; "" with none."""
@@ -10456,18 +10460,18 @@ class Controller:
         soonest = lambda ps: sorted(ps, key=lambda p: int(p.get("start_ms") or 0))
         return soonest(spent), soonest(refused), soonest(again)
 
-    def unplaced(self) -> tuple[int, int, float]:
+    def unplaced(self, starts: list | None = None) -> tuple[int, int, float]:
         """The listed windows' levels not quoted now — (windows, level-pairs, the reservation they would take): what the cap
         keeps back, so the status can say what PREOPEN_MAX_OPEN_USD would need to be for all of them (1.132.1). A card's
         windows up to the latest one seen listed count as listed; a level with its failures at the cap does not count, nor (1.155.48) one
         withdrawn with a fill: its position is that level's, it is not quoted again (supersedable) — after PREOPEN_OFF_HOURS was set and lifted
-        it was counted as 补挂中 to its window's start."""
+        it was counted as 补挂中 to its window's start. ``starts``: window_starts as the caller has just read it (the status)."""
         now = self.now()
         active = {record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"}
         strikes = self.ledger.strikes()
         windows: set[str] = set()
         pairs, usd = 0, 0.0
-        for rolling, start in window_starts(now, self.owner.config, self.settings, self.windows_kept):
+        for rolling, start in window_starts(now, self.owner.config, self.settings, self.windows_kept) if starts is None else starts:
             if start > self.listed_by_card.get(rolling.key, 0):
                 continue
             if self.card_stopped(rolling.key, start):
@@ -10491,6 +10495,37 @@ class Controller:
                 pairs += 1
                 usd += 2 * float(price) * float(shares)
         return len(windows), pairs, usd
+
+    def listed_line(self, quoted_to: dict[str, int], due: set[str]) -> str:
+        """How far each card's rounds are listed and quoted, for the status. ``quoted_to``: card -> its latest round with a quote resting;
+        ``due``: the cards with a round to look for now (window_starts). 1.130.4: a card by card, so that one never found stands out. 1.155.52
+        (the owner's /preopen of 12-26, a weekend's): 29 cards each said 还没见到已发布的场次, and none of them had a round that was looked for —
+        the weekend's are left alone. Those say so, in one phrase; the ones looked for and not seen, in another."""
+        now, cards = self.now(), sorted(self.settings.markets)
+        if not cards:
+            return "没选卡：不挂新场次（控制台“预挂哪几张卡”一键全关；再点亮一张就恢复）"
+        until = lambda ms: f"{when(ms, now)}（开场前 {(ms - now) / 60_000:.0f} 分钟）"
+        unseen, idle = "还没见到已发布的场次", "眼下没有要挂的场次"
+        if len(cards) == 1:
+            far = max(quoted_to.values(), default=0)
+            return (f"已发布到 {until(self.listed_until_ms)}" if self.listed_until_ms > now else unseen if cards[0] in due or far else idle) \
+                + (f"，挂到 {day_hms(far, now)}" if far else "")
+        said, missing, none = [], [], []
+        for key in cards:
+            listed, quoted = self.listed_by_card.get(key, 0), quoted_to.get(key)
+            if listed > now or quoted:
+                said.append((f"{key} 发布到 {until(listed)}" if listed > now else f"{key} {unseen}") + (f"，挂到 {day_hms(quoted, now)}" if quoted else ""))
+            else:
+                (missing if key in due else none).append(key)
+        if len(missing) == len(cards):
+            return f"各卡：都{unseen}"
+        if len(none) == len(cards):
+            return "各卡：眼下都没有要挂的场次"
+        if missing:
+            said.append("、".join(missing) + f" {unseen}")
+        if none:
+            said.append(("、".join(none) + " " if len(none) <= 3 else f"其余 {len(none)} 张") + idle)
+        return "各卡：" + "；".join(said)
 
     def status(self) -> str:
         # 1.154.20: the counts in one pass and from the ledger's own (Ledger.pending, windows, strikes) — the status walked every
@@ -10520,7 +10555,8 @@ class Controller:
                         kept_windows.add(window_of(p))
                     else:
                         kept_expiry += 1
-        windows_left, pairs_left, usd_left = self.unplaced()
+        starts = window_starts(self.now(), self.owner.config, self.settings, self.windows_kept)  # the rounds looked for now, once for both below
+        windows_left, pairs_left, usd_left = self.unplaced(starts)
         shut_cards = {h: "、".join(r.coin for r in core.preopen_cards() if getattr(r, "hours", "") == h and r.key in self.settings.markets) for h in SHUT_TEXT}  # 1.150.1: the cards a shut keeps back
         quiet = open_quiet_ms(self.settings) // 60_000  # 1.151.1: the minutes in force (the first window after an open always)
         cme_next = next(iter(core.cme_shuts(self.now(), self.now() + 5 * core.DAY_MS)), None) if shut_cards["cme"] else None  # CME's shut now in force, or the next
@@ -10536,12 +10572,7 @@ class Controller:
                  else f"暂停，{why}" if self.blocked() else "运行")
         bulk = self.bulk_line()
         busy = bool(self.winding or self.bulk_progress.get("total"))  # under way: right under the state line, else at the end
-        until = lambda ms: f"{when(ms, self.now())}（开场前 {(ms - self.now()) / 60_000:.0f} 分钟）" if ms > self.now() else "还没见到已发布的场次"
-        reach = lambda key: (f"{key} 发布到 {until(self.listed_by_card[key])}" if self.listed_by_card.get(key, 0) > self.now() else f"{key} 还没见到已发布的场次") \
-            + (f"，挂到 {day_hms(quoted_to[key], self.now())}" if quoted_to.get(key) else "")
-        listed = ("没选卡：不挂新场次（控制台“预挂哪几张卡”一键全关；再点亮一张就恢复）" if not self.settings.markets
-                  else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {day_hms(max(quoted_to.values()), self.now())}" if quoted_to else "") if len(self.settings.markets) == 1
-                  else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
+        listed = self.listed_line(quoted_to, {rolling.key for rolling, _ in starts})
         held = [k for k, (_, c) in self.parked.items() if not c.get("deep_wait")]  # (1.154.94: a listing's deeper levels' seconds apart)
         room = self.room_line()
         soon = ("，新发布的先挂，其余按开场先后补挂中" + (f"（在等的 {len(held)} 档除外）" if held else "") if state == "运行"

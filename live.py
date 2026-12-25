@@ -3372,6 +3372,7 @@ class LiveBot(core.Bot):
         self.live_cost_next_ms = 0                       # ...the next look for those due (0: none yet)...
         self.live_cost_waits: dict[str, tuple[int, int]] = {}  # ...an order whose matches do not account for its fills yet: (reads so far, the next one)...
         self.live_cost_open_n = 0                        # ...how many the last look found due, and why the last read failed ("" when it did not)
+        self.live_cost_apart_n = 0                       # ...of them, old ones asked already: their matches do not account for them (1.155.52)
         self.live_cost_error = ""
         self.live_trim_seen: dict[tuple[str, int], tuple[float, int]] = {}  # outcome -> (the holding's shortfall seen, when): trimmed once it stands a minute
         self.live_errors: list[str] = []  # the latest failures, newest last, for /live
@@ -4259,13 +4260,15 @@ class LiveBot(core.Bot):
         if (now_ms < self.live_cost_next_ms or self.rules_quiet() > 0 or (self.live_cost_task is not None and not self.live_cost_task.done())
                 or not callable(getattr(self.live.api, "order_matches", None))):
             return
-        due, open_n = [], 0
+        due, open_n, apart_n = [], 0, 0
         for tid, t in self.sim_trades().items():
             if t.get("cost_confirmed") is False and (digest := self.live_cost_hash(t)):
                 open_n += 1
-                if self.live_cost_waits.get(digest, (0, 0))[1] <= now_ms:
-                    due.append((int(t.get("opened") or 0), tid, digest))
-        self.live_cost_open_n = open_n
+                (tries, again), opened = self.live_cost_waits.get(digest, (0, 0)), int(t.get("opened") or 0)
+                if again <= now_ms:
+                    due.append((opened, tid, digest))
+                apart_n += tries > 0 and now_ms - opened >= self.LIVE_COST_OLD_MS
+        self.live_cost_open_n, self.live_cost_apart_n = open_n, apart_n
         self.live_cost_next_ms = now_ms + (self.LIVE_COST_EVERY_MS if len(due) > self.LIVE_COST_BATCH else self.LIVE_COST_LOOK_MS)
         told = self.store.get(self.LIVE_COST_KEY)
         if not isinstance(told, dict):  # the first look ever: a handful is the day's own, no backlog to tell of
@@ -4325,13 +4328,21 @@ class LiveBot(core.Bot):
                                                 "pnl": round(float(kept.get("pnl") or 0) + pnl, 6), "fees": int(kept.get("fees") or 0) + fees})
 
     def live_cost_line(self) -> str:
-        """/diag: how the takers' real costs stand ("" with nothing read and nothing to read)."""
+        """/diag: how the takers' real costs stand ("" with nothing read and nothing to read). 1.155.52 (the owner's /diag of 12-26): "合计少
+        $543.60" read as that much more earned — most of it the fee, in the cost before and off the shares now: said, with what the
+        settled ones' P&L came to; and the old ones whose matches do not account for them, asked for ever, apart from those still to be read."""
         kept = self.store.get(self.LIVE_COST_KEY)
-        n, less = (int(kept.get("n") or 0), float(kept.get("less") or 0)) if isinstance(kept, dict) else (0, 0.0)
+        kept = kept if isinstance(kept, dict) else {}
+        n, less, change, fees = int(kept.get("n") or 0), float(kept.get("less") or 0), float(kept.get("pnl") or 0), int(kept.get("fees") or 0)
+        apart = min(self.live_cost_apart_n, self.live_cost_open_n)
+        waiting = self.live_cost_open_n - apart
         if not n and not self.live_cost_open_n:
             return ""
-        return (f"吃单成本：{n:,} 笔已按 Predict 成交记录改成真实成交价（合计少 {money(less).lstrip('+')}）"
-                + (f"，还有 {self.live_cost_open_n:,} 笔按限价记、等读成交记录" if self.live_cost_open_n else "")
+        return (f"吃单成本：{n:,} 笔已按 Predict 成交记录改成真实成交价（合计少 {money(less).lstrip('+')}"
+                + (f"，其中 {fees:,} 笔的手续费原来算在成本里、现在从份数里扣" if fees else "")
+                + (f"；复盘页的累计盈亏因此{'多' if change > 0 else '少'}了 {money(abs(change)).lstrip('+')}" if abs(change) >= 0.005 else "") + "）"
+                + (f"，还有 {waiting:,} 笔按限价记、等读成交记录" if waiting else "")
+                + (f"，{'另' if waiting else '还'}有 {apart:,} 笔和成交记录对不上，先按限价记，每 {self.LIVE_COST_WAITS_MS[-1] // 3_600_000} 小时再读一次" if apart else "")
                 + (f"；上次读取失败：{core.brief_error(self.live_cost_error, 80)}" if self.live_cost_error else ""))
 
     @staticmethod
@@ -6656,6 +6667,7 @@ class LiveBot(core.Bot):
     LIVE_COST_EVERY_MS = 10_000                # ...and one read this often while more than a batch is due (1,300 takers: nine minutes)
     LIVE_COST_BATCH = 25                       # orders a read (Predict's most)
     LIVE_COST_WAITS_MS = (60_000, 300_000, 1_800_000, 21_600_000)  # an order its matches do not account for: asked again after these, the last one from then on
+    LIVE_COST_OLD_MS = 3_600_000               # an order this old, asked already: its matches were listed long ago — they do not account for it
     LIVE_COST_APART = 0.02                     # shares a record and its matches may differ by (an order is signed in whole hundredths of a share)
     LIVE_COST_TELL = 20                        # a first look that finds this many is a backlog: told once when it is done
 
@@ -13252,11 +13264,11 @@ class LiveBot(core.Bot):
         from preopen import weekend_cards
         s = self.config.preopen
         names = weekend_cards(s)
-        span = "北京时间周六 00:00 到周一 08:00 开始的场次"
-        return (f"周末不挂：{span}不挂，已挂的撤掉，周一 08:00 起恢复" if not s.weekend
+        span, back = "北京时间周六 00:00 到周一 08:00 开始的场次", "周一 08:00 及以后开始的场次照常挂"  # (1.155.52: 周一 08:00 起恢复 — weekend_now)
+        return (f"周末不挂：{span}不挂，已挂的撤掉；{back}" if not s.weekend
                 else "周末照挂（跟平时挂一样的卡）" if names is None
-                else f"周末只挂 BTC：{span}只挂 BTC 的卡，其他卡已挂的撤掉，周一 08:00 起恢复" if s.weekend_pick is None
-                else f"周末只挂 {'、'.join(names)}：{span}只挂这几张卡（周末挂哪几张卡），其他卡已挂的撤掉，周一 08:00 起恢复" if names
+                else f"周末只挂 BTC：{span}只挂 BTC 的卡，其他卡已挂的撤掉；{back}" if s.weekend_pick is None
+                else f"周末只挂 {'、'.join(names)}：{span}只挂这几张卡（周末挂哪几张卡），其他卡已挂的撤掉；{back}" if names
                 else f"周末一张都不挂：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮，{span}不挂")
 
     async def cmd_preopen(self, req: core.Request) -> str:
