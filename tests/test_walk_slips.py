@@ -400,6 +400,10 @@ async def named_by_its_card() -> None:
     assert f"{named}｜Yes 10 份" in text and "Will it raise $20M?｜Yes 5 份" in text, text
     fills = await bot.live_fills_report(NOW)
     assert f"{named} / Yes" in fills and "Will it raise $20M? / Yes" in fills, fills
+    bot.live.api.positions_rows = [*rows, {**up({**level, "id": 73}, 1), "amount": "some"}]  # (one whose shares no one can read)
+    report = await bot.live_redeem_report(NOW)
+    assert f"  · {named} / Yes 0 份：持仓的份数（amount）读不懂" in report, report
+    bot.live.api.positions_rows = rows
     bot.live_positions = (rows, NOW)
     assert [h["name"] for h in bot.live_unrecorded_positions()] == [f"{named} / Yes", "Will it raise $20M? / Yes"], bot.live_unrecorded_positions()
     done = await bot.live_redeem(NOW, manual=True)
