@@ -1043,6 +1043,216 @@ async def its_failure_waits():
         assert await bot.live_unlisted_rows([], NOW + 9 * MIN, {"live:redeemed:101:1"}) == [] and not node.calls
 
 
+async def another_redeem_fails():
+    """The new protocol's position on that side, its redeem refused or reverted round after round: the legacy win is collected all the same."""
+    tokens, listed = ADDR["CONDITIONAL_TOKENS"], "live:redeemed:101:1"
+
+    async def both_there():
+        bot, node = await told()
+        bot.live.api.positions_rows, bot.live.api.markets["101"] = [MOVED(30)], {**WON(), "conditionId": NEW_COND}
+        node.payouts[(tokens, COND)], bot.tries = [1, 0], 0
+        return bot, node
+    for error in (m.RemoteError("HTTP 403: 授权没拿到"), L.TxNotSent("refused"), L.TxReverted("0xdead")):
+        bot, node = await both_there()
+
+        async def gateway(position_id, amount, sent=None):
+            bot.tries += 1
+            raise error
+        bot.live_gateway_redeem = gateway
+        with node:
+            done = await bot.live_redeem(NOW + 20 * MIN)
+            assert len(done) == len(node.sent) == bot.tries == 1 and "恒生指数（旧合约） 涨 100 份" in done[0], (done, node.sent)
+            assert bot.live_redeem_last["counts"] == {"failed": 1, "redeemed": 1} and bot.live_redeem_failed_new == {listed}
+        # (an hour on, let go with its time)
+        bot.live_redeem_failed[listed], bot.live_pruned_at = time.monotonic() - bot.LIVE_REDEEM_RETRY_SECONDS - 1, -1e18
+        bot.live_prune_memory()
+        assert not bot.live_redeem_failed and not bot.live_redeem_failed_new
+    # it waits from an earlier round
+    bot, node = await both_there()
+    bot.live_redeem_failed[listed], bot.live_redeem_failed_new = time.monotonic(), {listed}
+    with node:
+        assert len(await bot.live_redeem(NOW + 20 * MIN)) == 1 and bot.live_redeem_last["counts"] == {"waiting": 1, "redeemed": 1}
+    # sent by an earlier round, mined and reverted: found so by this one, the legacy win collected by the next. The legacy one's own keeps its hour
+    for note, sent in (({"predict": True}, 1), ({}, 0)):
+        bot, node = await both_there()
+        node.receipts["0x5"] = {"blockNumber": "0x10", "status": "0x0", "logs": [], "gasUsed": "0x1", "effectiveGasPrice": "0x1"}
+        bot.store.put("live:redeem-sent:101:1", {"at": NOW, "tx": "0x5", "amount": "7", "title": "x", "outcome": "Up", **note})
+        with node:
+            await bot.live_redeem(NOW + 20 * MIN)
+            assert not node.sent and not node.calls and bot.live_redeem_failed_new == ({listed} if note else set()), node.calls
+            await bot.live_redeem(NOW + 30 * MIN)
+            assert len(node.sent) == sent and bool(node.calls) is bool(sent), (note, node.sent)
+    # ...or out still: nothing is sent beside it, but the legacy win is seen and named
+    for note, counts in (({"predict": True}, {"sent": 1, "claimable": 1}), ({}, {"sent": 1})):
+        bot, node = await both_there()
+        bot.store.put("live:redeem-sent:101:1", {"at": NOW + 19 * MIN, "tx": "0x5", "amount": "7", "title": "x", "outcome": "Up", **note})
+        with node:
+            assert await bot.live_redeem(NOW + 20 * MIN) == [] and not node.sent and bot.live_redeem_last["counts"] == counts, bot.live_redeem_last
+    # a legacy one's failure after the new protocol's on the same key is the legacy one's again
+    bot, node = await told(moved=False)
+    bot.live.api.positions_rows, bot.live.api.markets["101"], bot.live_redeem_failed_new = [dict(ROW)], WON(), {listed}
+
+    async def refused(*a, **k):
+        raise L.TxNotSent("refused")
+    bot.live.chain.redeem = refused
+    with node:
+        assert await bot.live_redeem(NOW + 40 * MIN) == [] and bot.live_redeem_last["counts"] == {"failed": 1} and bot.live_redeem_failed_new == set()
+
+
+async def listed_again():
+    """Listed again: the list just read counts, not the note beside it — which stands until the next look."""
+    own = f"{SLUG}|up|吃"
+    bot, node = await told(moved=False)
+    bot.live.api.positions_rows = [dict(ROW)]
+    with node:
+        assert bot.live_unlisted_notes() and bot.live_unlisted_lines() and len(bot.live_unlisted_lines([])) == 1 and bot.live_unlisted_lines([dict(ROW)]) == []
+        # an order nobody can find, 30 of it filled there: the account has 130, the records 100
+        lost = {**bot.sim_trades()[own], "shares": 0.0}
+        lost["live"] = {**lost["live"], "order_id": "", "hash": "0x9", "state": "unknown"}
+        bot.sim_save([("lost|up|吃", lost)])
+        for shares, filled in ((130, 30), (100, 0)):
+            bot.live.api.positions_rows = [{**ROW, "amount": str(shares * WEI)}]
+            assert await bot.live_unexplained(lost) == filled and bot.live_unlisted_notes(), shares
+        bot.sim_save([("lost|up|吃", {**lost, "status": "cancelled"})])
+        # /live fills, /live positions, the review page: 100 held, 100 recorded, once
+        bot.live_positions = ([dict(ROW)], time.time())
+        report = await bot.live_fills_report(NOW + 33 * MIN)
+        assert "对不上的 0 个方向，一致的 1 个" in report and "Predict 没列出" not in report, report
+        assert bot.live_unrecorded_positions() == []
+        text = bot.positions_text([dict(ROW)], NOW + 33 * MIN)
+        assert "1 个与记录一致" in text and "📦" not in text, text
+        # (30 more than the records there: those)
+        bot.live_positions = ([{**ROW, "amount": str(130 * WEI)}], time.time())
+        assert [r["shares"] for r in bot.live_unrecorded_positions()] == [30]
+        # by its side alone, where the row names no token; another token's row on that side is not it
+        side = {"name": "Up", "indexSet": 1}
+        for outcome, apart in ((side, 0), ({**side, "indexSet": 2}, 1), ({**side, "onChainId": NEW}, 1), ({**side, "onChainId": "1011"}, 0)):
+            assert len(bot.live_unlisted_apart([{**ROW, "outcome": outcome}])) == apart, outcome
+        assert len(bot.live_unlisted_apart([{**ROW, "amount": "0"}])) == 1
+
+
+async def its_time_starts_anew():
+    """One a redeem round has read, then listed again: missing for a minute later on, it is no news."""
+    for row in (dict(ROW), {**ROW, "outcome": {"name": "Up", "indexSet": 1}}):
+        bot, node = await bought(moved=False)
+        with node:
+            await look(bot, NOW + MIN, [])
+            bot.live.api.positions_rows = []
+            await bot.live_redeem(NOW + 10 * MIN)
+            assert bot.live_unlisted_seen[KEY1]["read"] and not said(bot)
+            await look(bot, NOW + 11 * MIN, [row])
+            assert KEY1 not in bot.live_unlisted_seen
+            for i in range(200, 229):
+                await look(bot, NOW + i * MIN, [])
+                assert not said(bot) and not bot.live_unlisted_lines(), i
+            await look(bot, NOW + 230 * MIN, [])
+            assert len(said(bot)) == 1
+    # ...a settled winner's, still missing: the minute's look, which knows the open ones alone, leaves it its time
+    bot, node = await bought(moved=False)
+    bot.live.api.positions_rows = []
+    bot.sim_trades()[f"{SLUG}|up|吃"].update(status="settled", payout=1.0, settled=NOW + MIN)
+    with node:
+        await bot.live_redeem(NOW + 10 * MIN)
+        since = bot.live_unlisted_seen[KEY1]["since"]
+        await look(bot, NOW + 11 * MIN, [])
+        await look(bot, NOW + 12 * MIN, [{**ROW, "outcome": {"name": "Down", "indexSet": 2, "onChainId": "1012"}}])
+        assert bot.live_unlisted_seen[KEY1]["since"] == since
+
+
+async def rounds_alone():
+    """No minute's look (no open record, or a list cut short): the redeem rounds tell of one, and let its note go, themselves."""
+    tokens = ADDR["CONDITIONAL_TOKENS"]
+    bot, node = await bought()
+    with node:
+        for at in (10, 20, 30):
+            assert await bot.live_redeem(NOW + at * MIN) == [] and bot.live_redeem_last["counts"] == {"open": 1}
+            await bot.drain_deliveries()
+        assert len(said(bot, "涨 100 份")) == len(said(bot)) == 1 and bot.live_unlisted_notes()[KEY1]["told"]
+        # /live redeem check leaves no trace
+        bot.live.api.positions_rows = [dict(ROW)]
+        await bot.live_redeem_pass(NOW + 31 * MIN, dry_run=True)
+        assert KEY1 in bot.live_unlisted_notes()
+        assert await bot.live_redeem(NOW + 40 * MIN) == [] and not bot.live_unlisted_notes() and not bot.store.items("live:unlisted:")
+        # missing again within the day: not told anew
+        bot.live.api.positions_rows = []
+        for at in (50, 60, 70):
+            await bot.live_redeem(NOW + at * MIN)
+            await bot.drain_deliveries()
+        assert len(said(bot)) == 1 and bot.live_unlisted_notes()
+        # no chat could be given it: the next round tries again
+        bot.live_unlisted_put(KEY1, {**bot.live_unlisted_notes()[KEY1], "told": 0})
+        plain, bot.live_notify = bot.live_notify, lambda *a, **k: False
+        await bot.live_redeem(NOW + 80 * MIN)
+        assert not bot.live_unlisted_notes()[KEY1]["told"]
+        bot.live_notify, bot.live_noted = plain, {}
+        await bot.live_redeem(NOW + 90 * MIN)
+        await bot.drain_deliveries()
+        assert len(said(bot)) == 2 and bot.live_unlisted_notes()[KEY1]["told"] == NOW + 90 * MIN
+
+
+async def lost_meanwhile():
+    """A loser found so while the list did not have it, and listed on after its record is gone: worth nothing, not 无记录."""
+    tokens = ADDR["CONDITIONAL_TOKENS"]
+    bot, node = await bought(moved=False)
+    bot.live.api.positions_rows, node.payouts[(tokens, COND)] = [], [0, 1]
+    with node:
+        await bot.live_redeem(NOW + 40 * MIN)
+    assert bot.live_redeem_last["counts"] == {"lost": 1} and bot.store.get(KEY1)["lost"] and not bot.store.get("live:redeemed:101:1")
+    bot.sim_trades()[f"{SLUG}|up|吃"].update(status="cancelled", shares=0.0)
+    bot.live_positions = ([dict(ROW)], time.time())
+    assert bot.live_unrecorded_positions() == []
+    # (a winner's mark there says nothing of that kind, nor does another market's or another side's)
+    for key, mark, there in ((KEY1, {"at": NOW, "tx": "0x1"}, 1), ("live:redeemed:101:2:1012", {"at": NOW, "lost": True}, 1), ("live:redeemed:1011:1:7", {"at": NOW, "lost": True}, 1),
+                             (KEY1, "lost", 1), (KEY1, {"at": NOW, "lost": True}, 0)):
+        bot.store.delete_keys([k for k, _ in bot.store.items("live:redeemed:")])
+        bot.store.put(key, mark)
+        assert len(bot.live_unrecorded_positions()) == there, (key, mark)
+
+
+async def its_own_key_goes_on():
+    """What was begun while the list did not have it — a redeem out, one reverted, one booked — goes on when it is listed again."""
+    tokens, sent = ADDR["CONDITIONAL_TOKENS"], "live:redeem-sent:101:1:1011"
+    row = dict(ROW)
+
+    async def back():
+        bot, node = await told(moved=False)
+        bot.live.api.markets["101"], node.payouts[(tokens, COND)] = WON(), [1, 0]
+        return bot, node
+    # reverted: its hour, and then once more under the same key
+    bot, node = await back()
+    plain = node.send
+
+    def reverted(params):
+        kept = dict(node.balances)
+        tx_hash = plain(params)
+        node.balances = kept
+        node.receipts[tx_hash].update(status="0x0", logs=[])
+        return tx_hash
+    node.send = reverted
+    with node:
+        assert await bot.live_redeem(NOW + 40 * MIN) == [] and list(bot.live_redeem_failed) == [KEY1] and len(node.sent) == 1
+        node.send, bot.live.api.positions_rows = plain, [row]
+        assert await bot.live_redeem(NOW + 41 * MIN) == [] and bot.live_redeem_last["counts"] == {"waiting": 1} and len(node.sent) == 1
+        bot.live_redeem_failed[KEY1] -= bot.LIVE_REDEEM_RETRY_SECONDS + 1
+        assert len(await bot.live_redeem(NOW + 110 * MIN)) == 1 and bot.store.get(KEY1) and not bot.store.get("live:redeemed:101:1") and len(node.sent) == 2
+        assert await bot.live_redeem(NOW + 120 * MIN) == [] and bot.live_redeem_last["counts"] == {"kept": 1} and len(node.sent) == 2
+    # out, no receipt yet: nothing beside it; then booked by its receipt, in the same round's words
+    bot, node = await back()
+    bot.store.put(sent, {"at": NOW + 39 * MIN, "tx": "0x5", "amount": str(100 * WEI), "title": "x", "outcome": "Up"})
+    bot.live.api.positions_rows = [row]
+    with node:
+        assert await bot.live_redeem(NOW + 40 * MIN) == [] and bot.live_redeem_last["counts"] == {"sent": 1} and not node.sent
+        node.receipts["0x5"] = {"blockNumber": "0x10", "status": "0x1", "logs": [], "gasUsed": "0x1", "effectiveGasPrice": "0x1"}
+        assert len(await bot.live_redeem(NOW + 41 * MIN)) == 1 and bot.live_redeem_last["counts"] == {"redeemed": 1} and not node.sent
+    # nothing of its own: the listed key, as ever — and where that has a mark, that mark
+    bot, node = await back()
+    bot.live.api.positions_rows = [row]
+    with node:
+        assert len(await bot.live_redeem(NOW + 40 * MIN)) == 1 and bot.store.get("live:redeemed:101:1") and not bot.store.get(KEY1)
+        bot.live_redeem_failed[KEY1] = time.monotonic()
+        assert await bot.live_redeem(NOW + 41 * MIN) == [] and bot.live_redeem_last["counts"] == {"kept": 1} and len(node.sent) == 1
+
+
 async def none_holds_another():
     tokens = ADDR["CONDITIONAL_TOKENS"]
     # a look that raises: said once an hour; the listed winner is redeemed and the rest of the minute's check done all the same
@@ -1173,7 +1383,8 @@ async def chain_word():
 
 async def run():
     for check in (told_and_collected, exactly, what_the_chain_says, lost_or_split, its_end_is_told, first_in_the_check, over_a_restart, not_moved, moved_along, by_hand_or_new, node_down, each_its_turn, no_step_waits, the_gates, chain_word,
-                  two_nodes, by_any_name, one_zero, two_on_one_side, whose_mark, its_failure_waits, none_holds_another, once_a_day, found_by_a_round):
+                  two_nodes, by_any_name, one_zero, two_on_one_side, whose_mark, its_failure_waits, another_redeem_fails, listed_again, its_time_starts_anew, rounds_alone, lost_meanwhile, its_own_key_goes_on, none_holds_another, once_a_day,
+                  found_by_a_round):
         await check()
         print("ok", check.__name__)
     m.PROTOCOLS.clear()
