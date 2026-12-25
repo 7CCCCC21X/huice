@@ -748,6 +748,34 @@ class SettingsWords(Case):
             self.assertTrue(hasattr(bot.config, field), field)
         self.assertLessEqual(set(bot.MARKET_LISTS), set(m.CONTROL_KEY_SET))
 
+    def test_an_alerts_reason(self):
+        """1.155.51: the first alert of a new baseline — every day's, after the close — and of a new threshold said the price had come back
+        within 80% of the threshold before."""
+        D, one = m.D, m.D(1)
+        plan = lambda state, change, now=1000.0, key="b", threshold=one, gap=30: m.alert_plan(state, key, D(change), now, threshold, 300, one, gap)
+        new, back = "超过阈值（刚换了基准价，或改了阈值 / 基准模式）", "重新超过阈值（曾回到阈值 80% 以内）"
+        passive, first = plan({}, "1.5")
+        self.assertEqual((first.reason, "anew" in passive, first.next_state), ("首次超过阈值", True, {"baseline_key": "b", "side": 1, "highest_tier": 1, "last_sent": 1000.0}))
+        self.assertIsNone(plan(first.next_state, "1.5", 1100.0)[1])
+        self.assertEqual(plan(first.next_state, "1.5", 1300.0)[1].reason, "持续超标提醒")
+        self.assertEqual(plan(first.next_state, "2.5", 1100.0)[1].reason, "偏离继续扩大")
+        self.assertEqual(plan(first.next_state, "-1.5", 1100.0)[1].reason, "方向反转并超过阈值")
+        # back within 80%, and over it again
+        passive, none = plan(first.next_state, "0.8", 1100.0)
+        self.assertEqual((none, passive["side"], "anew" in passive), (None, 0, False))
+        self.assertEqual(plan(passive, "1.5", 1200.0)[1].reason, back)
+        # another baseline; a new threshold leaves the time of the last alert alone (reset_alerts)
+        for state in (first.next_state, {"last_sent": 1000.0}):
+            passive, again = plan(state, "1.5", 1100.0, "c")
+            self.assertEqual((again.reason, again.next_state), (new, {"baseline_key": "c", "side": 1, "highest_tier": 1, "last_sent": 1100.0}))
+            # ...too soon after the last one, or a little under the threshold at first: said so when it comes
+            for early in (plan(state, "1.5", 1010.0, "c"), plan(state, "0.9", 1100.0, "c")):
+                self.assertIsNone(early[1])
+                self.assertEqual(plan(early[0], "1.5", 1100.0, "c")[1].reason, new)
+            # ...within 80% of it first: that one did come back
+            passive, none = plan(state, "0.5", 1100.0, "c")
+            self.assertEqual((none, plan(passive, "1.5", 1200.0, "c")[1].reason), (None, back))
+
     def test_no_reason_by_a_variable_alone(self):
         for text, name in ((m.SIM_UNPICKED, m.CONTROL_NAMES["SIM_MARKETS"]), (m.SIM_TAKERS_ONLY, m.CONTROL_NAMES["SIM_WAYS"]), (m.SIM_MAKERS_ONLY, m.CONTROL_NAMES["SIM_WAYS"])):
             self.assertIn(f"“{name}”", text, "the control page's own name for it")

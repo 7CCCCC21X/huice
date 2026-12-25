@@ -25882,12 +25882,14 @@ def alert_plan(state: dict | None, baseline_key: str, change: D, now: float,
     """Returns passive state + proposed post-delivery state. Commit Plan only on send success."""
     s = copy.deepcopy(state or {})
     if s.get("baseline_key") != baseline_key:
-        # A changed reference opens a fresh alert episode; retain the short spam guard.
+        # A changed reference opens a fresh alert episode; retain the short spam guard. ("anew": begun by that — or by a new threshold, which
+        # leaves last_sent alone of the state —, not by a way back: 1.155.51, every new baseline's first alert said it had come back)
         s = {"baseline_key": baseline_key, "side": 0, "highest_tier": 0,
-             "last_sent": s.get("last_sent", 0)}
+             "last_sent": s.get("last_sent", 0), "anew": True}
     magnitude = abs(change)
     if magnitude <= threshold * D("0.8"):
         s["side"], s["highest_tier"] = 0, 0
+        s.pop("anew", None)
         return s, None
     # Strictly greater than 1%; equality must not trigger.
     if magnitude <= threshold:
@@ -25897,8 +25899,8 @@ def alert_plan(state: dict | None, baseline_key: str, change: D, now: float,
     elapsed = now - float(s.get("last_sent", 0))
     reason = ""
     if s.get("side", 0) != side:
-        reason = ("方向反转并超过阈值" if s.get("side")
-                  else "重新超过阈值（曾回到阈值 80% 以内）" if s.get("last_sent") else "首次超过阈值")
+        reason = ("方向反转并超过阈值" if s.get("side") else "首次超过阈值" if not s.get("last_sent")
+                  else "超过阈值（刚换了基准价，或改了阈值 / 基准模式）" if s.get("anew") else "重新超过阈值（曾回到阈值 80% 以内）")
     elif step > 0 and tier > int(s.get("highest_tier", 0)):
         reason = "偏离继续扩大"
     elif cooldown > 0 and elapsed >= cooldown:
@@ -25908,6 +25910,7 @@ def alert_plan(state: dict | None, baseline_key: str, change: D, now: float,
     next_state = copy.deepcopy(s)
     next_state.update(side=side, highest_tier=max(tier, int(s.get("highest_tier", 0)))
                       if s.get("side") == side else tier, last_sent=now)
+    next_state.pop("anew", None)
     return s, Plan(reason, next_state)
 
 
