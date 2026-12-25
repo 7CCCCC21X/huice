@@ -36582,9 +36582,10 @@ class Bot:
         elif kind == "flip":
             lines = [f"🔄 {bold('方向反转')}｜{name}", told, "现在建议另一边：" + offer(sides[side]), check]
         elif now_ms is not None and (end := sim_end_ms(mk.settle)) is not None and now_ms >= end:
-            # 1.155.51 (its walk-through): over — every level of a ladder said 没有挂单可比 at its deadline and sent the reader to look for an
-            # order, which nothing can fill any more
-            lines = [f"⚪ {bold('建议失效')}｜{name}", told, f"市场已经结束（{stamp(end, seconds=False)}），不再建议"]
+            # 1.155.51 (its walk-through): over — every level of a ladder said 没有挂单可比，不到建议门槛 at its deadline. (An order still on the
+            # book there can be filled until Predict shuts it, by whoever knows the result: to be withdrawn, no price to change)
+            lines = [f"⚪ {bold('建议失效')}｜{name}", told, f"市场已经结束（{stamp(end, seconds=False)}），不再建议",
+                     "⚠️ 如果按之前的提醒挂了单、还没成交，请撤掉"]
         else:
             near = max((e for e in edges if (e.side == "涨") == (side == "up")), key=lambda e: e.edge, default=None)
             lines = [f"⚪ {bold('建议失效')}｜{name}", told,

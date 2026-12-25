@@ -899,7 +899,8 @@ class Over(Case):
                 alert = state["k"]["alert"]
                 said = alert["text"].replace(m.B0, "").replace(m.B1, "").splitlines()
                 self.assertEqual((alert["kind"], said[0], said[2]), ("gone", "⚪ 建议失效｜BTC 2027前价格 ↓ $53k", f"市场已经结束（{m.stamp(end, seconds=False)}），不再建议"), said)
-                self.assertTrue(said[1].startswith("之前提醒：") and said[-1].startswith("https://predict.fun/") and len(said) == 4, said)
+                self.assertEqual(said[3], "⚠️ 如果按之前的提醒挂了单、还没成交，请撤掉", said)
+                self.assertTrue(said[1].startswith("之前提醒：") and said[-1].startswith("https://predict.fun/") and len(said) == 5, said)
                 if maker_only:  # (a maker's stream is worded again as it is sent)
                     with mock.patch.object(bot, "sim_markets", lambda now: [mk]):
                         again = bot.edge_maker_text({**alert, "market": mk.market}, end + 3 * step)
