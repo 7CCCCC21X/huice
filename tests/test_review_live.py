@@ -195,7 +195,7 @@ class ReviewLive(unittest.IsolatedAsyncioTestCase):
         bot, fake, log = await stray_bot(legacy=False, snapshot=False)
         text = await bot.live_action("orders", [], NOW)
         self.assertIn("Predict 上的开放订单：\n无", text)
-        self.assertIn("新协议（/v2）的开放订单：\n", text)
+        self.assertIn("新协议（/v2）的开放订单（读到 1 张）：\n", text)
         self.assertIn(V2_ID, text)
         self.assertEqual(log, [("/v2/orders", "OPEN", 1)], "one page: the list shows twenty")
         fake.v2_open.clear()

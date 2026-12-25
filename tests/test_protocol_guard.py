@@ -114,13 +114,12 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(L.build_order(wallet, "81", 10, 20, 200, 2_000_000_000)["tokenId"], "81")
 
     def test_skips_are_counted_by_series_and_told_once(self):
-        """A round passed over: counted by its series (a round once, whoever passed it over), the notice the first time a series is."""
+        """A round passed over: counted by its series (a round once, whoever passed it over)."""
         now = int(time.time() * 1000)
-        text = m.protocol_skip(BTC, "预挂", now)
-        self.assertTrue(text.startswith("⚠️ Predict 新协议：BTC-15M 有场次改走") and BTC in text and "旧协议的场次照常" in text, text)
-        self.assertEqual(m.protocol_skip(BTC, "预挂", now + 1), "", "the same round again: not told")
-        self.assertEqual(m.protocol_skip("btc-updown-15m-1797641100", "规则吃单", now + 2), "", "the same series' next round: not told")
-        self.assertIn("ETH-5M", m.protocol_skip("eth-updown-5m-1797640200", "原策略", now + 3), "another series: told")
+        m.protocol_skip(BTC, "预挂", now)
+        m.protocol_skip(BTC, "预挂", now + 1)
+        m.protocol_skip("btc-updown-15m-1797641100", "规则吃单", now + 2)
+        m.protocol_skip("eth-updown-5m-1797640200", "原策略", now + 3)
         self.assertEqual(m.protocol_skips(), [("ETH-5M", 1), ("BTC-15M", 2)], "the latest first, a round once")
         self.assertEqual((m.protocol_skips("预挂"), m.protocol_skips("规则吃单")), ([("BTC-15M", 1)], [("BTC-15M", 1)]))
         self.assertEqual(m.protocol_series("hsi-updown-1d-1797580800"), "hsi-updown-1d")
@@ -129,6 +128,166 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             for i in range(3):
                 m.protocol_skip(f"eth-updown-5m-{1797640500 + 300 * i}", "原策略", now + 4 + i)
             self.assertEqual(m.protocol_skips()[0], ("ETH-5M", 4), "rounds past the cap counted, not kept by name")
+
+    def test_a_series_is_a_card_whatever_its_day(self):
+        """1.155.51: a daily card's every day, an hourly one's every hour, was a series of its own — told by itself each day."""
+        for slug, stem, name in (
+                ("btc-updown-15m-1797640200", "btc-updown-15m", "BTC-15M"),
+                ("hang-seng-index-up-or-down-on-december-28-2026", "hang-seng-index-up-or-down-on", "hang-seng-index-up-or-down"),
+                ("sk-hynix-inc-up-or-down-on-january-4-2027", "sk-hynix-inc-up-or-down-on", None),
+                ("bitcoin-up-or-down-december-28-2026-3am-et", "bitcoin-up-or-down", None),
+                ("bitcoin-up-or-down-december-28-2026-12pm-et", "bitcoin-up-or-down", None),
+                ("bitcoin-up-or-down-on-december-28-2026", "bitcoin-up-or-down-on", None),
+                ("bitcoin-up-or-down-in-january-2027", "bitcoin-up-or-down-in", "bitcoin-up-or-down"),
+                ("bitcoin-up-or-down-in-may", "bitcoin-up-or-down-in", "bitcoin-up-or-down"),
+                ("will-ethereum-hit-1k-or-3k-first", "will-ethereum-hit-1k-or-3k-first", "will-ethereum-hit-1k-or-3k-first"),
+                ("may-day-parade", "may-day-parade", "may-day-parade"), ("1797640200", "1797640200", "1797640200")):
+            self.assertEqual(m.protocol_series(slug), stem, slug)
+            if name is not None:
+                self.assertEqual(m.protocol_series_name(slug), name, slug)
+        for day in (28, 29, 30):
+            m.protocol_skip(f"hang-seng-index-up-or-down-on-december-{day}-2026", "原策略", 5, name="恒生指数")
+        self.assertEqual((list(m.PROTOCOL_SKIPS), m.protocol_skips()), (["hang-seng-index-up-or-down-on"], [("恒生指数", 3)]))
+        m.protocol_skip(BTC, "预挂", 6, name="别的名字")
+        self.assertEqual(m.protocol_skips()[0], ("BTC-15M", 1), "a pre-open card's own name first")
+        m.protocol_skip("some-new-index-up-or-down-on-december-28-2026", "原策略", 7)
+        m.protocol_skip("some-new-index-up-or-down-on-december-29-2026", "原策略", 8, name="新指数")
+        self.assertEqual(m.protocol_skips()[0], ("新指数", 2), "named as soon as somebody names it")
+
+    def test_the_notice_names_every_series_at_once(self):
+        """1.155.51 (the third walk-through, 34): the words — the series, one of the rounds, what to do, by who passed them over."""
+        m.protocol_skip(BTC, "预挂", 1)
+        self.assertEqual(m.protocol_notice(["btc-updown-15m"]),
+                         f"⚠️ Predict 新协议：BTC-15M 有场次改走 Predict 12-17 上线的新协议了（第一场 {BTC}）。走新协议的场次先跳过，不下单；旧协议的场次照常。\n"
+                         "预挂要挂它们，在控制台打开“新协议的场次也挂”（默认关着，打开之前先发 /live approve 授权）。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+        m.protocol_skip("hang-seng-index-up-or-down-on-december-28-2026", "原策略", 2, name="恒生指数")
+        self.assertEqual(m.protocol_notice(["hang-seng-index-up-or-down-on"]).split("\n")[1],
+                         "原策略还不会在新协议上下单。/diag 里的“新协议”一行会列出跳过了哪些场次", "nothing to switch on for it; /preopen's line has its own rounds alone")
+        m.protocol_skip("eth-updown-5m-1797640200", "规则吃单", 3)
+        both = m.protocol_notice(m.PROTOCOL_SKIPS)
+        self.assertTrue(both.startswith("⚠️ Predict 新协议：BTC-15M、恒生指数、ETH-5M 有场次改走") and f"（比如 {BTC}）" in both, both)
+        self.assertIn("\n预挂要挂它们，在控制台打开“新协议的场次也挂”；规则吃单要买它们，在控制台打开“新协议的场次也买”（都默认关着，打开之前先发 /live approve 授权）；原策略还不会在新协议上下单。", both)
+        # ...and of those that have not come to a round of it yet
+        self.assertIn("\n预挂要挂它们，在控制台打开“新协议的场次也挂”；规则吃单要买它们，在控制台打开“新协议的场次也买”（都默认关着，打开之前先发 /live approve 授权）。/preopen", m.protocol_notice(["btc-updown-15m"], {"规则吃单"}))
+        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）。/diag 里的", m.protocol_notice(["eth-updown-5m"], {"规则吃单"}))
+        for i in range(60):
+            m.protocol_skip(f"coin{i:02d}-updown-1d-1797640200", "原策略", 10 + i)
+        # ...forty of them all by name, one more: forty and how many there are
+        stems, shown = list(m.PROTOCOL_SKIPS), m.PROTOCOL_SERIES_SHOWN
+        self.assertEqual((shown, len(stems)), (40, 63))
+        exact, over = m.protocol_notice(stems[:shown]), m.protocol_notice(stems[:shown + 1])
+        self.assertIn(f"、coin{shown - 4:02d}-updown-1d 有场次改走", exact)
+        self.assertNotIn("个系列", exact)
+        self.assertIn(f"、coin{shown - 4:02d}-updown-1d 等 {shown + 1} 个系列 有场次改走", over)
+        many = m.protocol_notice(m.PROTOCOL_SKIPS)
+        self.assertIn(f"、coin{m.PROTOCOL_SERIES_SHOWN - 4:02d}-updown-1d 等 63 个系列 有场次改走", many)
+        self.assertNotIn(f"coin{m.PROTOCOL_SERIES_SHOWN - 3:02d}-", many)
+        self.assertLess(len(many), 1500)
+
+    def test_the_owner_is_told_once_of_all_of_them(self):
+        """1.155.51: many series move within seconds — one notice of them all once no more come, each series once, over a restart too
+        (22 messages in 25 s, and all of them again after every start); not told while no chat takes it."""
+        said, takes = [], [True]
+
+        def bot(store):
+            b = types.SimpleNamespace(store=store, live_notify=lambda text, key="": (said.append((key, text)) if takes[0] else None) or takes[0],
+                                      PROTOCOL_TOLD=L.LiveBot.PROTOCOL_TOLD, PROTOCOL_GATHER_MS=L.LiveBot.PROTOCOL_GATHER_MS, protocol_waiting=lambda stems: set())
+            b.look = types.MethodType(L.LiveBot.live_protocol_note, b)
+            return b
+        store, at = m.Store(":memory:"), 1_798_000_000_000
+        one = bot(store)
+        one.look(at)
+        self.assertEqual(said, [], "nothing passed over")
+        for i in range(20):  # one a second
+            m.protocol_skip(f"coin{i:02d}-updown-15m-1797640200", "预挂", at + 1000 * i)
+            one.look(at + 1000 * i)
+        one.look(at + 19_000 + 24_999)
+        self.assertEqual(said, [], "still coming in")
+        takes[0] = False
+        one.look(at + 19_000 + 25_000)
+        self.assertEqual((said, store.get(L.LiveBot.PROTOCOL_TOLD)), ([], None), "no chat took it: not told")
+        takes[0] = True
+        one.look(at + 19_000 + 25_000)
+        self.assertEqual([k for k, _ in said], ["predict:protocol"])
+        self.assertTrue(all(f"coin{i:02d}" in said[0][1] for i in range(20)), said)
+        one.look(at + 100_000)
+        m.protocol_skip("coin03-updown-15m-1797641100", "规则吃单", at + 100_000)  # the next round of one of them
+        one.look(at + 200_000)
+        self.assertEqual(len(said), 1, "told once")
+        # a restart: the rounds are met again, the store has who was told of
+        clear()
+        two = bot(store)
+        for i in range(20):
+            m.protocol_skip(f"coin{i:02d}-updown-15m-1797642000", "预挂", at + 300_000)
+        two.look(at + 400_000)
+        self.assertEqual(len(said), 1, "not told again after a restart")
+        # new ones that never stop coming are told all the same, by themselves
+        for i in range(20, 40):
+            m.protocol_skip(f"coin{i:02d}-updown-15m-1797642000", "预挂", at + 400_000 + 10_000 * i)
+            two.look(at + 400_000 + 10_000 * i)
+        self.assertEqual(len(said), 2, "three minutes after the first of them")
+        self.assertTrue("coin20" in said[1][1] and "coin38" in said[1][1] and "coin39" not in said[1][1] and "coin03" not in said[1][1], said[1])
+        two.look(at + 2_000_000)
+        self.assertEqual((len(said), "coin39" in said[2][1], "coin38" in said[2][1]), (3, True, False))
+        # what the store holds under the key is not a table of them: taken for nothing told
+        store.put(L.LiveBot.PROTOCOL_TOLD, ["x"])
+        three = bot(store)
+        three.look(at + 3_000_000)
+        self.assertEqual(len(said), 4)
+
+    async def test_the_switches_of_those_still_to_come_to_it(self):
+        """1.155.51: a series is told of once, by whoever met it first — a strategy that runs, has it among its cards and its own switch off has it
+        named too (the rule taker comes to a round minutes before it starts, the pre-open mode a day ahead); not one whose switch is on, that
+        is off, ended or winding up, or that has no such card."""
+        m.protocol_skip("xau-updown-15m-1797640200", "预挂", 1)
+        m.protocol_skip(BTC, "预挂", 1)
+        m.protocol_skip("hang-seng-index-up-or-down-on-december-28-2026", "原策略", 1, name="恒生指数")
+        gold, btc, hsi = ["xau-updown-15m"], ["btc-updown-15m"], ["hang-seng-index-up-or-down-on"]
+        taker, _, _, _ = TR.taker("on")
+        rules = lambda **kw: setattr(taker, "settings", dataclasses.replace(taker.settings, **kw))
+        settings = m.PreopenSettings.from_env({"PREOPEN_15M": "on", "PREOPEN_MARKETS": "btc,xau"})
+        mode = lambda **kw: types.SimpleNamespace(**{"alive": True, "winding": "", "settings": settings, **kw})
+        bot = T["make_bot"]()
+        bot.preopen, bot.rules = mode(), taker
+        self.assertEqual((bot.protocol_waiting(gold), bot.protocol_waiting(btc), bot.protocol_waiting(hsi), bot.protocol_waiting([*btc, *gold])),
+                         ({"预挂", "规则吃单"}, {"预挂"}, set(), {"预挂", "规则吃单"}))
+        for other in (None, mode(alive=False), mode(winding="关着"), mode(settings=dataclasses.replace(settings, predict_protocol=True)),
+                      mode(settings=dataclasses.replace(settings, markets=frozenset({"BTC-15M"})))):
+            bot.preopen = other
+            self.assertEqual(bot.protocol_waiting(gold), {"规则吃单"}, other)
+        bot.preopen, was = mode(), taker.settings
+        self.assertEqual(taker.buys_on(), {"XAU-15M", "CL-15M"})
+        for off in ({"predict_protocol": True}, {"mode": "off"}, {"markets": frozenset({"oil"})}, {"cents": tuple((k, 0) for k, _ in was.cents)}):
+            rules(**off)
+            self.assertEqual(bot.protocol_waiting(gold), {"预挂"}, off)
+            taker.settings = was
+        rules(cents=tuple((k, 0) for k, _ in was.cents), live=(("gold_shut", 55), ("gold_open", 0)))
+        self.assertEqual((taker.buys_on(), bot.protocol_waiting(gold)), ({"XAU-15M"}, {"预挂", "规则吃单"}), "in a round's course alone")
+        rules(mode="paper", cents=was.cents)
+        self.assertEqual(bot.protocol_waiting(gold), {"预挂", "规则吃单"}, "只记录 passes them over as well")
+        taker.settings, bot.rules = was, None
+        self.assertEqual(bot.protocol_waiting(gold), {"预挂"})
+        # ...in the notice the owner gets
+        bot.rules, bot.preopen = taker, mode(settings=dataclasses.replace(settings, predict_protocol=True))
+        said = []
+        bot.live_notify = lambda text, key="", **kw: said.append(text) or True
+        m.PROTOCOL_SKIPS.clear()
+        m.protocol_skip("xau-updown-15m-1797640200", "原策略", 1)
+        bot.live_protocol_note(10 * 60_000)
+        self.assertEqual(len(said), 1)
+        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）；原策略还不会在新协议上下单。/diag 里的", said[0])
+
+    async def test_the_watch_tells_of_them(self):
+        """...asked twice a minute by the look at what stands still (LiveBot.stall_watch), as a must-notice."""
+        bot = T["make_bot"]()
+        now = bot.market.now_ms()
+        said = []
+        bot.live_notify = lambda text, key="", **kw: said.append((key, text)) or True
+        m.protocol_skip(BTC, "预挂", now - 60_000)
+        bot.stall_watch(now)
+        self.assertEqual([k for k, _ in said if k == "predict:protocol"], ["predict:protocol"], said)
+        bot.stall_watch(now + 30_000)
+        self.assertEqual(len([k for k, _ in said if k == "predict:protocol"]), 1)
 
     def test_the_status_lines(self):
         """/diag's line: nothing before a category stated a protocol; the categories read while nothing was passed over; then the
@@ -183,14 +342,23 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await ctl.discover()
         self.assertEqual(ctl.queue.qsize(), 0, "not queued")
         self.assertEqual(ctl.skipped.get(slug), m.PROTOCOL_WORDS)
-        self.assertEqual([k for k, _ in notes], ["predict:protocol"])
-        self.assertIn("BTC-15M", notes[0][1])
+        self.assertEqual(notes, [], "(told by LiveBot.live_protocol_note, with whatever else moved)")
         self.assertEqual(m.protocol_skips("预挂"), [("BTC-15M", 1)])
+        self.assertEqual(m.PROTOCOL_SKIPS["btc-updown-15m"]["first_ms"], clock.ms)
+        # 1.155.51 (the third walk-through, 35): not among those waiting to be placed — with the switch on it is
+        start = next(at for card, at in p.window_starts(clock.ms, ctl.owner.config, ctl.settings) if p.window_slug(card, at) == slug)
+        ctl.listed_by_card["BTC-15M"] = start
+        before = len([1 for card, at in p.window_starts(clock.ms, ctl.owner.config, ctl.settings) if card.key == "BTC-15M" and at < start])
+        self.assertEqual(ctl.unplaced()[:2], (before, before), "the ones before it, on the legacy protocol as far as is known")
+        off, ctl.settings = ctl.settings, dataclasses.replace(ctl.settings, predict_protocol=True)
+        self.assertEqual(ctl.unplaced()[:2], (before + 1, before + 1), "PREOPEN_PREDICT_PROTOCOL on: placed there too, so it waits")
+        ctl.settings = off
+        self.assertIn(f"\n没挂的已发布场次：BTC-15M {p.when(start, clock.ms)}：{m.PROTOCOL_WORDS}\n", ctl.status() + "\n")
         self.assertEqual((api.sent, m.token_protocol_refusal(market["outcomes"][0]["onChainId"])), ([], m.PROTOCOL_WORDS))
         self.assertIn("\n⚠️ 新协议：BTC-15M 1 场 走 Predict 的新协议，没挂（控制台“新协议的场次也挂”关着；旧协议的场次照常挂）", ctl.status())  # (1.155.38)
         clock.ms += p.SKIP_RETRY_MS
         await ctl.discover()
-        self.assertEqual((ctl.queue.qsize(), len(notes)), (0, 1), "looked at again: still passed over, not told again")
+        self.assertEqual((ctl.queue.qsize(), m.protocol_skips("预挂")), (0, [("BTC-15M", 1)]), "looked at again: still passed over, a round once")
         api.protocols[slug] = "LEGACY"
         clock.ms += p.SKIP_RETRY_MS
         await ctl.discover()
@@ -206,7 +374,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(c)
         m.note_protocol(c["slug"], {"success": True, "data": {"slug": c["slug"], "protocol": "PREDICT", "markets": []}})
         self.assertEqual(await ctl.place_pair(c), "")
-        self.assertEqual((api.sent, ctl.skipped.get(c["slug"]), [k for k, _ in notes]), ([], m.PROTOCOL_WORDS, ["predict:protocol"]))
+        self.assertEqual((api.sent, ctl.skipped.get(c["slug"]), notes, m.protocol_skips("预挂")), ([], m.PROTOCOL_WORDS, [], [("BTC-15M", 1)]))
         ctl.ledger.close()
 
     async def test_the_rule_taker_passes_a_new_protocol_window_over(self):
@@ -229,9 +397,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await t.tick()
         w = t.track[slug]
         self.assertEqual((w["word"], w["market"]), (m.PROTOCOL_WORDS, None))
-        told = [n for n in x.notes if "Predict 新协议" in n]
-        self.assertEqual(len(told), 1)
-        self.assertIn("XAU-15M", told[0])
+        self.assertEqual(m.protocol_skips("规则吃单"), [("XAU-15M", 1)])
         reads = api.calls.count(f"/categories/{slug}")
         clock.ms += int(R.PROBE_SLOW_S * 1000) + 1_000  # (past the probe's own pace: a window with no market is looked for every PROBE_SLOW_S)
         await t.tick()
@@ -243,7 +409,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 break
             clock.ms += 5_000
         self.assertEqual((api.calls.count(f"/categories/{slug}"), t.track[slug]["word"]), (reads + 1, m.PROTOCOL_WORDS), "ten minutes on: looked at again")
-        self.assertEqual(len([n for n in x.notes if "Predict 新协议" in n]), 1, "told once a series")
+        self.assertEqual([n for n in x.notes if "Predict 新协议" in n], [], "(told by LiveBot.live_protocol_note)")
         self.assertEqual(m.protocol_skips("规则吃单"), [("XAU-15M", 1)])
         stated["protocol"] = "LEGACY"
         clock.ms += 10 * 60_000
@@ -296,8 +462,23 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         m.note_protocol(slug, category(slug, "PREDICT"))
         self.assertEqual(bot.live_room({}, mk, "up", 0.5, 20), m.PROTOCOL_WORDS)
         self.assertEqual(bot.live_room({}, mk, "down", 0.5, 20), m.PROTOCOL_WORDS)
-        self.assertEqual([k for k, _ in notes], ["predict:protocol"], "told once")
-        self.assertEqual(m.protocol_skips("原策略"), [(slug.rpartition("-")[0] if slug.rpartition("-")[2].isdigit() else slug, 1)])
+        self.assertEqual(notes, [], "(told by live_protocol_note)")
+        self.assertEqual(m.protocol_skips("原策略"), [(mk.item, 1)], "by the card's own name")
+        # 1.155.51: a ladder's by its card's — the whole category moved, and the notice named the one level the trader had looked at
+        cap = types.SimpleNamespace(spec=types.SimpleNamespace(key="NIULAI", name="$牛来 市值", slug="what-market-cap-will-niulai-hit"))  # (none listed now)
+        bot.caps["NIULAI"] = cap
+        for kind, card in (("range", next(iter(bot.ranges.values()))), ("ladder", cap)):
+            level = dataclasses.replace(mk, kind=kind, key=card.spec.key, item=f"{card.spec.name} ↓ $53k", market=f"{card.spec.slug}#7",
+                                        book=dataclasses.replace(mk.book, slug=card.spec.slug))
+            m.note_protocol(card.spec.slug, category(card.spec.slug, "PREDICT"))
+            self.assertEqual(bot.live_room({}, level, "down", 0.5, 20), m.PROTOCOL_WORDS)
+            self.assertIn((card.spec.name, 1), m.protocol_skips("原策略"))
+            self.assertIn(f"⚠️ Predict 新协议：{card.spec.name} 有场次改走", m.protocol_notice([m.protocol_series(card.spec.slug)]))
+            m.PROTOCOL_SKIPS.pop(m.protocol_series(card.spec.slug))
+            self.assertEqual(bot.live_room({}, dataclasses.replace(level, key="gone"), "down", 0.5, 20), m.PROTOCOL_WORDS)
+            self.assertIn((f"{card.spec.name} ↓ $53k", 1), m.protocol_skips("原策略"), "no such card any more: as the trader has it")
+            m.PROTOCOL_SKIPS.pop(m.protocol_series(card.spec.slug))
+        del bot.caps["NIULAI"]
         pending = {"market": slug, "side": "up", "maker": True, "price": 0.5, "order": 20.0, "settle": None, "key": "HSI",
                    "live": {"state": "pending", "want": {"shares": 20.0}, "events": [{"at": now}]}}
         self.assertEqual(bot.live_send_block(pending, {}, now), m.PROTOCOL_WORDS)

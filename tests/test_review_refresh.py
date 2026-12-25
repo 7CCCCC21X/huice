@@ -141,7 +141,48 @@ def steps_unit() -> None:
         assert issubclass(m.StepsDropped, BaseException) and not issubclass(m.StepsDropped, Exception)
     finally:
         m.PACE = pace
+    another_thread()
     print("steps ok")
+
+
+def another_thread() -> None:
+    """1.155.50: a pause point reached on a thread that is not the run's own — since 1.155.49 the archive's counts are made on one, through
+    the same walks — is no pause at all: the caller never goes on beside its worker, and the other thread never stands still."""
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        inside, beside, stop, walked = [False], [], threading.Event(), [0]
+
+        def work() -> None:
+            for _ in range(200):
+                inside[0] = True
+                until = time.perf_counter() + 0.0003
+                while time.perf_counter() < until:
+                    pass
+                inside[0] = False
+                m.pause()
+
+        def other() -> None:
+            while not stop.is_set():
+                m.pause()
+                walked[0] += 1
+        thread = threading.Thread(target=other, daemon=True)
+        run = m.Steps(work)
+        thread.start()
+        while not run.step(0.0001):
+            if inside[0]:
+                beside.append(run.slices)
+        run.close()
+        before = walked[0]
+        time.sleep(0.01)
+        assert walked[0] > before, "the other thread goes on after the run's last slice"
+        stop.set()
+        thread.join(5)
+        assert not thread.is_alive(), "the other thread never came back from a pause point that was not its own"
+        assert not beside, f"the caller went on beside its worker {len(beside)} times"
+        assert run.slices >= 100 and run.done and run.error is None and m.PAUSE is None, run.slices
+    finally:
+        sys.setswitchinterval(switch)
 
 
 # --- a real account's bot with pre-open records and model-trader records ---------------------------------------------------------------
@@ -368,6 +409,52 @@ async def the_same_bodies() -> None:
             jobs.undo()
             m.PACE = pace
     print("the same bodies ok")
+
+
+async def without_the_counts() -> None:
+    """1.155.50: right after a start the archive's counts are not made yet: the review is the working records' alone, and said — made in the
+    slices too (it was the one figure left to the build: 0.9 s of the event loop at 43,000 records). A small archive is the build's to read."""
+    with tempfile.TemporaryDirectory() as tmp:
+        bot, web = await make_bot(tmp)
+        web.WARM_STEP_S = 0.0
+        plain, made = P.review, []
+        P.review = lambda *a, **k: (made.append(threading.current_thread().name), plain(*a, **k))[1]
+        bot.preopen_share_now = lambda rows: None  # (as while the keeper counts)
+        try:
+            name = name_of(web, "")
+            for walk, many, ahead in ((2_000, 9_000, True), (2_000, -1, True), (2_000, 40, False)):
+                bot.PREOPEN_ARCHIVE_WALK, bot.preopen_archive_rows = walk, lambda many=many: many
+                web.cache.clear(); web.built.clear(); made.clear()
+                body = web.journal_json("")[2]
+                assert len(made) == 1 and made[0] != "review-steps", made
+                note = (json.loads(body)["analysis"]["preopen"] or {}).get("archive_note") or ""
+                assert (("归档的 9,000 条旧记录" if many > 0 else "归档的旧记录") in note) if ahead else not note, note
+                web.cache.clear(); web.built.clear(); made.clear()
+                misses = getattr(bot, "review_misses", 0)
+                await asyncio.sleep(0)  # (the warm-up before it given back by its name: a loop's turn after its end — asked in that very turn, the ended one was found)
+                await web.warm_for(PATH, "")
+                assert name in web.cache and getattr(bot, "review_misses", 0) == misses
+                assert made == (["review-steps"] if ahead else [threading.current_thread().name]), (many, made)
+                assert strip(web.journal_json("")[2]) == strip(body), many
+            # the counts come ready under the slices: begun again with them, nothing of the short figures left
+            share = P.archive_share(bot.preopen.ledger, list(bot.preopen.ledger.rows.values()))
+            bot.preopen_archive_rows = lambda: 9_000
+            job = bot.review_warm([("review",)])
+            while not job.step(1.0):
+                pass
+            assert "preopen-bare" in job.kept and "preopen" not in job.kept
+            del bot.preopen_share_now
+            bot.preopen_share = share
+            assert not job.fits(), "the counts changed under the slices"
+            job.close()
+            job = bot.review_warm([("review",)])
+            while not job.step(1.0):
+                pass
+            assert "preopen" in job.kept and "preopen-bare" not in job.kept and job.fits()
+            job.close()
+        finally:
+            P.review = plain
+    print("without the counts ok")
 
 
 async def the_memo() -> None:
@@ -964,6 +1051,7 @@ async def the_page() -> None:
 async def run() -> None:
     steps_unit()
     await the_same_bodies()
+    await without_the_counts()
     await the_memo()
     await over_http()
     await no_mode()

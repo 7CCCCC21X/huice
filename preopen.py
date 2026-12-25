@@ -164,6 +164,8 @@ REFUSAL_EXPECT = 5.0
 REFUSAL_PLACED_MIN = 20
 REFUSAL_ONE_SIDE = 0.05
 SKIP_RETRY_MS = 60_000    # a listed window that is no candidate (a missing field, a fee, a status) is asked again this often, not every poll
+SKIPPED_UNREAD = "已发布的场次读不到（404）"
+SKIPPED_MARKET = ("状态 ", "交易状态 ", "挂单费率 ", "缺少 id", "问题里的时间段")  # 1.155.51: ...the reasons its market gives (candidate_problem's words): such a window does not wait to be hung (unplaced)
 MONITOR_MS = 5_000        # an active pair's orders are looked at this often (monitor_pair), the first look 10 s after the placement
 # an order is not sent with less than this left to its expiry (1.155.13: Predict's two minutes and a second over them — HTTP 400 "expiry
 # is too soon (minimum 2 minutes from now)", rules.py 1.154.52 — where a minute was: one sent with 60–120 s left was refused, one of its
@@ -171,6 +173,7 @@ MONITOR_MS = 5_000        # an active pair's orders are looked at this often (mo
 SEND_MIN_LEFT_MS = 121_000
 DUPLICATE_WORDS = ("already exist", "already placed", "duplicate", "exists")  # Predict has the order: not a refusal
 REFUSED_STATUSES = {"REJECTED", "INVALIDATED", "FAILED"}  # an order's record ending so with nothing filled: Predict's deferred refusal
+WITHDRAWN_STATUSES = {"CANCELLED", "CANCELED"}  # ...or withdrawn (1.155.51: one of a round still resting, and not by this bot — note_taken_off)
 PREDICT_OWN_REASONS = {"", "USER", "ONCHAIN"}  # 1.155.41: a new-protocol order's statusReason when the account itself took it off (or none given): no refusal (monitor_pair)
 # 1.154.65 — a level Predict refused is quoted again this long after the refusal, while its window starts this far ahead or more (and
 # within MAX_ATTEMPTS: a refusal counts as one). It never was: "the same order would be refused again" — but the commonest refusal,
@@ -187,6 +190,10 @@ REFUSAL_FIELDS = ("statusReason", "reason", "rejectReason", "rejectionReason", "
 FILLED_STATUSES = {"FILLED", "COMPLETED", "DONE", "MATCHED"}  # a record that says so without an amount filled: the whole order, by its own word
 ERRORS_KEPT = 20          # the last problems kept with their time (/preopen check)
 STUCK_MS = 15 * 60_000    # a withdrawn pair not cleared this long past its cancel time is announced (check_stuck)
+STUCK_AGAIN_MS = 60 * 60_000  # ...and, while the same ones are not, again after this long
+TAKEN_OFF_QUIET_MS, TAKEN_OFF_MOST_MS = 45_000, 180_000  # orders withdrawn on the website are told of once no more have been found for this long, or this long after the first (tell_taken_off)
+TAKEN_OFF_AGAIN_MS = 30 * 60_000  # ...and the next ones this long after that notice at the soonest
+LEFT_LIST_MS = 60 * 60_000        # an order's id is kept this long after it left the account's list (Controller.left_list)
 LISTING_FIELDS = ("id", "conditionId", "status", "tradingStatus", "question", "outcomes")  # the details' fields the discovery reads
 LISTING_FULL_FIELDS = (*LISTING_FIELDS, "feeRateBps", "isNegRisk", "isYieldBearing")  # ...and what the order itself needs: a category answer carrying them all is placed on without the details read (1.133.0)
 MAX_ATTEMPTS = 5       # a window's quotes that ended by its own failure, at most (a pair withdrawn before the start is quoted again under a new salt)
@@ -209,6 +216,7 @@ FINALS_WAIT_MS = 30 * 60_000  # winding down: once nothing can rest, the withdra
 MAY_REST = {"open", "placing", "unknown", "prepared"}  # order states that may be on the book: sent, or being sent, for all we know
 LOSS_STOP_KEY = "loss_stop"  # 1.155.12: the ledger's settings row holding the day this mode's own loss line tripped (Controller.keep_loss)
 CARD_STOP_KEY = "card_stops"  # 1.155.24: ...and the one holding the cards whose own loss line tripped today (Controller.keep_card_stops)
+TAKEN_OFF_KEY, STUCK_KEY = "taken_off", "stuck_told"  # 1.155.51: ...and what the owner was last told of the orders others withdrew (tell_taken_off), and of the ones not cleared (check_stuck): a restart keeps them
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
 READ_APART_MS = 400      # 1.155.47: a window whose read failed is asked again beside the passes (Controller.read_apart) this soon — by the fast poll's next pass...
@@ -653,6 +661,12 @@ class Ledger:
         if row is not None and any(o.get("hash") == digest for o in row["orders"].values()):
             return row
         return next((p for p in self.rows.values() if any(o.get("hash") == digest for o in p["orders"].values())), None)
+
+    def side_of(self, digest: str) -> str:
+        """The outcome an order of this hash bids on, "up" | "down"; "" when the index names no record holding it (a word in a
+        list, /live orders: never worth holder's walk)."""
+        row = self.rows.get(self.by_hash.get(digest) or "") or {}
+        return next((side for side, o in (row.get("orders") or {}).items() if o.get("hash") == digest), "")
 
     def save(self, row: dict) -> None:
         try:
@@ -1178,7 +1192,12 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
     import live
 
     class Api(live.PredictApi):
-        ORDERS_PAGES_MAX = 600  # 30,000 open orders a read at 50 a page (1.136.1: the 60 of 1.131.2 — 3,000 — was passed at 11-07 01:20 by twenty cards, four levels, a day ahead; the snapshot never completed again and every placement was held)
+        # 1.155.50: 200,000 open orders a read at 100 a page. Past this many pages the list is never whole and nothing new is placed: the 60
+        # of 1.131.2 — 3,000 orders at 50 — was passed at 11-07 01:20 by twenty cards, four levels, a day ahead; the 600 of 1.136.1 was
+        # 60,000 at 100, and 12-18 stood at 506 pages. What such a list costs: 0.25 s of the event loop a snapshot at 100,000 orders,
+        # 0.4 at 150,000 (0.12 at 50,000); told ahead from PAGES_NEAR of it (Controller.pages_watch)
+        ORDERS_PAGES_MAX = 2000
+        ORDERS_UNREAD = ("signature", "salt", "maker", "signer", "taker", "nonce", "feeRateBps", "signatureType")
 
         @property
         def blocked_until(self) -> float:
@@ -1597,6 +1616,17 @@ def hms(ms: int) -> str:
     return dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S")
 
 
+def day_hms(ms: int, now_ms: int) -> str:
+    """HH:MM:SS (Beijing), with the date when it is not today's (1.155.51: a daily card's next listing read as today's)."""
+    return other_day(ms, now_ms) + hms(ms)
+
+
+def other_day(ms: int, now_ms: int) -> str:
+    """"12-24 " when ``ms`` is of another Beijing day than ``now_ms``; "" when it is of the same."""
+    at = dt.datetime.fromtimestamp(ms / 1000, core.BEIJING)
+    return "" if at.date() == dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date() else at.strftime("%m-%d ")
+
+
 def usd_short(x: float) -> str:
     """An amount as a loss line is typed (1.155.12): $105, $105.37, $1,000 — no ".00"."""
     text = f"{x:,.2f}"
@@ -1987,7 +2017,7 @@ def queue_text(rows: Iterable[dict], now_ms: int, limit: int = QUEUE_REPORT, sho
     lines.append("最近几场：")
     for ps in recent[:shown]:
         p = ps[0]
-        bits = [f"{hms(int(p['placed_ms']))} 挂上"]
+        bits = [f"{day_hms(int(p['placed_ms']), now_ms)} 挂上"]
         if p.get("miss_ms") and p.get("seen_ms"):
             bits.append(f"查到离上次查 {(int(p['seen_ms']) - int(p['miss_ms'])) / 1000:.1f} 秒")
         if p.get("seen_ms"):
@@ -2661,9 +2691,15 @@ def window_strikes(rows: Any) -> dict[str, int]:
     return out
 
 
-def order_brief(row: dict) -> str:
-    """An open order of the account in a few words (/preopen check: the ones neither strategy recorded): its id, side,
-    price and shares as the record states them, the market's title when it carries one."""
+SIDE_WORDS = {"up": "涨", "down": "跌"}
+ORDER_WORDS = {"open": "还没确认撤掉", "placing": "下单结果还不知道", "unknown": "下单结果还不知道", "removed": "已撤，成交还没核对", "final": "已核对",
+               "prepared": "还没发出", "not_sent": "没发出", "rejected": "被拒绝", "not_found": "查不到"}  # an order's state in a notice (1.155.51: the code's own words stood there)
+
+
+def order_brief(row: dict, outcome: str = "") -> str:
+    """An open order of the account in a few words (/preopen check: the ones neither strategy recorded): its id, side — and the
+    ``outcome`` it bids on, where the caller knows it (1.155.50) —, price and shares as the record states them, the market's title
+    when it carries one."""
     import live
     order = row.get("order") if isinstance(row.get("order"), dict) else {}
     market = row.get("market") if isinstance(row.get("market"), dict) else {}
@@ -2675,7 +2711,7 @@ def order_brief(row: dict) -> str:
     except (ValueError, ArithmeticError, TypeError):
         shares, price, buy = 0.0, 0.0, True
     title = str(market.get("title") or market.get("question") or market.get("slug") or "")
-    return f"#{row.get('id')} {'买' if buy else '卖'} {core.cents(price) if price else '?'}×{shares:g}" + (f" {title[:28]}" if title else "") + f"（{row.get('status') or '?'}）"
+    return f"#{row.get('id')} {'买' if buy else '卖'}{outcome} {core.cents(price) if price else '?'}×{shares:g}" + (f" {title[:28]}" if title else "") + f"（{row.get('status') or '?'}）"
 
 
 def record_key(pair: dict) -> str:
@@ -2695,6 +2731,40 @@ def order_token(order: dict) -> str:
 def window_of(pair: dict) -> str:
     """The window's slug behind a record's key."""
     return record_key(pair).split("#")[0]
+
+
+def count_text(rounds: int, levels: int) -> str:
+    """So many rounds — and so many levels where those are more: "3 场", "3 场 12 档"."""
+    return f"{rounds} 场" + (f" {levels} 档" if levels != rounds else "")
+
+
+def rounds_text(keys: Iterable[str]) -> str:
+    """count_text of these records or candidates, by their keys ('#<level>' for a deeper one). 1.155.50 (the walk-through of 12-24): several
+    of /preopen's lines counted the levels and called them 场 — "队列 84 场" for twelve rounds of seven levels each."""
+    keys = [str(k).split("@")[0] for k in keys]
+    return count_text(len({k.split("#")[0] for k in keys}), len(keys))
+
+
+def one_a_round(pairs: Iterable[dict]) -> list[dict]:
+    """The first of these records (or candidates) of every round, the order kept: for a list that names rounds — /preopen check named the
+    same one once for each of its levels (1.155.50)."""
+    first: dict[str, dict] = {}
+    for p in pairs:
+        first.setdefault(window_of(p), p)
+    return list(first.values())
+
+
+def last_rounds(pairs: list[dict], n: int) -> tuple[list[dict], int]:
+    """The records of the last ``n`` rounds in ``pairs`` (every level of theirs there, the order kept), and how many rounds those are:
+    timing_line's "最近 20 场" took the last 20 records — three rounds of seven levels."""
+    rounds: set[str] = set()
+    out = []
+    for p in reversed(pairs):
+        name = window_of(p)
+        if name in rounds or len(rounds) < n:
+            rounds.add(name)
+            out.append(p)
+    return out[::-1], len(rounds)
 
 
 RESULT_PAY = {"up": 1.0, "down": 0.0, "split": 0.5}  # a settled pair's result -> what its 涨 side pays a share (settle_pair's ``up``)
@@ -4156,6 +4226,7 @@ FAST_VERIFY_MAX = 32
 FAST_REREAD_SHARE = 0.25        # the known windows re-read in a pass: this share of what the reads' pace gives in a poll's time (74 at 3,560, the poll five seconds)
 FAST_REREAD_SIDE = 16           #   ...this many asked at a time
 FAST_QUEUE_PER_WORKER = 40      # ...and they are re-read while fewer levels than this a worker wait in the queue (REREAD_QUEUE_MAX at the least)
+PAGES_NEAR = 0.8                # 1.155.50: the owner is told once the open orders fill this share of the pages one read takes (safe_api's ORDERS_PAGES_MAX)
 FAST_PAGE_S = 0.3               # the account snapshot's pace a page, at the least (ACCOUNT_PAGE_S × 220 / the reads' pace: 242 pages in 73 s, not six minutes)
 NOTICE_FIGURES = re.compile(r"\d+(?:\.\d+)?")  # the figures in a problem's text: not part of its notice's key (Controller.error)
 COOL_WAIT_S = 45.0              # a withdrawn pair's final reads wait out a cooldown of the mode's client this long at the most (Controller.cooled)
@@ -4664,7 +4735,7 @@ class Reconcile:
         if not self.last_ms:
             return head + (f"还没对成：{self.error}" if self.error else f"还没对过（启动 {RECONCILE_FIRST_S // 60} 分钟后第一次，之后每小时一次）")
         day = [j for j in self.judged if j["at"] >= self.last_ms - core.DAY_MS]
-        text = head + f"{hms(self.last_ms)} 对过；近 24 小时对了 {len(day)} 场、{sum(j['ok'] for j in day)} 张单"
+        text = head + f"{day_hms(self.last_ms, self.ctl.now())} 对过；近 24 小时对了 {len(day)} 场、{sum(j['ok'] for j in day)} 张单"
         if self.found:
             shown = "；".join(mismatch_text(x) for x in self.found[-RECONCILE_SHOW:])
             text += f"，有 {len(self.found)} 处对不上（近 3 天，最近的：{shown}" + ("…" if len(self.found) > RECONCILE_SHOW else "") + "）"
@@ -4698,8 +4769,9 @@ class Controller:
             self.ledger.inherit(left)  # 1.155.46 (P1-001): what the last controller's file did not take, before anything is read off the records
         self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)  # (ms, text): the last problems (the error setter)
-        self._error = ""
+        self._error, self.error_ms = "", 0
         self.error = ""
+        self.stop_words = ""  # 1.155.50: the operator's stop that refused an order at its gate, as the order's record says it (before_send)
         self.unwritten_ms, self.unwritten_why = 0, ""  # 1.155.43: since when the ledger cannot be written (0: it can), and what it says (wrote)
         self.write_wait_ms, self.write_again_ms = WRITE_RETRY_MS, 0  # ...how long after the last try the next is, and when (write_again)
         self.alive = True
@@ -4739,6 +4811,18 @@ class Controller:
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()  # (start_ms, slug, candidate): the soonest window first
         self.queued: set[str] = set()
         self.skipped: dict[str, str] = {}  # slug -> why a listed window was not placed (the status line)
+        # 1.155.51: what the owner was told is the ledger's (kept_times): each saved setting and each start makes a new controller, and it said it all again
+        kept_stuck, kept_off = self.kept_times(STUCK_KEY), self.kept_times(TAKEN_OFF_KEY)
+        self.stuck_told: set[str] = set(kept_stuck)  # the records the last notice of check_stuck was for, and when
+        self.stuck_said_ms = max(kept_stuck.values(), default=0)
+        # the orders others withdrew (note_taken_off): when the first and the last not told of yet were found (0: none), when the last notice
+        # went out, and up to when what left the list needs no telling any more; the last day's themselves: order id -> (when, its record)
+        self.taken_off = {"since_ms": 0, "last_ms": 0, "said_ms": kept_off.get("said_ms", -TAKEN_OFF_AGAIN_MS), "upto_ms": kept_off.get("upto_ms", 0)}
+        self.taken: dict[str, tuple[int, dict]] = {}
+        self.taken_again()
+        self.left_list: dict[str, int] = {}  # the ids that were on the account's list and are not any more -> when (LEFT_LIST_MS)
+        if getattr(last := getattr(owner, "preopen_handed", None), "keep_on_stop", False):  # (the one a saved setting ended, its orders left resting: it saw them there)
+            self.left_list = {**last.left_list, **dict.fromkeys(last.listed_ids, self.off_since(self.now()))}
         self.skipped_at: dict[str, int] = {}  # slug -> when it was last judged so (asked again SKIP_RETRY_MS on)
         # 1.155.47 (the read-only audit, P2-032): the windows whose reads failed and have not been answered since (read_failed) — how many of
         # those failures were the window's own, since when, when it is asked again; the discovery's reads answered so far, and those that
@@ -4752,6 +4836,7 @@ class Controller:
         self.apart_task: asyncio.Task | None = None
         self.scan_no, self.scanning = 0, False
         self.scan_note = ""  # what the last discovery pass did (the status line): windows read, levels found, what waits, what stopped it
+        self.scan_note_ms = 0  # ...and when (1.155.51: the status puts the day before a note of another one)
         self.scan_state: dict = {"reads": 0, "asked": 0, "found": 0, "deferred": 0, "pending": 0, "stopped": "", "probed": 0}  # ...its counts
         self.rescan_ms = 0  # when the known-listed windows were last re-read (reread_known: at the poll's pace, between listings)
         self.scanned_ms = 0  # 1.155.43: when a listing's probe was last answered, or a pass had none to ask (LiveBot.stall_watch: a scan that gets no answer)
@@ -4772,6 +4857,7 @@ class Controller:
         self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
+        self.pages_near = 0  # 1.155.50: the pages one read takes, while the open orders fill PAGES_NEAR of them and more; 0 = room enough
         self.account_started_ms = 0  # when the snapshot read under way began (1.154.8: the hold says how far the first has come)
         self.snapshots_done = 0  # snapshots read whole since the start (1.154.8: first_snapshot_pending)
         self.started_ms = self.now()  # the controller's start (FIRST_SNAPSHOT_GRACE_MS)
@@ -4785,7 +4871,9 @@ class Controller:
         self.full_scan_ms = 0  # discover: when the last full scan ran (FULL_SCAN_MS)
         self.keep_on_stop = False  # the owner's stop for a settings change: the orders stay on the book, the next controller takes them over
         self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
-        self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
+        self.resumed = self.requoted = 0  # the levels taken over at this start; those quoted again (superseded records) since
+        self.resumed_windows: set[str] = set()  # 1.155.50: ...of which rounds
+        self.requoted_windows: set[str] = set()  # ...and which rounds those were
         # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
         # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
         # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
@@ -4960,13 +5048,17 @@ class Controller:
         """The latest problem (the status line); each new one kept with its time (/preopen check) and announced once in a while."""
         text = str(text or "")
         fresh = text and text != self._error
-        self._error = text
+        self._error, self.error_ms = text, self.now() if text else 0
         if fresh:
             self.errors.append((self.now(), text))
             # 1.154.60: one notice a kind of problem, whatever figures it carries — keyed by the text with its numbers taken out. A
             # cooldown's "（20 秒后重试）", "（19 秒后重试）" … and "扫描 <window>：…" were each a key of their own, so each went
             # out: a 429 made a dozen messages in its twenty seconds (a simulation of the limits given too high: 130 in ten minutes)
             self.notify(f"⚠️ 开盘前预挂：{text}", key="preopen:error:" + NOTICE_FIGURES.sub("#", text)[:40])
+
+    def error_text(self) -> str:
+        """最近问题, with when it was last met (1.155.50: one long over read as the state now), or 无."""
+        return f"{self.error}（{when(self.error_ms, self.now())}）" if self.error else "无"
 
     def notify(self, text: str, key: str = "") -> bool:
         """A line to the administrator's chats (LiveBot.live_notify: a keyed notice repeats at most every LIVE_NOTE_SECONDS); whether a
@@ -5179,7 +5271,7 @@ class Controller:
             return ""
         bids, usable = self.market_bids(c, pending=True), self.usable_balance()  # (1.155.18, P2-10: less the fills since the balance's read)
         if bids + pair_usd > usable + 1e-9:
-            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 ${usable:,.0f}"
+            return f"这一场挂单合计会到 ${bids + pair_usd:,.0f}，超过余额 {self.usable_words(usable, '${:,.0f}')}"
         return ""
 
     def weekend_line(self) -> str:
@@ -5449,7 +5541,7 @@ class Controller:
         if not st["reads"]:
             return "还没开始（等下一场新场次进入 24 小时范围）"
         return (f"按编号读了 {st['reads']} 次（{st['rounds']} 轮），读到 {st['found']} 个新市场（最新编号 {self.id_top}）"
-                + (f"；{hms(int(st['error_at']))} 出错：{st['error']}，停了 {SNIFF_REST_S / 60:.0f} 分钟再读" if st["error"] else ""))
+                + (f"；{day_hms(int(st['error_at']), self.now())} 出错：{st['error']}，停了 {SNIFF_REST_S / 60:.0f} 分钟再读" if st["error"] else ""))
 
     def queue_report(self) -> str:
         """/preopen 排队 (1.154.90): queue_text over the ledger's records."""
@@ -5500,21 +5592,171 @@ class Controller:
             return text + "——和余额关系不大：没超过余额的档位被作废得差不多一样多，原因另找"
         return text + "——还说不准，再看一阵"
 
+    def say_one(self, tell: Any, now_ms: int) -> bool:
+        """1.155.51: a notice of the housekeeping (``tell``: check_stuck, tell_taken_off). A fault in its words is logged, and stops no
+        withdrawal: raised, it ended the loop that sends them at their time, and the next controller met it again. False: it raised."""
+        try:
+            tell(now_ms)
+            return True
+        except Exception as error:
+            LOG.warning("开盘前预挂：一条提醒没说成（%s）：%s", getattr(tell, "__name__", "?"), core.clean_error(error) or type(error).__name__)
+            return False
+
     def check_stuck(self, now_ms: int) -> None:
-        """The stuck pairs announced (once in a while each; at most three a pass, the count of the rest)."""
+        """The stuck pairs announced, all of them in one notice: when one has become stuck since the last, ten minutes apart at the least
+        (LiveBot.LIVE_NOTE_SECONDS), and every STUCK_AGAIN_MS while any is. 1.155.51: each was a notice of its own, three a minute."""
         stuck = self.stuck_pairs(now_ms)
-        for p in stuck[:3]:
-            states = "/".join(f"{s} {o['state']}" for s, o in p["orders"].items())
-            self.notify(f"⚠️ 预挂 {p.get('name') or p['slug']} 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清：{states}；"
-                        f"{p.get('reason') or ''}；最近问题：{self.error or '无'}" + (f"（另有 {len(stuck) - 3} 场同样未结清，/preopen check 查看）" if len(stuck) > 3 else ""),
-                        key="preopen:stuck:" + p["slug"])
+        self.stuck_told &= {p["slug"] for p in stuck}
+        if not stuck or ({p["slug"] for p in stuck} <= self.stuck_told and now_ms - self.stuck_said_ms < STUCK_AGAIN_MS):
+            return
+        one = lambda p: (str(p.get("name") or window_of(p)) + (f" 第 {int(p['level']) + 1} 档" if p.get("level") else "")
+                         + f" 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清："
+                         + "；".join(f"{SIDE_WORDS.get(s, s)}：{ORDER_WORDS.get(o['state'], o['state'])}" for s, o in p["orders"].items())
+                         + (f"（{p['reason']}）" if p.get("reason") else ""))
+        head = (f"⚠️ 预挂 {one(stuck[0])}" if len(stuck) == 1 else
+                f"⚠️ 预挂有 {len(stuck)} 档撤单很久了还没结清：\n" + "\n".join(f"· {one(p)}" for p in stuck[:3])
+                + (f"\n另有 {len(stuck) - 3} 档同样没结清，发 /preopen check 查看" if len(stuck) > 3 else ""))
+        if self.notify(f"{head}\n会一直自动重试。最近问题：{self.error_text()}", key="preopen:stuck"):
+            self.stuck_told, self.stuck_said_ms = {p["slug"] for p in stuck}, now_ms
+            self.keep_times(STUCK_KEY, dict.fromkeys(sorted(self.stuck_told), now_ms))
+
+    def kept_times(self, name: str) -> dict[str, int]:
+        """What keep_times kept under ``name`` in the ledger's settings, no time later than now; {} for none, or one not as it writes them."""
+        with contextlib.suppress(Exception):
+            now = self.now()
+            return {str(k): min(int(at), now) for k, at in (self.ledger.kept(name) or {}).items()}
+        return {}
+
+    def keep_times(self, name: str, times: dict[str, int]) -> None:
+        with contextlib.suppress(Exception):  # (a ledger that cannot be written now: said once more after a restart, no worse)
+            self.ledger.kept(name, times)
+
+    def taken_again(self) -> None:
+        """The orders others withdrew within the last day, from the records (note_taken_off marks them) — those not told of yet by the
+        controller before this one are told of by this one."""
+        now, off = self.now(), self.taken_off
+        for pair in self.ledger.rows.values():
+            for order in (pair.get("orders") or {}).values():
+                if isinstance(at := order.get("taken_off"), int) and now - at < core.DAY_MS:
+                    self.taken[str(order.get("id"))] = (at, pair)
+                    if at > off["upto_ms"]:
+                        off["since_ms"] = off["last_ms"] = now
+
+    def off_since(self, at: int) -> int:
+        """When an order now found off the account's list left it: ``at`` — after the last notice at the earliest: that one spoke of those known
+        gone by then (tell_taken_off), and a read begun before it that ends after it (minutes, with a full book) brings ones withdrawn since."""
+        return max(at, self.taken_off["upto_ms"] + 1)
+
+    def note_taken_off(self, pair: dict, order: dict) -> None:
+        """1.155.51 (the third walk-through, 33): an order of a round still resting found withdrawn (monitor_pair) — on Predict's website,
+        as a rule: this mode closes a round's record before it withdraws its orders (``pair``: closed while the order was being
+        read, it was this mode). Marked on its record with when it left the account's list, once. Not one this mode never saw
+        there: a controller that ended on a ledger it could not write withdrew without the records (remove_unrecorded)."""
+        oid, now = str(order.get("id") or ""), self.now()
+        if (pair["phase"] != "active" or order.get("taken_off") or oid not in self.left_list and oid not in self.listed_ids
+                or self.withdrawing() or self.winding):
+            return  # (paused, or winding up: nothing is placed again, nothing to say)
+        order["taken_off"] = at = self.off_since(now) if oid in self.listed_ids else self.left_list[oid]  # (saved with what the look read: monitor_pair)
+        self.taken[oid] = (at, pair)
+        off = self.taken_off
+        if at > off["upto_ms"]:  # (else: among those the last notice said were being looked at — taken_off_unread)
+            off["since_ms"], off["last_ms"] = off["since_ms"] or now, now
+
+    def taken_off_unread(self) -> int:
+        """The orders of rounds still resting, by the records, that are off the account's list and whose own record has not been read since
+        (monitor_pair, two at a time: thousands withdrawn at once take the better part of half an hour) — most of them withdrawn with the ones found, a few filled."""
+        return sum(1 for pair in self.ledger.pending() if pair["phase"] == "active" for order in pair["orders"].values()
+                   if order["state"] == "open" and order.get("id") in self.left_list and order["id"] not in self.listed_ids)
+
+    def tell_taken_off(self, now_ms: int) -> None:
+        """The owner told that orders withdrawn on Predict's website are placed again by the settings, and what stops that: once no more
+        are found (TAKEN_OFF_QUIET_MS, TAKEN_OFF_MOST_MS), a notice every TAKEN_OFF_AGAIN_MS at the most. One of a wave (taken_off_unread):
+        with how many more are being looked at — those are not told of again."""
+        off = self.taken_off
+        if not off["since_ms"] or now_ms - off["said_ms"] < TAKEN_OFF_AGAIN_MS or (
+                now_ms - off["last_ms"] < TAKEN_OFF_QUIET_MS and now_ms - off["since_ms"] < TAKEN_OFF_MOST_MS):
+            return
+        if self.withdrawing() or self.winding:  # (paused meanwhile: nothing is placed again, nothing to say)
+            off.update(since_ms=0, upto_ms=now_ms)
+        elif self.blocked() or not self.account_at:
+            return  # (stopping: the next controller's to tell; or for a moment — the account signed in again, its orders not read yet: said after it)
+        elif self.notify(self.taken_off_text([pair for at, pair in self.taken.values() if at > off["upto_ms"]]), key="preopen:taken-off"):
+            off.update(since_ms=0, upto_ms=now_ms, said_ms=now_ms)
+        else:
+            off.update(since_ms=now_ms, last_ms=now_ms)  # (no chat took it: once more a while on)
+            return
+        self.taken = {oid: x for oid, x in self.taken.items() if now_ms - x[0] < core.DAY_MS}
+        self.keep_times(TAKEN_OFF_KEY, {k: off[k] for k in ("said_ms", "upto_ms")})
+
+    def taken_fate(self, pair: dict, strikes: dict[str, int], quoted: set[tuple[str, int]]) -> str:
+        """What becomes of a level somebody else withdrew an order of: "back" (placed again since), "soon" (it will be: supersedable's
+        rules, once its last reads are in), else why it is not (TAKEN_OFF_GONE). ``quoted``: the rounds the settings quote now."""
+        key, card, start = record_key(pair), str(pair.get("key") or ""), int(pair["start_ms"])
+        if (held := self.ledger.rows.get(key)) is not None and held is not pair and held["phase"] == "active":
+            return "back"
+        if has_fill(pair):
+            return "filled"
+        if core.protocol_refusal(window_of(pair)) and not self.settings.predict_protocol:
+            return "protocol"
+        if self.card_stopped(card, start):
+            return "stopped"
+        if self.frozen and self.frozen_window(window_of(pair)):
+            return "kept"
+        unread = 0 if pair.get("accounted") else 1
+        if start - self.now() < self.settings.timing(card).entry_cutoff * 1000 + unread * LATE_FILL_MS:
+            return "late"
+        if (card, start) not in quoted or int(pair.get("level") or 0) >= len(self.settings.levels_for(card)):
+            return "off"
+        return "spent" if strikes.get(key, 0) + unread >= MAX_ATTEMPTS else "soon"
+
+    TAKEN_OFF_GONE = {"filled": "所在的场次已经有成交", "late": "快开场了", "spent": f"同一档已经试满 {MAX_ATTEMPTS} 次", "off": "按现在的设置不挂",
+                      "protocol": "场次改走了 Predict 的新协议", "stopped": "那张卡今天到了自己的止损线", "kept": "所在的场次还留着按旧设置挂的单"}
+
+    def taken_off_text(self, pairs: list[dict]) -> str:
+        """The notice's words for these orders (each by its record): how many of them are placed again, and why the others are not. It promised
+        all of them (an independent read of 1.155.51): a round with its other side filled is never quoted again, that fill left unhedged."""
+        strikes = self.ledger.strikes()
+        quoted = {(rolling.key, start) for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept)}
+        fates = collections.Counter(self.taken_fate(pair, strikes, quoted) for pair in pairs)
+        n, back, soon, more = len(pairs), fates["back"], fates["soon"], self.taken_off_unread()
+        why = [(words, fates[fate]) for fate, words in self.TAKEN_OFF_GONE.items() if fates[fate]]
+        text = (f"ℹ️ 有 {n:,} 张预挂单被撤掉了，不是机器人撤的，多半是" + ("因为场次改走了 Predict 的新协议。" if fates["protocol"] == n else "你在 Predict 网站上撤的。")
+                + (f"另外 {more:,} 张也不在挂单列表里了，正在逐张核对。" if more else "") + "预挂还开着")
+        if soon == n:
+            text += "，核对完的会按设置陆续重新挂上（有成交的、快开场的场次不再挂）。" if more else "，几分钟内会按设置重新挂上。"
+        else:
+            text += "：" + "；".join(([f"{back:,} 张已经按设置重新挂上了"] if back else []) + ([f"{soon:,} 张几分钟内会按设置重新挂上"] if soon else [])
+                                    + ([f"{n - back - soon:,} 张不再挂（" + ("、".join(f"{words} {k:,} 张" for words, k in why) if len(why) > 1 else why[0][0]) + "）"] if why else [])
+                                    + (["正在核对的，能挂的会陆续重新挂上"] if more else [])) + "。"
+        if (soon or more) and (short := self.budget_problem()):
+            text += f"不过现在还挂不了：{short}，解决了才会挂。"
+        return text + ("\n不想让它再挂：发 /preopen pause（还挂着的也一起撤掉，恢复发 /preopen resume），或者在控制台关掉“开盘前预挂”" if back or soon or more else "")
+
+    def taken_off_line(self) -> str:
+        """...and the status's line of them, for a day."""
+        now = self.now()
+        if not (day := [at for at, _ in self.taken.values() if now - at < core.DAY_MS]):
+            return ""
+        return (f"\n不是机器人撤的预挂单：近 24 小时 {len(day):,} 张（最近一次 {day_hms(max(day), now)}，多半是在 Predict 网站上撤的）"
+                + ("" if self.blocked() or self.winding else "；预挂开着，撤掉的会按设置重新挂（有成交的、快开场的场次除外），不想再挂就发 /preopen pause"))
+
+    def parked_rounds(self) -> list[tuple[str, int, dict]]:
+        """The rounds set aside for a while, each once — by its level that waits the shortest: (key, until when, the candidate)."""
+        first: dict[str, tuple[str, int, dict]] = {}
+        for key, (at, c) in sorted(self.parked.items(), key=lambda kv: kv[1][0]):
+            first.setdefault(key.split("@")[0].split("#")[0], (key, at, c))
+        return list(first.values())
+
+    def queued_keys(self) -> list[str]:
+        """The keys of the candidates queued to be placed now (the ones set aside for a while are ``parked``'s)."""
+        return [key for _, key, _ in self.queue._queue]
 
     def check(self) -> str:
         """/preopen check: what is wrong now, in one message — the cooldown and the 429s, the account snapshot, why nothing
         new is placed, the stock cards held, the cards their own loss line stopped today (1.155.24), the candidates waiting, the
         pairs not cleared long after their cancel time, the orders in doubt, the last problems."""
         now = self.now()
-        hms = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S")
+        hms = lambda ms: day_hms(ms, now)
         hold = (self.hold() or self.budget_problem()) if self.alive else ""
         cooldown = self.cooldown()
         limited = [t for t in self.limited_at if now - t <= core.DAY_MS]
@@ -5526,26 +5768,26 @@ class Controller:
         lines = [f"开盘前预挂体检 {hms(now)}：{'有问题' if problems else '正常'}" + ("" if self.alive else f"；本模式已停止：{self.error}")]
         lines.append(f"限流：{cooldown or '没有冷却'}；24 小时内触发 {len(limited)} 次" + (f"，最近 {hms(limited[-1])}" if limited else ""))
         lines.append(f"账户快照：{'还没读到' if not self.account_at else str((now - self.account_at) // 1000) + ' 秒前'}；余额 {self.balance:.2f}U，"
-                     f"账户挂单占用 {self.open_reserved:.2f}U，本模式预留 {self.risk():.2f}U（{f'限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '不设上限'}）"
+                     f"账户挂单占用 {self.open_reserved:.2f}U，本模式预留 {self.risk():.2f}U（{f'限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '不设上限'}）"
                      + (f"；另有 {self.unmanaged} 笔两个策略都没记录的挂单：" + "；".join(self.unmanaged_detail) + ("…" if self.unmanaged > len(self.unmanaged_detail) else "")
                         if self.unmanaged else ""))
-        lines.append(f"新挂：{hold or '正常'}；队列 {self.queue.qsize()} 场，等候 {len(self.parked)} 场"
-                     + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
+        lines.append(f"新挂：{hold or '正常'}；队列 {rounds_text(self.queued_keys())}，等候 {rounds_text(self.parked)}"
+                     + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, at, c in self.parked_rounds()[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
         if unguarded := self.unguarded_text():
             lines.append(unguarded)
         if card_line:
             lines.append(card_line)
-        lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{len(stuck)} 场"
-                     + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in stuck[:5]) if stuck else ""))
-        waiting = self.settle_waiting(now)
+        lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{rounds_text(map(record_key, stuck))}"
+                     + ("：" + "；".join(f"{p.get('name') or p['slug']}（{'/'.join(o['state'] for o in p['orders'].values())}，{p.get('reason') or '?'}）" for p in one_a_round(stuck)[:5]) if stuck else ""))
+        waiting = one_a_round(whole := self.settle_waiting(now))
         if waiting:  # 1.154.81: filled, read final, Predict not done with the market yet — no problem till SETTLE_WAIT_MAX_MS past the end
-            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{len(waiting)} 场："
+            lines.append(f"等 Predict 结算（有成交、两边已读完，等 Predict 把市场写成已结算；超过结束后 {SETTLE_WAIT_MAX_MS // 3600_000} 小时才算有问题）：{rounds_text(map(record_key, whole))}："
                          + "；".join(settle_wait_text(p, now) for p in waiting[:5]) + ("…" if len(waiting) > 5 else ""))
         if refusal := self.refusal_line():
             lines.append(refusal)
-        lines.append(f"状态未知的订单：{len(unknown)} 张" + ("：" + "；".join(f"{p.get('name') or p['slug']} {s}" for p, s in unknown[:5]) if unknown else ""))
+        lines.append(f"状态未知的订单：{len(unknown)} 张" + ("：" + "；".join(f"{p.get('name') or p['slug']} 买{SIDE_WORDS.get(s, s)} {core.cents(float(p.get('price') or 0))}" for p, s in unknown[:5]) if unknown else ""))
         lines.append(self.bulk_line())
         lines.append("最近 10 分钟的问题：" + ("；".join(f"{hms(t)} {e}" for t, e in recent[-5:]) if recent else "无"))
         return "\n".join(lines)
@@ -6188,6 +6430,31 @@ class Controller:
             return ""
         return f"，每页 {got} 张" + ("" if got >= asked else f"（LIVE_ORDERS_PAGE={asked} 没生效：Predict 每页最多给 {got} 张）")
 
+    def pages_remedy(self, client: Any) -> str:
+        """1.155.50: what the owner can do about more open orders than one read of the account takes: a larger page, where Predict gives
+        one (150 at the most, whatever is asked), else fewer orders."""
+        import live
+        asked, got = int(getattr(client, "ORDERS_PAGE", 50) or 50), int(self.account_page_rows or 0)
+        larger = asked < live.PREDICT_PAGE_MAX and not 0 < got < asked
+        return (f"把 Railway 的 LIVE_ORDERS_PAGE 从 {asked} 改成 {live.PREDICT_PAGE_MAX}，或者" if larger else "") + "少开几张卡、少几档"
+
+    def pages_cut(self, client: Any, rows: int, pages: int, which: str = "") -> str:
+        """1.155.50: the account's list not read to its end — the pages one read takes were not enough (PredictApi.paged): why nothing
+        new is placed, and what to do. It said 分页未读取完整 and neither. (Within the 120 characters the standstill's notice quotes.)"""
+        return (f"{which}挂单太多，一次读不完，先不挂新单：读了 {rows:,} 张、{pages:,} 页（最多 {int(getattr(client, 'ORDERS_PAGES_MAX', 0) or 0):,} 页）还没到底。"
+                + self.pages_remedy(client))
+
+    def pages_watch(self, client: Any, rows: int, pages: int, which: str = "") -> None:
+        """1.155.50: the open orders near what one read takes (PAGES_NEAR of its pages): told ahead — past it every placement stops, and
+        nothing said so before it did (12-18: 506 pages of the 600 there were). ``which``: "新协议的", the new protocol's own list, read
+        right after the legacy one (whose word stands unless this one is near its end too)."""
+        most = int(getattr(client, "ORDERS_PAGES_MAX", 0) or 0)
+        near = most if most and pages >= PAGES_NEAR * most else 0
+        self.pages_near = near or (self.pages_near if which else 0)
+        if near:
+            self.notify(f"⚠️ 开盘前预挂：账户{which}挂单已有 {rows:,} 张、{pages:,} 页，快到一次能读完的 {most:,} 页了。超过以后读不完账户，就不再挂新单（挂着的照样到点撤）。"
+                        f"现在就能做的：{self.pages_remedy(client)}", key="preopen:pages")
+
     def account_interval_s(self) -> float:
         """How often the account snapshot is read: the poll, or ACCOUNT_PAGE_S a page when the open orders fill more pages
         than that allows (1.134.1: 23 pages every five seconds was most of the request volume)."""
@@ -6227,11 +6494,11 @@ class Controller:
         side_usd = self.settings.side_usd if side_usd is None else side_usd
         limit = self.settings.max_open_usd  # 0: none (1.132.3) — the balance (one pair's worth) and the per-order cap still hold
         if limit and (reserved := self.risk()) + pair_usd > limit + 1e-9:  # (1.155.46, OPT-002: a walk of every record not accounted — one, not another for the words)
-            return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:g}U，限额 {limit:g}U（PREOPEN_MAX_OPEN_USD）"
+            return f"预挂资金上限不足：已预留 {reserved:.2f}U，再挂一场双边要 {pair_usd:.12g}U，限额 {limit:.12g}U（PREOPEN_MAX_OPEN_USD）"
         if (usable := self.usable_balance()) < pair_usd:  # 1.130.5: the account's open orders are each their own allowance (the money is taken at a match): one pair's worth is enough
-            return f"可用USDT {usable:.2f}U 不够一场双边（{pair_usd:g}U）"
+            return f"可用USDT {self.usable_words(usable, '{:.2f}U')} 不够一场双边（{pair_usd:.12g}U）"
         if side_usd > self.owner.config.live_max_order_usd:
-            return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:g}U"
+            return f"LIVE_MAX_ORDER_USD 小于每边 {side_usd:.12g}U"
         return ""
 
     def card_hold(self, rolling: Any) -> str:
@@ -6358,6 +6625,8 @@ class Controller:
         # backlog). A request that would go out on the cooling key is refused by that key's own client (PredictApi.call and send: its
         # blocked_until); with no further key ready the borrowed key's too, here, as before. Cancels never pass here (POST /orders only)
         if why := self.blocked() or ("" if self.more_ready() else self.cooldown()):
+            if why == self.withdrawing():
+                self.stop_words = core.clean_error(why)
             return why
         digest = str(signed_of(body).get("hash") or "").lower()  # (1.155.38: a Predict-protocol body is not wrapped in data)
         pair = self.ledger.holder(digest)  # (by the hash index: this walked every record, four times a pair — Audit PRE-LEDGER-GROWTH)
@@ -6387,12 +6656,12 @@ class Controller:
         # then); a side already out is withdrawn, as at any of these gates
         price, shares = pair_quote(pair)
         if price and shares and (usable := self.usable_balance()) < 2 * price * shares - 1e-9:
-            return f"可用USDT {usable:.2f}U 不够一场双边（{2 * price * shares:g}U），不再发送"
+            return f"可用USDT {self.usable_words(usable, '{:.2f}U')} 不够一场双边（{2 * price * shares:g}U），不再发送"
         # 1.155.18 (the sixth outside audit, P2-10): ...and the per-order cap and the market's bids against the balance, as the queue judged
         # them (budget_problem, room_problem) — LIVE_MAX_ORDER_USD lowered, or a snapshot with a smaller balance applied, while the
         # requests waited their turn: sent all the same, past the cap, or into Predict's invalidation of the market's bids past the balance
         if price and shares and price * shares > float(self.owner.config.live_max_order_usd) + 1e-9:
-            return f"每边 {price * shares:g}U 超过 LIVE_MAX_ORDER_USD {float(self.owner.config.live_max_order_usd):g}U，不再发送"
+            return f"每边 {price * shares:g}U 超过 LIVE_MAX_ORDER_USD {float(self.owner.config.live_max_order_usd):.12g}U，不再发送"
         if why := self.room_problem(pair, 0.0):  # (the pair's own orders, on their way, among the market's bids: market_bids' pending)
             return why + "，不再发送"
         return ""
@@ -6412,6 +6681,15 @@ class Controller:
             with contextlib.suppress(Exception):
                 spent += float(besides("preopen", at))
         return balance - spent
+
+    def usable_words(self, usable: float, form: str) -> str:
+        """usable_balance as a hold's reason words it (``form``: an amount's own). 1.155.50 (the second walkthrough): with the fills
+        learned since the balance was read past what it read — the read is minutes old with thousands of orders open, and what the
+        wins paid out since is not in it — it said 可用USDT -30.25U, 超过余额 $-30."""
+        if usable >= 0:
+            return form.format(usable)
+        balance = float(self.balance)
+        return f"{form.format(0)}（上次读到 {form.format(balance)}，之后的成交又用掉 {form.format(balance - usable)}，读到新余额再挂）"
 
     def spent_since(self, since_wall_ms: float) -> float:
         """USDT this mode's fills learned after ``since_wall_ms`` (the wall clock's ms) took — apply_fill's log, newest first."""
@@ -6466,7 +6744,7 @@ class Controller:
             if self.alive and (why := self.hold()):
                 out["hold"] = str(why)
         if self.error:
-            out["error"] = str(self.error)[:300]
+            out["error"] = self.error_text()[:300]
         with contextlib.suppress(Exception):
             out["reconcile"] = {"found": len(self.recon.found), "line": self.recon.line(self.reconciling()).strip()}
         return out
@@ -6580,16 +6858,19 @@ class Controller:
                 self.account_page_rows = full
             pages_read = asked or -(-len(rows) // page)
             if not client.orders_complete:
-                raise core.RemoteError(f"账户挂单分页未读取完整（读了 {len(rows)} 条、{pages_read} 页仍没到底，上限 {getattr(client, 'ORDERS_PAGES_MAX', '?')} 页），暂停新增订单")
+                raise core.RemoteError(self.pages_cut(client, len(rows), pages_read))
             self.account_pages = max(1, pages_read)
+            self.pages_watch(client, len(rows), pages_read)
             if v2 := self.v2_reads():
                 # 1.155.38: Predict's new protocol lists its open orders apart (GET /v2/orders; /v1's list has none of them) — read on the
                 # mode's own key, whole or not at all, each in /v1's shape (v2_row): its bids among the money reserved, its rows matched
                 # to the records by hash, its fills applied, as the legacy rows are
                 own = self.snapshot_client()
                 listed = await own.predict_orders("OPEN")
+                pages_v2 = int((getattr(own, "paged_stats", None) or {}).get("/v2/orders", (0, 0))[0] or 0)
                 if not getattr(own, "predict_orders_complete", True):
-                    raise core.RemoteError(f"新协议账户挂单分页未读取完整（读了 {len(listed)} 条），暂停新增订单")
+                    raise core.RemoteError(self.pages_cut(own, len(listed), pages_v2, "新协议的"))
+                self.pages_watch(own, len(listed), pages_v2, "新协议的")
                 rows = [*rows, *(v2_row(r) for r in listed if isinstance(r, dict))]
             await self.give_way()  # 1.154.23: the digest below holds the loop a tenth of a second and more — after the rule taker's seconds
             other = self.unmanaged_rows(rows)
@@ -6631,7 +6912,11 @@ class Controller:
         async with self.account_lock:
             self.unmanaged, self.open_reserved, self.balance, self.unmanaged_detail = unmanaged, reserved, balance, detail
             self.balance_wall = balance_wall
-            self.listed_ids = {str(r.get("id")) for r in rows}
+            listed = {str(r.get("id")) for r in rows}
+            self.left_list.update(dict.fromkeys(self.listed_ids - listed, self.off_since(fetched)))
+            while self.left_list and (old := next(iter(self.left_list.items())))[1] < fetched - LEFT_LIST_MS:
+                del self.left_list[old[0]]
+            self.listed_ids = listed
             self.account_rows, self.account_v2 = rows, v2
             by_hash = {digest: r for r in rows if (digest := live.order_hash_of(r))}
             filled: list[dict] = []  # 1.154.42: the pairs a fill (1.154.85: or an order's id) was read for, saved in one transaction below — a commit each before (a disk wait each, under the lock, on the event loop)
@@ -6849,6 +7134,7 @@ class Controller:
                         pair["cancel_ms"] = cancel_ms
                         changed[pair["slug"]] = pair
                     self.resumed += 1
+                    self.resumed_windows.add(window_of(pair))
                     if how:
                         self.kept[str(pair["slug"])] = (how, int(pair.get("created_ms") or 0))
                         if how == "ladder":
@@ -6963,9 +7249,9 @@ class Controller:
         """The way out: the orders are withdrawn when the mode is switched off or crashed; they stay on the book when the
         process is stopping or the owner restarts the mode for a settings change (keep_on_stop) — the signed expiry is the
         backstop, and the next controller takes them over (adopt)."""
-        resting = sum(1 for p in self.ledger.rows.values() if p["phase"] == "active")
+        resting = [record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"]
         if self.owner.stopping.is_set() or self.keep_on_stop:
-            LOG.info("开盘前预挂：%d 场挂单留在簿上（签名到期兜底，重启后接管）", resting)
+            LOG.info("开盘前预挂：%s挂单留在簿上（签名到期兜底，重启后接管）", rounds_text(resting))
             return
         if (not resting and not any(removable_ids(p) for p in self.ledger.rows.values() if p["phase"] != "closed")
                 and not self.unknown_orders(self.now())):  # (1.155.14, A3: an order known by its hash alone may rest too — stop_unknown)
@@ -7086,7 +7372,8 @@ class Controller:
         if full:
             self.full_scan_ms = self.now()
         if why := self.cooldown():
-            self.scan_note = f"{hms(self.now())} 没扫：{why}"
+            self.scan_note_ms = self.now()
+            self.scan_note = f"{hms(self.scan_note_ms)} 没扫：{why}"
             return
         st = self.scan_state
         st.update(reads=0, asked=0, found=0, deferred=0, pending=0, stopped="", probed=0, answered=0, failed="", passed=0, past=self.goes_past())
@@ -7115,7 +7402,8 @@ class Controller:
             if self.apart_task is not None:
                 self.apart_task.cancel()
                 self.apart_task = None
-            self.scan_note = (f"{hms(self.now())} 探 {st['probed']} 卡、读 {st['asked']} 场，找到 {st['found']} 档"
+            self.scan_note_ms = self.now()
+            self.scan_note = (f"{hms(self.scan_note_ms)} 探 {st['probed']} 卡、读 {st['asked']} 场，找到 {st['found']} 档"
                               + (f"，还有 {st['deferred']} 场下次再读" if st["deferred"] else "") + (f"，{st['pending']} 档在等撤单核对" if st["pending"] else "")
                               + (f"；停在 {st['stopped']}" if st["stopped"] else ""))
 
@@ -7434,7 +7722,7 @@ class Controller:
             if probe:
                 self.scanned_ms = self.now()
             if market is None:
-                return self.listing_missed(slug, asked_ms) if probe else self.note_skipped(slug, "已发布的场次读不到（404）")
+                return self.listing_missed(slug, asked_ms) if probe else self.note_skipped(slug, SKIPPED_UNREAD)
             if not (wanted := self.wanted_levels(slug, start, self.ledger.strikes(), st, rolling.key)):
                 return
             if probe:
@@ -7500,7 +7788,7 @@ class Controller:
                 continue
             self.read_answered(slug, st)
             if market is None:  # a window known listed answers 404: not asked again for a minute
-                self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
+                self.skipped[slug], self.skipped_at[slug] = SKIPPED_UNREAD, self.now()
                 continue
             if not again or (wanted := self.wanted_levels(slug, start, strikes, st, rolling.key)):  # (asked beside the passes too: not queued twice)
                 self.enqueue(market, slug, wanted, attempts, st)
@@ -7557,7 +7845,7 @@ class Controller:
                 self.read_answered(slug, st)
                 market = task.result()
                 if market is None:  # a window known listed answers 404: not asked again for a minute
-                    self.skipped[slug], self.skipped_at[slug] = "已发布的场次读不到（404）", self.now()
+                    self.skipped[slug], self.skipped_at[slug] = SKIPPED_UNREAD, self.now()
                     continue
                 if slug not in again or (wanted := self.wanted_levels(slug, start, strikes, st, rolling.key)):  # (asked beside the passes too: not queued twice)
                     self.enqueue(market, slug, wanted, attempts, st)
@@ -7596,11 +7884,14 @@ class Controller:
             else:
                 self.note_skipped(slug, why)
             return
+        self.skipped.pop(slug, None)  # 1.155.51: hung after all (when it was last asked, skipped_at, stays): the status named it for days
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
         self.move(aside)
         self.requoted += len(aside)
+        if aside:
+            self.requoted_windows.add(slug)
         for key, level, price, shares in wanted:
             self.queued.add(key)
             st["found"] += 1
@@ -7690,22 +7981,33 @@ class Controller:
 
     def protocol_skipped(self, slug: str) -> None:
         """1.155.36: a listed window on Predict's new protocol — not placed (note_skipped), counted by its series (core.protocol_skip: /preopen's
-        and /diag's 新协议 line) and, the first time its series is seen, told to the owner (a must-notice: LiveBot.LIVE_NOTE_MUST)."""
+        and /diag's 新协议 line, and the owner's notice the first time its series is seen: LiveBot.live_protocol_note)."""
         self.note_skipped(slug, core.PROTOCOL_WORDS)
-        if text := core.protocol_skip(slug, "预挂", self.now()):
-            send = getattr(self.owner, "live_notify", None)
-            if callable(send):
-                with contextlib.suppress(Exception):
-                    send(text, key="predict:protocol")
+        core.protocol_skip(slug, "预挂", self.now())
 
     def note_skipped(self, slug: str, why: str) -> None:
         """A listed window not placed, and why (the status's 没挂的已发布场次; asked again SKIP_RETRY_MS on). 1.155.18 (the sixth outside audit,
         P2-16): past SKIPPED_KEEP the oldest half let go — every listing passed over was kept for good on a process up for weeks."""
         self.skipped[slug], self.skipped_at[slug] = why, self.now()
-        if len(self.skipped) > SKIPPED_KEEP:
-            for old in list(self.skipped)[:len(self.skipped) - SKIPPED_KEEP // 2]:
+        if len(self.skipped_at) > SKIPPED_KEEP:
+            for old in list(self.skipped_at)[:len(self.skipped_at) - SKIPPED_KEEP // 2]:
                 self.skipped.pop(old, None)
                 self.skipped_at.pop(old, None)
+
+    def skipped_line(self) -> str:
+        """The status's 没挂的已发布场次: the three latest reasons, each once, with the latest windows it holds for (1.155.51: the three latest
+        windows, each by the digits of its start and with the whole reason — on the new protocol the same long sentence three times; and the
+        windows of the last days, long begun, were named and counted with those still to come, one with an order resting too)."""
+        now, by, named = self.now(), {}, {}
+        for slug in sorted(reversed(self.skipped), key=lambda s: -self.skipped_at.get(s, 0)):
+            card, start = next(((c, at) for c in core.preopen_cards() if (at := c.start_of(slug)) is not None), (None, 0))
+            if card is not None and start <= now:
+                del self.skipped[slug]
+            elif not any(row["phase"] == "active" for row in self.ledger.window_rows(slug)) and ((why := self.skipped[slug]) in by or len(by) < 3):
+                by.setdefault(why, []).append(slug)
+                named[slug] = f"{card.key} {when(start, now)}" if card is not None else slug
+        return ("\n没挂的已发布场次：" + "；".join("、".join(named[s] for s in slugs[:3]) + (f" 等 {len(slugs)} 场" if len(slugs) > 3 else "") + f"：{why}"
+                                         for why, slugs in by.items())) if by else ""
 
     async def place_pair(self, c: dict) -> str:
         """The pair for a queued candidate: "" when done with it (placed, refused, or not this window's any more), "held"
@@ -7905,8 +8207,9 @@ class Controller:
             # pair's, in memory and in the file — the new orders rested on Predict with nothing to withdraw them at their
             # cancel time, their money not reserved. Kept, it is closed and released below (nothing of it went out) and the
             # window quoted again under a new attempt (supersedable; a free withdrawal is no strike)
-            self.error = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")
-            why = self.error  # (1.155.43: a delete the file refuses says its own)
+            why = next((o["error"] for o in pair["orders"].values() if o.get("error")), "")  # (1.155.43: a delete the file refuses says its own)
+            if not why or why != self.stop_words:
+                self.error = why  # (1.155.50: not the owner's own pause or a loss line — the state's own words, gone with it; this stayed after a resume)
             self.drop(pair["slug"])
             LOG.warning("开盘前预挂 %s 没有发出：%s", pair["slug"], why)
             return ""
@@ -7963,7 +8266,7 @@ class Controller:
             why = core.clean_error(error) or type(error).__name__
             kept = self.allowance_cache.get(exchange)  # (there: a read beside is begun only to keep one fresh)
             age = f"{max(0, self.now() - kept[0]) // 60_000} 分钟前" if kept else "之前"
-            self.allowance_notes[exchange] = (f"授权额度：{hms(self.now())} 后台重读没成（{why}），先按 {age}读到的挂；"
+            self.allowance_notes[exchange] = (f"授权额度：{core.stamp(self.now())} 后台重读没成（{why}），先按 {age}读到的挂；"
                                               f"超过 {ALLOWANCE_STALE_MS // 60_000} 分钟还没读成，挂单前就停下来等链上读数")
             LOG.warning("开盘前授权额度后台重读没成（%s）：%s；先按 %s读到的挂", exchange, why, age)
         task.add_done_callback(done)
@@ -8494,7 +8797,12 @@ class Controller:
             self.apply_fill(order, row, pair)
             if final_order(row):
                 self.ended(order, pair)  # its last word only LATE_FILL_MS after it was seen ended: "removed" till then, and read again (Audit PRE-LATE-FILL)
-                if order["filled"] <= 0:
+                withdrawn = (str(row.get("status") or "").upper() in WITHDRAWN_STATUSES
+                             and (not pair_v2(pair) or str(row.get("statusReason") or "").upper() in PREDICT_OWN_REASONS))
+                if order["filled"] > 0:
+                    if withdrawn:
+                        self.note_taken_off(pair, order)  # (partly filled, its rest withdrawn: one of those taken off as well)
+                else:
                     rejected = True
                     # 1.155.41: ...and on Predict's new protocol an order the book itself closed. There a post-only order that
                     # would cross is answered 201 and closed right after as CANCELLED with statusReason REJECTED_POST_ONLY — no
@@ -8514,6 +8822,8 @@ class Controller:
                         order["refused_ctx"] = ctx = self.refusal_context(pair, order)  # 1.154.81: the market's bids and the balance then
                         self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
                         self.refusals.append(ctx)
+                    elif withdrawn:
+                        self.note_taken_off(pair, order)
         if read:
             # Audit PRE-MONITOR-SAVES: saved only when a record was read (a fill or a final state may have changed). checked_ms
             # is pacing only (the same dict sits in ledger.rows, so the next look is paced from memory; after a restart a
@@ -8535,6 +8845,27 @@ class Controller:
         return sum(1 for p in self.ledger.rows.values() if p["phase"] != "closed" and now_ms < (int(p.get("expires") or 0) * 1000 or int(p.get("start_ms") or 0))
                    for o in (p.get("orders") or {}).values() if not o.get("id") and o.get("state") in {"unknown", "placing"})
 
+    def unsure_said(self, result: dict) -> str:
+        """What a withdrawal's answers left unsaid (remove_pairs' result), "" for nothing."""
+        # 1.155.10 (outside audits, 12-04: A R01): the ids Predict's answer left out of both its lists (unanswered: one try, the
+        # few) — neither removed nor said gone, they may rest. They were counted as neither: a stop whose answers named none of
+        # its orders came back green (its pre-open line empty), the orders still up — and on a crashed controller nothing asks
+        # again before their signed expiry. /live cancel account, the orphan sweep and the rule taker's withdrawal count them
+        k = len(result.get("unanswered") or [])
+        return "" if not k else (f"{k} 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；"
+                                 + ("本模式的撤单循环稍后接着撤）" if self.alive else "各自到期前仍可能挂着；重新打开预挂会接着撤，或再发一次）"))
+
+    def left_said(self, result: dict) -> str:
+        """What a few orders' withdrawal here and now (cancel_many's result) left on the book, and why; "" for nothing. Read by the
+        stop's verdict as well ("没撤成": LiveBot.live_cancel_failed)."""
+        missed, silent = len(result["failed"]) + len(result["left"]), self.unsure_said(result)
+        if not missed:
+            return ("预挂单有 " if self.alive else "预挂模式已停止：") + silent if silent else ""
+        why = result["errors"][-1] if result["errors"] else "没发出"
+        if not self.alive:
+            return f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" + (f"；{silent}" if silent else "")
+        return f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤" + (f"；{silent}" if silent else "")
+
     async def withdraw_all(self, reason: str) -> str:
         """An operator's withdrawal of this mode's orders (the pause, /live cancel, the emergency stop), the pause already set
         by the caller (1.141.0): a few withdrawn here and now; a book of more than BULK_MIN_IDS left to the cancellation
@@ -8549,15 +8880,6 @@ class Controller:
             what = (f"{k} 张下单结果未知（没有订单号，这次撤不到：可能没下成，也可能还挂着；"
                     + ("本模式按哈希接着核对，查到就撤）" if self.alive else "按哈希核对一次，查到就撤，查不到的各自到期前仍可能挂着）"))
             return f"{text}；另有 {what}" if text else (f"预挂单有 {what}" if self.alive else f"预挂模式已停止：{what}")
-
-        def unsure(result: dict) -> str:
-            # 1.155.10 (outside audits, 12-04: A R01): the ids Predict's answer left out of both its lists (unanswered: one try, the
-            # few) — neither removed nor said gone, they may rest. They were counted as neither: a stop whose answers named none of
-            # its orders came back green (its pre-open line empty), the orders still up — and on a crashed controller nothing asks
-            # again before their signed expiry. /live cancel account, the orphan sweep and the rule taker's withdrawal count them
-            k = len(result.get("unanswered") or [])
-            return "" if not k else (f"{k} 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；"
-                                     + ("本模式的撤单循环稍后接着撤）" if self.alive else "各自到期前仍可能挂着；重新打开预挂会接着撤，或再发一次）"))
         n = sum(len(removable_ids(p)) for p in self.ledger.rows.values() if p["phase"] != "closed")
         if n <= BULK_MIN_IDS or not self.alive:
             # Audit PRE-PAUSE-STRIKES: an operator's stop is not the window's doing, so the resting pairs withdrawn here and
@@ -8584,26 +8906,19 @@ class Controller:
             # to remove: the order is gone) and an id its answer left out are not — the ledger still says "open" for those
             # until the reconcile reads them, so a recount of removable_ids here would turn an ordinary stop red. The same
             # requests go out as before; only the reply changes (the stop, /preopen pause and /live cancel all print it).
-            result = await self.cancel_all(reason)
-            missed = len(result["failed"]) + len(result["left"])
-            silent = unsure(result)
-            if not missed:
-                return named(("预挂单有 " if self.alive else "预挂模式已停止：") + silent if silent else "")
-            why = result["errors"][-1] if result["errors"] else "没发出"
-            if not self.alive:
-                return named(f"预挂模式已停止：还有 {missed} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" + (f"；{silent}" if silent else ""))
-            return named(f"预挂单还有 {missed} 张没撤成（{why}）：本模式的撤单循环稍后接着撤" + (f"；{silent}" if silent else ""))
+            return named(self.left_said(await self.cancel_all(reason)))
         if not self.alive:  # 1.141.1: no loop to leave them to — here, for DEAD_WITHDRAW_S at most (the command waits)
             result = await self.cancel_all(reason, deadline_s=DEAD_WITHDRAW_S)
             # 1.155.10 (outside audits, 12-04: A R01): counted from the removals' own answer, as above — a recount of removable_ids
             # took an order Predict answered "noop" for (gone already; the ledger says "open" until the reconcile reads it) for one
             # not withdrawn: a stop red over orders long gone. One left out of the answers is 结果未知 (unsure)
-            left, silent = len(result["failed"]) + len(result["left"]), unsure(result)
+            left, silent = len(result["failed"]) + len(result["left"]), self.unsure_said(result)
             gone = n - left - len(result.get("unanswered") or [])
             if not left and not silent:
                 return named(f"预挂模式已停止：{n} 张预挂单已撤")
+            why = result["errors"][-1] if result["errors"] else "没发出"  # (1.155.50: said here, as for the few — the whole status page under the answer said it)
             return named(f"预挂模式已停止：{DEAD_WITHDRAW_S} 秒内撤了 {gone} 张"
-                         + (f"，还有 {left} 张没撤成（各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
+                         + (f"，还有 {left} 张没撤成（{why}；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）" if left else "") + (f"；{silent}" if silent else ""))
         return named(f"正在分批撤 {n} 张预挂单（{self.remove_limit().text()}），/preopen 看进度")
 
     async def cancel_many(self, pairs: list[dict], reason: str, free: bool = False, deadline_s: float | None = None,
@@ -8824,7 +9139,7 @@ class Controller:
 
     def results_awaited(self, now_ms: int) -> int:
         """The windows with fills whose result is still to be booked (awaiting_result)."""
-        return sum(1 for p in self.ledger.pending() if awaiting_result(p, now_ms))
+        return len({window_of(p) for p in self.ledger.pending() if awaiting_result(p, now_ms)})  # (1.155.50: rounds, as said — it counted the levels)
 
     def wound_up(self, now_ms: int) -> bool:
         """Winding down: done once nothing of this mode can rest and the withdrawn orders' fills are read (rest_cleared) —
@@ -9349,7 +9664,7 @@ class Controller:
         if lately and minutes >= 1.5:
             parts.append(f"最近 {minutes:.0f} 分钟 {len(lately)} 张、{len(set(lately))} 场（每分钟 {len(lately) / minutes:.0f} 张 ≈ {len(set(lately)) / minutes:.1f} 场）")
         if self.fastest[0]:
-            parts.append(f"本次启动后最快的一分钟 {self.fastest[0]} 张（{hms(self.fastest[1])}）")
+            parts.append(f"本次启动后最快的一分钟 {self.fastest[0]} 张（{day_hms(self.fastest[1], now)}）")
         key = str(getattr(self.api, "api_key", "") or "")
         pacer = core.PREDICT_PACERS.get(key)
         own = bool(key) and key != str(getattr(self.owner.config, "predict_api_key", "") or "")
@@ -9692,7 +10007,7 @@ class Controller:
         key = self.speed_key()
         now_pace = core.predict_rate(key)
         steps, marks = state.get("steps") or [], "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮"
-        lines = [f"🧪 预挂专用 Key 测速（{hms(int(state.get('began_ms') or self.now()))} 开始，用时 {max(1, round(float(state.get('took') or 0) / 60))} 分钟；"
+        lines = [f"🧪 预挂专用 Key 测速（{day_hms(int(state.get('began_ms') or self.now()), self.now())} 开始，用时 {max(1, round(float(state.get('took') or 0) / 60))} 分钟；"
                  f"读的是{state.get('reads') or '——'}，排在预挂自己的请求后面）"]
         held = [s for s in steps if s["verdict"] == "held"]
         refused = next((s for s in steps if s["verdict"] == "refused"), None)
@@ -9763,7 +10078,7 @@ class Controller:
         state = self.speed_state
         done = "、".join(f"{s['pace']} {'通过' if s['verdict'] == 'held' else '被拒绝' if s['verdict'] == 'refused' else '别的 Key 被拒绝' if s['verdict'] == 'elsewhere' else '没测成'}"
                         for s in state.get("steps") or ())
-        return (f"{hms(int(state.get('began_ms') or self.now()))} 开始，要测每分钟 " + "、".join(str(p) for p in state.get("paces") or ()) + " 次这几档"
+        return (f"{day_hms(int(state.get('began_ms') or self.now()), self.now())} 开始，要测每分钟 " + "、".join(str(p) for p in state.get("paces") or ()) + " 次这几档"
                 + (f"；已完成：{done}" if done else "") + (f"；现在：{state['note']}" if state.get("note") else ""))
 
     def speed_start(self, top: int = 0) -> tuple[Any, str]:
@@ -9797,7 +10112,7 @@ class Controller:
         """/preopen 测速 停: the test under way ended, the key's pace as configured at once."""
         task = self.speed_task
         if task is None or task.done():
-            return "现在没有在跑的测速。" + (f"上次（{hms(int(SPEED_LAST['at']))}）：{SPEED_LAST['line']}" if SPEED_LAST.get("line") else "")
+            return "现在没有在跑的测速。" + (f"上次（{day_hms(int(SPEED_LAST['at']), self.now())}）：{SPEED_LAST['line']}" if SPEED_LAST.get("line") else "")
         self.speed_state["ended"] = "手动停止"
         core.PREDICT_RATE_TEST.pop(self.speed_key(), None)
         core.predict_pacer(self.speed_key())
@@ -9883,7 +10198,9 @@ class Controller:
             yielding = self.yielding() > 0  # 1.154.23: the housekeeping after the rule taker's seconds (the cancels at their time go on)
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
                 self.stuck_checked_ms = now
-                self.check_stuck(now)
+                self.say_one(self.check_stuck, now)
+            if not self.say_one(self.tell_taken_off, now):
+                self.taken_off["since_ms"] = 0  # (told with the next ones found: not tried at every turn)
             self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
             self.check_card_stops(now)  # 1.155.24: ...and each card's own (card_stopped: due withdraws that card's windows of the day below)
             due = self.due(now)
@@ -9952,8 +10269,8 @@ class Controller:
                 waiting = self.results_awaited(now)
                 if not self.wound_told:  # (said when the orders are off the book, as before — not hours later, when the last result is in)
                     self.wound_told = True
-                    unread = sum(1 for p in self.ledger.rows.values() if not p.get("accounted") and any(not order_verified(o) for o in p["orders"].values()))
-                    self.notify(f"✅ 开盘前预挂已关闭：本模式的挂单已全部撤完" + (f"（{unread} 场的成交还没核对完，下次开启时接着核对）" if unread else "")
+                    unread = [record_key(p) for p in self.ledger.rows.values() if not p.get("accounted") and any(not order_verified(o) for o in p["orders"].values())]
+                    self.notify(f"✅ 开盘前预挂已关闭：本模式的挂单已全部撤完" + (f"（{rounds_text(unread)}的成交还没核对完，下次开启时接着核对）" if unread else "")
                                 + (f"；还有 {waiting} 场有成交、等结果：出结果后照常结算入账，都结算完本模式才停" if waiting else "")
                                 + (f"；{owed}还没写进数据库，写进去后本模式才停" if (owed := self.ledger.owed_text()) else ""), key="preopen:wound")
                 if not waiting and not self.ledger.owes:  # 1.155.46 (P1-001): what the file has not taken is in this memory alone
@@ -10048,27 +10365,27 @@ class Controller:
         """What the last windows measured: the cancel's round trip and how long before the start it was confirmed, and how
         long before the start the listing first showed them OPEN — the evidence PREOPEN_CANCEL_SECONDS is set against."""
         rows = sorted(self.ledger.rows.values(), key=lambda p: p["cancel_ms"])
-        sent = [p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms")
-                and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000][-20:]  # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
+        # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
+        sent, sent_n = last_rounds([p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000], 20)
         parts = []
         if sent:
             trips = sorted((p["cancel_done_ms"] - p["cancel_sent_ms"]) / 1000 for p in sent)
             leads = sorted((p["start_ms"] - p["cancel_done_ms"]) / 1000 for p in sent)
             parts.append(f"撤单确认用时中位 {trips[len(trips) // 2]:.1f} 秒（最长 {trips[-1]:.1f}），确认时距开场中位 {leads[len(leads) // 2]:.0f} 秒"
-                         f"（最短 {leads[0]:.0f}；最近 {len(sent)} 场）")
+                         f"（最短 {leads[0]:.0f}；最近 {sent_n} 场）")
         else:
             parts.append("撤单确认用时：还没有撤过")
-        opened = [p for p in rows if p.get("open_seen_ms")][-20:]
+        opened, opened_n = last_rounds([p for p in rows if p.get("open_seen_ms")], 20)
         if opened:
             leads = sorted((p["start_ms"] - p["open_seen_ms"]) / 1000 for p in opened)
-            parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{len(opened)} 场）")
+            parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{opened_n} 场）")
         else:
-            unseen = sum(1 for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"])
+            unseen = len({window_of(p) for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"]})
             parts.append(f"撮合开启：{unseen} 场到撤单时还没见到 OPEN" if unseen else "撮合开启：还没有观察")
-        placed = [p for p in rows if p.get("created_ms")][-20:]
+        placed, placed_n = last_rounds([p for p in rows if p.get("created_ms")], 20)
         if placed:  # how long before the start a window was found listed and placed: the evidence PREOPEN_AHEAD_MINUTES is set against
             leads = sorted((p["start_ms"] - p["created_ms"]) / 60_000 for p in placed)
-            parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{len(placed)} 场）"
+            parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{placed_n} 场）"
                          + ("，贴着提前范围：Predict 可能发布得更早，可调大 PREOPEN_AHEAD_MINUTES"
                             if self.settings.ahead_minutes < 1440 and leads[-1] >= self.settings.ahead_minutes - 15 else ""))
         # (1.154.94: the first levels — a listing's deeper ones wait FRESH_DEEP_WAIT_MS on purpose: not the queue position's)
@@ -10158,6 +10475,10 @@ class Controller:
             slug = window_slug(rolling, start)
             if self.frozen and self.frozen_window(slug):
                 continue  # 1.155.4: kept as placed under another ladder (PREOPEN_KEEP_PLACED) — nothing more is to be placed in it
+            if core.PROTOCOL_SKIPS and not self.settings.predict_protocol and core.protocol_of(slug) == core.PREDICT_PROTOCOL:
+                continue  # 1.155.51: on Predict's new protocol, its switch off — passed over (protocol_line says them), not waiting to be placed
+            if self.skipped.get(slug, "").startswith(SKIPPED_MARKET):
+                continue  # ...nor one passed over for what its market says: a fee, a question of another time, not open to orders (skipped_line says it)
             for level, (price, shares) in enumerate(self.settings.levels_for(rolling.key)):
                 if level and start - now > self.settings.deep_ahead_minutes * 60_000:
                     break
@@ -10217,11 +10538,18 @@ class Controller:
         busy = bool(self.winding or self.bulk_progress.get("total"))  # under way: right under the state line, else at the end
         until = lambda ms: f"{when(ms, self.now())}（开场前 {(ms - self.now()) / 60_000:.0f} 分钟）" if ms > self.now() else "还没见到已发布的场次"
         reach = lambda key: (f"{key} 发布到 {until(self.listed_by_card[key])}" if self.listed_by_card.get(key, 0) > self.now() else f"{key} 还没见到已发布的场次") \
-            + (f"，挂到 {hms(quoted_to[key])}" if quoted_to.get(key) else "")
+            + (f"，挂到 {day_hms(quoted_to[key], self.now())}" if quoted_to.get(key) else "")
         listed = ("没选卡：不挂新场次（控制台“预挂哪几张卡”一键全关；再点亮一张就恢复）" if not self.settings.markets
-                  else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {hms(max(quoted_to.values()))}" if quoted_to else "") if len(self.settings.markets) == 1
+                  else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {day_hms(max(quoted_to.values()), self.now())}" if quoted_to else "") if len(self.settings.markets) == 1
                   else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
-        held = sum(1 for _, c in self.parked.values() if not c.get("deep_wait"))  # (1.154.94: a listing's deeper levels' seconds apart)
+        held = [k for k, (_, c) in self.parked.items() if not c.get("deep_wait")]  # (1.154.94: a listing's deeper levels' seconds apart)
+        room = self.room_line()
+        soon = ("，新发布的先挂，其余按开场先后补挂中" + (f"（在等的 {len(held)} 档除外）" if held else "") if state == "运行"
+                else "，恢复后再挂：新发布的先挂，其余按开场先后" if self.alive and not self.winding else "，不再挂")  # 1.155.51: (补挂中 was said through a pause)
+        # 1.155.51 (the walk-through of 12-25): the lines below that say why they wait — "见暂不新挂" was said whatever it was, and with the
+        # balance short or a stock halted there is no such line. "最近问题": a level dearer than the first one's own check, or an error
+        waits = ("开头的状态" if state != "运行" else
+                 "、".join(f"“{x}”" for x, said in (("暂不新挂", why), ("等余额", room), ("股票卡暂停", self.card_holds)) if said) or "“最近问题”")
         return (f"开盘前自动预挂：{state}\n" + (bulk + "\n" if busy else "") +
                 f"{' / '.join(sorted(self.settings.markets)) or '没选卡'}：两边各 {levels_text(self.settings)}；"
                 f"扫描 {self.settings.poll:g} 秒，"
@@ -10246,31 +10574,32 @@ class Controller:
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计"
                    + (f"；其中开场超过 {PURGE_AFTER_MS // core.DAY_MS} 天的 {self.ledger.purged_count} 条只留计数、明细已删" if self.ledger.purged_count else "")  # (1.155.10: purge_archive)
                    + "）" if self.ledger.archived_count else "") + "，"
-                f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
-                + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"
-                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "")
+                f"队列 {rounds_text([*self.queued_keys(), *self.parked])}" + (f"（{rounds_text(held)}在等，见{waits}）" if held else "")
+                + (f"（{len(self.parked) - len(held)} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > len(held) else "") + f"；{listed}"
+                + (f"；本次启动接管 {count_text(len(self.resumed_windows), self.resumed)}" if self.resumed else "")
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
-                + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
-                f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
+                + (f"；重新报价 {count_text(len(self.requoted_windows), self.requoted)}" if self.requoted else "") + "\n"
+                f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + self.loss_text()
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
-                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
-                + self.room_line()
+                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else soon) if pairs_left else "")
+                + room
                 + self.finals_line()
                 + self.speed_line(pairs_left)
                 + self.speed_test_line()
                 + (f"\n请求约 {self.request_rate():.1f} 次/秒（最近一分钟）；" if self.request_rate() is not None else "\n")
                 + self.pace_line()
                 + f"账户快照每 {self.account_interval_s():.0f} 秒（{self.account_pages} 页挂单" + self.page_rows_note()
+                + (f"，⚠️ 快到一次能读完的 {self.pages_near:,} 页，超过就不能挂新单" if self.pages_near else "")
                 + (f"，上次读了 {self.account_read_s:.0f} 秒" if self.account_read_s >= 1 else "")
                 + (f"，{self.snapshot_where}" if self.snapshot_where else "") + "）"
-                + f"\n扫描：{self.scan_note or '还没扫过'}（发布探测每 {LISTING_PROBE_S:g} 秒，预计发布前后每 {FAST_POLL_S:g} 秒；"
+                + f"\n扫描：{other_day(self.scan_note_ms, self.now()) + self.scan_note if self.scan_note else '还没扫过'}（发布探测每 {LISTING_PROBE_S:g} 秒，预计发布前后每 {FAST_POLL_S:g} 秒；"
                 + ("分类应答自带下单字段，发现即下单" if self.category_full else "分类应答不带下单字段，每场多读一次详情" if self.category_full is False else "还没读过发布")
                 + (f"；冲刺中：{'、'.join(sorted(k for k, t in self.awaiting.items() if 0 <= self.now() - t <= LISTING_LATE_MS))} 的下一场已进范围、等发布"
                    if any(0 <= self.now() - t <= LISTING_LATE_MS for t in self.awaiting.values()) else "") + "）"
                 + self.faults_line()
-                + f"\n最近问题：{self.error or '无'}"
+                + f"\n最近问题：{self.error_text()}"
                 + self.protocol_line()
                 + (f"\n{self.allowance_note}" if self.allowance_note else "")
                 + (f"\n{unwritten}" if (unwritten := self.unwritten_text(self.now())) else "")
@@ -10280,12 +10609,13 @@ class Controller:
                    + ("；其中挂在本机器人市场上的，原策略 2 分钟后自动撤掉（LIVE_ORPHAN_CANCEL）" if getattr(self.owner.config, "live_orphan_cancel", True) else "") if self.unmanaged else "")
                 + ("\n股票卡暂停：" + "；".join(self.card_holds.values()) if self.card_holds else "")
                 + (f"\n{unguarded}" if (unguarded := self.unguarded_text()) else "")
-                + ("\n发布节奏（每张卡一场一次：15 分钟卡每刻钟、5 分钟卡每 5 分钟、小时卡每小时、日卡每天；预计前后每秒扫一次）：" + "；".join(f"{key} 上次 {hms(at)}，下次预计 {hms(at + cycle_ms(key))}" for key, at in sorted(self.listed_at.items()))
+                + ("\n发布节奏（每张卡一场一次：15 分钟卡每刻钟、5 分钟卡每 5 分钟、小时卡每小时、日卡每天；预计前后每秒扫一次）：" + "；".join(f"{key} 上次 {day_hms(at, self.now())}，下次预计 {day_hms(at + cycle_ms(key), self.now())}" for key, at in sorted(self.listed_at.items()))
                    if self.listed_at else "")
-                + (f"\n没挂的已发布场次：" + "；".join(f"{k.rsplit('-', 1)[-1]} {v}" for k, v in list(self.skipped.items())[-3:]) if self.skipped else "")
+                + self.skipped_line()
                 + (f"\n不再报价：{len(spent)} 档失败满 {MAX_ATTEMPTS} 次（单边没确认、一边被撤或过期），如 {named(spent)}" if spent else "")
                 + (f"\n不再报价：{len(refused)} 档被 Predict 拒绝——{reasons(refused)}；如 {named(refused)}"
                    f"（开场前 {REFUSED_RETRY_AHEAD_MS // 60_000} 分钟内的、或这一档已经试满 {MAX_ATTEMPTS} 次的不再重挂）" if refused else "")
+                + self.taken_off_line()
                 + (f"\n被拒后等重挂：{len(again)} 档——{reasons(again)}；被拒 {REFUSED_RETRY_MS // 60_000} 分钟后再挂一次（每档最多 {MAX_ATTEMPTS} 次），如 {named(again)}"
                    if again else "")
                 + (f"\n{refusal}" if (refusal := self.refusal_line()) else "") + "\n"

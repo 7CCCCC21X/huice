@@ -128,7 +128,7 @@ async def main() -> None:
         status = ctl.status()
         assert ("挂着的里面 1 条跟现在的设置不一样、按挂出去时的样子留着（“改设置只对新挂的生效”开着）：1 条是价格、份数或档位不同（它们所在的 1 场保持原样、不补新档）"
                 f"；都按现在的撤单时间撤，最晚的一场 {P.when(START, NOW)} 开场，之后挂着的就都是现在的设置；想让它们马上按现在的设置重挂，把那一项关掉") in status, status
-        assert "本次启动接管 3 场" in status and "已发布未挂" not in status
+        assert "本次启动接管 1 场 3 档" in status and "已发布未挂" not in status  # (1.155.50: one round's three levels — "3 场" it said)
         # it is withdrawn at its cancel time as any resting pair (the cancellation loop's due)
         assert kept not in ctl.due(START - 21_000) and kept in ctl.due(START - 20_000)
         # those pairs gone (withdrawn and verified): the window is quoted as the settings say

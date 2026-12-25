@@ -100,7 +100,7 @@ async def run():
     # Naver's chart value, not checked against the KRX quote (that request failed here): it says so
     assert "<b>1,825,000 KRW</b>" in st and "14:30 收·Naver 日K·含 NXT）" in st, st
     assert "交易所 ⚠️ 获取失败（东方财富: HTTP 404" in st and "/setexchange" in st, st
-    await ask("/setexchange UNITREE 150.5 CNY 09-17 15:00")
+    await ask(f"/setexchange UNITREE 150.5 CNY {m.beijing_day(time.time() - 86400)[5:]} 15:00")
     st = await ask("/status"); assert "<b>150.5 CNY</b>" in st and "东方财富）" not in st.split("UNITREEUSDT")[1].split("SHEIN")[0], st
     # alerts include auto close; one_cycle triggers refresh (cached) without breaking
     store.put("subscriptions", {"1:0": {"chat": 1, "thread": 0, "active": True}})

@@ -420,6 +420,9 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
             await t.tick()
             self.assertEqual(api.sent, [], word)
             self.assertIn(word, t.track[slug]["word"])
+        t, api, clock, x = taker("on", LIVE_MAX_DAILY_LOSS_USD="1000000")
+        x.state.day = -1_000_000.0
+        self.assertEqual(t.block(0.0), "今日已结算亏损 −$1,000,000.00 已达 LIVE_MAX_DAILY_LOSS_USD $1000000", "(it said $1e+06)")
         t, api, clock, x = taker("on", LIVE="pause")
         api.markets["901"] = gold_market(GOLD_0600)
         api.listed.add(slug)
@@ -1038,6 +1041,28 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("今天（只记录，没真买）：1 场买到 50 份，成本 $20.00；已结算 1 场 +$5.00", text)
         self.assertNotIn("2 场买到 80 份", text)
 
+    async def test_todays_cost_says_what_stands_at_the_limit(self):
+        """1.155.51 (its walk-through): in the hours it buys most the fills' own prices are not read (window_costs) — /rules gave the cost
+        at the limits, $166.00 for buys of $152.00, and nothing said so."""
+        t, api, clock, x = taker("on")
+        api.order_matches = lambda *a, **k: None  # (a client that can ask for them: cost_open)
+        start = GOLD_0600
+        order = {"state": "final", "hash": "0x1", "shares": 50.0, "filled": 50.0, "avg": 0.58, "limit": 0.58, "fee_bps": 200}
+        for i, orders in enumerate(([order], [{**order, "avg": 0.52, "avg_stated": True}], [{**order, "filled": 0.0}, order])):
+            at = start + i * 900_000
+            t.recs[f"xau-updown-15m-{at // 1000}"] = {"slug": f"xau-updown-15m-{at // 1000}", "rule": "gold_shut", "side": "up", "market_id": str(901 + i), "index_set": 1, "mode": "on",
+                                                     "start_ms": at, "end_ms": at + 900_000, "name": "黄金", "pnl": None, "orders": orders}
+        day = lambda: next(line for line in t.status().splitlines() if line.startswith("今天："))
+        self.assertEqual(day(), "今天：3 场买到 150 份，成本 $84.00（其中 2 场先按限价算，读到真实成交价后自动改准）")
+        t.recs[f"xau-updown-15m-{start // 1000}"]["pnl"] = -29.0
+        self.assertTrue(day().endswith("自动改准）；已结算 1 场 −$29.00"), day())
+        del t.recs[f"xau-updown-15m-{(start + 900_000) // 1000}"]
+        self.assertTrue(day().startswith("今天：2 场买到 100 份，成本 $58.00（先按限价算，读到真实成交价后自动改准）"), day())
+        for r in t.recs.values():
+            for o in r["orders"]:
+                o["avg_stated"] = True
+        self.assertEqual(day(), "今天：2 场买到 100 份，成本 $58.00；已结算 1 场 −$29.00")
+
     async def test_a_book_pushed_while_the_read_was_out_is_the_one_looked_at(self):
         """1.154.26 (the audit of 11-18, 16): in the per-second hours a window with no book in hand is read over REST; a book
         pushed while that read was out is the newer one (RuleStream.merge drops the read) — but the look went on with the
@@ -1204,6 +1229,13 @@ class RuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(api.sent), 2)
         self.assertIn("到了每天上限", t.track[s2]["word"])
         self.assertIn("每天最多花 $20", t.status())
+        # (1.155.50: a cap in the millions written out — $1e+06 stood here)
+        t.settings = m.dataclasses.replace(t.settings, max_day_usd=1_234_567.0)
+        with mock.patch.object(R, "spent_on", lambda *a: 1_234_566.5):
+            clock.ms += int(R.SLOW_S * 1000)
+            await t.tick()
+            self.assertEqual(t.track[s2]["word"], "今天已花 $1,234,566.50，到了每天上限 $1234567（RULE_MAX_DAY_USD）")
+        self.assertEqual(len(api.sent), 2)
 
     async def test_an_offer_is_bought_the_moment_matching_opens(self):
         """An offer at the rule's price before matching opens: the status read every OFFER_STATUS_S (every FAST_S near the

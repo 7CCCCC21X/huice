@@ -39,6 +39,7 @@ import contextvars
 import dataclasses
 import datetime as dt
 import decimal
+import functools
 import heapq
 import itertools
 import json
@@ -362,6 +363,39 @@ def predict_fills(matches: Any, digest: str) -> tuple[int, int, int]:
             shares += amount
             spent += amount * price // WEI
             fee += paid
+    return shares, spent, fee
+
+
+def legacy_fills(matches: Any, digest: str) -> tuple[int, int, int | None]:
+    """1.155.50 (the walk-through of 12-24, item 7): a buy's own fills in GET /v1/orders/matches (order_matches), the legacy protocol's
+    match events: (shares, USDT at the prices executed, the fee Predict took of those shares) in wei, over every leg whose hash is
+    the order's — the taker's, or a maker's (a rest that stood on the book for a while). The order's own record states no price there
+    (order_price: none on any legacy order), so a taker's fills were booked at its limit, the most they can have cost. A leg's price
+    is what its shares cost: a taker's is its event's priceExecuted, averaged over the makers it took (all 1,396 taker legs in the
+    public events read on 12-04; the fee of all 366 buys among them exactly core.taker_fee's, stated in shares). The fee is None when
+    a leg states none in shares. A leg whose figures do not read, or a sale, raises: a part of the fills unread is no total to book."""
+    want = str(digest or "").strip().lower()
+    shares = spent = 0
+    fee: int | None = 0
+    for m in matches or ():
+        if not isinstance(m, dict) or not want:
+            continue
+        for leg in [m.get("taker"), *(m.get("makers") or [])]:
+            if not isinstance(leg, dict) or str(leg.get("hash") or "").strip().lower() != want:
+                continue
+            taken = leg.get("fee") if isinstance(leg.get("fee"), dict) else {}
+            try:
+                amount, price, paid = int(str(leg.get("amount"))), int(str(leg.get("price"))), int(str(taken.get("amount") or "0"))
+            except (TypeError, ValueError):
+                raise core.RemoteError(f"成交记录里这张单的数量、价格或手续费读不懂（{core.brief_error(repr(leg), 80)}）") from None
+            if amount < 0 or not 0 <= price <= WEI or paid < 0 or str(leg.get("quoteType") or "").upper() == "ASK":
+                raise core.RemoteError(f"成交记录里这张单的数字不合常理（{leg.get('quoteType') or '?'}，数量 {amount}，价格 {price}，手续费 {paid}）")
+            shares += amount
+            spent += amount * price // WEI
+            if not taken or (paid and str(taken.get("type") or "").upper() != "SHARES"):
+                fee = None
+            elif fee is not None:
+                fee += paid
     return shares, spent, fee
 
 
@@ -1193,6 +1227,10 @@ LIVE_CANCEL_LINES: contextvars.ContextVar = contextvars.ContextVar("live_cancel_
 # Predict's sign-in hanging, four orders' removals waited their twelve seconds each, and the command was cut off at ninety
 SIGN_IN_TRIES: contextvars.ContextVar[dict | None] = contextvars.ContextVar("sign_in_tries", default=None)
 
+# 1.155.50: the chat whose /live command is being carried out (0: none — the control page's): it is answered with what the command
+# comes to, and not given the same text again as a notice (live_test_done)
+ANSWERED_CHAT: contextvars.ContextVar[int] = contextvars.ContextVar("answered_chat", default=0)
+
 
 class SendRefused(core.RemoteError):
     """A local gate refused the order inside the request slot, before its bytes were dispatched: nothing went out."""
@@ -1647,6 +1685,31 @@ class PredictApi:
                                                          or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
         return [m for m in data["data"] if isinstance(m, dict)]
 
+    MATCH_PAGES = 10  # order_matches: pages of 150 events at most in one read (25 taking orders fill through a few each)
+
+    async def order_matches(self, hashes: list[str]) -> list[dict]:
+        """1.155.50: GET /v1/orders/matches for these legacy orders (1–25 hashes), its pages followed: the match events each took part
+        in, newest first — the prices a taking order's shares were bought at, which its own record does not state (legacy_fills).
+        The API key alone, no sign-in. An answer that says nothing is an error, never "no fills"; what a cut at MATCH_PAGES leaves
+        out shows as an order whose fills do not add up (its callers book only a whole one)."""
+        wanted = [str(h).strip().lower() for h in hashes if str(h or "").strip()]
+        if not 0 < len(wanted) <= 25:
+            raise ValueError("一次按 1～25 个订单哈希查成交")
+        rows: list[dict] = []
+        after = ""
+        for _ in range(self.MATCH_PAGES):
+            query = {"orderHashes": ",".join(wanted), "first": PREDICT_PAGE_MAX, **({"after": after} if after else {})}
+            data = await self.call("GET", "/orders/matches?" + core.urllib.parse.urlencode(query))
+            if not isinstance(data, dict) or data.get("success") is False or not isinstance(data.get("data"), list):
+                raise core.RemoteError("Predict 成交记录应答读不懂：" + ((core.http_error_text(data) if isinstance(data, dict) else "")
+                                                             or core.brief_error(json.dumps(data, ensure_ascii=False), 120)))
+            rows += [m for m in data["data"] if isinstance(m, dict)]
+            cursor = str(data.get("cursor") or "")
+            if not cursor or cursor == after or not data["data"]:
+                break
+            after = cursor
+        return rows
+
     async def gateway_redeem_auth(self, positions: list[list[int]], amounts: list[list[int]]) -> dict:
         """1.155.38: POST /v1/gateway/authorize/redeem — Predict's signature for one Gateway.redeem of these positions (grouped by engine
         exactly as the call will be; decimal strings): {validFrom, refBlock, nonce, signature}, for this wallet alone and its current
@@ -1667,6 +1730,7 @@ class PredictApi:
 
     ORDERS_PAGE = 50      # orders per page (the API pages with first / after and answers a cursor)
     ORDERS_PAGES_MAX = 20  # ...and this many pages at most in one read (1000 orders)
+    ORDERS_UNREAD: tuple[str, ...] = ()  # 1.155.50: what of an open order's signed part is dropped as its page arrives (preopen.safe_api: it keeps the whole account's list)
 
     async def paged(self, path: str, query: dict, stop_ids: set | None = None, max_pages: int | None = None,
                     cap: int | None = None) -> tuple[list[dict], bool]:
@@ -1690,6 +1754,8 @@ class PredictApi:
             asked += 1
             self.__dict__.setdefault("paging", {})[path] = asked  # the read under way, page by page (1.154.8: the pre-open hold's progress)
             page = self.rows(data)
+            if path == "/orders" and (unread := getattr(self, "ORDERS_UNREAD", ())):
+                page = [row_without(row, unread) for row in page]
             # 1.154.26 (the audit of 11-18, 13): a list that shifts while it is paged (a fill, an order placed or gone between two
             # pages) shows the row at the boundary on both. Kept twice, a position's shares counted double — the minute's check
             # of the positions against the records (live_late_fills) sums the rows of an outcome, and what the account then
@@ -2020,6 +2086,14 @@ def row_mark(row: dict) -> Any:
     return json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
 
 
+def row_without(row: dict, unread: tuple[str, ...]) -> dict:
+    """1.155.50: an open order's row without the parts of its signed order nobody here reads (``unread``: a signature, a salt, three
+    addresses that are the same on every row) — a third of what a row weighs, and the pre-open mode keeps every open order of the
+    account, twice over while the next list is read: 60,000 orders were 257 MB of them, and are 169."""
+    order = row.get("order")
+    return {**row, "order": {k: v for k, v in order.items() if k not in unread}} if isinstance(order, dict) else row
+
+
 def position_mark(row: dict) -> Any:
     """...and a position's row (GET /positions): the market and the outcome it is of — whatever id the row carries (nothing says
     Predict's is one a position: were it one a market, the second outcome of a market held on both sides would go for a
@@ -2066,12 +2140,27 @@ def position_unread(row: dict) -> str:
     return "没写是哪一边" if stated in (None, "", 0, "0") else f"分不出是哪一边（写的是 {core.brief_error(repr(stated), 40)}）"
 
 
+def market_said(market: dict) -> str:
+    """A position's market as a message names it. Predict titles a level of a price ladder "↓ $66,000" and no more: behind its card's name
+    (1.155.51, its walk-through: 💵 已领取 ↓ $66,000 No — of which card?), or, of a ladder that is no card here, its question. The longer of
+    the two for any other (1.152.2)."""
+    title, question, slug = (str(market.get(k) or "").strip() for k in ("title", "question", "categorySlug"))
+    card = next((spec.name for spec in core.RANGE_MARKETS if spec.slug == slug), "") if title and slug else ""
+    return f"{card} {title}" if card else question if len(question) > len(title) else title
+
+
 def position_name(row: dict) -> str:
     """A position row's market and outcome, as it names them."""
     market = row.get("market") if isinstance(row.get("market"), dict) else {}
     outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
     mid, index_set = position_side(row)
-    return f"{market.get('title') or market.get('question') or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
+    return f"{market_said(market) or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
+
+
+def no_such_word(command: str, word: str, rest: str) -> str:
+    """1.155.50 (the walkthrough of 1.155.49, 5): a word a trading command does not know. /live off, /live stop, /live puase were
+    answered with the status card, as /live alone is: in a hurry it read as done."""
+    return f"❌ 没有“{command} {core.brief_error(word, 20)}”这个命令，什么都没做。\n{rest}"
 
 
 def order_hash_of(row: dict) -> str:
@@ -2617,6 +2706,24 @@ class Chain:
                               self.encode("balanceOf(address,uint256)", ["address", "uint256"], [owner or self.wallet.maker, token_id]))
         return int.from_bytes(out[:32], "big") if len(out) >= 32 else None
 
+    async def outcome_payout(self, condition_id: str, index_set: int, neg_risk: bool, yield_bearing: bool) -> tuple[int, int]:
+        """1.155.51: what an outcome pays by the legacy contracts themselves: (its part, of how many) of its condition on the track's
+        conditional tokens contract for that kind of market. payoutDenominator is 0 until the result is reported there: (0, 0); then
+        the outcome's payoutNumerators: a winner's is all of it, a loser's 0, a split's half. The parts are read one after another until
+        they add up to the whole, as the contract's do: from a pool of nodes the whole may come from one that has the result and a part
+        from one a block behind, still 0 there — a winner read as lost, for good (an independent check, 12-25). A failed read, a short
+        answer or parts that do not add up raise."""
+        target, condition = self.addresses[tokens_key(neg_risk, yield_bearing)], bytes.fromhex(str(condition_id).removeprefix("0x"))
+        whole, paid, total = await self.call_uint(target, "payoutDenominator(bytes32)", ["bytes32"], [condition]), 0, 0
+        for place in range(max(2, index_set.bit_length())):
+            if total >= whole:
+                break
+            part = await self.call_uint(target, "payoutNumerators(bytes32,uint256)", ["bytes32", "uint256"], [condition, place])
+            total, paid = total + part, paid + (part if index_set >> place & 1 else 0)
+        if total != whole:
+            raise core.RemoteError("节点的几次应答对不上（结果刚写上链），下一轮再读")
+        return paid, whole
+
     ADAPTER_MISSING = ("多结果适配器没有这个账户结果代币的操作权（授权缺失），领取交易发不出去：运行 python main.py --approve"
                        "（补上这项授权，签名钱包付一笔 gas），或在 Predict 网站上领取一次")
 
@@ -2962,7 +3069,8 @@ class LiveTrader:
                          + ("" if yb_ok or not std_ok else "（收益型市场不会真实下单，直到运行 python main.py --approve）"))
         else:
             lines.append(f"授权：未读到（{self.approvals_error or '尚未读取'}）")
-        lines.append(f"风控：单笔 ≤${c.live_max_order_usd:g}｜持仓+挂单 ≤${c.live_max_open_usd:g}｜日亏损 ≤${c.live_max_daily_loss_usd:g}"
+        lines.append(f"风控：单笔 ≤${c.live_max_order_usd:.12g}｜持仓+挂单 ≤${c.live_max_open_usd:.12g}｜"
+                     + (f"日亏损 ≤${c.live_max_daily_loss_usd:.12g}" if c.live_max_daily_loss_usd else "日亏损 不限") +  # (1.155.50: 0 is no line, not "≤$0")
                      f"｜吃单 封顶限价单，{c.live_taker_wait} 秒未成交撤单"
                      f"｜自动领取 {'开' if c.live_auto_redeem else '关'}")
         if c.safe:
@@ -3002,8 +3110,8 @@ class LiveTrader:
                          "tone": "bad" if not ok else "ok" if yb_ok else "warn"})
         else:
             rows.append({"k": "授权", "v": f"未读到（{self.approvals_error or '尚未读取'}）", "tone": "warn"})
-        rows.append({"k": "风控", "v": f"单笔 ≤${c.live_max_order_usd:g}，持仓+挂单 ≤${c.live_max_open_usd:g}，日亏损 "
-                     + (f"≤${c.live_max_daily_loss_usd:g}" if c.live_max_daily_loss_usd else "不限")
+        rows.append({"k": "风控", "v": f"单笔 ≤${c.live_max_order_usd:.12g}，持仓+挂单 ≤${c.live_max_open_usd:.12g}，日亏损 "
+                     + (f"≤${c.live_max_daily_loss_usd:.12g}" if c.live_max_daily_loss_usd else "不限")
                      + f"，吃单封顶限价单 {c.live_taker_wait} 秒未成交撤单，自动领取{'开' if c.live_auto_redeem else '关'}", "tone": ""})
         if not c.live_allowed and not c.safe:  # (1.155.44: the safe mode is told on top of the page)
             rows.append({"k": "硬开关", "v": "部署变量 LIVE_TRADING_ALLOWED=off，不会自动真实下单（最多 pause；只有手动的挂单测试能发一张不超过 $2、只挂不吃的单）；数据库里保存的模式改不了它", "tone": "warn"})
@@ -3015,6 +3123,7 @@ def short_addr(address: str) -> str:
 
 
 def money(x: float) -> str:
+    x = round(x, 2)  # (1.155.50: never −$0.00)
     return f"{'+' if x >= 0 else '−'}${abs(x):,.2f}"
 
 
@@ -3212,12 +3321,15 @@ class LiveBot(core.Bot):
         self.live_seq = 0
         self.live_note_buffer: dict[str, list[str]] = {}  # sub id -> unkeyed live notices waiting for that chat's one batch message (live_notify)
         self.live_note_dropped: dict[str, int] = {}       # sub id -> notices dropped from a full buffer since its last batch
+        self.live_notes_kept = self.live_notes_load()     # 1.155.50: sub id -> the notices Telegram did not take (live_note_keep)
+        self.live_notes_next: dict[str, tuple[float, float]] = {}  # ...the next try (monotonic) and the wait before it
         self.live_last_sync = 0.0
         self.live_last_redeem = -1e9
         self.live_last_balance = -1e9
         self.live_redeem_task: asyncio.Task | None = None   # the auto-redeem round, beside the step (chain calls never hold a decision)
         self.live_account_task: asyncio.Task | None = None  # the balances / approvals refresh, likewise
         self.live_redeem_failed: dict[str, float] = {}      # position key -> monotonic time its redeem failed
+        self.live_redeem_failed_new: set[str] = set()       # 1.155.51: ...those whose was of the new protocol's position on that side
         self.live_redeem_lock = asyncio.Lock()               # one redeem round at a time (the command beside the automatic round)
         self.live_redeem_last: dict = {}                     # the last round (automatic or /live redeem): when, what it found, or why it could not look
         self.live_redeem_errors: dict[str, str] = {}         # position key -> why its last redeem failed (/live redeem check)
@@ -3228,7 +3340,7 @@ class LiveBot(core.Bot):
         self.live_redeem_noted = -1e9                        # the last never-sent failed redeem told on Telegram (LIVE_REDEEM_NOTE_SECONDS)
         self.live_redeem_untold: dict[str, dict] = {}        # position key -> a sent redeem that failed, not told yet (the next ⚠️; 1.150.0)
         self.live_redeem_notes: dict[str, str] = {}          # position key, or gas / cut / unclear / round / loop -> its problem line (the check, 1.150.0)
-        self.live_redeem_fields_told: set = set()            # (market, index set) of the 缺字段 positions told on Telegram (1.150.0)...
+        self.live_redeem_fields_told: set = set()            # position keys of the 缺字段 positions told on Telegram (1.150.0)...
         self.live_redeem_fields_noted = -1e9                 # ...and when such a line last went to /live's 最近错误 (hourly)
         self.live_redeem_again_n = 0                         # early rounds in a row asked for by live_redeem_again (0 again once a round looked, 1.150.0)
         self.live_redeem_whole_at = time.monotonic()         # when a round last looked at the positions with no rate limit cutting it (the start counts)
@@ -3239,7 +3351,7 @@ class LiveBot(core.Bot):
         self.live_redeem_auto_at = 0      # when the last automatic round began (bot clock, ms; 0: none yet): /live beside a manual 上一轮 (1.150.0)
         self.live_redeem_cut = 0          # the last redeem pass's own positions read: 0 = whole, else the rows it read of a longer list (1.150.0)
         self.live_cut_noted = -1e9        # ...and when such a cut list was last told on Telegram (an hour apart, as the gas)
-        self.live_redeem_unclear: dict[str, float] = {}  # "<market>:<index set>" -> when a round first met its settlement unreadable (1.150.0)
+        self.live_redeem_unclear: dict[str, float] = {}  # position key -> when a round first met its settlement unreadable (1.150.0)
         self.live_unclear_noted = -1e9    # ...and when such positions were last told on Telegram (an hour apart)
         self.live_step_ms: dict[str, int] = {}  # the last step's phases (预取 / 决策 / 下单 / 同步), for /diag
         self.live_fill_tasks: set = set()   # the fills reads of orders confirmed removed, beside the lane (live_fills_later)
@@ -3251,6 +3363,16 @@ class LiveBot(core.Bot):
         self.live_positions_busy = ""    # ...or left a surplus that cannot be told from the pre-open mode's shares: why (1.150.0)
         self.live_late_checked = -1e9    # when the ended orders were last set against the account's positions (live_late_fills)
         self.live_murky: dict[str, str] = {}  # market id -> what a position row of it left unsaid at the last look (live_late_fills, 1.155.47)
+        self.live_unlisted_seen: dict[str, dict] = {}  # 1.155.51: redeem key -> a holding the positions list lacks, as this process knows it (live_unlisted_mark)
+        kept = self.store.get(self.UNLISTED_TOLD)      # ...when the owner was told of one whose note was let go since (a day's: live_unlisted_put)
+        self.live_unlisted_told: dict[str, int] = {str(k): int(at) for k, at in (kept if isinstance(kept, dict) else {}).items() if isinstance(at, int)}
+        self.live_unlisted_noted = -1e9                # ...when a look at them that raised was last said (hourly at most)
+        self.live_unlisted_task: asyncio.Task | None = None  # ...the chain asked for them (live_unlisted_ask)
+        self.live_cost_task: asyncio.Task | None = None  # 1.155.50: the takers' real prices being read (live_cost_round)...
+        self.live_cost_next_ms = 0                       # ...the next look for those due (0: none yet)...
+        self.live_cost_waits: dict[str, tuple[int, int]] = {}  # ...an order whose matches do not account for its fills yet: (reads so far, the next one)...
+        self.live_cost_open_n = 0                        # ...how many the last look found due, and why the last read failed ("" when it did not)
+        self.live_cost_error = ""
         self.live_trim_seen: dict[tuple[str, int], tuple[float, int]] = {}  # outcome -> (the holding's shortfall seen, when): trimmed once it stands a minute
         self.live_errors: list[str] = []  # the latest failures, newest last, for /live
         self.live_sync_why = ""  # 1.155.43: why the last step's sync of the real orders failed, "" when it did not (stall_watch)
@@ -3509,6 +3631,21 @@ class LiveBot(core.Bot):
         limit = self.live_unit_cap(trade)
         return max(float(trade.get("price") or 0), limit + core.taker_fee(limit, int((st.get("want") or {}).get("fee_bps") or 0)))
 
+    def live_small_why(self, mk: core.SimMarket, shares: float, taker: bool) -> str:
+        """What keeps an order of ``shares`` under Predict's minimum: the count an order asks for, by the setting in force — or, where a cap
+        left fewer than that, the cap (1.155.50, the walkthrough of 1.155.49, 31: with 5 shares of room left the advice was still
+        提高 SIM_SHARES, which changes nothing there)."""
+        c = self.config
+        after = taker and mk.in_session is False and c.sim_taker_after_hours_shares > 0
+        key = "SIM_TAKER_AFTER_HOURS_SHARES" if after else "SIM_TAKER_SHARES" if taker and c.sim_taker_shares > 0 else "SIM_SHARES"
+        full = float(self.sim_taker_shares(mk) if taker else min(c.sim_shares, self.sim_order_cap(mk)))
+        if shares < full - 1e-9:
+            return f"额度只剩 {shares:g} 份，不是每次份数设小了"
+        beta = self.sim_beta(mk.settle)  # a market in beta's own count, where that is what binds
+        if beta is not None and shares >= self.sim_order_cap(mk) - 1e-9:
+            key = f"{beta.env}_SHARES"
+        return f"把“{core.CONTROL_NAMES.get(key, key)}”调大：{key}"
+
     def live_room(self, trades: dict[str, dict], mk: core.SimMarket, side: str, price: float, shares: float,
                   taker: dict | None = None) -> str:
         c = self.config
@@ -3521,8 +3658,9 @@ class LiveBot(core.Bot):
             return c.safe_head  # 1.155.44: before LIVE=pause's own words (改成 LIVE=on 才会下单)
         if why := core.protocol_refusal(slug):
             # 1.155.36: a round on Predict's new protocol — this bot signs legacy orders only; the paper trade stands (paper only)
-            if text := core.protocol_skip(slug, "原策略"):
-                self.live_notify(text, key="predict:protocol")
+            # (a ladder's by its card's name, 1.155.51: the whole category moved, and the notice named one level — "BTC 2027前价格 ↓ $53k 有场次改走…")
+            card = getattr(self, {"range": "ranges", "ladder": "caps"}.get(mk.kind, ""), {}).get(mk.key)
+            core.protocol_skip(slug, "原策略", name=card.spec.name if card else str(getattr(mk, "item", "") or ""))
             return why
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"
@@ -3560,14 +3698,12 @@ class LiveBot(core.Bot):
             price, shares = self.sim_taker_limit(taker), float(taker.get("want") or self.sim_taker_shares(mk))  # the LIMIT order asks for the count at its limit: the most it can cost
         notional = float(price) * float(shares)
         if notional < MIN_ORDER_USD - 1e-9:
-            beta = self.sim_beta(mk.settle)  # the count that binds: a market in beta's own, else SIM_SHARES
-            more = f"{beta.env}_SHARES" if beta is not None and float(shares) >= self.sim_order_cap(mk) - 1e-9 else "SIM_SHARES"
-            return f"本单 ${notional:,.2f} 低于 Predict 最低订单金额 ${MIN_ORDER_USD:g}（提高 {more}）"
+            return f"本单 ${notional:,.2f} 低于 Predict 最低订单金额 ${MIN_ORDER_USD:g}（{self.live_small_why(mk, float(shares), taker is not None)}）"
         if notional > c.live_max_order_usd + 1e-9:
-            return f"单笔 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g}"
+            return f"单笔 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g}"
         exposure = self.live_exposure(trades)
         if exposure + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
@@ -3754,14 +3890,14 @@ class LiveBot(core.Bot):
         exposure = self.live_exposure(trades)
         left = c.live_max_open_usd - exposure
         if left < MIN_ORDER_USD - 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 已占满 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}（剩 ${max(left, 0.0):,.2f}，不够一份）"
+            return f"持仓+挂单 ${exposure:,.2f} 已占满 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}（剩 ${max(left, 0.0):,.2f}，不够一份）"
         usd = self.live.usd()
         if usd is not None and usd < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f} 不够一份"
         if usd is not None and (spent := sum(self.live_spent_all(trades))) > 1e-9 and usd - spent < MIN_ORDER_USD - 1e-9:
             return f"USDT 余额 ${usd:,.2f}，读到之后又成交了 ${spent:,.2f}，剩下的不够一份"
         if c.live_max_order_usd < MIN_ORDER_USD - 1e-9:
-            return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g} 不够一份"
+            return f"LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g} 不够一份"
         return ""
 
     def live_daily_pnl(self, trades: dict[str, dict], now_ms: int) -> float:
@@ -3849,7 +3985,7 @@ class LiveBot(core.Bot):
             self.store.put("live:killed", {**record, "resumed_pnl": pnl})
             return
         if pnl <= self.live_loss_floor(cap):
-            why = f"今日已结算亏损 {money(pnl)} 达到 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+            why = f"今日已结算亏损 {money(pnl)} 达到 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
             if record:  # the second stop of a day says what the first one's resume found, and what went since
                 found = float(record["resumed_pnl"])
                 was_own, was_pre = record.get("resumed_own"), record.get("resumed_preopen")
@@ -3969,6 +4105,14 @@ class LiveBot(core.Bot):
             st["state"], st["cancel_why"] = "cancelling", "市场已出结果"
             st["events"].append({"at": now_ms, "what": "撤单：市场已出结果"})
 
+    def live_trim_afresh(self, trade: dict) -> None:
+        """1.155.50 (the review of 12-24): the fee's shares just taken off this record — a shortfall of its outcome noted before
+        (live_late_fills (b): it has to stand a minute) held them: noted afresh. The check adds the records up right after its positions read
+        and then waits for other orders' reads; a cost read (live_true_cost) or a settlement (live_fee_trim) booked meanwhile had the
+        shares taken off once here and once more by the scale worked out on the count before: 98 held, 96.04 recorded, for good."""
+        want = trade["live"].get("want") or {}
+        self.live_trim_seen.pop((str(want.get("market_id") or trade.get("market_id") or ""), int(want.get("index_set") or 0)), None)
+
     def live_fee_trim(self, trade: dict, now_ms: int) -> None:
         """1.154.82 (an outside audit, 11-28): a real taker's record at its first settlement still untrimmed — the shares its
         order bought, at the average plus the fee a share (live_apply) — booked as the account holds it: Predict takes the fee
@@ -3997,6 +4141,7 @@ class LiveBot(core.Bot):
         held = round(bought - cut, 6)
         trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)  # (unrounded: price × shares is the money spent)
         trade["fee_calc"] = {"avg": avg, "shares": bought, "cut": round(bought - held, 6)}  # 1.155.10 (A R13): at this average (live_fee_recut)
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"结算时按手续费以份额扣除校正份数：{bought:g} → {held:g}（持仓校正之前已结算），"
                                                                   f"成本按均价 {core.cents(avg)} × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
 
@@ -4021,6 +4166,7 @@ class LiveBot(core.Bot):
         trade.update(shares=after, fee_shares=round(bought - after, 6), price=avg * bought / after)  # (unrounded, as live_fee_trim's)
         calc = trade.get("fee_calc") or {}  # 1.155.10 (A R13): what this computed, with live_fee_trim's (live_fee_recut)
         trade["fee_calc"] = {"avg": avg, "shares": round(float(calc.get("shares") or 0) + min(new, held), 6), "cut": round(float(calc.get("cut") or 0) + held - after, 6)}
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"按手续费以份额扣除校正份数：{held:g} → {after:g}（"
                                                                   + ("挂出时直接吃单成交的" if trade.get("maker") else "份数校正之后又成交的") + f" {new:g} 份，"
                                                                   f"手续费还在里面），成本按均价 {core.cents(avg)} × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
@@ -4047,8 +4193,146 @@ class LiveBot(core.Bot):
             return
         trade.update(shares=held, fee_shares=round(bought - held, 6), price=avg * bought / held)  # (unrounded, as live_fee_trim's)
         trade["fee_calc"] = {"avg": avg, "shares": part, "cut": round(cut_now, 6)}
+        self.live_trim_afresh(trade)
         st.setdefault("events", []).append({"at": now_ms, "what": f"订单记录读到均价 {core.cents(avg)}，结算时按 {core.cents(was)} 算的手续费份额重算：份数 {before:g} → {held:g}，"
                                                                   f"成本按均价 × 买入 {bought:g} 份 = ${avg * bought:,.2f}"})
+
+    @staticmethod
+    def live_cost_hash(trade: dict) -> str:
+        """1.155.50: the hash of a taker's order that is over and whose fills are still costed at its limit (cost_confirmed False:
+        live_apply) — what its match events are asked by (live_cost_round); "" for any other record. Not one whose shares were
+        booked from the account's holding (live_from_holding: net of the fee, costed at the position's own average)."""
+        st = trade.get("live")
+        if (trade.get("cost_confirmed") is not False or trade.get("maker") or not isinstance(st, dict) or st.get("state") != "done"
+                or float(trade.get("shares") or 0) <= 1e-9 or not st.get("hash") or LiveBot.live_from_holding(trade)):
+            return ""
+        return str(st["hash"]).lower()
+
+    def live_true_cost(self, trade: dict, got: int, spent: int, taken: int | None, now_ms: int) -> bool:
+        """1.155.50 (the walk-through of 12-24, item 7): a taker's fills costed at the prices they were bought at — ``got`` shares for
+        ``spent`` USDT, ``taken`` of the shares kept by Predict as its fee (legacy_fills, in wei) — in place of its limit. False, the
+        record untouched, when they do not account for the shares it holds (a match not listed yet, a fill it has not read), or cost
+        more than its limit allows (another order's figures). The same costing as a price its record states (live_apply): the average
+        plus the fee a share while the fee's shares are still counted, the money spent over the shares held once they are cut.
+        The fee's shares are taken off here, exactly, unless a positions check has cut the record already (live_late_fills (b): the
+        outcome's shortfall spread over its records — right in all, not each) — with both sides of a market bought, each short by
+        its own fee, that check took the one's shortfall for shares merged with the other's, and the fee stayed in the records.
+        What changed is kept on the record (``cost_read``) — not among its order's events: their latest is when the record last
+        changed (core.trade_updated), by which the positions check picks the orders ended lately, and the page sorts."""
+        st, want = trade["live"], trade["live"].get("want") or {}
+        held, cut = float(trade.get("shares") or 0), float(trade.get("fee_shares") or 0)
+        bought, limit = held + cut, float(want.get("limit") or want.get("cap") or 1)
+        if got <= 0 or abs(got / WEI - bought) > self.LIVE_COST_APART:
+            return False
+        avg = float(D(spent) / D(got))
+        if not 0 < avg <= limit + 0.0005:
+            return False
+        bps, was, cost, booked = int(want.get("fee_bps") or 0), float(trade.get("avg") or limit), float(trade["price"]) * held, self.live_settled_pnl(trade)
+        fee = core.taker_fee(avg, bps)
+        trade.update(avg=avg, fee=fee, price=avg + fee, slip=avg - float(trade.get("best", avg)), cost_confirmed=True)
+        calc = trade.get("fee_calc") if isinstance(trade.get("fee_calc"), dict) else None
+        off = (bought * taken / got if taken is not None else bought * fee / avg if calc else 0.0)  # (on the record's own scale: the order is signed in whole hundredths)
+        if (cut <= 1e-9 or (calc and abs(float(calc.get("cut") or 0) - cut) < 1e-5)) and 1e-9 < off < bought:
+            held = round(bought - off, 6)
+            cut = round(bought - held, 6)
+            trade.update(shares=held, fee_shares=cut)
+            trade["fee_calc"] = {"avg": avg, "shares": bought, "cut": cut}
+            trade.pop("fee_untrimmed", None)
+            self.live_trim_afresh(trade)
+        if cut > 1e-9:
+            trade["price"] = avg * bought / held  # (unrounded, as live_fee_trim's: price × shares is the money spent)
+        trade["cost_read"] = {"at": now_ms, "avg_was": was, "cost_was": round(cost, 6)}
+        if booked is not None:
+            # Never a loss of today's (live_note_late). A real price is at the limit or under it, so all that can fall is a winner settled
+            # before 1.154.82, paid out on the shares bought, the fee's among them (100 @ 50¢, 98 held: +$49, really +$48) — history. Counted
+            # today, the first reads after a start booked a dollar or three for every such record, tens or hundreds of them, as lost in ten
+            # minutes: the day's stop tripped with nothing lost. (One settled today counts whole at what it is now: live_daily_pnl)
+            self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1  # live_pnl_rows, RuleTaker.pnl_mark: summed afresh
+        return True
+
+    def live_cost_tick(self, now_ms: int) -> None:
+        """From the sync: the takers' fills still costed at their limit looked for once a minute, their match events read beside the
+        step (live_cost_round), 25 orders a read, the newest first — a backlog (every taker before 1.155.50) a read every
+        LIVE_COST_EVERY_MS. Nothing here places, withdraws or re-prices an order."""
+        if not self.live_cost_next_ms:
+            self.live_cost_next_ms = now_ms + self.LIVE_COST_FIRST_MS  # (a start's own reads first)
+        if (now_ms < self.live_cost_next_ms or self.rules_quiet() > 0 or (self.live_cost_task is not None and not self.live_cost_task.done())
+                or not callable(getattr(self.live.api, "order_matches", None))):
+            return
+        due, open_n = [], 0
+        for tid, t in self.sim_trades().items():
+            if t.get("cost_confirmed") is False and (digest := self.live_cost_hash(t)):
+                open_n += 1
+                if self.live_cost_waits.get(digest, (0, 0))[1] <= now_ms:
+                    due.append((int(t.get("opened") or 0), tid, digest))
+        self.live_cost_open_n = open_n
+        self.live_cost_next_ms = now_ms + (self.LIVE_COST_EVERY_MS if len(due) > self.LIVE_COST_BATCH else self.LIVE_COST_LOOK_MS)
+        told = self.store.get(self.LIVE_COST_KEY)
+        if not isinstance(told, dict):  # the first look ever: a handful is the day's own, no backlog to tell of
+            self.store.put(self.LIVE_COST_KEY, {"n": 0, "less": 0.0, "told": len(due) < self.LIVE_COST_TELL})
+        elif not due and not told.get("told"):
+            self.store.put(self.LIVE_COST_KEY, {**told, "told": True})
+            if int(told.get("n") or 0) > 0:
+                fees, change = int(told.get("fees") or 0), float(told.get("pnl") or 0)
+                self.live_notify(f"ℹ️ 过去 {int(told['n']):,} 笔吃单的成本已改成 Predict 成交记录里的真实成交价（之前按限价记），合计少 {money(float(told.get('less') or 0)).lstrip('+')}。"
+                                 + (f"其中 {fees:,} 笔早期的单没扣过手续费的那几份，这次一起扣了。" if fees else "")
+                                 + (f"复盘页的累计盈亏因此{'多' if change > 0 else '少'}了 {money(abs(change)).lstrip('+')}（" if abs(change) >= 0.005 else "复盘页的累计盈亏合计不变（各笔有增有减，")
+                                 + "算在各笔自己的日子里，不算今天的盈亏）。以后的吃单成交后一两分钟内自动改准。",
+                                 key="live:cost")
+        if due:
+            batch = [(tid, digest) for _, tid, digest in sorted(due)[-self.LIVE_COST_BATCH:]]  # (after a start the records stand in the store's order)
+            self.live_cost_task = asyncio.create_task(self.live_cost_round(batch), name="live-cost")
+
+    async def live_cost_round(self, batch: list[tuple[str, str]]) -> None:
+        """One read of match events for ``batch`` (record key, order hash) and what it says booked (live_true_cost). An order they do
+        not account for is asked again after LIVE_COST_WAITS_MS; a read that failed, the whole batch, at the next look."""
+        try:
+            events = await self.live.api.order_matches([digest for _, digest in batch])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.live_cost_error = core.clean_error(error) or type(error).__name__
+            self.live_cost_next_ms = self.market.now_ms() + self.LIVE_COST_LOOK_MS
+            return
+        self.live_cost_error = ""
+        now_ms, trades = self.market.now_ms(), self.sim_trades()
+        less, pnl, done, fees = 0.0, 0.0, 0, 0
+        for tid, digest in batch:
+            trade = trades.get(tid)
+            if trade is None or self.live_cost_hash(trade) != digest:
+                continue  # (moved, removed or costed while the read was on its way)
+            cost, booked, cut = float(trade["price"]) * float(trade["shares"]), self.live_settled_pnl(trade), float(trade.get("fee_shares") or 0)
+            try:
+                fits = self.live_true_cost(trade, *legacy_fills(events, digest), now_ms)
+            except core.RemoteError as error:
+                self.live_cost_error, fits = core.clean_error(error), False
+            if not fits:
+                tries = self.live_cost_waits.get(digest, (0, 0))[0]
+                self.live_cost_waits[digest] = (tries + 1, now_ms + self.LIVE_COST_WAITS_MS[min(tries, len(self.LIVE_COST_WAITS_MS) - 1)])
+                continue
+            self.live_cost_waits.pop(digest, None)
+            self.live_save(tid, trade)
+            done += 1
+            less += cost - float(trade["price"]) * float(trade["shares"])
+            if booked is not None:
+                pnl += self.live_settled_pnl(trade) - booked
+                fees += cut <= 1e-9 < float(trade.get("fee_shares") or 0)
+        self.live_cost_open_n = max(self.live_cost_open_n - done, 0)
+        if done:
+            kept = self.store.get(self.LIVE_COST_KEY)
+            kept = kept if isinstance(kept, dict) else {"told": True}
+            self.store.put(self.LIVE_COST_KEY, {**kept, "n": int(kept.get("n") or 0) + done, "less": round(float(kept.get("less") or 0) + less, 6),
+                                                "pnl": round(float(kept.get("pnl") or 0) + pnl, 6), "fees": int(kept.get("fees") or 0) + fees})
+
+    def live_cost_line(self) -> str:
+        """/diag: how the takers' real costs stand ("" with nothing read and nothing to read)."""
+        kept = self.store.get(self.LIVE_COST_KEY)
+        n, less = (int(kept.get("n") or 0), float(kept.get("less") or 0)) if isinstance(kept, dict) else (0, 0.0)
+        if not n and not self.live_cost_open_n:
+            return ""
+        return (f"吃单成本：{n:,} 笔已按 Predict 成交记录改成真实成交价（合计少 {money(less).lstrip('+')}）"
+                + (f"，还有 {self.live_cost_open_n:,} 笔按限价记、等读成交记录" if self.live_cost_open_n else "")
+                + (f"；上次读取失败：{core.brief_error(self.live_cost_error, 80)}" if self.live_cost_error else ""))
 
     @staticmethod
     def live_took_cost(trade: dict) -> None:
@@ -4453,11 +4737,46 @@ class LiveBot(core.Bot):
             f"⚠️ 预挂已经 {span}读不到新场次{why(mode.scan_state.get('stopped') or mode.cooldown() or mode.error)}，新场次挂不上；挂着的单到点照撤。读到了会自动接着挂"))
         return [ledger, snapshot, scan]
 
+    PROTOCOL_TOLD = "predict:protocol-told"  # the series the owner was told of, with when: over a restart too
+    PROTOCOL_GATHER_MS = (25_000, 180_000)   # a new one told once no other has come for this long, or this long after the first
+
+    def protocol_waiting(self, stems: list[str]) -> set[str]:
+        """The traders running with any of these series among their cards and their own switch for the new protocol off."""
+        names, out = {core.protocol_row_name(core.PROTOCOL_SKIPS[stem]) for stem in stems}, set()
+        mode, taker = self.preopen, self.rules
+        if (mode is not None and mode.alive and not mode.winding and not mode.settings.predict_protocol and names & set(mode.settings.markets)):
+            out.add("预挂")
+        if taker is not None and not taker.settings.predict_protocol and names & taker.buys_on():
+            out.add("规则吃单")
+        return out
+
+    def live_protocol_note(self, now_ms: int) -> None:
+        """1.155.51: the series first met on Predict's new protocol (core.protocol_skip) told in one notice (core.protocol_notice), once each."""
+        if not core.PROTOCOL_SKIPS:
+            return
+        told = self.__dict__.get("live_protocol_told")
+        if told is None:
+            kept = self.store.get(self.PROTOCOL_TOLD)
+            told = self.live_protocol_told = dict(kept) if isinstance(kept, dict) else {}
+        new = [stem for stem in core.PROTOCOL_SKIPS if stem not in told]
+        firsts = [int(core.PROTOCOL_SKIPS[stem]["first_ms"]) for stem in new]
+        quiet, most = self.PROTOCOL_GATHER_MS
+        if not new or (now_ms - max(firsts) < quiet and now_ms - min(firsts) < most):
+            return
+        if self.live_notify(core.protocol_notice(new, self.protocol_waiting(new)), key="predict:protocol"):
+            told.update(dict.fromkeys(new, now_ms))
+            self.store.put(self.PROTOCOL_TOLD, dict(told))
+
     def stall_watch(self, now_ms: int) -> None:
         """The parts that stand still told, and the ones told that go on again (the watchdog, twice a minute): everything due at one
-        look in one message — one outage of Predict stops several at once."""
+        look in one message — one outage of Predict stops several at once. 1.155.50: and what Telegram did not take, tried again."""
         if self.stopping.is_set():
             return
+        for what, tell in (("补发提醒", self.live_notes_send), ("新协议提醒", lambda: self.live_protocol_note(now_ms))):
+            try:
+                tell()
+            except Exception as error:  # 1.155.51: (their own as well: the parts are looked at all the same)
+                self.log_limited(f"stall:{what}", f"{what}出错：{core.clean_error(error) or type(error).__name__}")
         looks: list[tuple[str, float, bool, str]] = []
         for part in (self.stall_store, self.stall_trader, self.stall_preopen):
             try:
@@ -4611,7 +4930,7 @@ class LiveBot(core.Bot):
         # recomputed now, not a flag saved a step ago — after /live resume too (1.150.0: against the line the resume left,
         # live_loss_floor; the check used to be skipped for the rest of a day whose stop was lifted by hand)
         if (cap := c.live_max_daily_loss_usd) and (pnl := self.live_daily_pnl(trades, now_ms) + self.side_pnl()) <= self.live_loss_floor(cap):
-            return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+            return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
         if hold := self.preopen_day_hold():  # 1.155.10 (A R02): ...and a day whose pre-open part did not read is no ground for new risk
             return hold
         if not self.live.ready:
@@ -4628,10 +4947,10 @@ class LiveBot(core.Bot):
             return quiet  # decided before the market's last minutes, sent inside them: not sent (1.102.1: 15 分钟涨跌最后 90 秒)
         notional = float((st.get("want") or {}).get("shares") or trade.get("order") or 0) * self.live_unit_cap(trade)
         if notional > c.live_max_order_usd + 1e-9:
-            return f"单笔最多 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:g}"
+            return f"单笔最多 ${notional:,.2f} 超过 LIVE_MAX_ORDER_USD ${c.live_max_order_usd:.12g}"
         others = self.live_exposure(trades) - self.live_reserved(trade)
         if others + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${others:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${others:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         usd = self.live.usd()
         if usd is not None and usd < notional - 1e-9:  # (1.154.76, P2-5: the float's dust — $28.00 for 200 × 14¢ read as $28.000000000000004 — no shortfall)
             return f"USDT 余额 ${usd:,.2f} 不足本单 ${notional:,.2f}"
@@ -5272,12 +5591,12 @@ class LiveBot(core.Bot):
         for key in [k for k, at in failed.items() if now - at > self.LIVE_REDEEM_RETRY_SECONDS]:
             failed.pop(key, None)
             gone += 1
+        self.live_redeem_failed_new.intersection_update(failed)
         errors, untold = self.__dict__.get("live_redeem_errors") or {}, self.__dict__.get("live_redeem_untold") or {}
         for key in [k for k in errors if k not in failed and k not in untold]:
             errors.pop(key, None)
             gone += 1
-        pace = max([self.LIVE_NOTE_SECONDS, *self.LIVE_NOTE_EVERY.values()])
-        for key in [k for k, at in self.live_noted.items() if now - at > pace]:
+        for key in [k for k, at in self.live_noted.items() if now - at > self.LIVE_NOTE_EVERY.get(k, self.LIVE_NOTE_SECONDS)]:  # (each by its own pace)
             self.live_noted.pop(key, None)
             gone += 1
         markets = getattr(self.live, "markets", None)
@@ -5355,6 +5674,10 @@ class LiveBot(core.Bot):
         if self.live_late_checked != checked:  # 1.154.9: the minute's positions check ran in this step — how long it held it (/diag)
             pages = (getattr(self.live.api, "paged_stats", None) or {}).get("/positions", (0, 0))[0]
             self.live_late_last = {"s": time.monotonic() - started, "pages": pages}
+        try:
+            self.live_cost_tick(now_ms)  # 1.155.50: the takers' real prices (their limit until then), read beside the step
+        except Exception as error:
+            self.live_note_error(f"核对吃单成本失败：{core.clean_error(error) or type(error).__name__}")
         self.live_redeem_tick(now_ms)  # also on its own timer (live_redeem_loop): the step is not the only way a round starts
 
     def live_renew_auth(self) -> None:
@@ -6327,6 +6650,15 @@ class LiveBot(core.Bot):
     LIVE_ADOPT_RECHECK_MS = 2 * 3_600_000      # ...and how long a guess is checked against the other orders' records
     LIVE_LATE_FILLS_GRACE_MS = 15_000          # ...and not before this long after their end: the positions list follows the matching a little late
 
+    LIVE_COST_KEY = "live:cost-read"           # 1.155.50 (live_cost_round): {"n": takers' records costed at their real price so far, "less": USDT that came off, "told"}
+    LIVE_COST_FIRST_MS = 150_000               # ...the first look this long after a start...
+    LIVE_COST_LOOK_MS = 60_000                 # ...then one a minute...
+    LIVE_COST_EVERY_MS = 10_000                # ...and one read this often while more than a batch is due (1,300 takers: nine minutes)
+    LIVE_COST_BATCH = 25                       # orders a read (Predict's most)
+    LIVE_COST_WAITS_MS = (60_000, 300_000, 1_800_000, 21_600_000)  # an order its matches do not account for: asked again after these, the last one from then on
+    LIVE_COST_APART = 0.02                     # shares a record and its matches may differ by (an order is signed in whole hundredths of a share)
+    LIVE_COST_TELL = 20                        # a first look that finds this many is a backlog: told once when it is done
+
     LIVE_TRIM_MAX = 0.05                       # a holding short of the records by more than this share is not a fee: left as it is (noted on the page)
 
     REPORT_GROUPS, REPORT_RECORDS = 8, 2  # /live fills: the outcomes with a gap shown, newest records each (1.131.1: a day of every record was dozens of messages)
@@ -6352,6 +6684,9 @@ class LiveBot(core.Bot):
                 continue
             was = held.get(k, (0.0, None, name))
             held[k] = (was[0] + shares, price if price is not None else was[1], name)
+        for note in self.live_unlisted_apart(rows).values():  # (1.155.51: beside what the list may have on that side)
+            shares, price, name = held.get(k := (note["market_id"], note["index_set"]), (0.0, None, ""))
+            held[k] = (shares + note["shares"], price, (f"{name}（其中 {note['shares']:g} 份 " if name else f"{note['title']} / {note['outcome']}（") + "Predict 没列出，链上还在）")
         recs: dict[tuple[str, int], list[tuple[str, dict]]] = {}
         for tid, t in self.sim_trades().items():
             if isinstance(t.get("live"), dict) and t.get("status") in {"filled", "resting", "settled"} and float(t.get("shares") or 0) > 1e-9:
@@ -6471,6 +6806,12 @@ class LiveBot(core.Bot):
         self.live_positions = (rows, time.time())
         if not getattr(self.live.api, "positions_complete", True):
             return  # cut at the page cap: a position missing from it says nothing
+        try:
+            self.live_unlisted_look(rows, now_ms)
+        except Exception as error:  # (the rest of the check is none of theirs)
+            self.live_unlisted_fault(error)
+        # the sides whose shares the list does not have: what it says of those sides is another position's, not these records'
+        apart = {(n["market_id"], n["index_set"]) for n in self.live_unlisted_apart(rows).values()}
         held: dict[tuple[str, int], float] = {}
         priced: dict[tuple[str, int], tuple[float, float]] = {}  # outcome -> (Σ price × shares, Σ shares) of the rows stating a price
         pos_time: dict[tuple[str, int], int] = {}
@@ -6527,7 +6868,7 @@ class LiveBot(core.Bot):
         for gone in [x for x in strays if x not in by_out]:
             del strays[gone]
         for k, cands in by_out.items():
-            if k in busy:
+            if k in busy or k in apart:
                 continue
             undone = [c for c in cands if c[1]["live"].get("adopt_undone")]
             cands = [c for c in cands if not c[1]["live"].get("adopt_undone")]  # a record once found to hold another's fill takes none again
@@ -6690,7 +7031,7 @@ class LiveBot(core.Bot):
             st, k = t["live"], key_of(t)
             backfilled = st.get("adopted") or any("补记" in str(e.get("what") or "") for e in st.get("events") or ())
             price = pos_price.get(k)
-            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or po.get(k) or blind or k[0] in murky:
+            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or k in apart or po.get(k) or blind or k[0] in murky:
                 continue  # (1.131.5: the pre-open mode holds the outcome too — the average is not this record's alone)
             if any(o is not t and key_of(o) == k and float(o.get("shares") or 0) > 1e-9 for _, o in open_recs):
                 continue  # several records hold the outcome: the average price is not this one's alone
@@ -6706,7 +7047,7 @@ class LiveBot(core.Bot):
         for tid, t in open_recs:
             groups.setdefault(key_of(t), []).append((tid, t))
         for k, recs in groups.items():
-            if not k[0] or not k[1] or k in seen or k[0] in murky or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
+            if not k[0] or not k[1] or k in seen or k in apart or k[0] in murky or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
                 continue  # a working order with fills there: its fills and the holding are not settled against each other yet
             pk = po.get(k, 0.0)  # 1.131.5: the pre-open mode's fills there are post-only makers, no fee taken: the shortfall is the records' alone
             total, got = recorded.get(k, 0.0) - pk, (held[k] - pk if k in held else None)
@@ -6716,7 +7057,7 @@ class LiveBot(core.Bot):
             # one (100 涨 recorded, 3 跌 bought, 97 涨 held: "3 份手续费"), the 涨 records lost the 3 shares the merge paid back in USDT
             # — a win short by $3 in the P&L — while the records untrimmed were exact. What the other side lacks of its records, up to
             # this side's own shortfall, is taken as merged (the same shares gone on both sides); only the rest is a fee
-            merged = min(max(short, 0.0), sum(max(0.0, recorded.get(o, 0.0) - held.get(o, 0.0)) for o in recorded if o[0] == k[0] and o[1] != k[1]))
+            merged = min(max(short, 0.0), sum(max(0.0, recorded.get(o, 0.0) - held.get(o, 0.0)) for o in recorded if o[0] == k[0] and o[1] != k[1] and o not in apart))
             if merged > 1e-9:
                 short, got = short - merged, got + merged
             if short <= 0.01 or short > self.LIVE_TRIM_MAX * total:
@@ -7530,12 +7871,15 @@ class LiveBot(core.Bot):
             return bool(gap)
 
         def held_in(rows: list) -> float:
+            own = f"{mid}:{index_set}:{want.get('token') or ''}"
+            if (note := self.live_unlisted_apart(rows).get(f"live:redeemed:{own}")) is not None:
+                return note["shares"]  # 1.155.51: its shares are on the chain, not in the list — what the list has on that side is another position's
             held = 0.0
             for row in rows:
                 if position_side(row) == (mid, index_set):
                     with contextlib.suppress(ValueError, TypeError):
                         held += from_wei(int(str(row.get("amount") or "0")))
-            for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}"):
+            for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}", f"live:redeemed:{own}", f"{self.REDEEM_SENT}{own}"):
                 # 1.155.14 (an outside audit, 12-07: C3): redeemed (or a redeem out) — what the outcome held then is its amount, gone
                 # from /positions since: read as held, a fill this order made before the result is still found (it was booked 0,
                 # "filled nothing", its cost out of the P&L and the day's loss stop). Nothing fills there after the result
@@ -7745,13 +8089,15 @@ class LiveBot(core.Bot):
         price: ``price`` stays None unless a row states one, and the page leaves the column out then."""
         rows, _ = self.live_positions
         recorded = self.live_recorded_by_outcome()
+        for note in self.live_unlisted_apart(rows).values():  # (1.155.51: the records of these explain no listed ones)
+            k = (note["market_id"], note["index_set"])
+            recorded[k] = max(0.0, recorded.get(k, 0.0) - note["shares"])
         held: dict[tuple[str, int], dict] = {}
         for row in rows:
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
             k, gap = position_side(row), position_unread(row)  # (1.155.47: a row that does not say which outcome: listed, and said so)
-            title, question = str(market.get("title") or "").strip(), str(market.get("question") or "").strip()
-            h = held.setdefault(k, {"name": f"{(question if len(question) > len(title) else title) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
+            h = held.setdefault(k, {"name": f"{market_said(market) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
                                             + (f"（{gap}，没法和记录对）" if gap else ""),
                                     "shares": 0.0, "price": None, "at": 0, "value": None, "url": "", "status": ""})
             shares = self.position_shares(row)
@@ -7773,12 +8119,13 @@ class LiveBot(core.Bot):
         out = []
         busy = self.side_unverified()
         for k, h in held.items():
-            if (self.store.get(f"live:redeemed:{k[0]}:{k[1]}") or {}).get("lost"):
+            if (self.store.get(at := f"live:redeemed:{k[0]}:{k[1]}") or {}).get("lost"):
                 continue  # resolved against it (live_redeem): worth nothing, no holding to explain
             if k in busy:
                 continue  # a pre-open order there whose fills are not read yet: likely its own (1.131.5)
             excess = h["shares"] - recorded.get(k, 0.0)
-            if excess > self.LIVE_DUST_SHARES:
+            # (1.155.51: ...or found lost while the list did not have it: the mark under its token's own key)
+            if excess > self.LIVE_DUST_SHARES and not any(isinstance(v, dict) and v.get("lost") for _, v in self.store.items(at + ":")):
                 value = None if h["value"] is None or h["shares"] <= 0 else round(h["value"] * excess / h["shares"], 2)
                 out.append({**h, "shares": round(excess, 4), "value": value, "market_id": k[0], "index_set": k[1]})
         return sorted(out, key=lambda r: -r["shares"])
@@ -8016,7 +8363,8 @@ class LiveBot(core.Bot):
                         self.live_fee_more(trade, now_ms)
             if trade.get("filled") is None:
                 trade["filled"], trade["fill_fair"] = now_ms, fair
-            self.live_notify(f"✅ 成交：{trade['item']} {trade['label']} {core.cents(float(trade['price']))}×{new:g} 份"
+            most = "≤" if not trade.get("maker") and trade.get("cost_confirmed") is False else ""  # (1.155.50: at its limit until its matches are read)
+            self.live_notify(f"✅ 成交：{trade['item']} {trade['label']} {most}{core.cents(float(trade['price']))}×{new:g} 份"
                              f"（累计 {filled:g}/{order:g}，订单 #{st.get('order_id')}）")
             # 1.150.0: read after the market's result (the record lapsed at 0 shares): settled on that result now. Only as shares
             # land — every caller saves a record whose shares grew; a read that shows nothing new changes nothing here
@@ -8084,6 +8432,263 @@ class LiveBot(core.Bot):
             self.live_notify(f"ℹ️ {trade['item']} {trade['label']} 挂单结束（{status or '不在盘口'}），一份都没成交。")
         else:  # the market said no (nothing at the limit in time, or the bot withdrew the rest): the short wait, not a failure's
             self.live_fail(tid, trade, f"吃单未成交（{st.get('cancel_why') or status or '不在盘口'}）", now_ms, retry=self.config.live_taker_retry)
+
+    # --- 1.155.51 (the third walk-through, 32): holdings Predict's list of positions does not have ------------------------------------
+    # A long-running market may move to Predict's new protocol before it resolves (its docs, "Migrated markets"). An account that did not
+    # opt in keeps its shares on the legacy contracts, GET /positions lists them no longer, and they are redeemed there after the result.
+    # Every redeem round goes by that list: a win there was never collected, and nothing was said of it. The bot's own records say what
+    # was bought (the token, its condition, its contracts), the chain what the account still holds of it and what that pays.
+    UNLISTED = "live:unlisted:"                 # + <market>:<index set>:<token>: such a holding, as the owner was told of it
+    UNLISTED_TOLD = "live:unlisted-told"        # ...and when, of the last day's let go since: a restart told of one listed on and off once more
+    LIVE_UNLISTED_MS = 5 * 60_000               # missing from the list, its records unchanged, for this long: the chain is asked...
+    LIVE_UNLISTED_ODD_MS = 30 * 60_000          # ...or this long, where the market is not known to have moved (a list that lags or lacks a day's)
+    LIVE_UNLISTED_AGAIN_MS = 10 * 60_000        # ...and again after this: one found on the chain, or not read; nothing left there, by two reads this far apart
+    LIVE_UNLISTED_TOLD_MS = core.DAY_MS         # told, listed again and missing again: not told anew within this
+    LIVE_UNLISTED_KEEP_MS = 14 * core.DAY_MS    # a settled winner's records say so for this long (its note, until it is collected)
+    LIVE_UNLISTED_READS = 10                    # such holdings read at a look; three times that at a redeem round
+    UNLISTED_FIELDS = {"market_id", "index_set", "token", "condition_id", "shares", "title", "outcome", "slug", "neg_risk", "yield_bearing", "moved", "told"}
+
+    def live_unlisted_notes(self) -> dict[str, dict]:
+        """The holdings told as missing from the list, by their redeem key: from the store once a process, then kept beside it."""
+        notes = self.__dict__.get("live_unlisted_kept")
+        if notes is None:
+            notes = self.live_unlisted_kept = {
+                "live:redeemed:" + k.removeprefix(self.UNLISTED): v for k, v in self.store.items(self.UNLISTED)
+                if isinstance(v, dict) and self.UNLISTED_FIELDS <= v.keys() and all(v[name] for name in ("market_id", "index_set", "token", "condition_id", "shares"))}
+        return notes
+
+    def live_unlisted_put(self, key: str, note: dict | None) -> None:
+        """A told holding written down, or (None) let go: listed again, redeemed, lost, or gone from the chain."""
+        kept, at = self.live_unlisted_notes(), self.UNLISTED + key.removeprefix("live:redeemed:")
+        if note is not None:
+            kept[key] = note
+            self.store.put(at, note)
+        elif (note := kept.pop(key, None)) is not None:
+            self.store.delete_keys([at])
+            told = self.live_unlisted_told = {k: ms for k, ms in {**self.live_unlisted_told, key: int(note["told"])}.items()
+                                              if self.market.now_ms() - ms < self.LIVE_UNLISTED_TOLD_MS}
+            if told or self.store.get(self.UNLISTED_TOLD):
+                self.store.put(self.UNLISTED_TOLD, told)
+
+    def live_unlisted_mark(self, key: str, now_ms: int) -> dict:
+        """What this process knows of one: missing ``since``, asked for again at ``next`` (the minute's looks), last ``read`` by a redeem
+        round, first read as nothing left at ``zero`` (0: not so), how much of it is ``gone`` from the chain."""
+        return self.live_unlisted_seen.setdefault(key, {"since": now_ms, "next": 0, "read": 0, "zero": 0, "gone": 0.0})
+
+    def live_unlisted_wait(self, h: dict) -> int:
+        """How long one has to be missing from the list, its records unchanged, before it is asked for and told."""
+        return self.LIVE_UNLISTED_MS if h["moved"] else self.LIVE_UNLISTED_ODD_MS
+
+    def live_unlisted_fault(self, error: Exception) -> None:
+        """A look at them raised (a record nobody can read): said once an hour — the positions Predict lists are none of its business."""
+        if time.monotonic() - self.live_unlisted_noted >= self.LIVE_REDEEM_NOTE_SECONDS:
+            self.live_unlisted_noted = time.monotonic()
+            self.live_note_error(f"核对 Predict 没列出的持仓出错，这次跳过：{core.clean_error(error) or type(error).__name__}")
+
+    def live_unlisted_shown(self, rows: list[dict]) -> tuple[set[str], set[tuple[str, int]]]:
+        """What ``rows`` (Predict's list) show as held: the tokens, and the sides of the rows that name none."""
+        tokens: set[str] = set()
+        sides: set[tuple[str, int]] = set()
+        for row in rows:
+            if self.position_shares(row) <= 0 and not amount_unread(row):
+                continue
+            # (Predict's docs: positionId is onChainId's value under the name its new exchange uses, onChainId goes with v1. Where a row
+            # should give two of them, it is the new protocol's)
+            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+            if token := str(outcome.get("positionId") or outcome.get("onChainId") or outcome.get("tokenId") or ""):
+                tokens.add(token)
+            else:
+                sides.add(position_side(row))
+        return tokens, sides
+
+    def live_unlisted_apart(self, rows: list[dict]) -> dict[str, dict]:
+        """The notes ``rows`` do not contradict: a holding listed again is in the list just read, not beside it — its note stands until
+        the next look (counted twice until then: an order nobody could find, filled there, was taken to have filled nothing)."""
+        if not (notes := self.live_unlisted_notes()):
+            return {}
+        tokens, sides = self.live_unlisted_shown(rows)
+        return {key: n for key, n in notes.items() if n["token"] not in tokens and (n["market_id"], n["index_set"]) not in sides}
+
+    def live_unlisted_held(self, rows: list[dict], now_ms: int, settled: bool = True) -> dict[str, dict]:
+        """What the original strategy's records — and the notes — say is held, and ``rows`` (every position Predict lists) do not show,
+        by its redeem key: live:redeemed:<market>:<index set>:<token>, never the key of a position listed on that side of the market
+        (it may be another token's). The open records' and (``settled``) the settled winners'; none already redeemed or found lost."""
+        tokens, sides = self.live_unlisted_shown(rows)
+        found: dict[str, dict] = {}
+        wanted = {"filled", "resting", "settled"} if settled else {"filled", "resting"}
+        for tid, t in self.sim_trades().items():
+            if (status := t.get("status")) not in wanted or not isinstance(live := t.get("live"), dict) or float(t.get("shares") or 0) <= 1e-9:
+                continue
+            if status == "settled" and (float(t.get("payout") or 0) <= 0 or now_ms - int(t.get("settled") or 0) > self.LIVE_UNLISTED_KEEP_MS):
+                continue
+            want = live.get("want") or {}
+            token, condition, mid = str(want.get("token") or ""), str(want.get("condition_id") or ""), str(want.get("market_id") or t.get("market_id") or "")
+            try:  # (one that lacks what a redeem names, or has it unreadable, is none of these)
+                index_set = int(want.get("index_set") or 0)
+                if not mid or index_set <= 0 or int(token) <= 0 or len(bytes.fromhex(condition.removeprefix("0x"))) != 32:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if token in tokens or (mid, index_set) in sides or predict_position(token, condition):
+                continue
+            key = f"live:redeemed:{mid}:{index_set}:{token}"
+            h = found.setdefault(key, {
+                "key": key, "market_id": mid, "index_set": index_set, "token": token, "condition_id": condition,
+                "neg_risk": bool(want.get("neg_risk")), "yield_bearing": bool(want.get("yield_bearing")), "title": str(t.get("item") or mid),
+                "outcome": str(t.get("label") or "")[1:] or str(index_set), "slug": str(t.get("market") or "").split("#", 1)[0], "shares": 0.0, "changed": 0})
+            h["shares"] += float(t["shares"])
+            h["changed"] = max(h["changed"], self.live_updated(tid, t))
+        notes = self.live_unlisted_notes()
+        for key, note in notes.items():
+            if note["token"] not in tokens and (note["market_id"], note["index_set"]) not in sides:
+                found.setdefault(key, {**note, "key": key, "changed": 0})
+        for key, h in list(found.items()):
+            h["moved"] = bool((notes.get(key) or {}).get("moved")) or core.protocol_of(h["slug"]) == core.PREDICT_PROTOCOL
+            # a mark under the listed position's key is this holding's too, unless it is of the new protocol's position on that side; one
+            # from before 1.155.51 does not say: the market moved, it may be
+            mark = self.store.get(key.rpartition(":")[0])
+            if self.store.get(key) or (isinstance(mark, dict) and not mark.get("predict", h["moved"])):
+                del found[key]
+        return found
+
+    async def live_unlisted_read(self, h: dict) -> tuple[int, int, int]:
+        """What the chain says of such a holding: (its balance in wei, what it pays, of how many — 0 of 0 before the result). (0, 0, 0):
+        nothing of it left there. A failed read raises."""
+        amount = await self.live.chain.outcome_balance(h["token"], h["neg_risk"], h["yield_bearing"])
+        if amount is None:
+            raise core.RemoteError("链上余额的应答不足一个字")
+        if from_wei(amount) <= self.LIVE_DUST_SHARES:
+            return 0, 0, 0
+        return amount, *await self.live.chain.outcome_payout(h["condition_id"], h["index_set"], h["neg_risk"], h["yield_bearing"])
+
+    def live_unlisted_gone(self, h: dict, now_ms: int) -> None:
+        """Nothing of one left on the chain, by a read: sold, merged or redeemed by hand, moved along to the new protocol — or a node behind
+        its purchase. Believed at the second such read, LIVE_UNLISTED_AGAIN_MS or more after the first with none between that found
+        it: its note let go, not asked for again."""
+        s = self.live_unlisted_mark(h["key"], now_ms)
+        if s["gone"]:  # (more was bought there since)
+            s["zero"], s["gone"] = 0, 0.0
+        s["zero"] = s["zero"] or now_ms
+        if now_ms - s["zero"] >= self.LIVE_UNLISTED_AGAIN_MS:
+            s["gone"] = h["shares"]
+            self.live_unlisted_put(h["key"], None)
+
+    def live_unlisted_found(self, h: dict, amount: int, whole: int, now_ms: int) -> None:
+        """...or ``amount`` wei of it there: once it has been missing for its while, written down for as long as its result is not on the
+        chain (``whole``) — anew where it is otherwise — for the owner to be told of (live_unlisted_tell), once a day at most."""
+        s, key = self.live_unlisted_mark(h["key"], now_ms), h["key"]
+        s["zero"], s["gone"] = 0, 0.0
+        if whole or self.store.get(key):
+            return
+        if (note := self.live_unlisted_notes().get(key)) is None:
+            if now_ms - max(s["since"], h["changed"]) < self.live_unlisted_wait(h):
+                return
+            told = self.live_unlisted_told.get(key, 0)
+            told = told if now_ms - told < self.LIVE_UNLISTED_TOLD_MS else 0
+        elif note["moved"] == h["moved"] and abs(note["shares"] - from_wei(amount)) <= self.LIVE_DUST_SHARES:
+            return
+        else:
+            told = note["told"]
+        self.live_unlisted_put(key, {**{k: v for k, v in h.items() if k not in ("key", "changed")}, "shares": round(from_wei(amount), 6), "told": told})
+
+    def live_unlisted_look(self, rows: list[dict], now_ms: int) -> None:
+        """The minute's check (live_late_fills), over the whole list: a holding of an open market missing from it is looked for on the
+        chain (live_unlisted_ask, beside the step: a node that does not answer holds no order up), and told once while it is there —
+        its note kept over a restart, let go once it is listed again, redeemed or gone."""
+        if not callable(getattr(self.live.chain, "outcome_payout", None)):
+            return  # (a stand-in chain without it)
+        found, seen, due = self.live_unlisted_held(rows, now_ms, settled=False), self.live_unlisted_seen, []
+        for key in [k for k in self.live_unlisted_notes() if k not in found]:
+            self.live_unlisted_put(key, None)
+        tokens, sides = self.live_unlisted_shown(rows)
+        for key, s in list(seen.items()):  # listed again: the time it is missing starts anew — or no open record's: one a redeem round reads is its to drop
+            mid, index_set, token = key.split(":")[2:]
+            if key not in found and (not s["read"] or token in tokens or (mid, int(index_set)) in sides):
+                del seen[key]
+        for key, h in found.items():
+            s = self.live_unlisted_mark(key, now_ms)
+            if h["shares"] > s["gone"] + self.LIVE_DUST_SHARES and now_ms >= s["next"] and now_ms - max(s["since"], h["changed"]) >= self.live_unlisted_wait(h):
+                due.append(h)
+        if due and (self.live_unlisted_task is None or self.live_unlisted_task.done()):
+            self.live_unlisted_task = asyncio.create_task(self.live_unlisted_ask(due[:self.LIVE_UNLISTED_READS], now_ms), name="live-unlisted")
+        else:
+            self.live_unlisted_tell(now_ms)  # (one no chat could be given)
+
+    async def live_unlisted_ask(self, due: list[dict], now_ms: int) -> None:
+        for h in due:
+            if (s := self.live_unlisted_seen.get(h["key"])) is None:
+                continue
+            s["next"] = now_ms + self.LIVE_UNLISTED_AGAIN_MS
+            try:
+                amount, _, whole = await self.live_unlisted_read(h)
+            except Exception:
+                break  # (the node: all of them again at a later look)
+            if amount:
+                self.live_unlisted_found(h, amount, whole, now_ms)
+            else:
+                self.live_unlisted_gone(h, now_ms)
+        self.live_unlisted_tell(now_ms)
+
+    def live_unlisted_tell(self, now_ms: int) -> None:
+        untold = {key: n for key, n in self.live_unlisted_notes().items() if not n["told"]}
+        if untold and self.live_notify("\n\n".join(self.live_unlisted_text(n) for n in untold.values()), key="unlisted"):
+            for key, n in untold.items():
+                self.live_unlisted_put(key, {**n, "told": now_ms})
+
+    def live_unlisted_text(self, note: dict) -> str:
+        what = f"{note['title']}｜{note['outcome']} {note['shares']:g} 份"
+        then = ("结算后赢了，机器人会自动从旧合约领取" if self.config.live_auto_redeem else "结算后赢了，发 /live redeem 从旧合约领取（自动领取关着）")
+        if note["moved"]:
+            return (f"📦 {what}：Predict 把这个市场搬到了新协议，这份持仓留在旧合约里，Predict 的持仓列表不再显示它。份数还在链上，没有丢；{then}。"
+                    "现在不用做什么，只是结算前不能再在 Predict 上卖它")
+        return f"⚠️ {what}：Predict 的持仓列表里没有它了，链上还在，没有丢。{then}。现在不用做什么"
+
+    def live_unlisted_lines(self, rows: Any = ()) -> list[str]:
+        """...in /live positions and on the control page, beside ``rows``: a line each."""
+        then = "结算后赢了自动从那里领取" if self.config.live_auto_redeem else "结算后赢了发 /live redeem 从那里领取"
+        return [f"📦 {n['title']}｜{n['outcome']} {n['shares']:g} 份｜"
+                + (f"市场搬到新协议后 Predict 不再列出，份数还在旧合约里；{then}" if n["moved"] else f"Predict 的列表里没有，链上还在；{then}")
+                for n in self.live_unlisted_apart(rows).values()]
+
+    async def live_unlisted_rows(self, rows: list[dict], now_ms: int, busy: set[str], dry_run: bool = False) -> list[dict]:
+        """For a redeem round: each such holding (live_unlisted_held) as the chain states it — ``amount``, and what it pays (``paid`` of
+        ``whole``), or the ``error`` of a read. ``busy``: the keys of the redeems booked this round, still out, or failed and waiting —
+        not read; nor is one left where the listed position on its side has such a redeem (it may be this very holding's). Those
+        not read for the longest first, the told ones among equals: each has its turn, whatever the node says of another. One with
+        nothing left on the chain (a winner redeemed by hand, or merged) is asked for no more once two reads have said so. A
+        ``dry_run`` leaves no trace."""
+        if not callable(getattr(self.live.chain, "outcome_payout", None)):
+            return []
+        out, notes, down, took = [], self.live_unlisted_notes(), "", 0  # (down: the node did not answer for one of them: not asked for the rest)
+        held = self.live_unlisted_held(rows, now_ms)
+        for key in [k for k in self.live_unlisted_seen if k not in held]:  # listed again, redeemed, lost, or its record's two weeks over
+            del self.live_unlisted_seen[key]
+        for key in [] if dry_run else [k for k in notes if k not in held]:
+            self.live_unlisted_put(key, None)
+        for key, h in sorted(held.items(), key=lambda kv: (self.live_unlisted_mark(kv[0], now_ms)["read"], kv[0] not in notes, -kv[1]["changed"])):
+            s = self.live_unlisted_mark(key, now_ms)
+            if (key.rpartition(":")[0] in busy or h["shares"] <= s["gone"] + self.LIVE_DUST_SHARES or took >= 3 * self.LIVE_UNLISTED_READS
+                    or (key not in notes and now_ms - h["changed"] < self.LIVE_UNLISTED_MS)):  # (its row may only be on its way into the list)
+                continue
+            took += 1
+            row = {**h, "amount": to_wei(h["shares"]), "paid": 0, "whole": 0, "error": down or "这一轮没去读"}
+            if key not in busy and not down:
+                if not dry_run:
+                    s["read"] = now_ms
+                try:
+                    row["amount"], row["paid"], row["whole"] = await self.live_unlisted_read(h)
+                except Exception as error:
+                    row["error"] = down = f"旧合约没读到（{core.clean_error(error) or type(error).__name__}）"
+                else:
+                    row["error"] = ""
+                    if not row["amount"]:
+                        if not dry_run:
+                            self.live_unlisted_gone(h, now_ms)
+                        continue
+                    if not dry_run:
+                        self.live_unlisted_found(h, row["amount"], row["whole"], now_ms)
+            out.append(row)
+        return out
 
     # --- redeeming resolved positions -------------------------------------------------------------------------------------
     REDEEM_KINDS = {"redeemed": "领了", "claimable": "可领取", "small": "小额暂不领", "failed": "领取失败", "waiting": "失败等重试",
@@ -8223,7 +8828,7 @@ class LiveBot(core.Bot):
         return len(fees), sum(f[1] for f in fees), sum(f[2] for f in fees)
 
     def live_redeem_booked(self, key: str, tx: str, paid: int | None, amount: int, title: str, outcome: str, now_ms: int,
-                           done: list[str], sent_key: str = "", fee: int | None = None) -> dict:
+                           done: list[str], sent_key: str = "", fee: int | None = None, predict: bool = False) -> dict:
         """A mined redeem (status 1) booked: the mark (and the sent note gone, in the same transaction), the line said and
         pushed — 💵 with what it paid, or the words for one that paid nothing (RDM-PAYOUT-UNCHECKED). Its seen fields.
 
@@ -8236,9 +8841,12 @@ class LiveBot(core.Bot):
         # in hand says what was paid (its PayoutRedemption: no extra request). The mark is written whatever the payout — a
         # zero left unmarked would be redeemed again, for nothing, every round Predict still lists the row — but a zero is
         # said as such, not as 💵; a payout the receipt does not state (None) reads as before.
-        mark = {"at": now_ms, "tx": str(tx), "amount": str(amount), "title": title, **({"paid": str(paid)} if paid is not None else {}),
+        # (1.155.51: ``predict`` — of the new protocol's position on that side, or of the legacy one: live_unlisted_held)
+        mark = {"at": now_ms, "tx": str(tx), "amount": str(amount), "title": title, "predict": predict, **({"paid": str(paid)} if paid is not None else {}),
                 **({"fee_wei": str(fee)} if fee is not None else {})}
         self.store.replace([sent_key] if sent_key else [], [(key, mark), *([self.live_redeem_fee_pair(fee, now_ms)] if fee is not None else [])])
+        told = bool((self.live_unlisted_notes().get(key) or {}).get("told"))  # 1.155.51: one the positions list did not have, the owner told...
+        self.live_unlisted_put(key, None)
         shares = f"{title} {outcome} {from_wei(amount):g} 份"
         if paid == 0:
             line = (f"⚠️ 领取交易上链了，但没领到 USDT：{shares}（交易 {tx}）。链上已经没有这份持仓：多半已在网站上领过，"
@@ -8249,7 +8857,8 @@ class LiveBot(core.Bot):
             line = f"💵 已领取 {shares}" + (f"，到账 ${from_wei(paid):,.2f}" if paid else "") + f"：{tx}"
             fields = {"kind": "redeemed", "tx": str(tx)}
         done.append(line)
-        self.live_notify(line)
+        if not (told and self.live_notify(line, key="unlisted")):  # ...hears how it ended too, LIVE_NOTIFY off or not
+            self.live_notify(line)
         return fields
 
     async def live_redeem_sent(self, now_ms: int, done: list[str], errors: dict, unsent_runs: dict) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -8296,7 +8905,8 @@ class LiveBot(core.Bot):
                     self.__dict__.setdefault("live_redeem_untold", {}).pop(key, None)  # (RDM-NOTE-THROTTLE) booked: nothing left to tell or list
                     self.__dict__.setdefault("live_redeem_notes", {}).pop(key, None)
                     booked[key] = self.live_redeem_booked(key, tx, paid, int(str(note.get("amount") or "0")), title,
-                                                          str(note.get("outcome") or ""), now_ms, done, sent_key, Chain.receipt_fee(receipt, signed))
+                                                          str(note.get("outcome") or ""), now_ms, done, sent_key, Chain.receipt_fee(receipt, signed),
+                                                          bool(note.get("predict")))
                     continue
                 if status == 0:  # mined and reverted: its gas spent, nothing more to come of it — the failure's hour
                     fee = Chain.receipt_fee(receipt, signed)  # (GAS-STATS) counted with the note's going, in one store transaction
@@ -8305,6 +8915,7 @@ class LiveBot(core.Bot):
                     # 1.154.76 (an outside audit, P1-9): the hour from now — setdefault kept an earlier failure's time (the send's own
                     # TxPending, a revert mined most of an hour after it): the next redeem went out minutes after this one's revert
                     self.live_redeem_failed[key] = time.monotonic()
+                    (self.live_redeem_failed_new.add if note.get("predict") else self.live_redeem_failed_new.discard)(key)
                     errors[key] = text
                     unsent_runs.pop(key, None)
                     self.live_redeem_note(key, f"领取 {title} 失败：{text}（一小时后再试）")
@@ -8421,7 +9032,10 @@ class LiveBot(core.Bot):
         balance = self.live.balance
         bnb = int(balance[1]) if balance is not None and len(balance) >= 2 else None
         gas_unread = ""
-        if not dry_run and (balance is None or len(balance) < 3 or time.time() - float(balance[2]) > self.LIVE_BALANCE_SECONDS):
+        # (1.155.51, the third walk, 37: a reading too low for a redeem is read again however fresh — BNB sent, /live redeem right
+        # after it: 不足 for the rest of that minute)
+        if not dry_run and (balance is None or len(balance) < 3 or time.time() - float(balance[2]) > self.LIVE_BALANCE_SECONDS
+                            or int(balance[1]) < self.LIVE_REDEEM_MIN_BNB_WEI):
             # 1.150.0 (audit RDM-GAS-STALE): the gas was judged on whatever reading was left when the re-read failed — USDT and BNB
             # are read together (refresh_balance), so one failing half stored neither, and an old LOW reading kept every round
             # at BNB 不足 and the ⛽ note asking for BNB already sent, while /live redeem check (its own read) said 够付 gas. The
@@ -8442,6 +9056,7 @@ class LiveBot(core.Bot):
                         bnb = None
         low_gas = bnb is not None and bnb < self.LIVE_REDEEM_MIN_BNB_WEI
         markets: dict[str, dict | None] = {}  # this round's reads, one per market (None: the read failed)
+        decided: set[str] = set()  # ...of those the ones a listed position won on
         read_errors: dict[str, str] = {}
         limited = False
         errors = self.__dict__.setdefault("live_redeem_errors", {})
@@ -8478,6 +9093,10 @@ class LiveBot(core.Bot):
         # first LIVE_REDEEM_UNSENT_NAMED redeems in a row that never left: the retry after the wait reads it first too — then the
         # rotation, so winners the chain keeps refusing never take every round's reads.
         first = self.__dict__.setdefault("live_redeem_first", {})
+        # 1.155.51 (its walk-through): what the markets of the winners the last round had to leave 可领取 — no gas, a gas price too high, an
+        # earlier redeem still out — said: over, and so for good. They were the ones read last, so read again last of all: with 175
+        # positions, /live redeem right after BNB had come read forty others and answered 没有可领取的, beside a ⛽ note of two waiting
+        known, asked = self.__dict__.setdefault("live_redeem_known", {}), 0  # (asked: this round's reads)
         # 1.150.0 (GAS-MIN-VALUE): the owner's floor on what a redeem transaction is worth sending for. A few hundred redeems a day,
         # each paid in BNB by the signer, and many of them pay the pre-open mode's ten-share wins: with LIVE_REDEEM_MIN_USD > 0 a
         # resolved winner worth less (shares × the payout per share, as below) is neither redeemed — by the automatic round or by
@@ -8526,7 +9145,34 @@ class LiveBot(core.Bot):
             if pending := list(out.values()):
                 held, held_out = f"之前发出的领取交易 {str(pending[0].get('tx') or '?')} 还没上链", True
         market_of = lambda r: str((r.get("market") if isinstance(r.get("market"), dict) else {}).get("id") or r.get("marketId") or "")
-        for row in sorted(rows, key=lambda r: (market_of(r) not in first, read_round.get(market_of(r), 0), -self.position_time(r))):
+        listed_rows = sorted(rows, key=lambda r: (market_of(r) not in first, read_round.get(market_of(r), 0), -self.position_time(r)))
+
+        async def both() -> Any:
+            """The listed positions, and once they are done with the holdings the list does not have (1.155.51: a market moved to the new
+            protocol, its shares left on the legacy contracts), each shaped as a row, with what the records and the chain say of it
+            (``own``) in place of Predict's market: no listed one waits for the chain to be asked about these."""
+            for r in listed_rows:
+                yield r, None
+            if cut:
+                return
+            waiting = [] if force else [k for k, at in self.live_redeem_failed.items() if time.monotonic() - at < self.LIVE_REDEEM_RETRY_SECONDS]
+            # What the listed key of a side has under way may be such a holding's own, from when it was listed: left for its while. Not
+            # the new protocol's position's there: refused round after round, it kept the legacy win uncollected for good
+            busy = {*booked, *(k for k, v in out.items() if not v.get("predict")), *(k for k in waiting if k not in self.live_redeem_failed_new)}
+            try:
+                unlisted = await self.live_unlisted_rows(rows, now_ms, busy, dry_run)
+            except Exception as error:  # (the round's bookkeeping, below, goes on)
+                self.live_unlisted_fault(error)
+                return
+            for h in unlisted:
+                yield {"market": {"id": h["market_id"], "title": h["title"] + ("（旧合约）" if h["moved"] else "（Predict 没列出）")}, "amount": str(h["amount"]),
+                       "outcome": {"name": h["outcome"], "indexSet": h["index_set"], "onChainId": h["token"]}}, h
+            if not dry_run:  # (those still there, judged: the minute's look tells of none while no record is open, or its list is cut)
+                try:
+                    self.live_unlisted_tell(now_ms)
+                except Exception as error:
+                    self.live_unlisted_fault(error)
+        async for row, own in both():
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
             mid = market_of(row)
@@ -8541,7 +9187,7 @@ class LiveBot(core.Bot):
             except ValueError:
                 amount = None  # stated, but no whole number of wei: unreadable, which is not "nothing held"
             if amount is None or (not mid and amount > 0):
-                seen.append({"title": str(market.get("title") or market.get("question") or mid or "?"), "outcome": str(outcome.get("name") or "?"),
+                seen.append({"title": market_said(market) or mid or "?", "outcome": str(outcome.get("name") or "?"),
                              "shares": 0.0 if amount is None else from_wei(amount), "market_id": mid, "index_set": 0, "kind": "fields",
                              "error": f"持仓的份数（amount）读不懂（{core.brief_error(repr(row.get('amount')), 40)}）" if amount is None else "持仓没写市场编号"})
                 continue
@@ -8552,9 +9198,13 @@ class LiveBot(core.Bot):
                 index_set = int(outcome.get("indexSet") or 0)
             except (TypeError, ValueError, OverflowError):
                 index_set, unreadable = 0, f"持仓的 indexSet 读不懂（{core.brief_error(repr(outcome.get('indexSet')), 40)}），分不出是哪一边"
-            key = f"live:redeemed:{mid}:{index_set}"
-            entry = {"title": str(market.get("title") or market.get("question") or mid), "outcome": str(outcome.get("name") or index_set or "?"),
-                     "shares": from_wei(amount), "market_id": mid, "index_set": index_set}
+            key = own["key"] if own is not None else f"live:redeemed:{mid}:{index_set}"
+            token = str(outcome.get("positionId") or outcome.get("onChainId") or outcome.get("tokenId") or "")
+            if own is None and token and not self.store.get(key) and (
+                    (mine := f"{key}:{token}") in booked or mine in out or mine in self.live_redeem_failed or self.store.get(mine)):
+                key = mine  # (1.155.51: this very token's — redeemed, sent or failed while the list did not have it: that goes on)
+            entry = {"title": market_said(market) or mid, "outcome": str(outcome.get("name") or index_set or "?"),
+                     "shares": from_wei(amount), "market_id": mid, "index_set": index_set, "key": key}
             if key in booked:  # (RDM-RECEIPT-POLL) its sent transaction looked up this round: booked (or failed) above
                 if booked[key]["kind"] == "failed":
                     unsettled.add(mid)
@@ -8598,62 +9248,87 @@ class LiveBot(core.Bot):
             if per_share is not None and entry["shares"] * per_share < floor:  # (GAS-MIN-VALUE) a small winner judged before: no read
                 seen.append({**entry, "value": entry["shares"] * per_share, "kind": "small"})
                 continue
-            if mid not in markets:
-                if limited or len(markets) >= self.LIVE_REDEEM_READS:
-                    seen.append({**entry, "kind": "unread", "error": "限流，这一轮不再读" if limited else "这一轮读满了，下一轮再看"})
+            if own is not None:
+                # 1.155.51: judged by the legacy contracts' own word (live_unlisted_read), no market of Predict's read for it
+                if own["error"]:
+                    seen.append({**entry, "kind": "unread", "error": own["error"]})
                     continue
-                try:
-                    markets[mid] = await self.live.api.market(mid)
+                if not own["whole"]:
+                    seen.append({**entry, "kind": "open", "status": "", "own": True})
+                    continue
+                if not own["paid"]:
+                    if not dry_run:
+                        self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"], "status": "", "winner": "", "how": "旧合约"})
+                        if (self.live_unlisted_notes().get(key) or {}).get("told"):
+                            self.live_notify(f"📦 {own['title']}｜{own['outcome']} {entry['shares']:g} 份：市场结算了，这一边没赢，旧合约里没有可领的", key="unlisted")
+                        self.live_unlisted_put(key, None)
+                    seen.append({**entry, "kind": "lost"})
+                    continue
+                info, share = MarketInfo(mid, [], None, own["neg_risk"], own["yield_bearing"], own["condition_id"], "", 0.0), own["paid"] / own["whole"]
+            else:
+                if mid not in markets:
+                    if mid not in known and (limited or asked >= self.LIVE_REDEEM_READS):
+                        seen.append({**entry, "kind": "unread", "error": "限流，这一轮不再读" if limited else "这一轮读满了，下一轮再看"})
+                        continue
+                    try:
+                        if mid in known:
+                            markets[mid] = known[mid]
+                        else:
+                            asked += 1
+                            markets[mid] = await self.live.api.market(mid)
+                    except Exception as error:
+                        markets[mid] = None
+                        read_errors[mid] = core.clean_error(error) or type(error).__name__
+                        limited = bool(getattr(error, "retry_after", 0) or http_status(error) == 429)  # rate-limited: nothing more asked of Predict this round
+                    if not dry_run and not limited:
+                        # read — or not readable (a delisted market's 404): the other markets' turn before it is read again. One the rate
+                        # limit stopped keeps its place: it is the next round's first
+                        read_round[mid] = this_round
+                        first.pop(mid, None)  # (a name is one read ahead: read now, back in the rotation)
+                raw = markets[mid]
+                if raw is None:
+                    seen.append({**entry, "kind": "unread", "error": read_errors.get(mid, "")})
+                    continue
+                try:  # (RDM-ROW-ABORT) the market's own JSON in a shape these cannot read: this position alone — not redeemed, not marked lost
+                    info = parse_market(raw, self.config.predict_fee_bps)
+                    resolved = core.predict_resolution(raw)
                 except Exception as error:
-                    markets[mid] = None
-                    read_errors[mid] = core.clean_error(error) or type(error).__name__
-                    limited = bool(getattr(error, "retry_after", 0) or http_status(error) == 429)  # rate-limited: nothing more asked of Predict this round
-                if not dry_run and not limited:
-                    # read — or not readable (a delisted market's 404): the other markets' turn before it is read again. One the rate
-                    # limit stopped keeps its place: it is the next round's first
-                    read_round[mid] = this_round
-                    first.pop(mid, None)  # (a name is one read ahead: read now, back in the rotation)
-            raw = markets[mid]
-            if raw is None:
-                seen.append({**entry, "kind": "unread", "error": read_errors.get(mid, "")})
-                continue
-            try:  # (RDM-ROW-ABORT) the market's own JSON in a shape these cannot read: this position alone — not redeemed, not marked lost
-                info = parse_market(raw, self.config.predict_fee_bps)
-                resolved = core.predict_resolution(raw)
-            except Exception as error:
-                seen.append({**entry, "kind": "fields", "error": f"市场详情读不懂（{core.clean_error(error) or type(error).__name__}），判断不了输赢"})
-                continue
-            settled = core.PredictFeed.market_settled({"status": info.status})
-            if not settled or resolved is None:
-                # 1.150.0 (audit RDM-OPEN-SHAPES): both signals must say "over" before anything is sent or written — the settled
-                # status word and a readable winner — and that stays: a named result without the settled word may still be a
-                # proposal (a redeem then could be mined for nothing if it flips; never a lost mark on less than settled). But half
-                # an answer read 未结算 for ever, with 结算后自动领取 in the check and nothing said: now its own kind with the
-                # missing half named, and told on Telegram once it has stood so (live_redeem_unclear, below). Neither half: 未结算.
-                if settled or resolved is not None:
-                    why = ("Predict 写了已结算，但读不出哪一边赢" if settled
-                           else f"Predict 写了结果（{resolved.get('name') or '?'}），但市场状态不是已结算")
-                    seen.append({**entry, "kind": "unclear", "status": info.status or "?", "error": why, "settled": settled})
-                else:
-                    seen.append({**entry, "kind": "open", "status": info.status or "?"})
-                continue
-            # (1.154.76, an outside audit, P1-9: the winner's own indexSet — a bit mask — not its place + 1)
-            won = resolved.get("split") or (resolved.get("index") is not None
-                                            and index_set == int(resolved.get("index_set") or 1 << int(resolved["index"])))
-            if not won:
-                if resolved.get("index") is not None and not dry_run:  # resolved against it: worth nothing, never read again
-                    self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"],
-                                         "status": info.status, "winner": str(resolved.get("name") or ""),
-                                         "how": str(resolved.get("how") or "")})  # (RDM-MARKS-PERMANENT) the read it rests on
-                seen.append({**entry, "kind": "lost"})
-                continue
-            entry["value"] = entry["shares"] * (0.5 if resolved.get("split") else 1.0)
+                    seen.append({**entry, "kind": "fields", "error": f"市场详情读不懂（{core.clean_error(error) or type(error).__name__}），判断不了输赢"})
+                    continue
+                settled = core.PredictFeed.market_settled({"status": info.status})
+                if not settled or resolved is None:
+                    # 1.150.0 (audit RDM-OPEN-SHAPES): both signals must say "over" before anything is sent or written — the settled
+                    # status word and a readable winner — and that stays: a named result without the settled word may still be a
+                    # proposal (a redeem then could be mined for nothing if it flips; never a lost mark on less than settled). But half
+                    # an answer read 未结算 for ever, with 结算后自动领取 in the check and nothing said: now its own kind with the
+                    # missing half named, and told on Telegram once it has stood so (live_redeem_unclear, below). Neither half: 未结算.
+                    if settled or resolved is not None:
+                        why = ("Predict 写了已结算，但读不出哪一边赢" if settled
+                               else f"Predict 写了结果（{resolved.get('name') or '?'}），但市场状态不是已结算")
+                        seen.append({**entry, "kind": "unclear", "status": info.status or "?", "error": why, "settled": settled})
+                    else:
+                        seen.append({**entry, "kind": "open", "status": info.status or "?"})
+                    continue
+                # (1.154.76, an outside audit, P1-9: the winner's own indexSet — a bit mask — not its place + 1)
+                won = resolved.get("split") or (resolved.get("index") is not None
+                                                and index_set == int(resolved.get("index_set") or 1 << int(resolved["index"])))
+                if not won:
+                    if resolved.get("index") is not None and not dry_run:  # resolved against it: worth nothing, never read again
+                        self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"],
+                                             "status": info.status, "winner": str(resolved.get("name") or ""),
+                                             "how": str(resolved.get("how") or ""),  # (RDM-MARKS-PERMANENT) the read it rests on
+                                             **({"predict": predict_position(token, info.condition_id)} if token else {})})  # (1.155.51: live_unlisted_held)
+                    seen.append({**entry, "kind": "lost"})
+                    continue
+                share = 0.5 if resolved.get("split") else 1.0
+                decided.add(mid)
+            entry["value"] = entry["shares"] * share
             if not info.condition_id:
                 seen.append({**entry, "kind": "fields", "error": "市场没写 conditionId，领取交易填不出来"})
                 continue
             if floor > 0 and entry["value"] < floor:  # (GAS-MIN-VALUE) under the owner's floor: left, unmarked, never claimable
                 if not dry_run:
-                    small[key] = 0.5 if resolved.get("split") else 1.0
+                    small[key] = share
                 seen.append({**entry, "kind": "small"})
                 continue
             if dry_run or low_gas or held or gas_unread or gas_high or ORDERS_SHUT:  # (RDM-GAS-STALE) no BNB figure to send on: none sent blind
@@ -8663,11 +9338,10 @@ class LiveBot(core.Bot):
                 # with the row; the kind stays (the counts, /live redeem, the ⛽ note count it as before).
                 seen.append({**entry, "kind": "claimable", **({"error": errors[key]} if key in errors else {})})
                 continue
-            token = str(outcome.get("positionId") or outcome.get("onChainId") or "")
             predict = predict_position(token, info.condition_id)  # 1.155.38: a position on Predict's new protocol — its Gateway's redeem
             if predict:
                 amount = await self.live_position_amount(token, amount)
-            elif info.neg_risk:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
+            elif info.neg_risk and own is None:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
                 amount = await self.live_negrisk_amount(outcome, info, index_set, amount)
             sent_key = self.REDEEM_SENT + key.removeprefix("live:redeemed:")
 
@@ -8718,6 +9392,7 @@ class LiveBot(core.Bot):
                 wait = (self.LIVE_REDEEM_UNSENT_FIRST_SECONDS if fresh else self.LIVE_REDEEM_UNSENT_RETRY_SECONDS) if unsent else self.LIVE_REDEEM_RETRY_SECONDS
                 text = core.clean_error(error) or type(error).__name__
                 self.live_redeem_failed[key] = time.monotonic() - self.LIVE_REDEEM_RETRY_SECONDS + wait
+                (self.live_redeem_failed_new.add if predict else self.live_redeem_failed_new.discard)(key)
                 errors[key] = text
                 if isinstance(error, TxPending):
                     held = text  # (RDM-ROUND-LOCK-STALL) sent, no receipt in time: nothing more sent this round
@@ -8749,7 +9424,7 @@ class LiveBot(core.Bot):
             untold.pop(key, None)  # (RDM-NOTE-THROTTLE) redeemed: nothing left to tell or list for it
             notes.pop(key, None)
             seen.append({**entry, **self.live_redeem_booked(key, str(tx), getattr(tx, "payout", None), amount, entry["title"],
-                                                            str(outcome.get("name") or ""), now_ms, done, sent_key, getattr(tx, "fee", None))})
+                                                            str(outcome.get("name") or ""), now_ms, done, sent_key, getattr(tx, "fee", None), predict)})
         if dry_run:
             return done, seen
         for gone in set(read_round) - unsettled:
@@ -8758,12 +9433,12 @@ class LiveBot(core.Bot):
             del unsent_runs[gone]
         for gone in set(first) - unsettled:
             del first[gone]  # a name with nothing left to judge there (redeemed, lost, or not listed): forgotten
-        left_small = {f"live:redeemed:{s['market_id']}:{s['index_set']}" for s in seen if s["kind"] == "small"}
+        left_small = {s["key"] for s in seen if s["kind"] == "small"}
         for gone in set(small) - left_small:
             del small[gone]  # (GAS-MIN-VALUE) over the floor now, redeemed, or no longer listed: judged afresh if it comes back
         # (RDM-NOTE-THROTTLE) a problem line goes once its cause has: a position no longer listed (its own line), the gas, the
         # cut list, the unreadable settlements, a failed round (this one looked); a failure not yet told, once no longer listed
-        listed = {f"live:redeemed:{s['market_id']}:{s['index_set']}" for s in seen}
+        listed = {s.get("key") for s in seen}
         found = {s["kind"] for s in seen}
         over = ({"round", "loop"} | ({"gas"} if not low_gas else set()) | ({"gasprice"} if not gas_high else set()) | ({"cut"} if not cut else set())
                 | ({"unclear"} if "unclear" not in found else set()) | ({"fields"} if "fields" not in found else set())
@@ -8775,6 +9450,9 @@ class LiveBot(core.Bot):
         for gone in [k for k in untold if k not in listed]:
             del untold[gone]
         claimable = [s for s in seen if s["kind"] == "claimable"]
+        # (a listed winner's market alone: read as over. A holding the list does not have is judged by its contracts — on a market of both, what
+        # Predict had said before the result was kept, and the listed win stood as 未结算 until the other was collected)
+        self.live_redeem_known = {s["market_id"]: markets[s["market_id"]] for s in claimable if s["market_id"] in decided}
         if gas_high and claimable:
             self.live_redeem_note("gasprice", f"⛽ {gas_high}：{len(claimable)} 个已结算的持仓（约 ${sum(s['value'] for s in claimable):,.2f}）"
                                               "这一轮先不领，下一轮再看")
@@ -8854,6 +9532,7 @@ class LiveBot(core.Bot):
         # 最近错误: it was looked at every round for good in silence, the money left to the owner's luck. Each such position is
         # told once (this process), a newcomer at the next hourly gate; the line in /live once an hour while one is new. Nothing
         # else changes for it: no mark (a field may come later), no back-off, no transaction.
+        who = lambda s: s.get("key") or (s["market_id"], s["index_set"])  # (1.155.51: a side may have two, one of them not listed)
         fields = [s for s in seen if s["kind"] == "fields"]
         told = self.__dict__.setdefault("live_redeem_fields_told", set())
         # A told position is forgotten once a round judges it otherwise (a field come since: claimable, redeemed …) or, the list
@@ -8861,10 +9540,10 @@ class LiveBot(core.Bot):
         # cap's rotation, a rate limit, a failed read) or its row past a cut list. Forgotten by every round that did not find it
         # 缺字段, a winner whose market was not read every round (the rotation over more markets than LIVE_REDEEM_READS) was
         # announced afresh at every hourly gate — a must-notice LIVE_NOTIFY cannot silence — with a /live line each time.
-        told -= {(s["market_id"], s["index_set"]) for s in seen if s["kind"] not in ("fields", "unread")}
+        told -= {who(s) for s in seen if s["kind"] not in ("fields", "unread")}
         if not cut:
-            told &= {(s["market_id"], s["index_set"]) for s in seen}
-        fresh = [s for s in fields if (s["market_id"], s["index_set"]) not in told]
+            told &= {who(s) for s in seen}
+        fresh = [s for s in fields if who(s) not in told]
         if fresh:
             text = (f"⚠️ 自动领取：{len(fields)} 个持仓缺字段，机器人领不了（{fresh[0]['title']}：{fresh[0]['error']}）："
                     "到 Predict 网站看一下，结算赢了的手动领取；/live redeem check 查看，并把它的回答发我")
@@ -8872,7 +9551,7 @@ class LiveBot(core.Bot):
                 self.live_redeem_fields_noted = time.monotonic()
                 self.live_redeem_note("fields", text)
             if self.live_notify(text, key="redeem:fields") is not False:  # (hourly: LIVE_NOTE_EVERY; False: no chat given it)
-                new = {(s["market_id"], s["index_set"]) for s in fresh}
+                new = {who(s) for s in fresh}
                 told |= new
                 self.live_note_given_back("redeem:fields", lambda new=new: told.difference_update(new))
         if cut and time.monotonic() - getattr(self, "live_cut_noted", -1e9) >= self.LIVE_REDEEM_NOTE_SECONDS:
@@ -8887,11 +9566,11 @@ class LiveBot(core.Bot):
         # once it has stood LIVE_REDEEM_UNCLEAR_SECONDS — twelve times that for a named result without the settled word, which a
         # proposal still in its dispute window looks like — an hour apart on its own timer. Nothing is sent or written for it.
         unclear_since = self.__dict__.setdefault("live_redeem_unclear", {})
-        kinds = {f"{s['market_id']}:{s['index_set']}": s["kind"] for s in seen}
+        kinds = {who(s): s["kind"] for s in seen}
         for gone in [k for k in unclear_since if kinds.get(k) not in ("unclear", "unread")]:
             del unclear_since[gone]
         stood = [s for s in seen if s["kind"] == "unclear"
-                 and time.monotonic() - unclear_since.setdefault(f"{s['market_id']}:{s['index_set']}", time.monotonic())
+                 and time.monotonic() - unclear_since.setdefault(who(s), time.monotonic())
                  >= self.LIVE_REDEEM_UNCLEAR_SECONDS * (1 if s.get("settled") else 12)]
         if stood and time.monotonic() - getattr(self, "live_unclear_noted", -1e9) >= self.LIVE_REDEEM_NOTE_SECONDS:
             self.live_unclear_noted = time.monotonic()
@@ -9070,6 +9749,7 @@ class LiveBot(core.Bot):
             if not items:
                 continue
             lines.append(f"{label}：")
+            items.sort(key=lambda s: not s.get("own"))  # (1.155.51: a holding Predict lists no longer first: its own app does not show it)
             for s in items[:cap]:
                 extra = {"claimable": f"，约 ${float(s.get('value') or 0):,.2f}"  # (RDM-CHECK-FORGETS-FAILURE) a failure remembered past its back-off
                                       + (f"｜上次领取失败：{s['error']}（{'下一轮自动再试' if c.live_auto_redeem else '自动领取关着，发 /live redeem 再试'}）"
@@ -9082,7 +9762,7 @@ class LiveBot(core.Bot):
                          "sent": f"（交易 {s.get('tx')}，{int(s.get('age_ms') or 0) // 60_000} 分钟前发出" + (f"；上一轮查到：{s['error']}" if s.get("error") else "") + "）",
                          "fields": f"：{s.get('error')}", "unclear": f"：{s.get('error')}（市场状态 {s.get('status')}）",
                          "kept": f"（{marked(s)}领取，交易 {s.get('tx') or '?'}" + ("，没领到 USDT" if s.get("paid") == "0" else "") + "）",  # (RDM-PAYOUT-UNCHECKED)
-                         "open": f"（市场状态 {s.get('status')}）", "unread": f"：{s.get('error')}", "lost": f"（{marked(s)}判定）"}[kind]
+                         "open": "（链上还没结算）" if s.get("own") else f"（市场状态 {s.get('status')}）", "unread": f"：{s.get('error')}", "lost": f"（{marked(s)}判定）"}[kind]
                 lines.append(f"  · {s['title']} / {s['outcome']} {s['shares']:g} 份{extra}")
             if len(items) > cap:
                 lines.append(f"  …另有 {len(items) - cap} 个")
@@ -9171,23 +9851,124 @@ class LiveBot(core.Bot):
     LIVE_NOTE_MUST = frozenset({"redeem:gas", "redeem:fail", "redeem:fields", "redeem:out",  # (redeem:fields, RDM-FIELDS-SILENT: a winner the bot can never claim;
                                 "stall", "preopen:crash", "preopen:start",  # 1.155.43: a part of the bot that stands still (stall_watch), the pre-open mode ended or not started
                                 "safe",  # 1.155.44: the safe mode: whether what rests can be withdrawn
+                                "preopen:pages",  # 1.155.50: more open orders than the account's read will take soon: every placement would stop
+                                "kill", "preopen:unread", "preopen:read",  # 1.155.50: real trading stopped for the day; not opened while today's loss is not known, and again
+                                "unlisted",  # 1.155.51: a holding Predict's list of positions has no more (its market moved to the new protocol)
+                                "preopen:taken-off",  # 1.155.51: orders withdrawn on the website are placed again
                                 "preopen:reconcile", "web:key", "predict:protocol"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
                        "redeem:out": 6 * 3600, "preopen:reconcile": 60, "web:key": 0,  # a key's own pace (the others: LIVE_NOTE_SECONDS; the reconcile's: once a pass, an hour apart)
                        "stall": 0, "preopen:crash": 3600, "preopen:start": 3600,  # (1.155.43; "stall": each kind an hour apart, stall_watch)
+                       "preopen:pages": 12 * 3600,
                        "safe": 0,  # (once a start, and once more when a sign-in that failed then goes through)
-                       "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, core.protocol_skip)
+                       "unlisted": 0, "preopen:taken-off": 0,  # (each such holding once: its note; Controller.tell_taken_off's own pace)
+                       "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, live_protocol_note)
     LIVE_NOTE_TRIES = 3
+    # 1.155.50 (the walkthrough of 1.155.49, 3): ...and the loss lines' stops and lifts, whose keys go on with a time or a card. After /pause,
+    # with LIVE_NOTIFY off or no chat subscribed, the day's stop took every order off the book and nobody was told of it
+    LIVE_NOTE_MUST_AS = ("preopen:loss:", "preopen:card:")
+    # 1.155.50 (4): a notice Telegram did not take is kept — in the store: a restart has it — and sent once it answers again, each with the
+    # time it was of. An outage lost them: three tries of a must-notice within some three seconds, one of any other. Not these: their
+    # callers say them again by themselves for as long as they are so (live_note_given_back, or the next round's clock)
+    LIVE_NOTE_AGAIN = frozenset({"stall", "redeem:gas", "redeem:fail", "redeem:fields", "redeem:out", "preopen:pages"})
+    LIVE_NOTES_KEPT = "live:notes-kept"
+    LIVE_NOTES_KEPT_MAX = 60               # a chat's, at the most: past it the oldest order and fill lines go, counted (the must-notices last)
+    LIVE_NOTES_KEPT_MS = 24 * 3600 * 1000  # not sent any more after this long
+    LIVE_NOTES_PART = 3000                 # characters a message: whole notices, as many as fit
+    LIVE_NOTES_WAIT_S = (30.0, 300.0)      # between two tries: this long after a failed one, twice as long after each more, up to that
+    # 1.155.51 (an independent read of it): ...nor waited with longer than this. A chat told to slow down (429: minutes) held its notices in this
+    # process's memory alone, and they arrived with nothing to say how old they were: a fill of forty minutes ago read as one of now
+    LIVE_NOTE_WAIT_S = 30.0
+
+    def live_note_must(self, key: str) -> bool:
+        return key in self.LIVE_NOTE_MUST or key.startswith(self.LIVE_NOTE_MUST_AS)
+
+    def live_note_keep(self, sub_id: str, sub: dict, at: int, texts: list[str], must: bool, key: str = "", dropped: int = 0) -> None:
+        """What ``sub`` was not given, kept for live_notes_send: ``texts``, of the time ``at``; a later one of the same key in the
+        earlier one's place (a failure said every ten minutes: its last word)."""
+        kept = self.live_notes_kept.setdefault(sub_id, {"chat": int(sub["chat"]), "thread": int(sub.get("thread") or 0), "rows": [], "dropped": 0})
+        if key and not must:
+            kept["rows"] = [row for row in kept["rows"] if row["key"] != key]
+        kept["rows"] += [{"at": int(at), "text": text, "must": must, "key": key} for text in texts if text]
+        kept["dropped"] += dropped
+        for among in (lambda row: not row["must"], lambda row: True):
+            while len(kept["rows"]) > self.LIVE_NOTES_KEPT_MAX and (old := next((row for row in kept["rows"] if among(row)), None)) is not None:
+                kept["rows"].remove(old)
+                kept["dropped"] += 1
+        self.live_notes_store()
+
+    def live_notes_store(self) -> None:
+        if self.live_notes_kept:
+            self.store.put(self.LIVE_NOTES_KEPT, self.live_notes_kept)
+        elif self.store.get(self.LIVE_NOTES_KEPT) is not None:
+            self.store.delete_keys([self.LIVE_NOTES_KEPT])
+
+    def live_notes_load(self) -> dict[str, dict]:
+        """The notices an earlier run could not send. One not as live_note_keep writes it is left out."""
+        found = self.store.get(self.LIVE_NOTES_KEPT)
+        out: dict[str, dict] = {}
+        for sub_id, kept in (found.items() if isinstance(found, dict) else ()):
+            with contextlib.suppress(KeyError, TypeError, ValueError, AttributeError):
+                rows = [{"at": int(row["at"]), "text": str(row["text"]), "must": bool(row["must"]), "key": str(row["key"])} for row in kept["rows"]]
+                out[str(sub_id)] = {"chat": int(kept["chat"]), "thread": int(kept["thread"]), "rows": rows, "dropped": int(kept["dropped"])}
+        return out
+
+    def live_notes_send(self, now: bool = False) -> None:
+        """The kept notices on their way again: at the watchdog's looks, each chat at its pace — ``now``: at once (telegram_back)."""
+        if self.telegram is None or self.stopping.is_set():
+            return
+        for sub_id in list(self.live_notes_kept):
+            if now or time.monotonic() >= self.live_notes_next.get(sub_id, (0.0, 0.0))[0]:
+                self.deliver(f"live:kept:{sub_id}", functools.partial(self.live_notes_flush, sub_id))
+
+    def telegram_back(self) -> None:
+        """Bot.telegram_back: Telegram answers again after requests that failed."""
+        self.live_notes_send(now=True)
+
+    async def live_notes_flush(self, sub_id: str) -> None:
+        """One chat's kept notices, the oldest first, a message at a time; what a message carried is dropped once Telegram took it. Order
+        and fill lines of a chat no longer subscribed (/pause) are not sent; the must-notices are, to the administrator's own chat."""
+        while (kept := self.live_notes_kept.get(sub_id)) is not None:
+            now_ms = self.market.now_ms()
+            active = bool((self.subscriptions().get(sub_id) or {}).get("active"))
+            quiet = not (active and self.config.live_notify)
+            chat, thread = (kept["chat"], kept["thread"]) if active or not self.config.admin_id else (self.config.admin_id, 0)
+            kept["rows"] = [row for row in kept["rows"] if now_ms - row["at"] <= self.LIVE_NOTES_KEPT_MS and (row["must"] or not quiet)]
+            part: list[dict] = []
+            for row in kept["rows"]:
+                if part and sum(len(r["text"]) + 12 for r in part) + len(row["text"]) > self.LIVE_NOTES_PART:
+                    break
+                part.append(row)
+            if not part:
+                del self.live_notes_kept[sub_id]
+                self.live_notes_next.pop(sub_id, None)
+                self.live_notes_store()
+                return
+            today = core.beijing_day(now_ms / 1000)
+            when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S" if core.beijing_day(ms / 1000) == today else "%m-%d %H:%M:%S")
+            dropped = kept["dropped"]
+            lost = f"（另有 {dropped} 条较早的没有保留）" if dropped else ""
+            text = (f"📨 这几条当时没能发出去（Telegram 没连上、在限流，或机器人正好在重启），现在补发{lost}。前面是当时的北京时间：\n\n"
+                    + "\n\n".join(f"{when(row['at'])}　{row['text']}" for row in part))
+            if not await self.tell(chat, thread, text):
+                first, most = self.LIVE_NOTES_WAIT_S
+                wait = min(max(first, 2 * self.live_notes_next.get(sub_id, (0.0, 0.0))[1]), most)
+                self.live_notes_next[sub_id] = (time.monotonic() + wait, wait)
+                return
+            sent = {id(row) for row in part}
+            kept["rows"], kept["dropped"] = [row for row in kept["rows"] if id(row) not in sent], kept["dropped"] - dropped  # (what came meanwhile stays)
+            self.live_notes_store()
 
     def key_notice(self, text: str) -> None:
         """1.155.25: a wrong control key (WebServer.key_alert) told as a must-notice — LIVE_NOTIFY=off does not silence it, the private
         chats only; its pace is the web server's (LIVE_NOTE_EVERY: none of its own)."""
         self.live_notify(text, key="web:key")
 
-    def live_notify(self, text: str, key: str = "") -> bool:
+    def live_notify(self, text: str, key: str = "", but: int = 0) -> bool:
         """A line to every active subscription (the administrator's chats); a keyed notice repeats at most every
-        LIVE_NOTE_SECONDS (LIVE_NOTE_EVERY: its own pace). True when it was given to at least one chat.
+        LIVE_NOTE_SECONDS (LIVE_NOTE_EVERY: its own pace). True when it was given to at least one chat. ``but`` (1.155.50): the
+        chat that is answered with the same text (ANSWERED_CHAT), 0 for none.
 
         1.150.0 (audit LIVE-NOTIFY-PRIORITY): the unkeyed notices (📤 each placement, ✅ each fill, 💵, ℹ️ …) are coalesced
         per chat: each one joins that chat's buffer, and one batch delivery per chat sends everything buffered as ONE message, then whatever
@@ -9203,22 +9984,33 @@ class LiveBot(core.Bot):
         now passes LIVE_NOTIFY and falls back to the administrator's chat; a keyed notice's clock starts only when a chat was
         given it (False: none — no clock), and a must-notice no chat took after LIVE_NOTE_TRIES sends each gives its clock back
         (and its caller's: live_note_given_back), so the next round says it again. Every other notice as before."""
-        must = key in self.LIVE_NOTE_MUST
+        must, again = self.live_note_must(key), key in self.LIVE_NOTE_AGAIN
+        at = self.market.now_ms()
         if self.telegram is None or not (self.config.live_notify or must):
             return False
         # 1.155.18 (the sixth outside audit, P2-14): the private chats alone — these are the real account's (each order and fill, the
         # signer's address with its gas, a redeem's transaction): a group the administrator subscribed for the price alerts read
         # them all, LIVE_NOTIFY off too for the must-notices
-        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items() if sub.get("active") and int(sub.get("chat") or 0) > 0}
+        targets = {sub_id: sub for sub_id, sub in self.subscriptions().items()
+                   if sub.get("active") and int(sub.get("chat") or 0) > 0 and not (but and int(sub.get("chat") or 0) == but)}
         if not targets and must and self.config.admin_id:  # (as suspend_target's notice: the administrator's private chat)
             targets = {core.subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
-        if not targets or (key and self.stopping.is_set()):
+        if not targets:
             return False  # nobody given it: a keyed notice's clock is not started
+        if self.stopping.is_set():
+            # 1.155.51: a stop's last seconds (an order's answer, a loss booked): nothing more is sent by this run. The order and fill lines were
+            # left in a buffer nobody sends, and said to be given; kept for the next run, with the loss lines' stops — which are not told again
+            if key and key != "kill" and not key.startswith(self.LIVE_NOTE_MUST_AS):
+                return False
+            for sub_id, sub in targets.items():
+                self.live_note_keep(sub_id, sub, at, [text], must, key)
+            return True
         stamp = 0.0
         if key:
             if time.monotonic() - self.live_noted.get(key, -1e9) < self.LIVE_NOTE_EVERY.get(key, self.LIVE_NOTE_SECONDS):
                 return False
             self.live_noted[key] = stamp = time.monotonic()
+        by = time.monotonic() + self.LIVE_NOTE_WAIT_S
         told: list[bool] = []  # a must-notice: what each chat's sends came to
         queued = False
         for sub_id, sub in targets.items():
@@ -9237,17 +10029,25 @@ class LiveBot(core.Bot):
                 continue
             self.live_seq += 1
 
-            async def send(sub: dict = sub, text: str = text) -> None:
-                ok = await self.tell(sub["chat"], sub["thread"], text)
-                for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):  # (the sender waits out a 429's cool-down for that chat itself)
-                    if ok or self.stopping.is_set():
-                        break
+            async def send(sub: dict = sub, sub_id: str = sub_id, text: str = text) -> None:
+                core.SEND_BY.set(by)
+                try:
                     ok = await self.tell(sub["chat"], sub["thread"], text)
+                    for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):
+                        if ok or self.stopping.is_set():
+                            break
+                        ok = await self.tell(sub["chat"], sub["thread"], text)
+                except asyncio.CancelledError:  # a stop, its grace over
+                    if not again:
+                        self.live_note_keep(sub_id, sub, at, [text], must, key)
+                    raise
+                if not ok and not again:
+                    self.live_note_keep(sub_id, sub, at, [text], must, key)  # 1.155.50
                 if must:
                     told.append(ok)
                     if len(told) == len(targets):  # every chat's sends have ended
                         undo = self.__dict__.setdefault("live_note_undo", {}).pop((key, stamp), None)
-                        if not any(told):  # no chat has it: its clock given back — the next round says it, not an hour on
+                        if again and not any(told):  # no chat has it: its clock given back — the next round says it, not an hour on
                             if self.live_noted.get(key) == stamp:
                                 self.live_noted.pop(key, None)
                             if undo is not None:
@@ -9270,12 +10070,64 @@ class LiveBot(core.Bot):
         that arrived while it waited in the send queue, until none are left (no await between the last check and the
         end, so a notice is never left behind in the buffer without a batch on its way)."""
         while lines := self.live_note_buffer.pop(sub_id, []):
-            dropped = self.live_note_dropped.pop(sub_id, 0)
-            if dropped:
-                lines = [f"（另有 {dropped} 条较早的真实交易通知未单独发送）", *lines]
-            await self.tell(sub["chat"], sub["thread"], "\n\n".join(lines))
+            dropped, at = self.live_note_dropped.pop(sub_id, 0), self.market.now_ms()
+            said = [f"（另有 {dropped} 条较早的真实交易通知未单独发送）", *lines] if dropped else lines
+            ok = False
+            core.SEND_BY.set(time.monotonic() + self.LIVE_NOTE_WAIT_S)
+            try:
+                ok = await self.tell(sub["chat"], sub["thread"], "\n\n".join(said))
+            finally:  # 1.155.50: refused, or cut off by a stop (its grace over) — with what waited behind it then, which has no other batch
+                if not ok:
+                    behind = self.live_note_buffer.pop(sub_id, []) if self.stopping.is_set() else []
+                    self.live_note_keep(sub_id, sub, at, lines + behind, False, dropped=dropped)
 
     # --- commands and texts -------------------------------------------------------------------------------------------------
+    def alerts_note(self, on: bool) -> str:
+        """Bot.alerts_note, with real trading on: /pause stops no order, /resume starts none — the words are one letter from /live's."""
+        if self.config.live_mode == "off":
+            return ""
+        if on:
+            return "\n真实交易还暂停着：要恢复下单，发 /live resume。" if self.live_paused() else ""
+        return ("\n这只是不再发提醒，机器人照常下单、撤单。要停止下单，发 /live pause。"
+                "\n到止损线停下、哪一部分停住不动这类大事，仍会私聊管理员。")
+
+    ORDERS_SHOWN = 20  # /live orders: this many of the newest
+
+    def live_orders_lines(self, rows: list[dict], raw: bool, whole: bool) -> str:
+        """/live orders' list, from the colon on (1.155.50: it was the rows' JSON, each cut off at 300 characters): the newest
+        ORDERS_SHOWN, each with its number, side, price, shares and the market this bot knows it by, and how many there are."""
+        if not rows:
+            return "：\n无"
+        shown = rows[:self.ORDERS_SHOWN]
+        head = f"（读到 {len(rows):,}{'' if whole else '+'} 张" + (f"，列出最新的 {len(shown)} 张" if len(rows) > len(shown) else "") + "）："
+        as_sent = lambda r: core.brief_error(json.dumps(r, ensure_ascii=False), 300)
+        if raw:
+            return head + "\n" + "\n".join(map(as_sent, shown))
+        from preopen import SIDE_WORDS, order_brief, v2_row
+        known, lines = self.live_known_markets(), []
+        # (which outcome each bids on, by its record: a round's two orders at one price read the same without it)
+        mine = {str(t["live"]["order_id"]): str(t.get("label") or "")[1:] for t in self.sim_trades().values() if isinstance(t.get("live"), dict) and t["live"].get("order_id")}
+        side_of = getattr(getattr(getattr(self, "preopen", None), "ledger", None), "side_of", None)
+        for sent in shown:
+            try:
+                row = sent if isinstance(sent.get("order"), dict) else v2_row(sent)
+                filled = from_wei(int(str(row.get("amountFilled") or 0)))
+                if not int(str(row["order"].get("makerAmount") or 0)):
+                    raise ValueError("no figures")
+            except (AttributeError, TypeError, ValueError, core.RemoteError):
+                lines.append(as_sent(sent))  # (not the shape it is read by: as it came)
+                continue
+            market = row.get("market") if isinstance(row.get("market"), dict) else {}
+            mid = str(market.get("id") or row.get("marketId") or "")
+            name = self.live_market_of(row, known)
+            outcome = mine.get(str(row.get("id"))) or (SIDE_WORDS.get(side_of(order_hash_of(row)), "") if callable(side_of) else "")
+            lines.append(order_brief({**row, "market": {"title": name}} if name else row, outcome) + (f"，已成交 {filled:g} 份" if filled > 0 else "")
+                         + ("" if name else f"｜不是机器人做的市场{f'（市场号 {mid}）' if mid else ''}，可能是你手动挂的"))
+        return head + "\n" + "\n".join(lines)
+
+    LIVE_WORDS = ("停止下单：/live pause（恢复：/live resume）\n撤掉全部挂单：/live cancel all\n切换模式：/live mode off｜pause｜on\n"
+                  "看状态：/live\n其他：/live check｜test｜orders｜positions｜fills｜redeem｜approve｜release｜log")
+
     async def cmd_live(self, req: core.Request) -> Any:
         words = [w.lower() for w in req.args]
         action = words[0] if words else ""
@@ -9307,7 +10159,11 @@ class LiveBot(core.Bot):
                 return "清除记录中，结果随后发来"
             return {"check": "自检中，结果随后发来", "redeem": "领取中，结果随后发来", "fills": "持仓核对中，结果随后发来",
                     "approve": "授权发送中（缺的每笔发一笔交易、等它上链），结果随后发来"}[action]
-        return await self.live_action(action, req.args[1:], self.market.now_ms())
+        asked = ANSWERED_CHAT.set(int(req.chat or 0))
+        try:
+            return await self.live_action(action, req.args[1:], self.market.now_ms())
+        finally:
+            ANSWERED_CHAT.reset(asked)
 
     PAUSE_BACK = "没有暂停的状态（会接着下单）"  # what a restart returns to while a pause is not in the database (control_unkept)
 
@@ -9427,17 +10283,18 @@ class LiveBot(core.Bot):
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
             rows = await self.live.api.orders("OPEN")
-            text = "Predict 上的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in rows[:20]) or "无")
+            raw = words[:1] == ["raw"]  # 1.155.50: the rows as Predict sends them only when asked for (each was cut off at 300 characters as well)
+            text, listed = "Predict 上的开放订单" + self.live_orders_lines(rows, raw, bool(getattr(self.live.api, "orders_complete", True))), []
             if callable(read_v2 := getattr(self.live.api, "predict_orders", None)):
                 # 1.155.41: ...and the new protocol's (GET /v2/orders — /v1's list holds none of them: it read "无" with orders resting there)
                 try:
                     listed = await read_v2("OPEN", max_pages=1)
-                    text += "\n新协议（/v2）的开放订单：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 300) for r in listed[:20]) or "无")
+                    text += "\n新协议（/v2）的开放订单" + self.live_orders_lines(listed, raw, bool(getattr(self.live.api, "predict_orders_complete", True)))
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
                     text += f"\n新协议（/v2）的开放订单没读到：{core.clean_error(error) or type(error).__name__}"
-            return text
+            return text + ("\n原始数据：/live orders raw" if (rows or listed) and not raw else "")
         if action == "positions":
             if not self.live.ready:
                 return f"未就绪：{self.live.not_ready_why}"
@@ -9446,6 +10303,8 @@ class LiveBot(core.Bot):
             if words and words[0] == "raw":  # 1.119.3: the rows as Predict sends them (which fields carry a price and a time)
                 return "Predict 持仓原始记录（前 10 条）：\n" + ("\n".join(core.brief_error(json.dumps(r, ensure_ascii=False), 600) for r in rows[:10]) or "无")
             return self.positions_text(rows, now_ms)
+        if action not in {"", "status", "状态"}:
+            return no_such_word("/live", action, self.LIVE_WORDS)
         return core.Reply(self.live_text(now_ms), html=True)
 
     # --- the control page --------------------------------------------------------------------------------------------------
@@ -9566,6 +10425,7 @@ class LiveBot(core.Bot):
         since = int(today.timestamp() * 1000)
         rows = []
         tally = self.live_tally(trades, now_ms, since)
+        gone_placed, gone_failed = self.live_gone_today(now_ms)
         active, finished = tally["active"], tally["finished"]
         # (1.155.41: the newest few of the finished — heapq.nlargest, by its documentation sorted(..., reverse=True)[:n], equal keys
         # in the records' order too; every finished record of the day's thousands was sorted to show at most thirty)
@@ -9590,6 +10450,7 @@ class LiveBot(core.Bot):
                 # the stop (live_check_kill / live_send_block) compares the model trader's day PLUS the pre-open mode's against
                 # LIVE_MAX_DAILY_LOSS_USD (1.125.0): the page shows that same sum (day_pnl), daily_pnl stays the model trader's own
                 "preopen_pnl": (pre_pnl := self.preopen_pnl()), "rules_pnl": (rule_pnl := self.rules_pnl()), "day_pnl": own_pnl + pre_pnl + rule_pnl,
+                "day_note": self.preopen_day_note(),
                 "caps": {"order": c.live_max_order_usd, "open": c.live_max_open_usd, "daily_loss": c.live_max_daily_loss_usd},
                 "loss_floor": self.live_resumed_floor(),  # 1.150.0: where the loss stop stands after today's /live resume (None: at the cap)
                 # (1.154.89, C01: ...and where it would stand if 恢复 lifted today's standing stop now — the figure the resume keeps)
@@ -9607,14 +10468,22 @@ class LiveBot(core.Bot):
                 "whole_max_s": self.LIVE_SNAPSHOT_MAX_AGE_MS // 1000,
                 "gate": (f"未就绪：{self.live.not_ready_why}" if not self.live.ready else self.live_balance_gate() or self.live_send_hold(now_ms)),
                 "balance_age_s": int(time.time() - self.live.balance[2]) if self.live.balance else None, "balance_error": self.live.balance_error,
-                "placed_today": tally["placed_today"], "failed_today": tally["failed_today"],
-                "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms),
+                "placed_today": tally["placed_today"] + gone_placed, "failed_today": tally["failed_today"] + gone_failed,
+                "orders": rows, "positions": [*self.position_lines(positions[:30], trades, now_ms, whole=positions), *self.live_unlisted_lines(positions)],
                 "positions_total": len(positions),  # 1.154.89: the page lists 30 of them at the most — and says so past that
                 "positions_at": core.stamp(at * 1000) if at else "", "errors": self.live_errors[-5:],
                 "last_test": str((self.store.get("live:test") or {}).get("text") or ""),
                 # 1.155.10 (outside audits, 12-04: A §4 4b): the other order paths' orders believed still on the book — the
                 # page's stop / cancel answers counted the model trader's alone ("还剩 0 张" with pre-open orders resting)
                 "others_open": self.live_others_open(now_ms)}
+
+    def live_gone_today(self, now_ms: int) -> tuple[int, int]:
+        """(placed, failed): the real orders of now's Beijing day whose records sim_prune has deleted (core.sim_pruned_day) — 今日下单 and
+        失败 count them beside the records kept (1.155.50)."""
+        kept = self.store.get(core.SIM_PRUNED_DAY_KEY)
+        if not isinstance(kept, dict) or kept.get("day") != core.beijing_day(now_ms / 1000):
+            return 0, 0
+        return int(kept.get("placed") or 0), int(kept.get("failed") or 0)
 
     def live_tally(self, trades: Any, now_ms: int, since: int) -> dict:
         """1.155.41: what live_status counts of the records with a real order, from ONE walk of them — the ones in flight or
@@ -9821,7 +10690,7 @@ class LiveBot(core.Bot):
                     "给一个低于最低卖价的价格，或不给价格（自动挂在最高买价之下）")
         most = c.live_max_order_usd if c.live_allowed else min(c.live_max_order_usd, self.LIVE_TEST_HARD_USD)
         if notional > most + 1e-9:
-            limit = f"LIVE_MAX_ORDER_USD ${most:g}" if most == c.live_max_order_usd else f"${most:g}（部署变量 LIVE_TRADING_ALLOWED=off 时挂单测试的上限）"
+            limit = f"LIVE_MAX_ORDER_USD ${most:.12g}" if most == c.live_max_order_usd else f"${most:.12g}（部署变量 LIVE_TRADING_ALLOWED=off 时挂单测试的上限）"
             return f"❌ 测试单 {core.cents(price)}×{shares:g} 份 = ${notional:,.2f}，超过 {limit}：减少份数或降低价格（不给份数和价格时约 $1）"
         if caution and (why := self.live_test_hold(notional)):
             return (f"❌ {why}：测试价 {core.cents(price)} 不低于盘口最高买价 {core.cents(best_bid)}，可能成交。"
@@ -10006,7 +10875,7 @@ class LiveBot(core.Bot):
         if notional < 1.0 - 1e-9:
             return f"❌ 测试单 {core.cents(float(price))}×{float(shares):g} 份 = ${notional:,.2f}，低于新协议的最低买单 1 USDT：多给些份数"
         if notional > most + 1e-9:
-            return f"❌ 测试单 ${notional:,.2f} 超过 ${most:g}：减少份数或降低价格（不给份数和价格时约 $1）"
+            return f"❌ 测试单 ${notional:,.2f} 超过 ${most:.12g}：减少份数或降低价格（不给份数和价格时约 $1）"
         try:
             amounts = predict_limit_amounts(True, to_wei(price), to_wei(shares), decimals)
             # 1.155.39: what Predict holds for the fee on top of the spend — 0 for a post-only bid where makers pay nothing (Predict's docs:
@@ -10137,7 +11006,7 @@ class LiveBot(core.Bot):
             return f"今日停止开新仓（{killed}）"
         exposure = self.live_exposure(self.sim_trades())
         if exposure + notional > c.live_max_open_usd + 1e-9:
-            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:g}"
+            return f"持仓+挂单 ${exposure:,.2f} 加本单 ${notional:,.2f} 超过 LIVE_MAX_OPEN_USD ${c.live_max_open_usd:.12g}"
         return ""
 
     LIVE_TEST_OPEN = "live:test-open"  # the tests whose order was not known off the book, by hash (1.155.10)
@@ -10183,7 +11052,7 @@ class LiveBot(core.Bot):
             kept.pop(str(record.get("hash") or "").lower(), None)
         if kept or self.store.get(self.LIVE_TEST_OPEN) is not None:
             self.store.put(self.LIVE_TEST_OPEN, kept)
-        self.live_notify(text)
+        self.live_notify(text, but=ANSWERED_CHAT.get())  # (1.155.50: /live test's answer is this text — the chat that asked read it twice)
         return text
 
     async def live_test_leftovers(self, now_ms: int) -> list[str]:
@@ -10436,6 +11305,8 @@ class LiveBot(core.Bot):
             return f"❌ {unseen}\n" + ("原策略" if text.startswith("没有真实挂单可撤。") else "") + text
         return text
 
+    PREOPEN_PAUSED_HOW = "预挂的详情：/preopen；恢复预挂：/preopen resume"
+
     async def live_cancel_both(self, words: list[str], now_ms: int) -> str:
         preopen = getattr(self, "preopen", None)
         if preopen is not None and words:
@@ -10445,9 +11316,11 @@ class LiveBot(core.Bot):
                 unsaved = self.preopen_pause_now(preopen)
                 self.live_cancel_lines["pause"] = unsaved
                 if matches:
-                    await preopen.cancel_many(matches, "管理员撤单")
+                    result = await preopen.cancel_many(matches, "管理员撤单")
+                    # (1.155.50: what did not go, and why — the whole status page under the answer said it; read by the page's verdict too)
+                    left = self.live_cancel_lines["preopen"] = preopen.left_said(result)
                     unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
-                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + "\n" + preopen.status()
+                    return "已请求撤销该场双边预挂单，预挂模式已暂停。" + "".join(f"\n{line}" for line in (unsaved, left) if line) + "\n" + self.PREOPEN_PAUSED_HOW
                 # 1.141.1: the model trader's own few first. 1.155.44: for LIVE_CANCEL_OWN_S, then the pre-open mode's beside it — requests
                 # that hang (a sign-in: twelve seconds a try) held its withdrawal back until the command was cut off, never asked for
                 own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
@@ -10464,13 +11337,10 @@ class LiveBot(core.Bot):
                     own.cancel()  # (the command cut off: its part with it, as when it was awaited here; nothing once it is done)
                 self.live_cancel_lines["preopen"] = line  # (1.154.76: the stop's and the page's verdict read it — live_cancel_failed)
                 unsaved = self.live_cancel_lines["pause"] = await self.preopen_pause_kept(preopen, unsaved)
-                try:
-                    status = preopen.status()
-                except Exception as error:
-                    LOG.exception("撤单命令：预挂的状态没读出来")
-                    status = f"预挂的状态没读出来（{core.clean_error(error) or type(error).__name__}）：/preopen 查看"
-                return (result + "\n已请求撤销预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + (f"\n{line}" if line else "")
-                        + "\n" + status)
+                # 1.155.50 (the walk-through of 12-24): what was withdrawn first — the answer to a stop that took 13,603 pre-open orders off
+                # the book began "没有真实挂单可撤。", the model trader's own word — and no whole /preopen page after it: where to look
+                theirs = ("已请求撤销预挂单，预挂模式已暂停。" + (f"\n{unsaved}" if unsaved else "") + (f"\n{line}" if line else "") + "\n" + self.PREOPEN_PAUSED_HOW)
+                return f"{theirs}\n原策略{result}" if result.startswith("没有真实挂单可撤。") else f"{result}\n{theirs}"
         if preopen is None and words[:1] in (["all"], ["account"]) and self.config.preopen.enabled:
             waits = self.preopen_pause_now(None)  # 1.155.43: on, but without a controller (its start failed, tried again): paused as a running one is
             result = await self.live_cancel_own(words, now_ms)
@@ -10889,7 +11759,7 @@ class LiveBot(core.Bot):
         except ValueError:
             shares = 0.0
         value = row.get("valueUsd") or row.get("value")
-        return (f"{market.get('title') or row.get('marketId') or '?'}｜{outcome.get('name') or '?'} {shares:g} 份"
+        return (f"{market_said(market) or row.get('marketId') or '?'}｜{outcome.get('name') or '?'} {shares:g} 份"
                 + (f"｜≈${float(value):,.2f}" if value not in (None, "") else "") + (f"｜{outcome.get('status')}" if outcome.get("status") else ""))
 
     @staticmethod
@@ -10967,16 +11837,50 @@ class LiveBot(core.Bot):
             return next((str(o.get("token") or "") for o in info.outcomes if int(o.get("index_set") or 0) == index), "")
         return ""
 
-    def position_lines(self, rows: list[dict], trades: dict, now_ms: int) -> list[str]:
+    SIDE_LOOK_MS = 10_000  # position_lines: what the other strategies hold, looked up again after this long (the control page builds every few seconds)
+    side_seen: tuple | None = None
+
+    def side_look(self, now_ms: int) -> tuple[dict[str, dict[tuple[str, int], float]], set, str]:
+        """(strategy -> outcome -> shares, the outcomes with fills not read yet, why the pre-open's are not all known): what the pre-open
+        mode's and the rule taker's own records explain of the account's positions (side_filled, side_unverified), for position_lines."""
+        if self.side_seen is None or not 0 <= now_ms - self.side_seen[0] < self.SIDE_LOOK_MS:
+            import rules
+            try:
+                held = {"预挂": self.preopen_filled(), "规则吃单": rules.filled_by_outcome(self.rules_records(), now_ms)}
+                self.side_seen = (now_ms, held, self.side_unverified(), self.preopen_fills_unknown())
+            except Exception as error:  # (a position's line is no place to fail)
+                self.side_seen = (now_ms, {}, set(), f"预挂和规则吃单的记录没读到：{core.clean_error(error) or type(error).__name__}")
+        return self.side_seen[1:]
+
+    def position_lines(self, rows: list[dict], trades: dict, now_ms: int, whole: list[dict] | None = None) -> list[str]:
         """Predict's positions, each against the bot's records on its outcome token (1.118.2): the records holding it
         and their shares against Predict's, or ⚠️ 无记录 — then the orders on that outcome that ended without a fill in
-        the last two days, the way a fill that landed as the cancel did can go unread."""
+        the last two days, the way a fill that landed as the cancel did can go unread.
+        1.155.50 (the walk-through of 12-24, item 10): the pre-open mode's fills and the rule taker's are the bot's as well (side_look) —
+        every one of them was listed as "⚠️ 无记录（…手动买的或旧持仓…）" — and shares gone from both sides of a market are merged, not
+        missing (Predict pays a 涨 and a 跌 share out as USDT: live_late_fills (b)), the other side read off ``whole``, every position."""
         # 1.155.49: the records of the outcomes listed found in one pass — a pass over every record for each position was 0.3–0.6 s of the
         # event loop at each build of the control page's data (/diag, 12-24: 36 in ten minutes, 11.7 s)
         by_token: dict[str, list] = {token: [] for r in rows if (token := self.position_token(r))}
+        markets = {k[0] for r in rows if (k := position_side(r))[0]}
+        # (1.155.51: held, but not in the list: a line of their own, live_unlisted_lines)
+        aside = {n["token"] for n in self.live_unlisted_apart(rows if whole is None else whole).values()}
+        by_side: dict[tuple[str, int], list] = {}  # (1.155.51: a market moved to the new protocol keeps its number, its outcomes get new tokens)
+        recorded: dict[tuple[str, int], float] = {}  # ...and what the original strategy's records hold on these markets, by side
         for tid, t in trades.items() if by_token else ():
-            if isinstance(live := t.get("live"), dict) and (mine := by_token.get(str((live.get("want") or {}).get("token") or ""))) is not None:
-                mine.append((tid, t))
+            if isinstance(live := t.get("live"), dict):
+                want = live.get("want") or {}
+                if (mine := by_token.get(token := str(want.get("token") or ""))) is not None:
+                    mine.append((tid, t))
+                if (mid := str(want.get("market_id") or t.get("market_id") or "")) in markets and token not in aside:
+                    k = (mid, int(want.get("index_set") or 0))
+                    by_side.setdefault(k, []).append((tid, t))
+                    if t.get("status") in {"filled", "resting", "settled"}:
+                        recorded[k] = recorded.get(k, 0.0) + float(t.get("shares") or 0)
+        holds: dict[tuple[str, int], float] = {}
+        for r in rows if whole is None else whole:
+            if not amount_unread(r) and (k := position_side(r))[0] in markets:
+                holds[k] = holds.get(k, 0.0) + self.position_shares(r)
         out = []
         for r in rows:
             token, shares, line = self.position_token(r), self.position_shares(r), self.position_line(r)
@@ -10989,14 +11893,28 @@ class LiveBot(core.Bot):
             if not token:
                 out.append(line + "｜记录？（读不出结果代币，无法对照）")
                 continue
-            mine = by_token[token]
+            mine = by_token[token] or (by_side.get(position_side(r)) or [] if all(position_side(r)) else [])
             held = [(tid, t) for tid, t in mine if float(t.get("shares") or 0) > 1e-9 and t.get("status") in {"filled", "resting", "settled"}]
             tag = lambda tid, t: f"#{t['live']['order_id']}" if t["live"].get("order_id") else tid
-            if held:
-                total = sum(float(t["shares"]) for _, t in held)
-                diff = shares - total
-                line += (f"｜记录 {len(held)} 笔 {total:g} 份（{'、'.join(tag(tid, t) for tid, t in held[:5])}）"
-                         + (f"，比记录多 {diff:g} 份" if diff > 0.01 else f"，比记录少 {-diff:g} 份" if diff < -0.01 else "，一致"))
+            own = sum(float(t["shares"]) for _, t in held)
+            words = [f"记录 {len(held)} 笔 {own:g} 份（{'、'.join(tag(tid, t) for tid, t in held[:5])}）"] if held else []
+            k = position_side(r)
+            others, unread, blind = self.side_look(now_ms) if all(k) else ({}, set(), "")
+            more = {name: n for name, by in others.items() if (n := by.get(k, 0.0)) > 1e-9}
+            words += [f"{name}成交 {n:g} 份" for name, n in more.items()]
+            if words:
+                total = own + sum(more.values())
+                lack = sum(max(0.0, recorded.get(o, 0.0) + sum(by.get(o, 0.0) for by in others.values()) - holds.get(o, 0.0))
+                           for o in {*recorded, *(x for by in others.values() for x in by if x[0] == k[0])} if o[0] == k[0] and o != k) if all(k) else 0.0
+                merged = min(max(total - shares, 0.0), lack)
+                diff = shares - (total - merged)
+                line += ("｜" + " + ".join(words) + (f"，其中 {merged:g} 份已和另一边合并成 USDT" if merged > 0.01 else "")
+                         + (f"，比记录多 {diff:g} 份" + ("（预挂或规则吃单这一边的成交还没读完）" if k in unread else "") if diff > 0.01
+                            else f"，比记录少 {-diff:g} 份" if diff < -0.01 else "，一致"))
+            elif k in unread:
+                line += "｜记录？（预挂或规则吃单这一边的成交还没读完，无法对照）"
+            elif blind:
+                line += f"｜记录？（{blind}，无法对照）"
             else:
                 ended = [(tid, t) for tid, t in mine if int(t.get("opened") or 0) >= now_ms - 2 * core.DAY_MS and float(t.get("shares") or 0) <= 1e-9]
                 line += "｜⚠️ 无记录" + (f"（这一边有 {len(ended)} 张没成交就结束的订单：{'、'.join(tag(tid, t) for tid, t in ended[:5])}，可能撤单前成交了没读到，每分钟自动核对补记）"
@@ -11006,9 +11924,9 @@ class LiveBot(core.Bot):
 
     def positions_text(self, rows: list[dict], now_ms: int) -> str:
         """/live positions: Predict's positions against the records (position_lines), a count of the matches first."""
-        lines = self.position_lines(rows[:30], self.sim_trades(), now_ms)
+        lines, apart = self.position_lines(rows[:30], self.sim_trades(), now_ms, whole=rows), self.live_unlisted_lines(rows)
         if not lines:
-            return "Predict 上的持仓：无"
+            return "\n".join(["Predict 上的持仓：无", *apart])
         missing, differ, dust = sum("⚠️ 无记录" in l for l in lines), sum("比记录" in l for l in lines), sum("｜零头（" in l for l in lines)
         unsure = sum("，无法对照）" in l for l in lines)  # (1.155.47: they were counted among those that match)
         # 1.150.0 (audit RDM-CHECK-VERDICT): the head counted the lines listed (30 at most), so an account of 48 read 持仓 30 个
@@ -11016,7 +11934,7 @@ class LiveBot(core.Bot):
         head = (f"Predict 上的持仓共 {len(rows)} 个{whole}，只列出并核对前 {len(lines)} 个" if len(rows) > len(lines)
                 else f"Predict 上的持仓 {len(lines)} 个")
         return (f"{head}：{len(lines) - missing - differ - dust - unsure} 个与记录一致，{differ} 个份数不符，{missing} 个无记录"
-                + (f"，{unsure} 个无法核对" if unsure else "") + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join(lines))
+                + (f"，{unsure} 个无法核对" if unsure else "") + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join([*lines, *apart]))
 
     def live_text(self, now_ms: int) -> str:
         trades = self.sim_trades()
@@ -11043,17 +11961,21 @@ class LiveBot(core.Bot):
             lines.append(f"🧹 24 小时内自动撤掉 {len(recent)} 张无记录挂单（丢失跟踪的单；最近：{recent[-1]['brief']}）")
         today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         since = int(today.timestamp() * 1000)
-        placed_today = sum(int(t["opened"]) >= since for t in live)
-        failed_today = sum(int(t["opened"]) >= since and (t["live"].get("final") == "failed") for t in live)
+        gone_placed, gone_failed = self.live_gone_today(now_ms)
+        placed_today = sum(int(t["opened"]) >= since for t in live) + gone_placed
+        failed_today = sum(int(t["opened"]) >= since and (t["live"].get("final") == "failed") for t in live) + gone_failed
         # the stop (live_check_kill / live_send_block) compares the model trader's day plus the pre-open mode's against
         # LIVE_MAX_DAILY_LOSS_USD (1.125.0), so the line shows the same number (and the split when the pre-open part is non-zero):
         # showing only the model trader's part read e.g. −$15 of a −$50 cap while the stop had tripped at a combined −$55
         own, pre, rule = self.live_daily_pnl(trades, now_ms), self.preopen_pnl(), self.rules_pnl()
         floor = self.live_resumed_floor()  # 1.150.0: after /live resume the stop stands a cap's worth further down: said, beside the cap
-        lines.append(f"持仓+挂单 ${exposure:,.2f} / ${self.config.live_max_open_usd:g}｜今日已结算盈亏 {money(own + pre + rule)}"
+        lines.append(f"持仓+挂单 ${exposure:,.2f} / ${self.config.live_max_open_usd:.12g}｜今日已结算盈亏 {money(own + pre + rule)}"
                      + (f"（原策略 {money(own)}" + (f" + 预挂 {money(pre)}" if pre else "") + (f" + 规则吃单 {money(rule)}" if rule else "") + "）" if pre or rule else "")
-                     + f"（上限 −${self.config.live_max_daily_loss_usd:g}" + (f"；今天手动恢复过，停机线 {money(floor)}" if floor is not None else "")
+                     + (f"（上限 −${self.config.live_max_daily_loss_usd:.12g}" if self.config.live_max_daily_loss_usd else "（亏损不设上限")  # (1.155.50: it read "上限 −$0")
+                     + (f"；今天手动恢复过，停机线 {money(floor)}" if floor is not None else "")
                      + f"）｜挂单中 {resting}｜今日下单 {placed_today}｜失败 {failed_today}")
+        if left_out := self.preopen_day_note():
+            lines.append(left_out)
         if hold := self.preopen_day_hold():  # 1.155.10 (A R02): why nothing new goes out, with no stop written
             lines.append(f"⚠️ {hold}")
         lines.append(self.live_redeem_status_line())
@@ -11067,8 +11989,9 @@ class LiveBot(core.Bot):
             for t in recent:
                 st = t["live"]
                 tag = f"#{st['order_id']}" if st.get("order_id") else st.get("state", "")
+                said = sim_status(t) + (f"·{core.sim_state(t)}" if core.sim_state(t) else "")
                 lines.append(f"{core.stamp(t['opened'], seconds=False)} {t['item']} {t['label']} {core.cents(float(t['price']))}×{float(t['order']):g}"
-                             f" → {sim_status(t)}" + (f"·{core.sim_state(t)}" if core.sim_state(t) else "") + f"（{tag}）")
+                             f" → {said}" + ("" if f"{tag} " in said else f"（{tag}）"))  # (1.155.50: a waiting order's number stood there twice)
         if self.live_errors:
             lines.append("\n最近错误：\n" + "\n".join(self.live_errors[-3:]))
         if last := (self.store.get("live:test") or {}).get("text"):
@@ -11152,14 +12075,16 @@ class LiveBot(core.Bot):
             self.preopen_share, why = None, "failed"
             LOG.warning("预挂复盘的归档统计没用上（归档小就逐条读，大就这次只算工作记录）：%s", core.clean_error(error) or type(error).__name__)
         many = self.preopen_archive_rows()
-        if many < 0 or many > self.PREOPEN_ARCHIVE_WALK:
+        if self.preopen_review_bare(many):
             # 1.154.53: never the archive record by record on the event loop once it is large (11-26: 187,104 records, twenty
             # seconds in which the bot did nothing else) or of a size nobody could say. The working records alone — every
             # fill and every P&L is theirs (an archived record filled nothing) — and said: the older days' records, windows
             # and withdrawals come out short
             if not rows and many < 0:
                 return None
-            out = review(rows, now_ms)
+            out = (self.review_held() or {}).pop("preopen-bare", None)  # (1.155.50: made ahead of a stepped build — review_thunk)
+            if out is None:
+                out = review(rows, now_ms)
             out["archive_note"] = (
                 (f"归档的 {many:,} 条旧记录" if many >= 0 else "归档的旧记录") + "（都是没成交、已撤的挂单）" + self.preopen_share_word(why)
                 + "：这里暂时只算了账本里的工作记录——较早日子的挂出记录数、场次数、已撤数会偏少，成交和盈亏不受影响")
@@ -11184,6 +12109,12 @@ class LiveBot(core.Bot):
         return out if rows or more[0] else None
 
     PREOPEN_ARCHIVE_WALK = 2_000    # an archive of more records than this is never walked record by record on the event loop (preopen.SHARE_LOOP_ROWS)
+
+    def preopen_review_bare(self, many: int) -> bool:
+        """Whether the review without the archive's counts is the working records' alone (preopen_review_build): an archive of
+        ``many`` records too large to be read on the event loop, or of a size nobody could say (-1)."""
+        return many < 0 or many > self.PREOPEN_ARCHIVE_WALK
+
     PREOPEN_SHARE_DELAY_S = 30.0    # after a start the archive's counts are made ready this long on (the start's own work first; at once when somebody asks)...
     PREOPEN_SHARE_EVERY_S = 60.0    # ...then looked at this often: the records a pass moved into the archive since are counted in...
     PREOPEN_SHARE_PAUSE_S = 0.01    # ...a long read a step at a time, in a thread (1.155.49), this long after each...
@@ -11876,6 +12807,18 @@ class LiveBot(core.Bot):
             self.preopen_read_again()
         return min(0.0, day)
 
+    def preopen_day_note(self) -> str:
+        """1.155.50: what of the pre-open mode's day the day's P&L leaves out — its gain, while it is off (preopen_pnl) — "" for nothing:
+        with the mode switched off the day read $0.00 where it had stood at +$1,163, and nothing said why."""
+        if self.preopen_active() and not getattr(self.preopen, "winding", ""):
+            return ""
+        preopen = getattr(self, "preopen", None)
+        try:
+            day = float(preopen.daily_pnl()) if preopen is not None else self.preopen_file_day()
+        except Exception:  # (preopen_pnl says that it does not read, and holds new orders on it)
+            return ""
+        return (f"预挂没在运行：它今天赚的 {money(day)} 不算进这个数（止损线只计它的亏损）" if day is not None and day >= 0.005 else "")
+
     def preopen_day_hold(self) -> str:
         """Why no new order of the model trader's or the rule taker's goes out now: today's pre-open P&L could not be read
         (preopen_unread — the mode not running and its ledger file unreadable: damaged, a full or read-only volume), so the
@@ -12110,8 +13053,10 @@ class LiveBot(core.Bot):
 
     def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
         """What a stepped build's worker runs for one ``part`` of its plan (WebServer.journal_json): the accessor the build
-        itself will ask, with the same arguments — or None for one it leaves to the build. The review itself only by the
-        archive's counts (``share``: ready and fit); what it does without them reads the ledger's file, the build's own to do."""
+        itself will ask, with the same arguments — or None for one it leaves to the build. The review itself by the archive's
+        counts (``share``: ready and fit) — or, 1.155.50, without them, over the working records alone where that is what the
+        build would do (preopen_review_bare: a start's first seconds, 0.9 s of the event loop at 43,000 records). A small
+        archive is read off the ledger's file then: the build's own to do."""
         kind, args = part[0], tuple(part[1:])
         if kind == "model":
             # the model trader's own figures (core.Bot.journal_model). Read here, on the loop's thread: the records and the
@@ -12120,10 +13065,15 @@ class LiveBot(core.Bot):
             self.review_part(("model-pruned",), lambda: self.sim_pruned(None), (values, marks))
             return lambda: self.journal_model(values, marks)
         if kind == "review":
-            if share is None:
-                return None
             from preopen import review
             now_ms = self.market.now_ms()
+            if share is None:
+                if not self.preopen_review_bare(self.preopen_archive_rows()):
+                    return None
+
+                def bare() -> None:
+                    kept["preopen-bare"] = review(rows, now_ms)
+                return bare
 
             def make() -> None:
                 kept["preopen"] = review(rows, now_ms, share) if rows or share.count else None
@@ -12192,7 +13142,38 @@ class LiveBot(core.Bot):
         own = getattr(self.preopen, "unverified_outcomes", None)
         if callable(own):
             return own()  # 1.154.22: the controller's, from its ledger's index — not a walk of every record's orders, once a minute
+        if self.preopen is None:
+            with contextlib.suppress(Exception):  # (not read: none known, as preopen_rows' [] says)
+                return set(self.preopen_file_sides()[1])
         return unverified_outcomes(self.preopen_rows(), self.market.now_ms())
+
+    PREOPEN_SIDES_MS = 3_600_000  # preopen_file_sides: read again after this long though the file stands (its windows' ages move on)
+    preopen_sides_kept: tuple | None = None
+
+    def preopen_file_sides(self) -> tuple[dict[tuple[str, int], float], set[tuple[str, int]]]:
+        """The mode off: what the records on its file filled by outcome (the windows of thirty days: preopen_filled) and the outcomes
+        whose fills are not known for certain (preopen_unverified), off one read of it — kept while the file stands as it was (its own and
+        its WAL's size and time; what the last controller could not write: preopen_unsaved). Its error is raised, nothing kept.
+        1.155.50: the minute's check of the positions read the whole file for each of the two, every minute the mode was off — 3.8 s of the
+        event loop a minute with a ledger of the owner's size (44,742 records)."""
+        from preopen import fills_by_outcome, unverified_outcomes
+
+        def size(path: str) -> tuple:
+            try:
+                st = os.stat(path)
+            except OSError:
+                return ()
+            return (st.st_mtime_ns, st.st_size) if st.st_size else ()  # (an empty WAL comes and goes with a reader)
+        path, now = self.config.preopen.db, self.market.now_ms()
+        left = getattr(self, "preopen_unsaved", None) or {}
+        mark = (path, size(path), size(path + "-wal"), id(left) if left else 0, len(left))
+        kept = self.preopen_sides_kept
+        if mark[1] and kept is not None and kept[0] == mark and 0 <= now - kept[1] < self.PREOPEN_SIDES_MS:
+            return kept[2]
+        rows = self.preopen_file_rows()
+        got = fills_by_outcome(rows, now, 30), unverified_outcomes(rows, now)
+        self.preopen_sides_kept = (mark, now, got)
+        return got
 
     def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None, lean: bool = False) -> dict:
         out = super().sim_analysis(trades, marks, flt, lean=lean)  # (1.155.29: lean — summary.csv's; today's pre-open lines below it still writes)
@@ -12255,11 +13236,16 @@ class LiveBot(core.Bot):
         if self.preopen is not None:
             return dict(self.preopen.filled_by_outcome(days))  # its ledger, running or stopped
         try:
+            if days == 30:
+                return dict(self.preopen_file_sides()[0])
             return fills_by_outcome(self.preopen_file_rows(), self.market.now_ms(), days)
         except Exception as error:
             self.preopen_fills_why = core.clean_error(error) or type(error).__name__  # 1.155.44: preopen_fills_unknown
             LOG.warning("预挂成交读取失败：%s", self.preopen_fills_why)
             return {}
+
+    PREOPEN_WEEKEND_HOW = ("改：/preopen weekend on（照挂）｜/preopen weekend btc（只挂 BTC 的卡）｜/preopen weekend off（不挂）\n"
+                           "只挂几张卡：/preopen weekend cards btc,btc5（all = 跟平时一样，none = 一张都不挂）")
 
     def preopen_weekend_said(self) -> str:
         """/preopen weekend's answer: the weekend as it is now in force (PREOPEN_WEEKEND; 1.154.87 PREOPEN_WEEKEND_MARKETS, the cards picked)."""
@@ -12296,6 +13282,9 @@ class LiveBot(core.Bot):
                 return "❌ " + result["message"]
             await self.preopen_apply()
             return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+        if action == "weekend":  # 1.155.50: alone, what is in force and how to change it; another word is none it knows
+            word = "" if len(req.args) < 2 or req.args[1].lower() in {"cards", "card", "卡"} else " ".join(req.args[1:])
+            return no_such_word("/preopen weekend", word, self.PREOPEN_WEEKEND_HOW) if word else f"现在：{self.preopen_weekend_said()}\n{self.PREOPEN_WEEKEND_HOW}"
         if action in {"on", "off"}:  # saved on the control page's record and applied at once, as the page would
             result = await self.control_kept(self.control_set({"PREOPEN_15M": action}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:
@@ -12368,8 +13357,9 @@ class LiveBot(core.Bot):
                 return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
-        elif action:
-            return "用法：/preopen｜/preopen check｜/preopen on｜/preopen off｜/preopen pause｜/preopen resume｜/preopen probe｜/preopen 测速｜/preopen 排队"
+        elif action and action not in {"status", "状态"}:
+            return no_such_word("/preopen", action, "停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n开关：/preopen on｜/preopen off\n看状态：/preopen\n"
+                                                    "其他：/preopen check｜probe｜weekend｜测速｜排队")
         return self.preopen.status() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
@@ -12446,7 +13436,7 @@ class LiveBot(core.Bot):
         (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
         none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end. 1.155.47:
         and any client's sign-in renewed beside its requests (PredictApi.renew_beside)."""
-        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping")]
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping", "live_cost_task", "live_unlisted_task")]
         own += [task for task in PredictApi.RENEWALS if task.get_loop() is asyncio.get_running_loop()]
         return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 
@@ -12596,6 +13586,8 @@ class LiveBot(core.Bot):
     def cmd_rules(self, req: core.Request) -> str:
         if getattr(self, "rules", None) is None:
             return "规则吃单没有运行（真实交易模块启动后自动运行）"
+        if word := " ".join(req.args if req is not None else ()):  # 1.155.50: /rules off read as done
+            return no_such_word("/rules", word, "/rules 只看状态；开关、价格和份数在控制台“规则吃单”一组里改。\n停止下单：/live pause")
         return self.rules.status()
 
     def live_redeem_loop_start(self) -> None:

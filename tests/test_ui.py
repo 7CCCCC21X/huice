@@ -74,7 +74,7 @@ async def run():
     async def ask(text):
         tg.sent.clear(); await bot.process_message({"text": text, "chat": {"id": 1}, "from": {"id": 42}, "date": time.time()}); return tg.sent[-1]
     assert (await ask("/help"))[1] is None  # plain text commands untouched
-    await ask("/setclose UNITREE 75"); await ask("/setexchange UNITREE 514.98 CNY 09-17 15:00")
+    await ask("/setclose UNITREE 75"); await ask(f"/setexchange UNITREE 514.98 CNY {m.beijing_day(time.time() - 86400)[5:]} 15:00")
     store.put("subscriptions", {"1:0": {"chat": 1, "thread": 0, "active": True}})
     tg.sent.clear(); await bot.one_cycle()
     alert = [t for t, mode in tg.sent if "上涨超过" in t]; assert alert, tg.sent

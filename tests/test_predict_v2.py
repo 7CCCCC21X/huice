@@ -399,7 +399,7 @@ class PredictV2Tests(unittest.IsolatedAsyncioTestCase):
         await bot.live_prepare()
         bot.live.api = api
         notes = []
-        bot.live_notify = lambda text, key="": notes.append(text) or True
+        bot.live_notify = lambda text, key="", **kw: notes.append(text) or True
         return bot, notes
 
     async def test_the_new_protocol_order_test(self):
@@ -436,6 +436,10 @@ class PredictV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不低于盘口最高买价", await bot.live_action("ptest", [SLUG, "10", "30"], bot.market.now_ms()))
         self.assertIn("低于新协议的最低买单 1 USDT", await bot.live_action("ptest", [SLUG, "10", "2"], bot.market.now_ms()))
         self.assertIn("用法：/live ptest", await bot.live_action("ptest", [], bot.market.now_ms()))
+        usual = bot.config
+        bot.apply_config(m.dataclasses.replace(usual, live_max_order_usd=1_000_000.0))
+        self.assertIn("超过 $1000000：减少份数或降低价格", await bot.live_action("ptest", [SLUG, "200000000", "1"], bot.market.now_ms()), "(it said $1e+06)")
+        bot.apply_config(usual)
         bot.live.chain.allow = 0
         self.assertIn("发 /live approve 补发这一笔授权交易", await bot.live_action("ptest", [SLUG], bot.market.now_ms()))
         self.assertFalse(any(kind == "create" for kind, *_ in api.v2_calls), "nothing sent")

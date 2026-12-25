@@ -856,10 +856,10 @@ async def maker_rules():
     assert "sim_maker_deep_markets" not in dbot.sim_version() and dbot.sim_maker_reason(wide(0.38, NOW), {}, NOW)[0] is not None  # no list: every market
     # a maker mode set while SIM_WAYS=taker (the 10-08 case: 低价挂单 25¢ on, 挂单 off) places nothing: the order check and /sim say so
     tbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SIM_MAKER_DEEPER": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0", "SIM_MAKER_DEEP_CENTS": "25"}), m.Store(":memory:"), FM(NOW), None)
-    assert tbot.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, "SIM_WAYS=taker：只吃单（盘后挂单 / 低价挂单模式要先打开挂单）")
+    assert tbot.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, m.SIM_TAKERS_ONLY + "（盘后挂单 / 低价挂单模式要先打开挂单）")
     assert "低价挂单模式已设置，但现在只吃单，不会挂单" in tbot.sim_text()
     plain = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), FM(NOW), None)
-    assert plain.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, "SIM_WAYS=taker：只吃单") and "不会挂单" not in plain.sim_text()
+    assert plain.sim_maker_reason(wide(0.38, NOW), {}, NOW) == (None, m.SIM_TAKERS_ONLY) and "不会挂单" not in plain.sim_text()
     # --- no spread limit by default (SIM_MAKER_SPREAD_CENTS=0): the 10-08 ask "价差大也挂，比如两边都是 5，公平价 40" — bids 5¢ on
     # both sides (涨 5¢×300; 跌 5¢ = a 95¢ ask ×200), fair 40¢: the 跌 bid is joined at 5¢ with 55¢ of edge; the deep-bid mode
     # then puts it a cent in front, on this and any book, when the edge there clears its bar
@@ -1047,7 +1047,7 @@ async def maker_rules():
     await step(bot, NOW + 180_000, pts(NOW + 180_000))
     assert bot.sim_trades()["pts|up|挂"]["price"] == 0.55
     row = {r["item"]: r for r in bot.sim_checks(NOW + 180_000)}["pts"]
-    assert row["points"] == "积分已激活" and row["points_active"] is True and row["maker_why"].startswith("已有挂单中") and row["taker_why"] == "SIM_WAYS=maker：只挂单"
+    assert row["points"] == "积分已激活" and row["points_active"] is True and row["maker_why"].startswith("已有挂单中") and row["taker_why"] == m.SIM_MAKERS_ONLY
     assert row["session"] is None and row["bid"] == [0.55, 300.0] and row["ask"] == [0.58, 400.0] and row["url"].startswith(m.PREDICT_SITE) and row["kind"] == "指数/个股日涨跌"
     bot.predict.market_meta["202"] = ({"rewards": {"current": None}, "trading_status": "OPEN"}, time.monotonic())
     await step(bot, NOW + 190_000, pts(NOW + 190_000))
@@ -1371,7 +1371,8 @@ async def taker_gap():
     g = mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)
     assert g["state"] == "off" and g["text"] == "不在模拟交易范围，不吃单" and g["sides"] == [] and mbot.sim_near({"x": g}) == []
     mbot.config = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0", "SIM_WAYS": "maker", "SIM_MARKETS": "all", **LEGACY})
-    assert mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)["text"] == "SIM_WAYS=maker：只挂单，不吃单"
+    gap = mbot.sim_taker_gap(hsi(0.70, [(0.55, 100)], [(0.58, 100)], NOW), {}, NOW)
+    assert (gap["state"], gap["text"], gap["short"]) == ("off", m.SIM_MAKERS_ONLY + "，不吃单", "只挂单"), gap
     # after hours: the after-hours bar and price limit set the cap; the line says so
     hbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0",
                                     "SIM_WAYS": "both", "SIM_MARKETS": "all", "SIM_TAKER_AFTER_HOURS_CENTS": "15", "SIM_AFTER_HOURS_MAX_PRICE_CENTS": "60", **LEGACY}),
@@ -2142,6 +2143,45 @@ async def retired_records():
         m.json.dumps(page)
         assert {r["item"] for r in page["trades"]} == {"$牛来 市值 $300M", "BTC 10月价格 ↓ $105k"}, page["trades"]
         assert {k["key"] for k in page["kinds"]} == {"ladder", "range"} and page["total"]["settled"] == 2, (page["kinds"], page["total"])
+        # 1.155.51: the same for the seven cards taken off on 12-25 — SOL's and BTC's first touch (decided before their deadlines), HYPE 反超
+        # SOL, the four November ladders: nothing of theirs is priced, traded or read any more, and a record left open is settled on Predict's word
+        now = m.et_ms(2026, 12, 25, 1, 0, -5)
+        rbot.market.now, off = now, {**base, "opened": now - 40 * m.DAY_MS, "filled": now - 40 * m.DAY_MS}
+        rows = {}
+        for i, (kind, key, slug, item, settle, side, label, won, group) in enumerate((
+                ("touch", "SOL", "will-solana-hit-60-or-140-first", "SOL 先触 60/140", {"deadline": m.TOUCH_DEADLINE_MS}, "down", "吃60", "$60", "SOL"),
+                ("touch", "BTC-2027", "will-btc-hit-70000-or-90000-first-before-may-6-2027", "BTC 先触 70k/90k", {"deadline": m.et_ms(2027, 5, 5, 23, 59, -4)}, "up", "吃90k", "$70,000", "BTC"),
+                ("flip", "HYPE-SOL-12", "will-hype-flip-sol-by-december-2026", "HYPE 反超 SOL", {"end": m.et_ms(2026, 11, 30, 23, 59, -5)}, "down", "吃No", "No", "HYPE/SOL"),
+                *(("range", f"{coin}-HIT-11", f"what-price-will-{name}-hit-in-november-2026#7{j}", f"{coin} 11月价格 ↑ $1k", {"target": "1000", "dir": "up", "end": m.et_ms(2026, 11, 30, 23, 59, -5)},
+                   "up", "吃Yes", "Yes", coin) for j, (coin, name) in enumerate((("BTC", "bitcoin"), ("ETH", "ethereum"), ("SOL", "solana"), ("HYPE", "hyperliquid"))))), 300):
+            rows[key] = (str(i), won, {**off, "market": slug, "slug": slug.partition("#")[0], "market_id": str(i), "item": item, "kind": kind, "key": key, "side": side, "label": label,
+                                       "settle": settle, "driver": group if "/" in group else f"{group}USDT", "driver_name": group})
+        rbot.sim_save([(f"{key}|{t['side']}|吃", t) for key, (_, _, t) in rows.items()])
+        cards = {*rbot.touches, *rbot.flips, *rbot.ranges, *rbot.caps}
+        assert not cards & set(rows) and cards == {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"}, cards
+        slugs = {t["slug"] for _, _, t in rows.values()}
+        assert not slugs & (set(rbot.predict_targets(now).values()) | rbot.predict.want_info) and not {r["key"] for r in rbot.sim_catalog(now)} & set(rows)
+        assert not {"反超市场", "市值阶梯"} & {name for name, _ in rbot.reference_jobs()}
+        for key, (mid, won, t) in rows.items():
+            open_, row = rbot.sim_trades()[f"{key}|{t['side']}|吃"], rbot.sim_wait(t, None, now)
+            assert rbot.sim_due(open_, now) and rbot.sim_result(open_, now) is None and "等 Predict 结算" in row, (key, row)
+            assert m.market_driver(t["kind"], key)[1] == t["driver_name"] or t["kind"] != "touch", key  # (the others' group is on their records)
+        asked = []
+
+        async def result(mid):
+            asked.append(mid)
+            won = next(w for i, w, _ in rows.values() if i == mid)
+            return {"outcomes": [won, "?"], "status": "RESOLVED", "resolved": {"name": won, "index": 0, "how": "outcomes.status"}}
+        rbot.predict.market_details = result
+        for i in range(4):  # (some markets a look)
+            await rbot.sim_confirm(rbot.sim_trades(), now + i * 11 * 60_000)
+        done = {key: rbot.sim_trades()[f"{key}|{t['side']}|吃"] for key, (_, _, t) in rows.items()}
+        assert sorted(asked) == sorted(mid for mid, _, _ in rows.values()), asked
+        assert {key: (t["status"], t["payout"], t["confirm"]) for key, t in done.items()} == {
+            key: ("settled", 0.0 if key == "BTC-2027" else 1.0, "confirmed") for key in rows}, done
+        page = rbot.journal_payload(full=True)
+        assert page["total"]["settled"] == 9 and {t["item"] for _, _, t in rows.values()} <= {r["item"] for r in page["trades"]}
+        assert {m.sim_item_name(t) for t in done.values()} == {"SOL", "BTC", "HYPE/SOL", "ETH", "HYPE"}
     print("RETIRED_RECORDS_OK")
 
 
@@ -2339,8 +2379,8 @@ async def why_rows():
     taker = m.Bot(m.Config.from_env({**env, "SIM_WAYS": "taker"}), m.Store(":memory:"), FM(NOW), None)
     taker.sim_markets = lambda now, only=None: [card()]
     tw = taker.why_payload()
-    assert tw["ways"] == "只吃单" and tw["markets"]["201"]["maker"]["text"] == "不挂单：SIM_WAYS=taker：只吃单"
-    assert sides(taker) == {"挂涨": ("off", "SIM_WAYS=taker：只吃单"), "挂跌": ("off", "SIM_WAYS=taker：只吃单")}
+    assert tw["ways"] == "只吃单" and tw["markets"]["201"]["maker"]["text"] == "不挂单：“做哪种单”选的是只吃单（SIM_WAYS=taker）"
+    assert sides(taker) == {"挂涨": ("off", m.SIM_TAKERS_ONLY), "挂跌": ("off", m.SIM_TAKERS_ONLY)}
     # 只挂低价挂单 (SIM_MAKER_DEEP_ONLY, a 25¢ bar): the 11-04 KOSPI card, 涨 17.4¢ fair, 买1 5¢×100, 卖1 43¢×300
     deep = m.Bot(m.Config.from_env({**env, "SIM_MAKER_DEEP_CENTS": "25", "SIM_MAKER_DEEP_ONLY": "on"}), m.Store(":memory:"), FM(NOW), None)
     deep.sim_markets = lambda now, only=None: [card(0.174, [("0.05", "100")], [("0.43", "300")])]
@@ -2370,7 +2410,7 @@ async def settled_touch():
     with retired.live():
         rbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0",
                                         "SIM_WAYS": "both", "SIM_MARKETS": "all", **LEGACY}), m.Store(":memory:"), FM(now), None)
-        assert "BNB" not in rbot.touches and list(rbot.touches) == ["SOL", "ETH", "BTC-2027"]  # 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off (1.146.0: NVIDIA 160/210); 1.132.0 / 1.132.2: the new BTC 70k/90k and BNB 600/800 under their own keys
+        assert "BNB" not in rbot.touches and list(rbot.touches) == ["ETH"]  # 1.155.51: SOL 60/140 and the BTC 70k/90k of November decided too; 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off
         spec = m.touch_spec("BNB")
         assert (spec.slug, spec.low, spec.high, spec.deadline_ms) == ("will-bnb-hit-700-or-900", D("700"), D("900"), m.TOUCH_DEADLINE_MS)
         base = {"v": 2, "fills": [], "revisions": [], "order": 100.0, "maker": False, "fair": 0.6, "edge": 0.12, "price": 0.48,
@@ -2387,9 +2427,9 @@ async def settled_touch():
         assert rbot.sim_wait(trades["bnb|down|吃"], None, now) == "这个先触市场已有结果、不再列出，等 Predict 结算（每 10 分钟核对一次）"
         assert m.trade_driver(old) == ("BNBUSDT", "BNB")  # grouped with BNB's daily card, as before
         # a listed touch market still waits for its own lines or its deadline
-        sol = {**base, "market": "will-solana-hit-60-or-140-first", "slug": "will-solana-hit-60-or-140-first", "market_id": "89", "key": "SOL",
-               "item": "SOL 先触 60/140", "side": "up", "label": "吃140"}
-        assert not rbot.sim_due(sol, now)
+        eth = {**base, "market": "will-ethereum-hit-1k-or-3k-first", "slug": "will-ethereum-hit-1k-or-3k-first", "market_id": "89", "key": "ETH",
+               "item": "ETH 先触 1k/3k", "side": "up", "label": "吃3k"}
+        assert not rbot.sim_due(eth, now)
         asked = []
 
         async def details(mid):

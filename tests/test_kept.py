@@ -29,6 +29,8 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
+import retired  # (1.155.51: the long-running cards main listed until 1.155.50 are this suite's examples)
+retired.november()
 
 D = m.D
 BJ = lambda mo, d, h, mi=0: int(dt.datetime(2026, mo, d, h, mi, tzinfo=m.BEIJING).timestamp() * 1000)

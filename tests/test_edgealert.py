@@ -296,6 +296,35 @@ async def run():
         assert [lbot.edge_target(words.split()) for words in ("价格阶梯", "恒指", "BTC 2027前 150k")] == [
             ("group:levels", "价格阶梯"), ("key:HSI", "恒生指数"), ("level:BTC-HIT-2027|150k", "BTC 2027前价格 150k")]
         assert "/edge 恒指 4" in lbot.edge_text() and "/edge BTC 2027前 150k 3" in lbot.edge_text() and "牛来" not in lbot.edge_text()
+        # 1.155.51: a bar set on a card that is off the page since: still listed, and taken off by the name it was saved under or its code
+        say = lambda words: lbot.cmd_edge(m.Request("edge", words.split(), 1, 0, 7))
+        for words in ("ETH 11月价格 4500", "eth-hit-11 4.5k"):
+            lbot.update_settings(edge_bars={"level:ETH-HIT-11|4.5k": 3.0, "key:HYPE-SOL-12": 4.0, "key:HSI": 5.0},
+                                 edge_names={"level:ETH-HIT-11|4.5k": "ETH 11月价格 4500", "key:HYPE-SOL-12": "HYPE 反超 SOL", "key:HSI": "恒生指数"})
+            assert "· ETH 11月价格 4500：≥3¢" in lbot.edge_text()
+            for gone, why in ((words + " 3", "没有档位" if words.startswith("ETH") else "找不到市场或栏目"), ("HYPE 反超 SOL 3", "找不到市场或栏目"),
+                              ("ETH 11月价格 5000 off", "没有档位")):  # (no bar can be set on it, nor one that was never set taken off)
+                try:
+                    raise AssertionError(say(gone))
+                except ValueError as error:
+                    assert why in str(error), (gone, error)
+            assert say(words + " off").startswith("✅ 已取消 ETH 11月价格 4500 的单独门槛。") and set(lbot.edge_bars()[0]) == {"key:HYPE-SOL-12", "key:HSI"}
+            assert say("HYPE 反超 SOL off").startswith("✅ 已取消 HYPE 反超 SOL 的单独门槛。") and lbot.edge_bars() == ({"key:HSI": 5.0}, {"key:HSI": "恒生指数"})
+        # ...the list says which of them stand for nothing any more; a part of the name will do where one alone of those has it
+        names = {"key:BTC-HIT-11": "BTC 11月价格", "level:ETH-HIT-11|4.5k": "ETH 11月价格 4500", "key:HSI": "恒生指数",
+                 "level:BTC-HIT-2027|150k": "BTC 2027前价格 150k", "group:levels": "价格阶梯"}
+        lbot.update_settings(edge_bars=dict.fromkeys(names, 6.0), edge_names=dict(names))
+        off = "（这张卡已经不在页面上，门槛不起作用了）"
+        assert {line for line in lbot.edge_text().splitlines() if line.startswith("· ")} == {
+            f"· {name}：≥6¢" + (off if "11月" in name else "") for name in names.values()}, lbot.edge_text()
+        for words, why in (("11月 off", "找不到市场或栏目"), ("BTC off", "对应不止一个市场"), ("月价格 off", "找不到市场或栏目"),
+                           ("150k off", "找不到市场或栏目"), ("阶梯 off", "找不到市场或栏目")):  # (two of the gone; cards on the page; a level or a section still in force)
+            try:
+                raise AssertionError(say(words))
+            except ValueError as error:
+                assert why in str(error) and set(lbot.edge_bars()[0]) == set(names), (words, error)
+        assert say("btc 11月 off").startswith("✅ 已取消 BTC 11月价格 的单独门槛。") and set(lbot.edge_bars()[0]) == set(names) - {"key:BTC-HIT-11"}
+        assert say("11月 off").startswith("✅ 已取消 ETH 11月价格 4500 的单独门槛。") and "11月" not in lbot.edge_text(), "one alone has it now"
     edge_cmd = next(c for c in m.COMMANDS if c.name == "edge")
     assert edge_cmd.example == "恒指 4" and "/edge BTC 2027前 150k 3" in edge_cmd.note and "牛来" not in edge_cmd.help_line()
 

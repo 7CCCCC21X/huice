@@ -1125,7 +1125,7 @@ async def payout_unchecked():
     bot, done, sent, txs = await one_round(801, [payout_log(ct, other, 999 * WEI, cond(801)), payout_log(ct, maker, 0, cond(801))], rounds=3)
     assert len(txs) == 1 and len(done) == 1 and "💵" not in done[0] and "没领到 USDT" in done[0] and txs[0] in done[0], done  # (before: 💵 已领取 …)
     assert [text for _, text in sent] == done and "没领到 USDT" in bot.live_errors[-1], (sent, bot.live_errors[-1:])
-    assert bot.store.get("live:redeemed:801:1") == {"at": NOW, "tx": txs[0], "amount": str(10 * WEI), "title": "window 801", "paid": "0"}
+    assert bot.store.get("live:redeemed:801:1") == {"at": NOW, "tx": txs[0], "amount": str(10 * WEI), "title": "window 801", "predict": False, "paid": "0"}
     assert bot.live_redeem_last["counts"] == {"kept": 1}, bot.live_redeem_last
     with node_for():
         report = await bot.live_redeem_report(NOW + 31 * MIN)
@@ -2177,7 +2177,7 @@ async def notify_gates():
     assert await told_round(bot, NOW + 12 * MIN, "⚠️") == [ADMIN], "hourly: still the one notice"
     # the control page's hint of the switch says what 关 still sends
     hint = next(h for k, _, h in m.CONTROL_KEYS if k == "LIVE_NOTIFY")
-    assert "关了也照发 ⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了这几条（没有订阅时发到管理员私聊）" in hint, hint
+    assert "关了、发过 /pause 或没有订阅，这些大事也照样私聊管理员：" in hint and "⛽ 签名钱包没 gas、⚠️ 领取没领成、缺字段领不了、" in hint, hint  # (1.155.50: the stops too)
     print("RDM_NOTIFY_GATES_OK")
 
 
@@ -2514,12 +2514,13 @@ async def gas_min_value():
     assert len(gas) == 1 and "，1 个已结算的持仓（约 $20.00）等着领取" in gas[0], gas
     report = await bot.live_redeem_report(NOW + 31 * MIN)
     assert verdict_of(report)[0].startswith("结论：签名钱包的 BNB 不够付 gas") and "可领取：\n  · window 704 / Up 20 份，约 $20.00\n" in report, report
-    # (f) a position grown past the floor is read again and redeemed; the setting cleared, the last one is — each once
+    # (f) a position grown past the floor is read again and redeemed (704, left for want of BNB, is known: 1.155.51); the setting cleared,
+    # the last one is — each once
     bot.live.chain.bnb = 10 ** 17
     await bot.live.refresh_balance()
     fake.positions_rows = [held(701, shares=6), held(703, index_set=2, shares=8), held(704, shares=20)]
     asked.clear()
-    assert len(await bot.live_redeem(NOW + 40 * MIN)) == 2 and asked == ["701", "704"], asked  # (703: 8 × ½ = $4, still small)
+    assert len(await bot.live_redeem(NOW + 40 * MIN)) == 2 and asked == ["701"], asked  # (703: 8 × ½ = $4, still small)
     assert sorted(cid for cid, *_ in bot.live.chain.redeemed) == sorted([cond(702), cond(701), cond(704)])
     assert bot.live_redeem_last["counts"] == {"redeemed": 2, "small": 1} and bot.live_redeem_small == {"live:redeemed:703:2": 0.5}
     assert bot.control_set({"LIVE_REDEEM_MIN_USD": None})["ok"] and bot.config.live_redeem_min_usd == 0 and bot.store.get("control:env") == {}
@@ -2614,7 +2615,7 @@ async def gas_stats():
     sent = notices(bot)
     bot.live.balance = (1000 * WEI, 10 ** 13, time.time())
     fake.positions_rows, fake.markets["827"] = [held(827)], mk(827, won=1)
-    with node_for():
+    with node_for(eth_getBalance=hex(10 ** 13)):  # (1.155.51: a low reading is read again before it counts)
         assert await bot.live_redeem(NOW + 80 * MIN) == []
     assert [text for k, text in sent if k == "redeem:gas"] == [
         "⛽ 签名钱包的 BNB 不足 0.0005，1 个已结算的持仓（约 $10.00）等着领取：暂不自动领取（近 24 小时每笔领取平均 gas 0.0001517 BNB）。"
@@ -2773,6 +2774,11 @@ async def fields_told_unread():
     await round_at(80)
     fake.positions_rows = [held(701)]
     assert await round_at(90) == {"fields": 1} and len(said()) == 2, said()
+    # (e) judged otherwise by a round (its market open again), then 缺字段 once more: told again
+    fake.markets["701"] = mk(701)
+    assert await round_at(100) == {"open": 1} and len(said()) == 2, said()
+    fake.markets["701"] = raw
+    assert await round_at(110) == {"fields": 1} and len(said()) == 3, said()
     assert bot.live.chain.redeemed == [] and bot.store.get("live:redeemed:701:1") is None and bot.live_redeem_failed == {}
     print("RDM_FIELDS_TOLD_UNREAD_OK")
 

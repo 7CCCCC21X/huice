@@ -33,7 +33,7 @@ async def flow() -> None:
                                                                    for at, c in ctl.parked.values()), ctl.parked
     assert {slug, slug + "#1", slug + "#2"} <= ctl.queued, "still queued: the discovery does not read them again meanwhile"
     status = ctl.status()
-    assert "（2 档是刚发布场次的深档，第 1 档先挂，3 秒后再挂）" in status and "场在等，见暂不新挂" not in status, status
+    assert "（2 档是刚发布场次的深档，第 1 档先挂，3 秒后再挂）" in status and "场在等，见" not in status, status
     clock.ms = NOW + 500 + P.FRESH_DEEP_WAIT_MS - 1
     ctl.unpark()
     assert ctl.queue.qsize() == 0 and len(ctl.parked) == 2
@@ -44,7 +44,7 @@ async def flow() -> None:
     assert not any(c.get("deep_wait") for c in deep), "its wait over: held again later, as any other"
     held = {**deep[0], "slug": "x"}
     ctl.parked["x"] = (clock.ms + 5_000, held)  # one a hold keeps back is still said so
-    assert "（1 场在等，见暂不新挂）" in ctl.status() and "刚发布场次的深档" not in ctl.status()
+    assert "（1 场在等，见“" in ctl.status() and "刚发布场次的深档" not in ctl.status()
     await tp.PreopenTests.finish(None, ctl)
 
     # the status's 发现→挂上: first levels alone (a listing's deeper ones wait on purpose)

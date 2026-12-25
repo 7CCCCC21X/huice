@@ -229,7 +229,7 @@ async def run():
     # the days a query covers (journal_days, the tally's too): presets, a range, never after today, at most so many days, junk = today
     d = lambda *a: m.journal_days(*a, dt.date(2026, 10, 5), 31)
     assert d("", "", "7d") == (dt.date(2026, 9, 29), dt.date(2026, 10, 5)) and d("", "", "yesterday") == (dt.date(2026, 10, 4),) * 2
-    assert d("2026-10-01", "2026-12-01", "") == (dt.date(2026, 10, 1), dt.date(2026, 10, 5)) and d("2026-10-05", "2026-10-01", "") == (dt.date(2026, 10, 1),) * 2
+    assert d("2026-10-01", "2026-12-01", "") == (dt.date(2026, 10, 1), dt.date(2026, 10, 5)) and d("2026-10-05", "2026-10-01", "") == (dt.date(2026, 10, 1), dt.date(2026, 10, 5))  # (1.155.50: typed the wrong way round: the same days)
     assert d("2026-01-01", "2026-10-05", "") == (dt.date(2026, 9, 5), dt.date(2026, 10, 5)) and d("nope", "", "") == (dt.date(2026, 10, 5),) * 2
     assert d("", "", "all") == (dt.date(2026, 9, 5), dt.date(2026, 10, 5)) and m.journal_days_label(dt.date(2026, 10, 3), dt.date(2026, 10, 3), dt.date(2026, 10, 5)) == "10-03"
     status, _, body = web.route("GET", f"/p/{TOKEN}/summary.csv", "card=" + urllib.parse.quote("恒生指数"))

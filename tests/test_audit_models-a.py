@@ -3,6 +3,8 @@ import asyncio, sys, math, time, types, datetime as dt
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
+import retired
+retired.november()  # 1.155.51: the long-running cards over since are off main's tables; this suite's bots list them
 # 1.154.10: NVIDIA 160/210 was taken off the page (TOUCH_SETTLED: Predict answers its book 404); the stock touch card stays,
 # and this suite lists the market again as its fixture
 if m.touch_spec("NVDA-2027") not in m.TOUCH_MARKETS:

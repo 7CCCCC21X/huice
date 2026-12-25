@@ -204,6 +204,8 @@ CONFLICT_MISSES = 6           # ...and this many reads that found nothing (an an
 #                               its USDT is let go after both, 1.154.85: pending_usd)
 LAST_WITHDRAW_S = 4.0         # the taker's last act as it stops: its orders still on the book asked to be withdrawn, within this (1.154.26)
 DUST = 1e-6
+COST_EVERY_MS = 60_000        # 1.155.50 (true_costs): the real prices of fills booked at their limit read this often at the most
+COST_APART = 0.02             # ...shares an order's record and its matches may differ by (live.LiveBot.LIVE_COST_APART)
 PREDICT_REMOVE_MAX = 100      # 1.155.39: POST /v2/orders/remove takes this many ids a request at the most (more is bad_request)
 FINAL_STATES = {"final", "rejected", "not_sent", "not_found"}
 NEVER_PLACED = {"rejected", "not_sent", "not_found"}
@@ -315,6 +317,7 @@ def windows(rule: Rule, from_ms: int, to_ms: int) -> list[int]:
 
 
 def money(x: float) -> str:
+    x = round(x, 2)  # (1.155.50: never −$0.00)
     return ("+$" if x >= 0 else "−$") + f"{abs(x):,.2f}"
 
 
@@ -1310,6 +1313,7 @@ class RuleTaker:
         self.stop = asyncio.Event()
         self.alive = True
         self.reads = 0
+        self.cost_next_ms = 0  # 1.155.50: when the fills still booked at their limit are next looked for (true_costs)
         self.recs: dict[str, dict] = {}  # the records by id (rid), kept in memory: only this taker writes them
         recs, gone = sorted_out(records(owner.store))
         for key, rec in recs.items():
@@ -1398,7 +1402,7 @@ class RuleTaker:
             pnl = self.day_pnl_now()
             floor = owner.live_loss_floor(cap) if hasattr(owner, "live_loss_floor") else -cap
             if pnl <= floor:
-                return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:g}"
+                return f"今日已结算亏损 {money(pnl)} 已达 LIVE_MAX_DAILY_LOSS_USD ${cap:.12g}"
             # 1.155.10 (outside audits, 12-04: A R02, the owner's choice): the pre-open mode's day unreadable (its ledger file, the
             # mode not running) counted 0 in that sum — no order until it reads (LiveBot.preopen_day_hold)
             hold = getattr(owner, "preopen_day_hold", None)
@@ -1841,6 +1845,7 @@ class RuleTaker:
         self.stream.want({str(w["market"]["id"]) for w in self.track.values() if w["market"] is not None})
         await self.follow()
         await self.settle()
+        await self.true_costs()  # 1.155.50: the fills still booked at their limit
 
     def pace(self, now: int) -> None:
         """The per-second hours (RULE_FAST_HOURS, 1.154.12): whether they run now, and their preparation — begun WARM_MS before
@@ -2110,6 +2115,10 @@ class RuleTaker:
         if self.stream.merge(mid, bids, asks, asked):
             self.verify_diffs += 1
 
+    def buys_on(self) -> set[str]:
+        """The cards it buys on by its settings, as ``plan`` follows them; none while it is off."""
+        return set() if self.settings.mode == "off" else {r.card for r in RULES if live_rule(self.settings, r) or self.live_cents(r) > 0}
+
     def plan(self, now: int) -> None:
         """The windows of the enabled rules from now to a day on (HORIZON_MS); a window of a rule switched off is dropped, and so
         is one this close to its start (STOP_MS) — or, for a rule that buys in its windows' course too (1.154.14), to its end
@@ -2284,8 +2293,7 @@ class RuleTaker:
             if why := self.protocol_problem(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS): no order, told once a series (1.155.39: unless switched on)
                 w["word"] = why
                 w["probe_ms"] = now + 10 * 60_000  # (as a title that does not match: looked at again in ten minutes)
-                if text := core.protocol_skip(slug, "规则吃单", now):
-                    self.notify(text, key="predict:protocol")
+                core.protocol_skip(slug, "规则吃单", now)
                 return
             w["market"], w["listed_ms"], w["status_ms"] = market, now, now  # the listing's own read carries the status
             if str(market.get("tradingStatus") or "").upper() == "OPEN":
@@ -2440,7 +2448,7 @@ class RuleTaker:
             left = self.settings.max_day_usd - spent_on(self.recs, day_of(now), self.settings.mode)
             take = min(take, self.fit(w, limit, max(left, 0.0), whole=False))  # (1.155.41: ...the day's cap likewise)
             if left < 1.0:
-                w["word"] = f"今天已花 ${self.settings.max_day_usd - left:,.2f}，到了每天上限 ${self.settings.max_day_usd:g}（RULE_MAX_DAY_USD）"
+                w["word"] = f"今天已花 ${self.settings.max_day_usd - left:,.2f}，到了每天上限 ${self.settings.max_day_usd:.12g}（RULE_MAX_DAY_USD）"
                 return
         take = take.to_integral_value(rounding="ROUND_FLOOR")
         if take < 1 or float(take * limit) < 1.0:  # Predict's minimum order ($1, live.MIN_ORDER_USD)
@@ -3205,6 +3213,89 @@ class RuleTaker:
         order.update(fee_paid=fee / live.WEI, fills_read=shares)
         return str(D(spent) / D(got))
 
+    def cost_open(self, order: dict) -> bool:
+        """1.155.50 (the walk-through of 12-24, item 7): a real legacy order that is over and whose fills are booked at its limit — Predict's
+        record of a legacy order states no price: its matches do (window_costs)."""
+        return (not is_v2(order) and not order.get("paper") and order.get("state") == "final" and not order.get("avg_stated")
+                and float(order.get("filled") or 0) > DUST and bool(order.get("api_hash") or order.get("hash"))
+                and callable(getattr(self.api, "order_matches", None)))
+
+    def book_avg(self, order: dict, events: Any, shares: float) -> bool:
+        """The average price a legacy order's ``shares`` were bought at, from its match events (live.legacy_fills), onto the order: its
+        limit until then. False, and why on the order, when they do not account for those shares, do not read, or cost more than the
+        limit allows. The fee's shares follow from the average (kept_shares: Predict's own formula, exact on every buy read)."""
+        import live
+        try:
+            got, spent, _ = live.legacy_fills(events, order.get("api_hash") or order["hash"])
+        except core.RemoteError as error:
+            order["fills_error"] = core.clean_error(error)
+            return False
+        avg = float(D(spent) / D(got)) if got > 0 else 0.0
+        if got <= 0 or abs(got / live.WEI - shares) > COST_APART or not 0 < avg <= float(order.get("limit") or 1) + 0.0005:
+            order["fills_error"] = f"成交记录里这张单 {got / live.WEI:g} 份、均价 {avg * 100:.1f}¢，订单记录 {shares:g} 份：还没对上，下次再读"
+            return False
+        order.pop("fills_error", None)
+        order.update(avg=avg, avg_stated=True, fills_read=shares)
+        return True
+
+    async def window_costs(self, orders: list[dict]) -> None:
+        """A window's orders' real average prices read from their matches before it is settled, on either protocol — nothing for one known
+        already, or that cannot be read now (booked at the limit then, what it cost at the most; true_costs reads a legacy one again).
+        The legacy ones in one read, and in the per-second hours in none: the tick waits for it, and a book pushed meanwhile waits for the
+        tick (pushed_now) — a settlement's figure can be made exact later (true_costs), an offer cannot be bought later."""
+        for order in orders:
+            shares = float(order.get("filled") or 0)
+            if (is_v2(order) and not order.get("paper") and shares > DUST and abs(float(order.get("fills_read") or 0) - shares) > DUST
+                    and (avg := await self.v2_fills(order, shares)) is not None):
+                order.update(avg=float(avg), avg_stated=True)
+        legacy = [o for o in orders if self.cost_open(o)][-25:]  # (an ask names 25 orders at the most: PredictApi.order_matches)
+        if not legacy or self.fast:
+            return
+        try:
+            self.reads += 1
+            events = await self.api.order_matches([o.get("api_hash") or o["hash"] for o in legacy])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            for order in legacy:
+                order["fills_error"] = core.clean_error(error) or type(error).__name__
+            return
+        for order in legacy:
+            self.book_avg(order, events, float(order.get("filled") or 0))
+
+    async def true_costs(self) -> None:
+        """1.155.50 (item 7): the real windows whose legacy fills are still booked at their limit — bought before this version, or their
+        matches not listed when they were settled — costed at the prices paid: one read a minute at the most (25 orders, the newest
+        first), outside the per-second hours. A settled window's P&L is worked out again on the result it has."""
+        now = self.now()
+        if now < self.cost_next_ms or self.fast or self.cooling() > 0:
+            return
+        due = [(slug, rec, o) for slug, rec in self.recs.items() if rec.get("mode") == "on" for o in rec.get("orders") or []
+               if self.cost_open(o) and int(o.get("cost_next_ms") or 0) <= now]
+        self.cost_next_ms = now + COST_EVERY_MS
+        if not due:
+            return
+        batch = sorted(due, key=lambda x: int(x[2].get("at") or 0))[-25:]
+        try:
+            self.reads += 1
+            events = await self.api.order_matches([o.get("api_hash") or o["hash"] for _, _, o in batch])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.note(f"读吃单的真实成交价失败：{core.clean_error(error) or type(error).__name__}")
+            return
+        for slug, rec, o in batch:
+            if self.recs.get(slug) is not rec or not self.cost_open(o):
+                continue
+            if not self.book_avg(o, events, float(o.get("filled") or 0)):
+                tries = int(o.get("cost_tries") or 0)
+                o.update(cost_tries=tries + 1, cost_next_ms=now + COST_EVERY_MS * min(5 ** tries, 360))
+            elif rec.get("pnl") is not None and (up := {"up": 1.0, "down": 0.0, "split": 0.5}.get(str(rec.get("result") or ""))) is not None:
+                rec["pnl"] = round(net(rec) * (up if rec["side"] == "up" else 1 - up) - cost(rec), 6)
+            self.save(rec)
+        if self.settings.mode == "on" and self.owner.config.live_max_daily_loss_usd:
+            self.sum_pnl(self.now())
+
     async def look_up(self, order: dict) -> tuple[dict | None, str]:
         """An order whose placement's answer went missing, looked for by its hash on the first client that answers (clients()):
         (its record — None when Predict knows nothing of it —, "") or (None, why every client failed). 1.154.33 (an outside
@@ -3540,8 +3631,9 @@ class RuleTaker:
             avg = float(order.get("avg") or order["limit"])
             rule = RULE_OF.get(rec.get("rule"))
             # (1.155.39: on the new protocol the fee is USDT paid on top — Predict's figure once its fills are read, else worked out)
-            v2_note = "" if not is_v2(order) else (f"；新协议：手续费 ${fee_usd(order):,.4f} 另付" + ("" if order.get("fee_paid") is not None else "（按费率估算）")
-                                                  + ("" if order.get("avg_stated") else "，成交价还没读到，先按限价记"))
+            unread = "" if order.get("avg_stated") else "，成交价还没读到，先按限价记"
+            v2_note = unread.replace("，", "；", 1) if not is_v2(order) else (
+                f"；新协议：手续费 ${fee_usd(order):,.4f} 另付" + ("" if order.get("fee_paid") is not None else "（按费率估算）") + unread)
             self.notify(f"🎯 规则吃单{'·盘中' if order.get('live') else ''}成交：{rec['name']} 买{rule.word if rule else rec.get('side')} {avg * 100:.1f}¢ × {shares - before:g} 份"
                         f"（累计 {shares:g}/{order['shares']:g}；{rule.name if rule else ''}{'盘中' if order.get('live') else ''} ≤{round(float(order.get('limit') or 0) * 100)}¢{v2_note}）")
 
@@ -3584,12 +3676,9 @@ class RuleTaker:
                 self.save(rec)
                 continue
             pay = up if rec["side"] == "up" else 1 - up
-            for o in rec.get("orders") or []:
-                # (1.155.39: a new-protocol order whose fills' prices and fee were not read while it was followed — read now, else
-                # booked at its limit and the fee worked out at it: what they cost at the most)
-                if (is_v2(o) and not o.get("paper") and (got := float(o.get("filled") or 0)) > DUST
-                        and abs(float(o.get("fills_read") or 0) - got) > DUST and (avg := await self.v2_fills(o, got)) is not None):
-                    o.update(avg=float(avg), avg_stated=True)
+            # (1.155.39: a new-protocol order whose fills' prices and fee were not read while it was followed — read now, else booked at its
+            # limit and the fee worked out at it: what they cost at the most. 1.155.50: a legacy one's prices as well)
+            await self.window_costs(rec.get("orders") or [])
             pnl = net(rec) * pay - cost(rec)  # the shares held (the fee taken in shares) paid out, less the USDT spent (1.153.3)
             rec.update(result="split" if up == 0.5 else "up" if up == 1.0 else "down", pnl=round(pnl, 6), settled_ms=now, settled_day=day_of(now))
             self.save(rec)
@@ -3608,7 +3697,7 @@ class RuleTaker:
             rule = RULE_OF.get(rec.get("rule"))
             self.notify(f"{'✅' if pnl > DUST else '❌' if pnl < -DUST else '➖'} 规则吃单结算{'（只记录）' if rec.get('mode') == 'paper' else ''}："
                         f"{rec['name']} 买{rule.word if rule else rec['side']} {filled(rec):g} 份，结果{'涨' if up == 1.0 else '跌' if up == 0.0 else '平'}，"
-                        f"{word} {money(pnl)}")
+                        f"{word} {money(pnl)}" + ("（成本先按限价算，读到真实成交价后自动改准）" if any(map(self.cost_open, rec.get("orders") or [])) else ""))
             if rec.get("mode") == "on" and pay > 0 and callable(soon := getattr(self.owner, "live_redeem_soon", None)):
                 with contextlib.suppress(Exception):
                     soon(rec["market_id"])
@@ -3775,7 +3864,7 @@ class RuleTaker:
                     f"到开场前 {ORDER_BEFORE_MS // 1000} 秒（订单签到开场前 {EXPIRY_BEFORE_S} 秒到期，Predict 不收有效期不足 2 分钟的单；最后 2 分钟也吃：RULE_TAIL=on）")
                  + (f"；设了盘中价格的规则开场后接着买（开场 {LIVE_START_MS // 1000} 秒后到结束前 {ORDER_BEFORE_MS // 1000} 秒，"
                     f"第 1 分钟最高按盘前的价格）" if in_course else "")
-                 + (f"｜每天最多花 ${s.max_day_usd:g}（今天已花 ${spent_on(recs, day_of(now), s.mode):,.2f}）" if s.max_day_usd else "")
+                 + (f"｜每天最多花 ${s.max_day_usd:.12g}（今天已花 ${spent_on(recs, day_of(now), s.mode):,.2f}）" if s.max_day_usd else "")
                  + f"｜推送 {'已连接' if self.stream.ws is not None else '未连接' + ('（' + self.stream.error + '）' if self.stream.error else '')}"]
         if s.mode == "on" and (why := self.block(0.0)):
             lines.append(f"⏸ 现在不下单：{why}")
@@ -3826,7 +3915,10 @@ class RuleTaker:
             mine = [r for r in recs.values() if r.get("mode") == mode and day_of(int(r.get("start_ms") or 0)) == today and filled(r) > DUST]
             if mine:
                 done = [r for r in mine if r.get("pnl") is not None]
+                # (1.155.51, its walk-through: not read in the hours it buys most — $166.00 stood for buys of $152.00 till 07:00)
+                unread = sum(any(map(self.cost_open, r.get("orders") or [])) for r in mine)
                 lines.append(f"{word}：{len(mine)} 场买到 {sum(filled(r) for r in mine):g} 份，成本 ${sum(cost(r) for r in mine):,.2f}"
+                             + (f"（{f'其中 {unread} 场' if unread < len(mine) else ''}先按限价算，读到真实成交价后自动改准）" if unread else "")
                              + (f"；已结算 {len(done)} 场 {money(sum(float(r['pnl']) for r in done))}" if done else ""))
         last = sorted((r for r in recs.values() if filled(r) > DUST), key=lambda r: -int(r.get("start_ms") or 0))[:5]
         for r in last:

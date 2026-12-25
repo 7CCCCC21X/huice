@@ -701,6 +701,11 @@ class LongRun(unittest.TestCase):
             self.assertIn(f"w{P.SKIPPED_KEEP}", ctl.skipped)  # (the newest kept)
             self.assertNotIn("w0", ctl.skipped)
             self.assertEqual(set(ctl.skipped), set(ctl.skipped_at))
+            for i in range(P.SKIPPED_KEEP + 1):  # 1.155.51: hung after all, its reason goes and its time stays (when it was last asked): kept to as many
+                ctl.note_skipped(f"hung{i}", "x")
+                ctl.skipped.pop(f"hung{i}", None)
+                self.assertIn(f"hung{i}", ctl.skipped_at)  # (the oldest go, not this one)
+            self.assertLessEqual(len(ctl.skipped_at), P.SKIPPED_KEEP)
         finally:
             ctl.ledger.close()
 

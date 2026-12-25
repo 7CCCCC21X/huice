@@ -291,13 +291,13 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("ledger gone")
 
         def no_status():
-            raise RuntimeError("no such column")
+            raise AssertionError("the whole /preopen page is not part of the answer (1.155.50)")
         self.ctl.withdraw_all, self.ctl.status = broken, no_status
         for alive, goes_on in ((True, "本模式的撤单循环接着撤"), (False, "再发一次")):
             self.ctl.alive = alive
             with self.assertLogs(L.LOG, "ERROR"):
                 text = await bot.live_cancel_command(["account"], NOW + 1_000)
-            self.assertIn(f"\n已请求撤销预挂单，预挂模式已暂停。\n预挂单没撤成（ledger gone）：{goes_on}\n预挂的状态没读出来（no such column）：/preopen 查看", text)
+            self.assertIn(f"已请求撤销预挂单，预挂模式已暂停。\n预挂单没撤成（ledger gone）：{goes_on}\n预挂的详情：/preopen；恢复预挂：/preopen resume", text)
             self.assertTrue(bot.live_cancel_failed(text))
         self.assertEqual(sorted(self.api.open), [], "the model trader's order was withdrawn")
 
@@ -1073,6 +1073,36 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asked.by.count("live_cancel_both"), 1)
         self.assertTrue(text.startswith("已请求撤销该场双边预挂单，预挂模式已暂停。\n"), text)
         self.assertEqual((self.quoted(), self.ctl.manual_pause), (others, True), "that window's two, and no other's")
+        self.assertNotIn("没撤成", text)
+        self.assertFalse(bot.live_cancel_failed(text), "both withdrawn: green")
+
+    async def test_one_order_that_stays_is_said(self):
+        """1.155.50: the answer to /live cancel <a pre-open order> ended with the whole /preopen page, whose 最近问题 was the only word of a
+        removal that failed. The page is gone from the answer: it says itself what stayed, and why — and the page's toast is red."""
+        for alive, want in ((True, "预挂单还有 2 张没撤成（HTTP 500: internal error）：本模式的撤单循环稍后接着撤"),
+                            (False, "预挂模式已停止：还有 2 张没撤成（HTTP 500: internal error；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）")):
+            bot = await self.bot(order=False, preopen=True)
+            self.ctl.alive = alive
+            before = self.quoted()
+
+            async def fails(ids):
+                raise m.RemoteError("HTTP 500: internal error")
+            self.book.remove_orders = fails
+            text = await bot.live_cancel_command([str(next(iter(self.pairs[1]["orders"].values()))["id"])], NOW + 1_000)
+            self.assertEqual(text, f"已请求撤销该场双边预挂单，预挂模式已暂停。\n{want}\n预挂的详情：/preopen；恢复预挂：/preopen resume")
+            self.assertTrue(bot.live_cancel_failed(text), "still on the book: no green toast")
+            self.assertEqual((self.quoted(), self.ctl.manual_pause), (before, True))
+            self.assertEqual([p.get("reason") for p in self.pairs], [None, "管理员撤单"] + [None] * (len(self.pairs) - 2), "its record says who withdrew it")
+            await self.close()
+        # an answer that names neither of them: 结果未知, no "withdrawn"
+        bot = await self.bot(order=False, preopen=True)
+
+        async def says_nothing(ids):
+            return {"removed": [], "noop": []}
+        self.book.remove_orders = says_nothing
+        text = await bot.live_cancel_command([str(next(iter(self.pairs[1]["orders"].values()))["id"])], NOW + 1_000)
+        self.assertIn("\n预挂单有 2 张结果未知（Predict 的应答里没有它们：可能已撤，也可能还挂着；本模式的撤单循环稍后接着撤）\n", text)
+        self.assertTrue(bot.live_cancel_failed(text))
 
 
 if __name__ == "__main__":
