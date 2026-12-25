@@ -1063,7 +1063,7 @@ class Watch(unittest.IsolatedAsyncioTestCase):
         # switched off meanwhile: nothing is waited for
         bot.telegram.down = False
         await look(bot)
-        self.assertTrue(bot.telegram.sent[-1][1].startswith("📨 Telegram 之前没连上") and bot.telegram.sent[-1][1].endswith("　⚠️ x"), bot.telegram.sent[-1])
+        self.assertTrue(bot.telegram.sent[-1][1].startswith("📨 这几条当时没能发出去") and bot.telegram.sent[-1][1].endswith("　⚠️ x"), bot.telegram.sent[-1])
         bot.stall_mode_down("preopen:start")
         self.assertFalse(bot.config.preopen.enabled)
         self.assertEqual(await look(bot), [])

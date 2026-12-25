@@ -38,7 +38,7 @@ import test_stall_watch as sw  # (Telegram, a bot signed in, the machine's clock
 
 ADMIN, GROUP = sw.ADMIN, sw.GROUP
 MIN = 60
-HEAD = "📨 Telegram 之前没连上，这几条当时没发出去，现在补发"
+HEAD = "📨 这几条当时没能发出去（Telegram 没连上、在限流，或机器人正好在重启），现在补发"
 
 
 def said(bot, since: int = 0) -> list[tuple[int, str]]:
@@ -455,7 +455,7 @@ class Kept(Case):
         class Flooded(m.Telegram):
             async def call(self, method, payload=None, timeout=15):
                 asked.append(payload["text"])
-                raise m.RemoteError("HTTP 429: Too Many Requests: retry after 40", 40)
+                raise m.RemoteError("HTTP 429: Too Many Requests: retry after 20", 20)
         bot.telegram = Flooded("1:x")
         bot.telegram.stopping = bot.stopping
         bot.live_notify("🛑 停机", key="kill")
@@ -468,6 +468,70 @@ class Kept(Case):
         done, waiting = await asyncio.wait(bot.deliveries.values(), timeout=1)
         self.assertEqual((len(waiting), len(asked)), (0, 1), "all given up at once, nothing asked of Telegram again")
         self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["✅ 成交 1", "✅ 成交 2", "🛑 停机"])
+
+    async def test_a_long_slow_down(self):
+        """1.155.51: a chat told to wait longer than LIVE_NOTE_WAIT_S. Its notices stood in this process's memory for as long, and arrived
+        with nothing to say how old they were. In the store at once; sent later, each with the time it was of. A command's answer waits, as before."""
+        for behind in (True, False):  # behind a command's answer that waits the cool-down out, or the first the chat refuses
+            with self.subTest(behind=behind):
+                bot = await sw.ready(LIVE_NOTIFY="on")
+                sub_id, asked, sent = subscribe(bot), [], []
+
+                class Flooded(m.Telegram):
+                    async def call(self, method, payload=None, timeout=15):
+                        asked.append(payload["text"])
+                        if len(asked) == 1:
+                            raise m.RemoteError("HTTP 429: Too Many Requests: retry after 2400", 2400)
+                        sent.append(payload["text"])
+                bot.telegram = Flooded("1:x")
+                bot.telegram.stopping = bot.stopping
+                answer = asyncio.create_task(bot.tell(ADMIN, 0, "the answer")) if behind else None
+                await asyncio.sleep(0.02)
+                bot.live_notify("🛑 停机", key="kill")
+                bot.live_notify("⚠️ 停摆", key="stall")
+                bot.live_notify("✅ 成交 1")
+                first = clock(bot)
+                await asyncio.sleep(0.05)
+                self.assertEqual([k for k, t in bot.deliveries.items() if not t.done()], [])
+                self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["✅ 成交 1", "🛑 停机"])
+                self.assertNotIn("stall", bot.live_noted, "its caller says it again")
+                sw.later(bot, 1200)
+                bot.live_notify("✅ 成交 2")
+                second = clock(bot)
+                await asyncio.sleep(0.05)
+                self.assertEqual((len(asked), sent), (1, []), "nothing more asked of Telegram")
+                sw.later(bot, 1201)
+                bot.live_notes_send(now=True)
+                await bot.drain_deliveries()
+                if behind:
+                    self.assertTrue(await answer)
+                    self.assertEqual(sent.pop(0), "the answer")
+                (one,) = sent
+                rows = {f"{first}　🛑 停机", f"{first}　✅ 成交 1", f"{second}　✅ 成交 2"}
+                self.assertEqual((one.split("\n\n")[0], set(one.split("\n\n")[1:])), (f"{HEAD}。前面是当时的北京时间：", rows))
+                self.assertIsNone(bot.store.get(bot.LIVE_NOTES_KEPT))
+
+    async def test_what_comes_while_the_process_stops(self):
+        """1.155.51: an order answered, a loss booked in a stop's last seconds: the lines, which nobody sent though they were said to be given,
+        and the loss lines' stops are kept for the next run; what its caller tells again then is not given."""
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        sub_id = subscribe(bot)
+        bot.stopping.set()
+        for text, key in (("✅ 成交", ""), ("🛑 停机", "kill"), ("🛑 预挂停机", "preopen:loss:stop:1"), ("🛑 BTC 停", "preopen:card:BTC-5M:1")):
+            self.assertTrue(bot.live_notify(text, key=key), text)
+        for key in ("stall", "redeem:gas", "unlisted", "predict:protocol", "preopen:taken-off", "preopen:reconcile", "preopen:crash", "place:101"):
+            self.assertFalse(bot.live_notify("⚠️ x", key=key), key)
+        self.assertEqual((bot.deliveries, bot.live_note_buffer, bot.live_noted), ({}, {}, {}))
+        kept = bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]
+        self.assertEqual([(r["text"], r["must"], r["key"]) for r in kept],
+                         [("✅ 成交", False, ""), ("🛑 停机", True, "kill"), ("🛑 预挂停机", True, "preopen:loss:stop:1"), ("🛑 BTC 停", True, "preopen:card:BTC-5M:1")])
+        self.assertEqual({r["at"] for r in kept}, {bot.market.now_ms()})
+        # nobody to tell: as before
+        bot = await sw.ready(LIVE_NOTIFY="off")
+        bot.stopping.set()
+        self.assertFalse(bot.live_notify("✅ 成交"))
+        self.assertTrue(bot.live_notify("🛑 停机", key="kill"), "the administrator's chat")
+        self.assertEqual([r["text"] for r in bot.live_notes_kept[f"{ADMIN}:0"]["rows"]], ["🛑 停机"])
 
     async def test_what_came_while_a_message_waited(self):
         """One batch a chat at a time: the lines behind a message go in the next one — at once, that one refused or taken; past the

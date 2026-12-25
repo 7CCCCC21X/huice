@@ -9845,6 +9845,9 @@ class LiveBot(core.Bot):
     LIVE_NOTES_KEPT_MS = 24 * 3600 * 1000  # not sent any more after this long
     LIVE_NOTES_PART = 3000                 # characters a message: whole notices, as many as fit
     LIVE_NOTES_WAIT_S = (30.0, 300.0)      # between two tries: this long after a failed one, twice as long after each more, up to that
+    # 1.155.51 (an independent read of it): ...nor waited with longer than this. A chat told to slow down (429: minutes) held its notices in this
+    # process's memory alone, and they arrived with nothing to say how old they were: a fill of forty minutes ago read as one of now
+    LIVE_NOTE_WAIT_S = 30.0
 
     def live_note_must(self, key: str) -> bool:
         return key in self.LIVE_NOTE_MUST or key.startswith(self.LIVE_NOTE_MUST_AS)
@@ -9914,7 +9917,7 @@ class LiveBot(core.Bot):
             when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, core.BEIJING).strftime("%H:%M:%S" if core.beijing_day(ms / 1000) == today else "%m-%d %H:%M:%S")
             dropped = kept["dropped"]
             lost = f"（另有 {dropped} 条较早的没有保留）" if dropped else ""
-            text = (f"📨 Telegram 之前没连上，这几条当时没发出去，现在补发{lost}。前面是当时的北京时间：\n\n"
+            text = (f"📨 这几条当时没能发出去（Telegram 没连上、在限流，或机器人正好在重启），现在补发{lost}。前面是当时的北京时间：\n\n"
                     + "\n\n".join(f"{when(row['at'])}　{row['text']}" for row in part))
             if not await self.tell(chat, thread, text):
                 first, most = self.LIVE_NOTES_WAIT_S
@@ -9960,13 +9963,22 @@ class LiveBot(core.Bot):
                    if sub.get("active") and int(sub.get("chat") or 0) > 0 and not (but and int(sub.get("chat") or 0) == but)}
         if not targets and must and self.config.admin_id:  # (as suspend_target's notice: the administrator's private chat)
             targets = {core.subscription_key(self.config.admin_id, 0): {"chat": self.config.admin_id, "thread": 0}}
-        if not targets or (key and self.stopping.is_set()):
+        if not targets:
             return False  # nobody given it: a keyed notice's clock is not started
+        if self.stopping.is_set():
+            # 1.155.51: a stop's last seconds (an order's answer, a loss booked): nothing more is sent by this run. The order and fill lines were
+            # left in a buffer nobody sends, and said to be given; kept for the next run, with the loss lines' stops — which are not told again
+            if key and key != "kill" and not key.startswith(self.LIVE_NOTE_MUST_AS):
+                return False
+            for sub_id, sub in targets.items():
+                self.live_note_keep(sub_id, sub, at, [text], must, key)
+            return True
         stamp = 0.0
         if key:
             if time.monotonic() - self.live_noted.get(key, -1e9) < self.LIVE_NOTE_EVERY.get(key, self.LIVE_NOTE_SECONDS):
                 return False
             self.live_noted[key] = stamp = time.monotonic()
+        by = time.monotonic() + self.LIVE_NOTE_WAIT_S
         told: list[bool] = []  # a must-notice: what each chat's sends came to
         queued = False
         for sub_id, sub in targets.items():
@@ -9986,14 +9998,15 @@ class LiveBot(core.Bot):
             self.live_seq += 1
 
             async def send(sub: dict = sub, sub_id: str = sub_id, text: str = text) -> None:
+                core.SEND_BY.set(by)
                 try:
                     ok = await self.tell(sub["chat"], sub["thread"], text)
-                    for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):  # (the sender waits out a 429's cool-down for that chat itself)
+                    for _ in range(self.LIVE_NOTE_TRIES - 1 if must else 0):
                         if ok or self.stopping.is_set():
                             break
                         ok = await self.tell(sub["chat"], sub["thread"], text)
                 except asyncio.CancelledError:  # a stop, its grace over
-                    if must and not again:
+                    if not again:
                         self.live_note_keep(sub_id, sub, at, [text], must, key)
                     raise
                 if not ok and not again:
@@ -10028,6 +10041,7 @@ class LiveBot(core.Bot):
             dropped, at = self.live_note_dropped.pop(sub_id, 0), self.market.now_ms()
             said = [f"（另有 {dropped} 条较早的真实交易通知未单独发送）", *lines] if dropped else lines
             ok = False
+            core.SEND_BY.set(time.monotonic() + self.LIVE_NOTE_WAIT_S)
             try:
                 ok = await self.tell(sub["chat"], sub["thread"], "\n\n".join(said))
             finally:  # 1.155.50: refused, or cut off by a stop (its grace over) — with what waited behind it then, which has no other batch

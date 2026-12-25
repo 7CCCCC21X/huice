@@ -25930,6 +25930,9 @@ SEND_CHECK: contextvars.ContextVar[Any] = contextvars.ContextVar("send_check", d
 # A message's renderer (set by Bot.tell): rebuilds the text right before it goes out, so what it says about "now"
 # (a quote's age) is true at the moment of sending, not at the moment it was queued.
 SEND_RENDER: contextvars.ContextVar[Any] = contextvars.ContextVar("send_render", default=None)
+# A message not to be waited with past this (monotonic; 0: waited with), set by a sender that keeps what was not taken: refused as soon as its
+# chat's cool-down is known to run on past it (Telegram.not_now), and sent later with the time it was of (LiveBot.live_notify, 1.155.51).
+SEND_BY: contextvars.ContextVar[float] = contextvars.ContextVar("send_by", default=0.0)
 # Telegram says this when a chat can no longer be delivered to; retrying every cycle would only clog the queue.
 CHAT_GONE = ("bot was blocked by the user", "user is deactivated", "bot was kicked", "chat not found",
              "bot is not a member", "message thread not found", "topic_closed", "chat_write_forbidden",
@@ -25959,6 +25962,7 @@ class Telegram:
     GLOBAL_GAP = 0.1  # seconds between any two messages (Telegram's overall limit is about 30 per second)
     PARALLEL = 4      # requests in flight at once: one chat's slow or hanging sendMessage never holds the others' back
     FLOOD_TRIES = 4   # a message Telegram answers 429 (told to slow down: not taken) goes out again after its cool-down, this many times in all
+    SOON = 5.0        # seconds: a wait up to this is a chat's own pace, not a cool-down (not_now)
 
     def __init__(self, token: str):
         self.root = f"https://api.telegram.org/bot{token}/"
@@ -25975,6 +25979,7 @@ class Telegram:
         then (SHUTDOWN_GRACE_SECONDS): 1.155.51: given up at once. A stop stood its whole grace for a message that could not go out in
         it; what has to be told is kept and sent by the next start (LiveBot.live_note_keep), and the stop goes on to the orders."""
         while (wait := until - time.monotonic()) > 0:
+            self.not_now(until)
             if self.stopping is None:
                 await asyncio.sleep(wait)
             elif not self.stopping.is_set():
@@ -25984,6 +25989,30 @@ class Telegram:
                 raise RemoteError("Telegram 限流中，进程停止前发不出去")
             else:
                 await asyncio.sleep(wait)
+
+    def not_now(self, until: float) -> None:
+        """Refuses a message that is not to be waited with (SEND_BY) for as long as a cool-down up to ``until`` takes."""
+        now, by = time.monotonic(), SEND_BY.get()
+        if by and until - now > max(self.SOON, by - now):
+            raise RemoteError(f"Telegram 限流中，还要等 {until - now:.0f} 秒")
+
+    @contextlib.asynccontextmanager
+    async def turn(self, chat: Any) -> Any:
+        """A chat's messages one after another, in the order they came. 1.155.51: one not to be waited with (SEND_BY) stands behind another only
+        so long — a command's answer waits a cool-down out with the chat held, and what came behind it was in this process's memory alone."""
+        lock, by, held = self.chat_locks.setdefault(chat, asyncio.Lock()), SEND_BY.get(), False
+        if by and lock.locked():
+            self.not_now(self.chat_next.get(chat, 0))
+            with contextlib.suppress(asyncio.TimeoutError):
+                held = await asyncio.wait_for(lock.acquire(), max(0.0, by - time.monotonic()))
+            if not held:
+                self.not_now(self.chat_next.get(chat, 0))
+        if not held:
+            await lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
     async def call(self, method: str, payload: dict | None = None, timeout: int = 15) -> Any:
         data = await http_json(self.root + method, payload or {}, timeout)
@@ -26007,7 +26036,7 @@ class Telegram:
         if len(self.chat_locks) > 2000:
             self.chat_locks = {c: lock for c, lock in self.chat_locks.items() if lock.locked()}
             self.chat_next = {c: t for c, t in self.chat_next.items() if t > time.monotonic()}
-        async with self.chat_locks.setdefault(chat, asyncio.Lock()):
+        async with self.turn(chat):
             render = SEND_RENDER.get()
             for left in range(self.FLOOD_TRIES - 1, -1, -1):
                 await self.cooled(self.chat_next.get(chat, 0))
@@ -27105,6 +27134,7 @@ class Bot:
             return False
 
         async def guarded() -> None:
+            SEND_BY.set(0.0)  # (a delivery begun from another's — suspend_target — has the other's context)
             try:
                 await job()
             except Exception as error:  # a delivery must never take the bot down

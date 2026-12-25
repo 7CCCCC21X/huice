@@ -214,6 +214,7 @@ FINALS_WAIT_MS = 30 * 60_000  # winding down: once nothing can rest, the withdra
 MAY_REST = {"open", "placing", "unknown", "prepared"}  # order states that may be on the book: sent, or being sent, for all we know
 LOSS_STOP_KEY = "loss_stop"  # 1.155.12: the ledger's settings row holding the day this mode's own loss line tripped (Controller.keep_loss)
 CARD_STOP_KEY = "card_stops"  # 1.155.24: ...and the one holding the cards whose own loss line tripped today (Controller.keep_card_stops)
+TAKEN_OFF_KEY, STUCK_KEY = "taken_off", "stuck_told"  # 1.155.51: ...and what the owner was last told of the orders others withdrew (tell_taken_off), and of the ones not cleared (check_stuck): a restart keeps them
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
 READ_APART_MS = 400      # 1.155.47: a window whose read failed is asked again beside the passes (Controller.read_apart) this soon — by the fast poll's next pass...
@@ -4803,10 +4804,18 @@ class Controller:
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()  # (start_ms, slug, candidate): the soonest window first
         self.queued: set[str] = set()
         self.skipped: dict[str, str] = {}  # slug -> why a listed window was not placed (the status line)
-        self.stuck_told: set[str] = set()  # the records the last notice of check_stuck was for, and when
-        self.stuck_said_ms = 0
-        self.taken_off = {"new": 0, "all": 0, "since_ms": 0, "last_ms": 0, "said_ms": -TAKEN_OFF_AGAIN_MS}  # orders others withdrew (note_taken_off)
+        # 1.155.51: what the owner was told is the ledger's (kept_times): each saved setting and each start makes a new controller, and it said it all again
+        kept_stuck, kept_off = self.kept_times(STUCK_KEY), self.kept_times(TAKEN_OFF_KEY)
+        self.stuck_told: set[str] = set(kept_stuck)  # the records the last notice of check_stuck was for, and when
+        self.stuck_said_ms = max(kept_stuck.values(), default=0)
+        # the orders others withdrew (note_taken_off): when the first and the last not told of yet were found (0: none), when the last notice
+        # went out, and up to when what left the list needs no telling any more; the last day's themselves: order id -> (when, its record)
+        self.taken_off = {"since_ms": 0, "last_ms": 0, "said_ms": kept_off.get("said_ms", -TAKEN_OFF_AGAIN_MS), "upto_ms": kept_off.get("upto_ms", 0)}
+        self.taken: dict[str, tuple[int, dict]] = {}
+        self.taken_again()
         self.left_list: dict[str, int] = {}  # the ids that were on the account's list and are not any more -> when (LEFT_LIST_MS)
+        if getattr(last := getattr(owner, "preopen_handed", None), "keep_on_stop", False):  # (the one a saved setting ended, its orders left resting: it saw them there)
+            self.left_list = {**last.left_list, **dict.fromkeys(last.listed_ids, self.now())}
         self.skipped_at: dict[str, int] = {}  # slug -> when it was last judged so (asked again SKIP_RETRY_MS on)
         # 1.155.47 (the read-only audit, P2-032): the windows whose reads failed and have not been answered since (read_failed) — how many of
         # those failures were the window's own, since when, when it is asked again; the discovery's reads answered so far, and those that
@@ -5591,18 +5600,44 @@ class Controller:
                 + (f"\n另有 {len(stuck) - 3} 档同样没结清，发 /preopen check 查看" if len(stuck) > 3 else ""))
         if self.notify(f"{head}\n会一直自动重试。最近问题：{self.error_text()}", key="preopen:stuck"):
             self.stuck_told, self.stuck_said_ms = {p["slug"] for p in stuck}, now_ms
+            self.keep_times(STUCK_KEY, dict.fromkeys(sorted(self.stuck_told), now_ms))
 
-    def note_taken_off(self, oid: str) -> None:
+    def kept_times(self, name: str) -> dict[str, int]:
+        """What keep_times kept under ``name`` in the ledger's settings, no time later than now; {} for none, or one not as it writes them."""
+        with contextlib.suppress(Exception):
+            now = self.now()
+            return {str(k): min(int(at), now) for k, at in (self.ledger.kept(name) or {}).items()}
+        return {}
+
+    def keep_times(self, name: str, times: dict[str, int]) -> None:
+        with contextlib.suppress(Exception):  # (a ledger that cannot be written now: said once more after a restart, no worse)
+            self.ledger.kept(name, times)
+
+    def taken_again(self) -> None:
+        """The orders others withdrew within the last day, from the records (note_taken_off marks them) — those not told of yet by the
+        controller before this one are told of by this one."""
+        now, off = self.now(), self.taken_off
+        for pair in self.ledger.rows.values():
+            for order in (pair.get("orders") or {}).values():
+                if isinstance(at := order.get("taken_off"), int) and now - at < core.DAY_MS:
+                    self.taken[str(order.get("id"))] = (at, pair)
+                    if at > off["upto_ms"]:
+                        off["since_ms"] = off["last_ms"] = now
+
+    def note_taken_off(self, pair: dict, order: dict) -> None:
         """1.155.51 (the third walk-through, 33): an order of a round still resting found withdrawn (monitor_pair) — on Predict's website,
-        as a rule: this mode closes a round's record before it withdraws its orders. Not one this controller never saw on the
-        account's list: a mode that ended on a ledger it could not write withdrew without the records (remove_unrecorded)."""
-        if oid not in self.left_list and oid not in self.listed_ids or self.blocked() or self.winding:
+        as a rule: this mode closes a round's record before it withdraws its orders (``pair``: closed while the order was being
+        read, it was this mode). Marked on its record with when it left the account's list, once. Not one this mode never saw
+        there: a controller that ended on a ledger it could not write withdrew without the records (remove_unrecorded)."""
+        oid, now = str(order.get("id") or ""), self.now()
+        if (pair["phase"] != "active" or order.get("taken_off") or oid not in self.left_list and oid not in self.listed_ids
+                or self.withdrawing() or self.winding):
             return  # (paused, or winding up: nothing is placed again, nothing to say)
-        now = self.now()
+        order["taken_off"] = at = now if oid in self.listed_ids else self.left_list[oid]  # (saved with what the look read: monitor_pair)
+        self.taken[oid] = (at, pair)
         off = self.taken_off
-        off["all"], off["last_ms"] = off["all"] + 1, now
-        if self.left_list.get(oid, now) > off["said_ms"]:  # (else: among those the last notice said were being looked at — taken_off_unread)
-            off["new"], off["since_ms"] = off["new"] + 1, off["since_ms"] or now
+        if at > off["upto_ms"]:  # (else: among those the last notice said were being looked at — taken_off_unread)
+            off["since_ms"], off["last_ms"] = off["since_ms"] or now, now
 
     def taken_off_unread(self) -> int:
         """The orders of rounds still resting, by the records, that are off the account's list and whose own record has not been read since
@@ -5615,27 +5650,72 @@ class Controller:
         are found (TAKEN_OFF_QUIET_MS, TAKEN_OFF_MOST_MS), a notice every TAKEN_OFF_AGAIN_MS at the most. One of a wave (taken_off_unread):
         with how many more are being looked at — those are not told of again."""
         off = self.taken_off
-        if not off["new"] or now_ms - off["said_ms"] < TAKEN_OFF_AGAIN_MS or (
+        if not off["since_ms"] or now_ms - off["said_ms"] < TAKEN_OFF_AGAIN_MS or (
                 now_ms - off["last_ms"] < TAKEN_OFF_QUIET_MS and now_ms - off["since_ms"] < TAKEN_OFF_MOST_MS):
             return
-        if self.blocked() or self.winding:  # (paused meanwhile: nothing is placed again, nothing to say)
-            off.update(new=0, since_ms=0)
+        if self.withdrawing() or self.winding:  # (paused meanwhile: nothing is placed again, nothing to say)
+            off.update(since_ms=0, upto_ms=now_ms)
+        elif self.blocked() or not self.account_at:
+            return  # (stopping: the next controller's to tell; or for a moment — the account signed in again, its orders not read yet: said after it)
+        elif self.notify(self.taken_off_text([pair for at, pair in self.taken.values() if at > off["upto_ms"]]), key="preopen:taken-off"):
+            off.update(since_ms=0, upto_ms=now_ms, said_ms=now_ms)
+        else:
+            off.update(since_ms=now_ms, last_ms=now_ms)  # (no chat took it: once more a while on)
             return
-        more = self.taken_off_unread()
-        if self.notify(
-                f"ℹ️ 有 {off['new']:,} 张预挂单被撤掉了，不是机器人撤的，多半是你在 Predict 网站上撤的。"
-                + (f"另外 {more:,} 张也不在挂单列表里了，正在逐张核对。" if more else "") + "预挂还开着，"
-                + ("核对完的会按设置陆续重新挂上" if more else "几分钟内会按设置重新挂上") + "（快开场的场次不再挂）。\n"
-                "不想让它再挂：发 /preopen pause（还挂着的也一起撤掉，恢复发 /preopen resume），或者在控制台关掉“开盘前预挂”", key="preopen:taken-off"):
-            off.update(new=0, since_ms=0, said_ms=now_ms)
+        self.taken = {oid: x for oid, x in self.taken.items() if now_ms - x[0] < core.DAY_MS}
+        self.keep_times(TAKEN_OFF_KEY, {k: off[k] for k in ("said_ms", "upto_ms")})
+
+    def taken_fate(self, pair: dict, strikes: dict[str, int], quoted: set[tuple[str, int]]) -> str:
+        """What becomes of a level somebody else withdrew an order of: "back" (placed again since), "soon" (it will be: supersedable's
+        rules, once its last reads are in), else why it is not (TAKEN_OFF_GONE). ``quoted``: the rounds the settings quote now."""
+        key, card, start = record_key(pair), str(pair.get("key") or ""), int(pair["start_ms"])
+        if (held := self.ledger.rows.get(key)) is not None and held is not pair and held["phase"] == "active":
+            return "back"
+        if has_fill(pair):
+            return "filled"
+        if core.protocol_refusal(window_of(pair)) and not self.settings.predict_protocol:
+            return "protocol"
+        if self.card_stopped(card, start):
+            return "stopped"
+        if self.frozen and self.frozen_window(window_of(pair)):
+            return "kept"
+        unread = 0 if pair.get("accounted") else 1
+        if start - self.now() < self.settings.timing(card).entry_cutoff * 1000 + unread * LATE_FILL_MS:
+            return "late"
+        if (card, start) not in quoted or int(pair.get("level") or 0) >= len(self.settings.levels_for(card)):
+            return "off"
+        return "spent" if strikes.get(key, 0) + unread >= MAX_ATTEMPTS else "soon"
+
+    TAKEN_OFF_GONE = {"filled": "所在的场次已经有成交", "late": "快开场了", "spent": f"同一档已经试满 {MAX_ATTEMPTS} 次", "off": "按现在的设置不挂",
+                      "protocol": "场次改走了 Predict 的新协议", "stopped": "那张卡今天到了自己的止损线", "kept": "所在的场次还留着按旧设置挂的单"}
+
+    def taken_off_text(self, pairs: list[dict]) -> str:
+        """The notice's words for these orders (each by its record): how many of them are placed again, and why the others are not. It promised
+        all of them (an independent read of 1.155.51): a round with its other side filled is never quoted again, that fill left unhedged."""
+        strikes = self.ledger.strikes()
+        quoted = {(rolling.key, start) for rolling, start in window_starts(self.now(), self.owner.config, self.settings, self.windows_kept)}
+        fates = collections.Counter(self.taken_fate(pair, strikes, quoted) for pair in pairs)
+        n, back, soon, more = len(pairs), fates["back"], fates["soon"], self.taken_off_unread()
+        why = [(words, fates[fate]) for fate, words in self.TAKEN_OFF_GONE.items() if fates[fate]]
+        text = (f"ℹ️ 有 {n:,} 张预挂单被撤掉了，不是机器人撤的，多半是" + ("因为场次改走了 Predict 的新协议。" if fates["protocol"] == n else "你在 Predict 网站上撤的。")
+                + (f"另外 {more:,} 张也不在挂单列表里了，正在逐张核对。" if more else "") + "预挂还开着")
+        if soon == n:
+            text += "，核对完的会按设置陆续重新挂上（有成交的、快开场的场次不再挂）。" if more else "，几分钟内会按设置重新挂上。"
+        else:
+            text += "：" + "；".join(([f"{back:,} 张已经按设置重新挂上了"] if back else []) + ([f"{soon:,} 张几分钟内会按设置重新挂上"] if soon else [])
+                                    + ([f"{n - back - soon:,} 张不再挂（" + ("、".join(f"{words} {k:,} 张" for words, k in why) if len(why) > 1 else why[0][0]) + "）"] if why else [])
+                                    + (["正在核对的，能挂的会陆续重新挂上"] if more else [])) + "。"
+        if (soon or more) and (short := self.budget_problem()):
+            text += f"不过现在还挂不了：{short}，解决了才会挂。"
+        return text + ("\n不想让它再挂：发 /preopen pause（还挂着的也一起撤掉，恢复发 /preopen resume），或者在控制台关掉“开盘前预挂”" if back or soon or more else "")
 
     def taken_off_line(self) -> str:
         """...and the status's line of them, for a day."""
-        off = self.taken_off
-        if not off["all"] or self.now() - off["last_ms"] > core.DAY_MS:
+        now = self.now()
+        if not (day := [at for at, _ in self.taken.values() if now - at < core.DAY_MS]):
             return ""
-        return (f"\n不是机器人撤的预挂单：{off['all']:,} 张（最近一次 {day_hms(off['last_ms'], self.now())}，多半是在 Predict 网站上撤的）"
-                + ("" if self.blocked() or self.winding else "；会按设置重新挂，不想再挂就发 /preopen pause"))
+        return (f"\n不是机器人撤的预挂单：近 24 小时 {len(day):,} 张（最近一次 {day_hms(max(day), now)}，多半是在 Predict 网站上撤的）"
+                + ("" if self.blocked() or self.winding else "；预挂开着，撤掉的会按设置重新挂（有成交的、快开场的场次除外），不想再挂就发 /preopen pause"))
 
     def parked_rounds(self) -> list[tuple[str, int, dict]]:
         """The rounds set aside for a while, each once — by its level that waits the shortest: (key, until when, the candidate)."""
@@ -8712,7 +8792,7 @@ class Controller:
                         self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
                         self.refusals.append(ctx)
                     elif str(row.get("status") or "").upper() in WITHDRAWN_STATUSES:
-                        self.note_taken_off(str(order.get("id") or ""))
+                        self.note_taken_off(pair, order)
         if read:
             # Audit PRE-MONITOR-SAVES: saved only when a record was read (a fill or a final state may have changed). checked_ms
             # is pacing only (the same dict sits in ledger.rows, so the next look is paced from memory; after a restart a

@@ -169,6 +169,80 @@ async def run():
     ftg.sent.clear(); ftg.flood[7] = 5; ftg.calls = 0
     assert not await fbot.tell(7, 0, "no luck") and ftg.calls == 2 and not ftg.sent and "429" in fbot.last_send_error, (ftg.calls, fbot.last_send_error)
     ftg.flood[7] = 0
+    m.Telegram.FLOOD_TRIES = 4
+
+    # --- 1.155.51: a message not to be waited with past a time (SEND_BY: a notice kept by its sender) — refused as soon as it is known that its
+    # chat's cool-down runs on past it, sent when it does not
+    async def by(seconds: float, text: str, after: float = 0.0) -> tuple[bool, float]:
+        """``text`` to chat 7, ``after`` seconds from now, not to be waited with longer than ``seconds``: sent?, how long it took."""
+        await asyncio.sleep(after)
+        began = time.monotonic()
+        m.SEND_BY.set(began + seconds)
+        return await fbot.tell(7, 0, text), time.monotonic() - began
+    assert m.Telegram.SOON == 5 and m.SEND_BY.get() == 0
+
+    async def cooling(wait: float, *what):
+        """``what`` with chat 7 cooling down for ``wait`` seconds."""
+        ftg.sent.clear(); ftg.calls = 0; ftg.chat_next[7] = time.monotonic() + wait
+        return await asyncio.gather(*what)
+    ((got, took),) = await cooling(30, by(1, "x"))
+    assert not got and took < 0.2 and ftg.calls == 0 and "Telegram 限流中，还要等 30 秒" in fbot.last_send_error, (got, took, fbot.last_send_error)
+    ((got, took),) = await cooling(1, by(0.2, "x"))
+    assert got and took > 0.9 and ftg.sent == [(7, "x")], (got, took)  # (a chat's own pace, however little is left)
+    m.Telegram.SOON = 0.1
+    try:
+        ((got, took),) = await cooling(0.6, by(1, "x"))
+        assert got and 0.5 < took < 1, (got, took)  # over in time
+        ((got, took),) = await cooling(1, by(0.5, "x"))
+        assert not got and took < 0.2, (got, took)
+        # ...its own 429
+        ftg.wait, ftg.flood[7] = 30, 1
+        ((got, took),) = await cooling(0, by(1, "x"))
+        assert not got and took < 0.3 and ftg.calls == 1, (got, took, ftg.calls)
+        # ...behind one that waits the cool-down out (a command's answer): refused at once, the answer still waiting
+        ftg.wait, ftg.flood[7] = 1, 1
+        answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.4, "x", after=0.2))
+        assert answer and not got and took < 0.2 and ftg.sent == [(7, "the answer")], (answer, got, took, ftg.sent)
+        # ...behind one whose request is on its way: as long as it may, whatever comes of that
+        real = ftg.call
+
+        async def slow(method, payload=None, timeout=15):
+            if payload["text"] == "the answer":
+                await asyncio.sleep(0.6)
+            return await real(method, payload, timeout)
+        ftg.call = slow
+        ftg.wait, ftg.flood[7] = 1, 0
+        answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.3, "x", after=0.1))
+        assert answer and got and 0.4 < took < 1 and [x for _, x in ftg.sent] == ["the answer", "x"], (answer, got, took, ftg.sent)
+        ftg.flood[7] = 1
+        answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.8, "x", after=0.1))
+        assert answer and not got and 0.7 < took < 1 and ftg.sent == [(7, "the answer")], (answer, got, took, ftg.sent)
+        ftg.call = real
+        assert not ftg.chat_locks[7].locked()
+        # ...cut off while it waits its turn: the turn is not taken
+        ftg.wait, ftg.flood[7] = 0.5, 1
+        answer = asyncio.create_task(fbot.tell(7, 0, "the answer"))
+        await asyncio.sleep(0.1)
+        waiting = asyncio.create_task(by(3, "x"))
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        assert isinstance((await asyncio.gather(waiting, return_exceptions=True))[0], asyncio.CancelledError) and await answer
+        assert await asyncio.wait_for(fbot.tell(7, 0, "the next"), 2)
+    finally:
+        m.Telegram.SOON = 5.0
+    # ...a delivery begun from another's has not its time
+    seen = []
+
+    async def inner():
+        seen.append(m.SEND_BY.get())
+
+    async def outer():
+        m.SEND_BY.set(1.0)
+        fbot.deliver("inner", inner)
+    fbot.deliver("outer", outer)
+    await fbot.drain_deliveries()
+    assert seen == [0.0], seen
+    ftg.wait = 1; ftg.sent.clear(); ftg.chat_next.clear()
     # ...any other failure once, as before: whether it was taken is not known
     ftg.fail[7] = 1; ftg.calls = 0
     assert not await fbot.tell(7, 0, "lost") and ftg.calls == 1 and not ftg.sent
