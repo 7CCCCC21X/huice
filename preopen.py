@@ -5294,16 +5294,16 @@ class Controller:
         return f"；每天北京时间 {core.day_spans_text(spans)} 开始的场次不挂" if (spans := self.settings.off_hours) else ""
 
     def weekend_now(self) -> str:
-        """The status's line while it is the weekend and the weekend holds cards back ("" else). 1.155.52: by when the rounds start, as the
-        rule goes (weekend_ok) — "不挂新场次，周一 08:00 起恢复" read as nothing placed until then, and Monday's rounds from 08:00 on are
-        placed from Sunday 08:00, their usual day ahead (PREOPEN_AHEAD_MINUTES; the furthest of the cards held back)."""
+        """The status's line while it is the weekend and the weekend holds back cards that are lit ("" else). 1.155.52: by when the rounds
+        start, as the rule goes (weekend_ok) — "不挂新场次，周一 08:00 起恢复" read as nothing placed until then, and Monday's rounds from
+        08:00 on are placed from Sunday 08:00, their usual day ahead (PREOPEN_AHEAD_MINUTES; the furthest of the cards held back)."""
         now = self.now()
-        if not on_weekend(now) or not self.settings.markets or (self.settings.weekend and not self.settings.weekend_only):
-            return ""  # (no card lit: 没选卡 says it, and nothing starts on Monday either)
+        back = [key for key in self.settings.markets if not weekend_ok(self.settings, key, now)]
+        if not back:
+            return ""
         at = dt.datetime.fromtimestamp(now / 1000, core.BEIJING)
         end = (at + dt.timedelta(days=(7 - at.weekday()) % 7)).replace(hour=WEEKEND_END_HOUR, minute=0, second=0, microsecond=0)  # this weekend's end
-        first = end - dt.timedelta(minutes=max((self.settings.timing(key).ahead_minutes for key in self.settings.markets
-                                                if not weekend_ok(self.settings, key, now)), default=self.settings.ahead_minutes))
+        first = end - dt.timedelta(minutes=max(self.settings.timing(key).ahead_minutes for key in back))
         held = f"周一 {end:%H:%M}（北京时间）前开始的场次不挂；之后开始的照常提前挂，最早从{core.WEEKDAYS[first.weekday()]} {first:%H:%M} 起"
         if not self.settings.weekend:
             return f"\n周末不挂：现在是周末，{held}"

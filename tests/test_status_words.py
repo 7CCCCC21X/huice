@@ -129,7 +129,8 @@ class Weekend(unittest.IsolatedAsyncioTestCase):
             ctl.ledger.close()
 
     async def test_nothing_held_back_or_no_card(self):
-        for env in ({}, {"PREOPEN_WEEKEND": "on", "PREOPEN_WEEKEND_MARKETS": "all"}, {"PREOPEN_WEEKEND": "off", "PREOPEN_MARKETS": "none"}):
+        for env in ({}, {"PREOPEN_WEEKEND": "on", "PREOPEN_WEEKEND_MARKETS": "all"}, {"PREOPEN_WEEKEND": "off", "PREOPEN_MARKETS": "none"},
+                    {"PREOPEN_WEEKEND_MARKETS": "btc,btc5,eth"}, {"PREOPEN_WEEKEND": "btc"}):  # (every card lit is among those of the weekend)
             ctl, api, clock = tp.controller(**{"PREOPEN_MARKETS": "btc", "PREOPEN_AHEAD_MINUTES": "1440", **env})
             clock.ms = SAT + HOUR
             self.assertEqual(ctl.weekend_now(), "", env)

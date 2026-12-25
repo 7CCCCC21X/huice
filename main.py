@@ -3694,7 +3694,7 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
         # 1.155.52 (the owner's /preopen of 12-26 01:00, a weekend's): half an hour with nothing placed or withdrawn, and the Trading figure said
         # is the order reads' alone — 4,000, the orders' 2,000 on Predict's page: "填的 Trading 2000 比 Predict 报的 4000 小，可以改大", which would
         # have had orders refused. A figure to hold a higher one to all the same (preopen_app_capped); none to fill in, or to raise one to
-        reads_alone = bool(said_trade) and "下单撤单" not in groups
+        reads_alone = "下单撤单" not in groups
         if not any(app):
             if said_trade and said_read and not reads_alone:
                 text += f"。→ 控制台“开盘前预挂”里的“Predict 限额”两项可以照这个填：Trading {said_trade}、General {said_read}"
@@ -3707,8 +3707,8 @@ def predict_buckets_line(key: str, app: tuple[int, int] | None = None) -> str:
                 and not predict_refused_lately(PREDICT_TRADE_PACERS, key) else 0
             notes = []
             for name, mine, said in (("Trading", app[0], said_trade), ("General", app[1], said_read)):
-                if name == "Trading" and reads_alone and mine <= said:
-                    if mine < said and all(app):
+                if name == "Trading" and reads_alone and mine < said:
+                    if all(app):
                         notes.append(f"填的 Trading {mine} 照跑：报的 {said} 是读订单的限额，下单撤单的近半小时没报")
                     said = 0
                 if name == "Trading" and burst and not said:
