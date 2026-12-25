@@ -317,7 +317,8 @@ async def run():
         off = "（这张卡已经不在页面上，门槛不起作用了）"
         assert {line for line in lbot.edge_text().splitlines() if line.startswith("· ")} == {
             f"· {name}：≥6¢" + (off if "11月" in name else "") for name in names.values()}, lbot.edge_text()
-        for words, why in (("11月 off", "找不到市场或栏目"), ("BTC off", "对应不止一个市场"), ("月价格 off", "找不到市场或栏目")):  # (two of the gone, or cards on the page)
+        for words, why in (("11月 off", "找不到市场或栏目"), ("BTC off", "对应不止一个市场"), ("月价格 off", "找不到市场或栏目"),
+                           ("150k off", "找不到市场或栏目"), ("阶梯 off", "找不到市场或栏目")):  # (two of the gone; cards on the page; a level or a section still in force)
             try:
                 raise AssertionError(say(words))
             except ValueError as error:
