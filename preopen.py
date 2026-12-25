@@ -8782,7 +8782,12 @@ class Controller:
             self.apply_fill(order, row, pair)
             if final_order(row):
                 self.ended(order, pair)  # its last word only LATE_FILL_MS after it was seen ended: "removed" till then, and read again (Audit PRE-LATE-FILL)
-                if order["filled"] <= 0:
+                withdrawn = (str(row.get("status") or "").upper() in WITHDRAWN_STATUSES
+                             and (not pair_v2(pair) or str(row.get("statusReason") or "").upper() in PREDICT_OWN_REASONS))
+                if order["filled"] > 0:
+                    if withdrawn:
+                        self.note_taken_off(pair, order)  # (partly filled, its rest withdrawn: one of those taken off as well)
+                else:
                     rejected = True
                     # 1.155.41: ...and on Predict's new protocol an order the book itself closed. There a post-only order that
                     # would cross is answered 201 and closed right after as CANCELLED with statusReason REJECTED_POST_ONLY — no
@@ -8802,7 +8807,7 @@ class Controller:
                         order["refused_ctx"] = ctx = self.refusal_context(pair, order)  # 1.154.81: the market's bids and the balance then
                         self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
                         self.refusals.append(ctx)
-                    elif str(row.get("status") or "").upper() in WITHDRAWN_STATUSES:
+                    elif withdrawn:
                         self.note_taken_off(pair, order)
         if read:
             # Audit PRE-MONITOR-SAVES: saved only when a record was read (a fill or a final state may have changed). checked_ms

@@ -6,6 +6,7 @@ round not placed once."""
 import asyncio
 import dataclasses
 import datetime as dt
+import itertools
 import re
 import sys
 import tempfile
@@ -273,6 +274,17 @@ async def what_becomes_of_them() -> None:
         for pair in pairs:
             pair["orders"]["up"]["filled"] = 1.0
     assert await waves(2, all_filled) == "：4 张不再挂（所在的场次已经有成交）。", "nothing comes back: no word on how to stop it"
+    # partly filled, the rest of it withdrawn: one of those taken off too (40 withdrawn, 35 of them told of), and the bot withdraws no other side for it
+    for part in (0, 1):
+        ctl, api, clock, told = await book(3)
+        first, second, _ = ([o["id"] for o in pair["orders"].values()] for pair in ctl.ledger.rows.values())
+        withdraw(api, [*first, *second])
+        withdraw(api, [first[part]], amountFilled=str(int(next(r for r in api.rows.values() if r["id"] == first[part])["amount"]) // 5))
+        await look(ctl, clock)
+        assert list(ctl.taken) == [*first, *second] and not api.removed, (ctl.taken, api.removed)
+        ctl.tell_taken_off(clock.ms + p.TAKEN_OFF_QUIET_MS)
+        assert told[0][1] == HEAD.format(4) + "预挂还开着：2 张几分钟内会按设置重新挂上；2 张不再挂（所在的场次已经有成交）。" + TAIL, told
+        await finish(ctl)
 
     # placed again already, by the time it is told of (the next ones, half an hour after the last notice at the soonest)
     def back(ctl, clock, pairs) -> None:
@@ -473,7 +485,7 @@ async def the_next_controller() -> None:
 
 async def not_these() -> None:
     """Predict's refusals, an order that expired or filled, a removal of the bot's own that its records do not hold: not counted."""
-    for status, more in (("INVALIDATED", {}), ("REJECTED", {}), ("FAILED", {}), ("EXPIRED", {}), ("FILLED", {"amountFilled": None}), ("CANCELLED", {"amountFilled": "part"})):
+    for status, more in (("INVALIDATED", {}), ("REJECTED", {}), ("FAILED", {}), ("EXPIRED", {}), ("FILLED", {"amountFilled": None}), ("EXPIRED", {"amountFilled": "part"}), ("INVALIDATED", {"amountFilled": "part"})):
         ctl, api, clock, told = await book(1)
         row = next(iter(api.rows.values()))
         filled = {None: row["amount"], "part": str(int(row["amount"]) // 5)}.get(more.get("amountFilled", "0"), "0")
@@ -550,11 +562,11 @@ async def not_these() -> None:
     assert not ctl.taken and not any("taken_off" in o for o in pair["orders"].values()), ctl.taken
     await finish(ctl)
     # a new-protocol order: withdrawn by the account itself (USER, ONCHAIN), not one the book closed
-    for why, n in (("USER", 1), ("ONCHAIN", 1), ("REJECTED_POST_ONLY", 0), ("EXPIRED", 0)):
+    for (why, n), part in itertools.product((("USER", 1), ("ONCHAIN", 1), ("REJECTED_POST_ONLY", 0), ("EXPIRED", 0)), (0, 5)):
         ctl, api, clock, told = await book(1)
         pair = next(iter(ctl.ledger.rows.values()))
         up = pair["orders"]["up"]
-        row = {**api.rows[up["hash"]], "status": "CANCELLED", "statusReason": why}
+        row = {**api.rows[up["hash"]], "status": "CANCELLED", "statusReason": why, "amountFilled": str(part * 10**18)}
         pair["protocol"] = m.PREDICT_PROTOCOL
         assert p.pair_v2(pair)
         ctl.listed_ids.discard(up["id"])
@@ -569,7 +581,7 @@ async def not_these() -> None:
             await ctl.monitor_pair(pair)
         finally:
             p.read_order = kept
-        assert len(ctl.taken) == n, (why, ctl.taken)
+        assert len(ctl.taken) == n and up["filled"] == part, (why, part, ctl.taken, up)
         await finish(ctl)
 
 

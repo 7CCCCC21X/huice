@@ -685,7 +685,7 @@ class Words(Case):
     def test_the_menu_and_the_switchs_text(self):
         self.assertEqual({c.name: c.description for c in m.COMMANDS}["pause"], "暂停当前订阅的提醒（不影响下单；停止下单是 /live pause）")
         text = {key: hint for key, _, hint in m.CONTROL_KEYS}["LIVE_NOTIFY"]
-        for part in ("到止损线停下和解除", "没 gas", "停住不动", "先存着，连上了补发"):
+        for part in ("到止损线停下和解除", "没 gas", "停住不动", "Telegram 连不上、在限流，或机器人正好在重启时没发出去的先存着，能发了再补发"):
             self.assertIn(part, text)
 
 
