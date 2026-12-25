@@ -20,6 +20,7 @@ Run: python tests/test_walk_figures.py
 import asyncio
 import dataclasses
 import pathlib
+import re
 import sys
 import tempfile
 import types
@@ -960,8 +961,24 @@ async def preopen_counts() -> None:
     for c in items[4:]:
         ctl.parked[c["slug"]] = (clock.ms + 60_000, c)
     status = ctl.status()
-    assert "队列 2 场 8 档（2 场 8 档在等，见暂不新挂）" in status and "队列 0 场，等候 2 场 8 档：" in ctl.check(), (status, ctl.check())
+    assert "队列 2 场 8 档（2 场 8 档在等，见“最近问题”）" in status and "队列 0 场，等候 2 场 8 档：" in ctl.check(), (status, ctl.check())
+    # 1.155.51: ...and which line says why they wait — it was 见暂不新挂 whatever it was, with no such line for the balance or a halted stock
+    assert "已发布未挂：3 场 12 档" in status and "其余按开场先后补挂中（在等的 8 档除外）" in status, status
+    waits = lambda: (re.search(r"在等，见(.*?)）", ctl.status()) or [""])[1]
+    ctl.room_held[items[4]["slug"]] = (clock.ms, "这一场挂单合计会到 $56，超过余额 $33", "BTC 15分涨跌 12:30–12:45")
+    assert waits() == "“等余额”" and "\n等余额：1 档先不挂" in ctl.status(), ctl.status()
+    ctl.card_holds["SKHYNIX-15M"] = "SK 海力士 交易时段里成交时间 31 分钟没动（临停或 VI）"
+    assert waits() == "“等余额”、“股票卡暂停”" and "\n股票卡暂停：SK 海力士" in ctl.status(), ctl.status()
+    ctl.room_held.clear()
+    assert waits() == "“股票卡暂停”", ctl.status()
+    read_at, ctl.account_at = ctl.account_at, 1
+    assert waits() == "“暂不新挂”、“股票卡暂停”" and "\n暂不新挂：账户快照过期" in ctl.status(), ctl.status()
+    ctl.card_holds.clear()
+    blocked, ctl.blocked = ctl.blocked, lambda: "手动暂停"
+    assert waits() == "开头的状态" and ctl.status().startswith("开盘前自动预挂：暂停，手动暂停") and "\n暂不新挂：" not in ctl.status(), ctl.status()
+    ctl.account_at, ctl.blocked = read_at, blocked
     ctl.parked.clear()
+    assert "在等" not in ctl.status() and "其余按开场先后补挂中\n" in ctl.status(), ctl.status()
     for c in items:
         assert await ctl.place_pair(c) == ""
     rows = [p for p in ctl.ledger.rows.values()]

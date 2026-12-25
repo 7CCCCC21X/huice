@@ -647,13 +647,47 @@ class TypedCloses(Case):
         await ask(bot, "/live")  # (a look is none either)
         self.assertEqual(len(kept()), 2)
 
+    async def test_a_typed_close_far_off_the_feeds(self):
+        """1.155.51: noughts too few are taken (too many are refused) — said at once, by how much and against what; what is typed stands."""
+        bot = await sw.ready(SYMBOLS="SKHYNIXUSDT,UNITREEUSDT,HK0625USDT")
+        now = bot.market.now_ms()
+        last = m.beijing_day(now / 1000 - 86_400)[5:]
+        close_ms = int(dt.datetime.fromisoformat(f"{m.beijing_day(now / 1000 - 86_400)}T14:30").replace(tzinfo=m.BEIJING).timestamp() * 1000)
+        feed = lambda symbol, value, currency, source: bot.stocks.closes.__setitem__(symbol, m.Baseline(D(value), "k", "l", 0, close_ms, currency, source))
+        doubt = lambda text: [x for x in text.split("\n") if "是不是填错了" in x]
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 1.178 KRW {last} 14:30")), [], "nothing to compare it with")
+        feed("SKHYNIXUSDT", "1178000", "KRW", "韩交所000660·Yahoo")
+        said = f"⚠️ SKHYNIXUSDT 行情源的收盘价是 1,178,000 KRW（{last} 14:30·Yahoo），你填的"
+        for typed, words in (("1.178", "只有它的 1,000,000 分之一"), ("589000", "只有它的 2 分之一"), ("600000", "和它差 49%"), ("930000", "和它差 21%"),
+                             ("1430000", "和它差 21%"), ("2356000", "是它的 2 倍"), ("11780000", "是它的 10 倍")):
+            text = await ask(bot, f"/setexchange SKHYNIX {typed} KRW {last} 14:30")
+            self.assertEqual(doubt(text), [said + words + "：是不是填错了？"], typed)
+            self.assertTrue(text.startswith("✅ SKHYNIXUSDT 证券交易所收盘价：") and text.split("\n")[1] == doubt(text)[0], text)
+        self.assertEqual(bot.store.get(f"exchange:SKHYNIXUSDT:{m.beijing_day(now / 1000)}")["value"], "11780000", "what is typed stands")
+        for near in ("1178000", "960000", "1400000"):
+            self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX {near} KRW {last} 14:30")), [], near)
+        # ...in another currency, and in none (the contract's own unit: US dollars, or the Hong Kong dollars SHEIN's is quoted in)
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 8.47 USD {last} 14:30")), [], "no rate for the won")
+        bot.fx.rates = {"KRW": D("1390"), "HKD": D("7.8")}
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX 847 USD {last} 14:30")), [])
+        for typed in ("8.47 USD", "8.47"):
+            self.assertEqual(doubt(await ask(bot, f"/setexchange SKHYNIX {typed} {last} 14:30")), [said + "只有它的 100 分之一：是不是填错了？"], typed)
+        feed("HK0625USDT", "35.56", "", "港交所00625·新浪")
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SHEIN 35.6 {last} 16:00")) + doubt(await ask(bot, f"/setexchange SHEIN 35.6 HKD {last} 16:00")), [])
+        self.assertEqual(doubt(await ask(bot, f"/setexchange SHEIN 3.56 {last} 16:00")),
+                         [f"⚠️ HK0625USDT 行情源的收盘价是 35.56（{last} 14:30·新浪），你填的只有它的 10 分之一：是不是填错了？"])
+        # ...each of a batch under its own line; a reference for the alerts (/setclose) is measured against Binance's price, not this one
+        lines = (await ask(bot, f"/setexchange {last} 14:30\nSKHYNIX 1178 KRW\nSHEIN 35.5")).split("\n")
+        self.assertTrue(lines[0].startswith("✅ SKHYNIXUSDT") and "分之一" in lines[1] and lines[2].startswith("✅ HK0625USDT") and "是不是填错了" not in lines[3], lines)
+        self.assertEqual(doubt(await ask(bot, f"/setclose SKHYNIX 8.47 {last} 14:30")), [])
+
     async def test_what_the_answer_says(self):
         bot = await sw.ready(SYMBOLS="UNITREEUSDT")
         now = bot.market.now_ms()
         today, last = m.beijing_day(now / 1000), m.beijing_day(now / 1000 - 86_400)
         text = await ask(bot, f"/setexchange UNITREE 75 CNY {last[5:]} 15:00")
         self.assertIn(f"✅ UNITREEUSDT 证券交易所收盘价：75 CNY｜适用日 {today}（北京时间）｜收盘 {last[5:]} 15:00（北京时间）\n", text)
-        self.assertIn("⚠️ 适用日当天，这张卡的概率按你填的价当昨收算，下单会跟着变（和行情源的昨收差 20% 以上时不用）；填错了照原样再发一次对的。", text)
+        self.assertIn("⚠️ 适用日当天，这张卡的概率按你填的价当昨收算，下单会跟着变（只有盘中和行情源的昨收差 20% 以上时不用它，收盘后不管差多少都用）；填错了照原样再发一次对的。", text)
         for untrue in ("仅作对照显示", "不参与触发判断"):
             self.assertNotIn(untrue, text)
         self.assertNotIn("这一天已经过去", text)

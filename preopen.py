@@ -10429,6 +10429,11 @@ class Controller:
                   else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {day_hms(max(quoted_to.values()), self.now())}" if quoted_to else "") if len(self.settings.markets) == 1
                   else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
         held = [k for k, (_, c) in self.parked.items() if not c.get("deep_wait")]  # (1.154.94: a listing's deeper levels' seconds apart)
+        room = self.room_line()
+        # 1.155.51 (the walk-through of 12-25): the lines below that say why they wait — "见暂不新挂" was said whatever it was, and with the
+        # balance short or a stock halted there is no such line. "最近问题": a level dearer than the first one's own check, or an error
+        waits = ("开头的状态" if state != "运行" else
+                 "、".join(f"“{x}”" for x, said in (("暂不新挂", why), ("等余额", room), ("股票卡暂停", self.card_holds)) if said) or "“最近问题”")
         return (f"开盘前自动预挂：{state}\n" + (bulk + "\n" if busy else "") +
                 f"{' / '.join(sorted(self.settings.markets)) or '没选卡'}：两边各 {levels_text(self.settings)}；"
                 f"扫描 {self.settings.poll:g} 秒，"
@@ -10453,7 +10458,7 @@ class Controller:
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计"
                    + (f"；其中开场超过 {PURGE_AFTER_MS // core.DAY_MS} 天的 {self.ledger.purged_count} 条只留计数、明细已删" if self.ledger.purged_count else "")  # (1.155.10: purge_archive)
                    + "）" if self.ledger.archived_count else "") + "，"
-                f"队列 {rounds_text([*self.queued_keys(), *self.parked])}" + (f"（{rounds_text(held)}在等，见暂不新挂）" if held else "")
+                f"队列 {rounds_text([*self.queued_keys(), *self.parked])}" + (f"（{rounds_text(held)}在等，见{waits}）" if held else "")
                 + (f"（{len(self.parked) - len(held)} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > len(held) else "") + f"；{listed}"
                 + (f"；本次启动接管 {count_text(len(self.resumed_windows), self.resumed)}" if self.resumed else "")
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
@@ -10462,8 +10467,8 @@ class Controller:
                 + self.loss_text()
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
-                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
-                + self.room_line()
+                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中" + (f"（在等的 {len(held)} 档除外）" if held else "")) if pairs_left else "")
+                + room
                 + self.finals_line()
                 + self.speed_line(pairs_left)
                 + self.speed_test_line()

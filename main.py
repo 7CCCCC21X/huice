@@ -27446,8 +27446,9 @@ class Bot:
 
     def cmd_setexchange(self, req: Request) -> str:
         lines = self.store_prices(req, "exchange")
-        # 1.155.50 (the walkthrough of 1.155.49, 2): it said 仅作对照显示 — in session the card's odds are measured from it (odds_base)
-        lines.append("⚠️ 适用日当天，这张卡的概率按你填的价当昨收算，下单会跟着变（和行情源的昨收差 20% 以上时不用）；填错了照原样再发一次对的。"
+        # 1.155.50 (the walkthrough of 1.155.49, 2): it said 仅作对照显示 — the card's odds are measured from it (odds_base). 1.155.51: one a
+        # fifth off the feed's is passed over in session alone (contract_odds) — after the close it was used, this line saying it was not
+        lines.append("⚠️ 适用日当天，这张卡的概率按你填的价当昨收算，下单会跟着变（只有盘中和行情源的昨收差 20% 以上时不用它，收盘后不管差多少都用）；填错了照原样再发一次对的。"
                      "它不影响“涨跌超过 ±N%”的提醒。")
         return "\n".join(lines)
 
@@ -27481,10 +27482,32 @@ class Bot:
             close = f"｜收盘 {entry.close_at[5:].replace('T', ' ')}（北京时间）" if entry.close_at else "｜未填收盘时间"
             past = "｜⚠️ 这一天已经过去，用不上（适用日不是收盘那天；不写就是今天）" if day < today else ""  # 1.155.50
             lines.append(f"✅ {symbol} {label}：{fmt(entry.value)}{unit}｜适用日 {day}（北京时间）{close}{past}")
+            if kind == "exchange" and (doubt := self.typed_close_doubt(symbol, entry)):
+                lines.append(doubt)
         missing = [s for s in self.config.symbols if not self.store.get(f"{kind}:{s}:{today}")]
         if missing and (kind in REFERENCE_KINDS or self.settings()["mode"] == "manual"):
             lines.append(f"今日（{today}）尚未设置{label}：" + "、".join(missing))
         return lines
+
+    def typed_close_doubt(self, symbol: str, entry: CloseEntry) -> str:
+        """1.155.51 (the walk-through of 12-25): a typed close a fifth and more off the feed's own last one, said at once ("" when it is near, or
+        with nothing to compare it with). Noughts too many are refused (close_price); too few are not — 1.178 KRW for 1,178,000 was taken with a
+        plain ✅, and after the close, where the card's odds are measured from it as typed (contract_odds), its flat zone swallowed everything:
+        涨 0%·平 100%·跌 0%, an order suggested on the 50¢ that made. Said only: what is typed stands."""
+        ref, ticker = self.stocks.closes.get(symbol), self.config.tickers.get(symbol)
+        if ref is None or ticker is None or not ref.value > 0:
+            return ""
+        own = STOCK_MARKETS[ticker.market].currency if ticker.same_unit else ""  # (no currency typed: in the contract's own unit)
+        units = entry.currency or own, ref.currency or own
+        typed, theirs = (D(1), D(1)) if units[0] == units[1] else map(self.fx.rate, units)
+        if not typed or not theirs:
+            return ""  # (another currency, and no rate for it)
+        ratio = float(entry.value / typed * theirs / ref.value)
+        if abs(ratio - 1) < 0.2:
+            return ""
+        gap = f"是它的 {ratio:,.0f} 倍" if ratio >= 2 else f"只有它的 {1 / ratio:,.0f} 分之一" if ratio <= 0.5 else f"和它差 {abs(ratio - 1):.0%}"
+        meta = "·".join(x for x in (close_when(ref), short_source(ref.source)) if x)
+        return f"⚠️ {symbol} 行情源的收盘价是 {fmt(ref.value)}{f' {ref.currency}' if ref.currency else ''}（{meta}），你填的{gap}：是不是填错了？"
 
     def reference_for(self, kind: str, symbol: str, now_ms: int) -> Baseline | None:
         """Today's reference close of ``kind`` for ``symbol``: a manual record wins over the fetched one."""

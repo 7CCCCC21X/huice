@@ -742,7 +742,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         api.calls.clear()
         await ctl.discover()
         self.assertNotIn("/categories/" + c["slug"], api.calls, "parked: not asked for again")
-        self.assertIn("队列 1 场（1 场在等，见暂不新挂）", ctl.status())
+        self.assertIn("队列 1 场（1 场在等，见“暂不新挂”）", ctl.status())
         ctl.unpark()
         self.assertEqual(ctl.queue.qsize(), 0, "its wait is not over")
         clock.ms += p.HOLD_RETRY_MS
