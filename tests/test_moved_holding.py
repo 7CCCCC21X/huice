@@ -554,6 +554,7 @@ async def exactly():
     for i, bad in enumerate(("note", None, 7, [], {**note, "token": ""}, *({k: v for k, v in note.items() if k != name} for name in note))):
         bot.store.put(f"live:unlisted:3{i + 1:02}:1:x", bad)
     bot.store.put("live:unlisted:300:1:3001", note)
+    bot.__dict__.pop("live_unlisted_kept", None)  # (a new process: read from the store)
     assert bot.live_unlisted_notes() == {"live:redeemed:300:1:3001": note}
     assert "live:redeemed:300:1:3001" in bot.live_unlisted_held([], NOW) and "live:redeemed:300:1:3001" not in bot.live_unlisted_held(
         [{"market": {"id": 300}, "outcome": {"indexSet": 1, "onChainId": "3001"}, "amount": "5"}], NOW)
