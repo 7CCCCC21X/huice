@@ -1392,6 +1392,12 @@ async def found_by_a_round():
                 assert not said(bot)
                 await look(bot, NOW + at * MIN)
             assert len(bot.live_unlisted_lines()) == len(said(bot, "涨 100 份")) == 1
+            (key, note), = bot.live_unlisted_notes().items()
+            bot.live_unlisted_put(key, {**note, "told": 0})  # (as while no chat could be given it) /live redeem check sends nothing
+            assert "涨 100 份" in await bot.live_redeem_report(NOW + (12 + 10 * rounds) * MIN)
+            await bot.drain_deliveries()
+            assert len(said(bot)) == 1 and not bot.live_unlisted_notes()[key]["told"], said(bot)
+            bot.live_unlisted_put(key, note)
             for at in (20 * m.DAY_MS, 20 * m.DAY_MS + MIN):
                 await look(bot, NOW + at)
                 assert await bot.live_redeem(NOW + at) == [] and bot.live_redeem_last["counts"] == {"open": 1}

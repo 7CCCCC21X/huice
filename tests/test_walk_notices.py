@@ -415,16 +415,17 @@ class Kept(Case):
         bot.telegram.send = never
         bot.live_notify("🛑 停机", key="kill")
         bot.live_notify("⚠️ 停摆", key="stall")
+        bot.live_notify("⚠️ 下单失败", key="place:101")  # (an ordinary one with a key: its caller does not say it again)
         bot.live_notify("✅ 成交 1")
         await asyncio.sleep(0.01)
         bot.live_notify("✅ 成交 2")
         bot.stopping.set()
         tasks = [t for t in bot.deliveries.values() if not t.done()]
-        self.assertEqual(len(tasks), 3)
+        self.assertEqual(len(tasks), 4)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["✅ 成交 1", "✅ 成交 2", "🛑 停机"])
+        self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["⚠️ 下单失败", "✅ 成交 1", "✅ 成交 2", "🛑 停机"])
         bot.live_notes_send(now=True)
         self.assertFalse(any(k.startswith("live:kept") for k in bot.deliveries), "nothing more is sent by a run that stops")
         # ...in the second of its tries, the first refused: kept once

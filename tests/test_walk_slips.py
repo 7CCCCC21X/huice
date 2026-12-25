@@ -350,8 +350,11 @@ async def topped_up_among_many() -> None:
         assert await bot.live_redeem(NOW) == [] and len(asked) == most and asked[:2] == ["51", "52"], (how, asked[:4])
         counts = bot.live_redeem_last["counts"]
         assert counts == {"claimable": 2, "open": most - 2, "unread": 2 * most + 2}, (how, counts)
-        # a round more without it: still both of them, not read again, the others' turns as before
+        # a round more without it: still both of them, not read again, the others' turns as before — named again (their windows' close comes
+        # to both strategies), they stand first and take no read of the forty from them
         asked.clear()
+        bot.live_redeem_soon("51")
+        bot.live_redeem_soon("52")
         assert await bot.live_redeem(NOW + 10 * MIN) == [] and len(asked) == most and not {"51", "52"} & set(asked), (how, asked[:4])
         assert bot.live_redeem_last["counts"] == counts | {"open": most, "unread": 2 * most}, (how, bot.live_redeem_last)
         assert [text for key, text in notes if key == "redeem:gas" and "，2 个已结算的持仓（约 $20.00）等着领取" in text] if how == "bnb" else True, notes

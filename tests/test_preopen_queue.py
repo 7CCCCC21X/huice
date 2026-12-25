@@ -103,6 +103,10 @@ lines = text.splitlines()
 assert lines[-3].startswith("· BTC 5分 11-07 09:10 开场的：") and "47¢ 涨 前面 0 份（更高价 0）、跌 前面 120 份（更高价 0）" in lines[-3], lines[-3]
 assert "查到离上次查 0.9 秒" in lines[-3] and "查到→挂上 2.3 秒" in lines[-3], lines[-3]
 assert "涨 前面 30 份（更高价 10）" in lines[-2] and len(lines) == lines.index("最近几场：") + 4, "a line a window, the latest first"
+for later in (0, 86_400_000):  # 1.155.51: placed on another day than today's: with its date
+    row, now = fresh(starts[0]), NOW + later
+    said = f"{'11-06 ' if later else ''}{P.hms(row['placed_ms'])} 挂上"
+    assert P.day_hms(row["placed_ms"], now) + " 挂上" == said and f"：{said}" in P.queue_text([row], now), (said, P.queue_text([row], now))
 assert P.queue_text([], NOW).endswith("（只记一发布就挂的；补挂、重挂、开场前才挂的深档不记）")
 none_read = P.queue_text([fresh(starts[0]), fresh(starts[1], queue={"at": 1, "ms": 5, "error": "HTTP 500"})], NOW)
 assert "1 场盘口没读成，如：HTTP 500" in none_read and "盘口还没读" in none_read and "排在我们前面的" not in none_read, none_read
