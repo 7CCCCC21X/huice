@@ -706,6 +706,14 @@ async def the_status() -> None:
         await ctl.discover()
         clock.ms = now
         assert ctl.scan_note == f"{p.hms(at)} 没扫：冷却中" and line("扫描：").startswith(f"扫描：{said} 没扫：冷却中（"), line("扫描：")
+        # (...and of a pass that ran)
+        async def nothing(*_):
+            return None
+        ctl.cooldown, ctl.probe_listings, ctl.reread_known, ctl.scan_note_ms, clock.ms = (lambda: ""), nothing, nothing, 0, at
+        await ctl.discover()
+        clock.ms = now
+        assert line("扫描：").startswith(f"扫描：{said} 探 0 卡、读 0 场，找到 0 档（"), line("扫描：")
+        del ctl.probe_listings, ctl.reread_known
         ctl.sniff_stats.update(reads=1, error="x", error_at=at)
         assert f"；{said} 出错：x，" in ctl.sniff_note(), ctl.sniff_note()
         p.SPEED_LAST.update(at=at, line="够用")
