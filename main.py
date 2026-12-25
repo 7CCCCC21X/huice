@@ -37113,6 +37113,11 @@ class Bot:
         raise ValueError(f"找不到市场或栏目「{text}」。栏目：{'、'.join(self.EDGE_GROUPS.values())}；市场：" +
                          "、".join(f"{name}（{k}）" for k, name in markets[:12]) + ("…" if len(markets) > 12 else ""))
 
+    def edge_gone(self, key: str) -> bool:
+        """1.155.51: a bar set on a card the page has no more: listed as such, taken away by its name (cmd_edge)."""
+        kind, _, card = key.partition(":")
+        return kind in ("key", "level") and card.partition("|")[0] not in {k for k, _ in self.edge_markets()}
+
     def edge_text(self) -> str:
         bars, names = self.edge_bars()
         default = bars.get("default", self.config.edge_alert_edge * 100)
@@ -37121,7 +37126,7 @@ class Bot:
         extra = sorted((k for k in bars if k != "default"), key=lambda k: (order.get(k.partition(':')[0], 9), k))
         if extra:
             lines.append("单独设置（档位 > 市场 > 栏目 > 默认）：")
-            lines += [f"· {names.get(k, k)}：≥{bars[k]:g}¢" for k in extra]
+            lines += [f"· {names.get(k, k)}：≥{bars[k]:g}¢" + ("（这张卡已经不在页面上，门槛不起作用了）" if self.edge_gone(k) else "") for k in extra]
         else:
             lines.append("没有单独设置的栏目、市场或档位。")
         lines.append("用法：/edge 6 改默认；/edge 价格阶梯 6（栏目：指数 / 合约标的 / 加密 / 价格阶梯 / 市值阶梯）；"
@@ -37165,8 +37170,11 @@ class Bot:
             except ValueError:  # 1.155.51: one set on a card the page has no more (its market over): by the name it was saved under, or its code
                 typed = " ".join(args[:-1]).lower()
                 key, name = next(((k, said) for k, said in names.items() if k in bars and typed in (str(said).lower(), k.partition(":")[2].replace("|", " ").lower())), ("", ""))
-                if not key:
-                    raise
+                if not key:  # (or by a part of that name, as it could be set by one: no card on the page has it, one alone of the gone ones does)
+                    part = [(k, str(names.get(k, k))) for k in bars if self.edge_gone(k) and typed in str(names.get(k, k)).lower()]
+                    if len(part) != 1 or any(typed in name.lower() for _, name in self.edge_markets()):
+                        raise
+                    key, name = part[0]
             if key not in bars:
                 return f"ℹ️ {name} 没有单独的门槛，无需取消。\n" + self.edge_text()
             bars.pop(key, None); names.pop(key, None)
