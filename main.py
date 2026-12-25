@@ -26013,8 +26013,10 @@ class Telegram:
             try:
                 async with asyncio.timeout(None) as wait:
                     def time_up() -> None:
+                        nonlocal look
                         try:
                             self.not_now(self.chat_next.get(chat, 0))
+                            look = loop.call_later(self.SOON, time_up)  # (the one before it may be told to slow down yet)
                         except RemoteError as error:
                             refused.append(error)
                             wait.reschedule(loop.time())

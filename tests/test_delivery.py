@@ -218,6 +218,10 @@ async def run():
         answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.8, "x", after=0.1))
         assert answer and not got and 0.7 < took < 1 and ftg.sent == [(7, "the answer")], (answer, got, took, ftg.sent)
         assert "Telegram 限流中，还要等 " in fbot.last_send_error, fbot.last_send_error
+        # ...the cool-down begun only after its time was up: known within SOON, not once the one before it has waited it out
+        ftg.flood[7] = 1
+        answer, (got, took) = await cooling(0, fbot.tell(7, 0, "the answer"), by(0.2, "x", after=0.1))
+        assert answer and not got and 0.4 < took < 0.9 and ftg.sent == [(7, "the answer")], (answer, got, took, ftg.sent)
         # ...its time up with no cool-down known — what is before it slow, not refused: it waits on in its place. Asked for anew, it went
         # behind what had come after it (the second independent read): "stopped" after "goes on", the wrong last word in the chat
 
