@@ -86,6 +86,14 @@ class Limits(unittest.TestCase):
         config = m.Config.from_env({**tb.BASE, "PREOPEN_API_KEY": "k", "PREOPEN_APP_TRADING_PER_MIN": "5000"})
         self.assertEqual(m.preopen_app_capped(config), [("Trading", 5000, 4000)])
 
+    def test_what_there_is_to_fill_in(self):
+        """Nothing typed: the two offered where the answers said both of a minute — the orders' own, not the reads'."""
+        minute = {**tb.BURST, "ratelimit-policy": '"rpm";q=2000;w=60, "burst";q=320;w=1'}
+        tb.say("k", "POST", "/v1/orders", minute)
+        self.assertTrue(self.line(0, 0).endswith("。→ 控制台“开盘前预挂”里的“Predict 限额”两项可以照这个填：Trading 2000、General 2000"), self.line(0, 0))
+        tb.say("alone", "POST", "/v1/orders", minute)  # (no market read answered yet: no General to offer, and not 0)
+        self.assertNotIn("→ ", m.predict_buckets_line("alone", (0, 0)))
+
     def test_diag_says_which_of_the_two(self):
         self.assertEqual(m.predict_buckets_short("k"), "Predict 报：General 每分钟 2000 次（剩 1883）、Trading（读订单） 每分钟 4000 次（剩 3670）")
         tb.say("k", "POST", "/v1/orders", tb.BURST)
@@ -140,8 +148,8 @@ class Weekend(unittest.IsolatedAsyncioTestCase):
     def test_the_other_places_that_said_it(self):
         """The control page's two explanations and /preopen weekend's answer (its other words: tests/test_audit_control.py)."""
         hints = {k: h for k, _, h in m.CONTROL_KEYS}
-        self.assertIn("周末里已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常提前挂，周日 08:00 起就会陆续挂上。", hints["PREOPEN_WEEKEND"])
-        self.assertIn("没点亮的卡在这段时间里开始的场次不挂、已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常", hints["PREOPEN_WEEKEND_MARKETS"])
+        self.assertIn("周末里已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常提前挂（默认提前 24 小时，周日 08:00 起就会陆续挂上）。", hints["PREOPEN_WEEKEND"])
+        self.assertIn("选 off 时这里不起作用。没点亮的卡在这段时间里开始的场次不挂、已挂的按“设置不同”撤掉（不算再报价次数）；周一 08:00 及以后开始的场次照常（", hints["PREOPEN_WEEKEND_MARKETS"])
         span, back = "北京时间周六 00:00 到周一 08:00 开始的场次", "；周一 08:00 及以后开始的场次照常挂"
         for env, words in (({"PREOPEN_WEEKEND": "off"}, f"周末不挂：{span}不挂，已挂的撤掉{back}"),
                            ({"PREOPEN_WEEKEND": "btc"}, f"周末只挂 BTC：{span}只挂 BTC 的卡，其他卡已挂的撤掉{back}"),
@@ -197,11 +205,17 @@ class Listed(unittest.IsolatedAsyncioTestCase):
             got = ctl.listed_line(quoted, {"BTC-15M"})
             self.assertTrue(got.startswith("各卡：NVDA-15M 还没见到已发布的场次，挂到 11-10 04:00:00；BTC-15M 还没见到已发布的场次"), got)
             self.assertEqual(got.count("NVDA-15M"), 1, got)
-            ctl.listed_by_card["BTC-15M"] = clock.ms  # (a listing that has begun is no listing to come)
-            self.assertIn("BTC-15M 还没见到已发布的场次", self.line(ctl))
             ctl.listed_by_card["BTC-15M"] = clock.ms + 15 * 60_000
             self.assertEqual(self.line(ctl), f"各卡：BTC-15M 发布到 12:15（开场前 15 分钟）；{said}")
             ctl.ledger.close()
+
+    async def test_a_round_that_has_begun_is_no_listing_to_come(self):
+        ctl, api, clock = tp.controller(PREOPEN_MARKETS="btc,eth", PREOPEN_AHEAD_MINUTES="60")
+        for listed, said in ((clock.ms - 1, "都还没见到已发布的场次"), (clock.ms, "都还没见到已发布的场次"),
+                             (clock.ms + 60_000, "BTC-15M 发布到 09:01（开场前 1 分钟）；ETH-15M 还没见到已发布的场次")):
+            ctl.listed_by_card["BTC-15M"] = listed
+            self.assertEqual(self.line(ctl), "各卡：" + said)
+        ctl.ledger.close()
 
     async def test_one_card(self):
         """One card lit: "已发布到 还没见到已发布的场次" was the line while none had been seen."""
