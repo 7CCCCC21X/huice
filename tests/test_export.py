@@ -573,6 +573,9 @@ async def an_answer_in_parts() -> None:
     await bot.answer(request, small)
     await bot.answer(request, "")  # (a single answer, empty or not, goes as before)
     assert out == [("text", 1, 0, "一句话", {"k": 1}, True), ("file", 1, 0, "a.csv", 100, "小的", "text/csv"), ("text", 1, 0, "", None, False)], out
+    out.clear()
+    await bot.answer(request, ["一", "", "二"])  # (an empty part of several is none)
+    assert [x[3] for x in out] == ["一", "二"], out
     # 1.155.51: what did not arrive is said — in the line that says how many were sent, each reason once; else in one of its own
     out.clear()
     nine = [m.Document(f"f{k}.csv", b"x", "") for k in range(1, 5)]
@@ -602,6 +605,10 @@ async def an_answer_in_parts() -> None:
     gate.set()
     await bot.drain_deliveries()
     assert [x[3] for x in out] == ["f1.csv", "f2.csv", "f3.csv", "f4.csv", "已发 4 个文件"], out
+    out.clear()
+    await bot.answer(request, [nine[0], "中间一句", nine[1]])  # (a text between two files in its place: not a delivery of its own)
+    await bot.drain_deliveries()
+    assert [x[3] for x in out] == ["f1.csv", "中间一句", "f2.csv"], out
     bot.reference_tasks = []
     bot.telegram.send_document = real
     # ...under the safe mode's head, as every answer
