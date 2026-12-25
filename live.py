@@ -2697,6 +2697,24 @@ class Chain:
                               self.encode("balanceOf(address,uint256)", ["address", "uint256"], [owner or self.wallet.maker, token_id]))
         return int.from_bytes(out[:32], "big") if len(out) >= 32 else None
 
+    async def outcome_payout(self, condition_id: str, index_set: int, neg_risk: bool, yield_bearing: bool) -> tuple[int, int]:
+        """1.155.51: what an outcome pays by the legacy contracts themselves: (its part, of how many) of its condition on the track's
+        conditional tokens contract for that kind of market. payoutDenominator is 0 until the result is reported there: (0, 0); then
+        the outcome's payoutNumerators: a winner's is all of it, a loser's 0, a split's half. The parts are read one after another until
+        they add up to the whole, as the contract's do: from a pool of nodes the whole may come from one that has the result and a part
+        from one a block behind, still 0 there — a winner read as lost, for good (an independent check, 12-25). A failed read, a short
+        answer or parts that do not add up raise."""
+        target, condition = self.addresses[tokens_key(neg_risk, yield_bearing)], bytes.fromhex(str(condition_id).removeprefix("0x"))
+        whole, paid, total = await self.call_uint(target, "payoutDenominator(bytes32)", ["bytes32"], [condition]), 0, 0
+        for place in range(max(2, index_set.bit_length())):
+            if total >= whole:
+                break
+            part = await self.call_uint(target, "payoutNumerators(bytes32,uint256)", ["bytes32", "uint256"], [condition, place])
+            total, paid = total + part, paid + (part if index_set >> place & 1 else 0)
+        if total != whole:
+            raise core.RemoteError("节点的几次应答对不上（结果刚写上链），下一轮再读")
+        return paid, whole
+
     ADAPTER_MISSING = ("多结果适配器没有这个账户结果代币的操作权（授权缺失），领取交易发不出去：运行 python main.py --approve"
                        "（补上这项授权，签名钱包付一笔 gas），或在 Predict 网站上领取一次")
 
@@ -3312,7 +3330,7 @@ class LiveBot(core.Bot):
         self.live_redeem_noted = -1e9                        # the last never-sent failed redeem told on Telegram (LIVE_REDEEM_NOTE_SECONDS)
         self.live_redeem_untold: dict[str, dict] = {}        # position key -> a sent redeem that failed, not told yet (the next ⚠️; 1.150.0)
         self.live_redeem_notes: dict[str, str] = {}          # position key, or gas / cut / unclear / round / loop -> its problem line (the check, 1.150.0)
-        self.live_redeem_fields_told: set = set()            # (market, index set) of the 缺字段 positions told on Telegram (1.150.0)...
+        self.live_redeem_fields_told: set = set()            # position keys of the 缺字段 positions told on Telegram (1.150.0)...
         self.live_redeem_fields_noted = -1e9                 # ...and when such a line last went to /live's 最近错误 (hourly)
         self.live_redeem_again_n = 0                         # early rounds in a row asked for by live_redeem_again (0 again once a round looked, 1.150.0)
         self.live_redeem_whole_at = time.monotonic()         # when a round last looked at the positions with no rate limit cutting it (the start counts)
@@ -3323,7 +3341,7 @@ class LiveBot(core.Bot):
         self.live_redeem_auto_at = 0      # when the last automatic round began (bot clock, ms; 0: none yet): /live beside a manual 上一轮 (1.150.0)
         self.live_redeem_cut = 0          # the last redeem pass's own positions read: 0 = whole, else the rows it read of a longer list (1.150.0)
         self.live_cut_noted = -1e9        # ...and when such a cut list was last told on Telegram (an hour apart, as the gas)
-        self.live_redeem_unclear: dict[str, float] = {}  # "<market>:<index set>" -> when a round first met its settlement unreadable (1.150.0)
+        self.live_redeem_unclear: dict[str, float] = {}  # position key -> when a round first met its settlement unreadable (1.150.0)
         self.live_unclear_noted = -1e9    # ...and when such positions were last told on Telegram (an hour apart)
         self.live_step_ms: dict[str, int] = {}  # the last step's phases (预取 / 决策 / 下单 / 同步), for /diag
         self.live_fill_tasks: set = set()   # the fills reads of orders confirmed removed, beside the lane (live_fills_later)
@@ -3335,6 +3353,10 @@ class LiveBot(core.Bot):
         self.live_positions_busy = ""    # ...or left a surplus that cannot be told from the pre-open mode's shares: why (1.150.0)
         self.live_late_checked = -1e9    # when the ended orders were last set against the account's positions (live_late_fills)
         self.live_murky: dict[str, str] = {}  # market id -> what a position row of it left unsaid at the last look (live_late_fills, 1.155.47)
+        self.live_unlisted_seen: dict[str, dict] = {}  # 1.155.51: redeem key -> a holding the positions list lacks, as this process knows it (live_unlisted_mark)
+        self.live_unlisted_told: dict[str, int] = {}   # ...when the owner was told of one whose note was let go since
+        self.live_unlisted_noted = -1e9                # ...when a look at them that raised was last said (hourly at most)
+        self.live_unlisted_task: asyncio.Task | None = None  # ...the chain asked for them (live_unlisted_ask)
         self.live_cost_task: asyncio.Task | None = None  # 1.155.50: the takers' real prices being read (live_cost_round)...
         self.live_cost_next_ms = 0                       # ...the next look for those due (0: none yet)...
         self.live_cost_waits: dict[str, tuple[int, int]] = {}  # ...an order whose matches do not account for its fills yet: (reads so far, the next one)...
@@ -3625,8 +3647,7 @@ class LiveBot(core.Bot):
             return c.safe_head  # 1.155.44: before LIVE=pause's own words (改成 LIVE=on 才会下单)
         if why := core.protocol_refusal(slug):
             # 1.155.36: a round on Predict's new protocol — this bot signs legacy orders only; the paper trade stands (paper only)
-            if text := core.protocol_skip(slug, "原策略"):
-                self.live_notify(text, key="predict:protocol")
+            core.protocol_skip(slug, "原策略", name=str(getattr(mk, "item", "") or ""))
             return why
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"
@@ -4703,12 +4724,33 @@ class LiveBot(core.Bot):
             f"⚠️ 预挂已经 {span}读不到新场次{why(mode.scan_state.get('stopped') or mode.cooldown() or mode.error)}，新场次挂不上；挂着的单到点照撤。读到了会自动接着挂"))
         return [ledger, snapshot, scan]
 
+    PROTOCOL_TOLD = "predict:protocol-told"  # the series the owner was told of, with when: over a restart too
+    PROTOCOL_GATHER_MS = (25_000, 180_000)   # a new one told once no other has come for this long, or this long after the first
+
+    def live_protocol_note(self, now_ms: int) -> None:
+        """1.155.51: the series first met on Predict's new protocol (core.protocol_skip) told in one notice (core.protocol_notice), once each."""
+        if not core.PROTOCOL_SKIPS:
+            return
+        told = self.__dict__.get("live_protocol_told")
+        if told is None:
+            kept = self.store.get(self.PROTOCOL_TOLD)
+            told = self.live_protocol_told = dict(kept) if isinstance(kept, dict) else {}
+        new = [stem for stem in core.PROTOCOL_SKIPS if stem not in told]
+        firsts = [int(core.PROTOCOL_SKIPS[stem]["first_ms"]) for stem in new]
+        quiet, most = self.PROTOCOL_GATHER_MS
+        if not new or (now_ms - max(firsts) < quiet and now_ms - min(firsts) < most):
+            return
+        if self.live_notify(core.protocol_notice(new), key="predict:protocol"):
+            told.update(dict.fromkeys(new, now_ms))
+            self.store.put(self.PROTOCOL_TOLD, dict(told))
+
     def stall_watch(self, now_ms: int) -> None:
         """The parts that stand still told, and the ones told that go on again (the watchdog, twice a minute): everything due at one
         look in one message — one outage of Predict stops several at once. 1.155.50: and what Telegram did not take, tried again."""
         if self.stopping.is_set():
             return
         self.live_notes_send()
+        self.live_protocol_note(now_ms)
         looks: list[tuple[str, float, bool, str]] = []
         for part in (self.stall_store, self.stall_trader, self.stall_preopen):
             try:
@@ -6615,6 +6657,9 @@ class LiveBot(core.Bot):
                 continue
             was = held.get(k, (0.0, None, name))
             held[k] = (was[0] + shares, price if price is not None else was[1], name)
+        for note in self.live_unlisted_notes().values():  # (1.155.51: beside what the list may have on that side)
+            shares, price, name = held.get(k := (note["market_id"], note["index_set"]), (0.0, None, ""))
+            held[k] = (shares + note["shares"], price, (f"{name}（其中 {note['shares']:g} 份 " if name else f"{note['title']} / {note['outcome']}（") + "Predict 没列出，链上还在）")
         recs: dict[tuple[str, int], list[tuple[str, dict]]] = {}
         for tid, t in self.sim_trades().items():
             if isinstance(t.get("live"), dict) and t.get("status") in {"filled", "resting", "settled"} and float(t.get("shares") or 0) > 1e-9:
@@ -6734,6 +6779,12 @@ class LiveBot(core.Bot):
         self.live_positions = (rows, time.time())
         if not getattr(self.live.api, "positions_complete", True):
             return  # cut at the page cap: a position missing from it says nothing
+        try:
+            self.live_unlisted_look(rows, now_ms)
+        except Exception as error:  # (the rest of the check is none of theirs)
+            self.live_unlisted_fault(error)
+        # the sides whose shares the list does not have: what it says of those sides is another position's, not these records'
+        apart = {(n["market_id"], n["index_set"]) for n in self.live_unlisted_notes().values()}
         held: dict[tuple[str, int], float] = {}
         priced: dict[tuple[str, int], tuple[float, float]] = {}  # outcome -> (Σ price × shares, Σ shares) of the rows stating a price
         pos_time: dict[tuple[str, int], int] = {}
@@ -6790,7 +6841,7 @@ class LiveBot(core.Bot):
         for gone in [x for x in strays if x not in by_out]:
             del strays[gone]
         for k, cands in by_out.items():
-            if k in busy:
+            if k in busy or k in apart:
                 continue
             undone = [c for c in cands if c[1]["live"].get("adopt_undone")]
             cands = [c for c in cands if not c[1]["live"].get("adopt_undone")]  # a record once found to hold another's fill takes none again
@@ -6953,7 +7004,7 @@ class LiveBot(core.Bot):
             st, k = t["live"], key_of(t)
             backfilled = st.get("adopted") or any("补记" in str(e.get("what") or "") for e in st.get("events") or ())
             price = pos_price.get(k)
-            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or po.get(k) or blind or k[0] in murky:
+            if not backfilled or st.get("adopted_price_fixed") or price is None or k in seen or k in apart or po.get(k) or blind or k[0] in murky:
                 continue  # (1.131.5: the pre-open mode holds the outcome too — the average is not this record's alone)
             if any(o is not t and key_of(o) == k and float(o.get("shares") or 0) > 1e-9 for _, o in open_recs):
                 continue  # several records hold the outcome: the average price is not this one's alone
@@ -6969,7 +7020,7 @@ class LiveBot(core.Bot):
         for tid, t in open_recs:
             groups.setdefault(key_of(t), []).append((tid, t))
         for k, recs in groups.items():
-            if not k[0] or not k[1] or k in seen or k[0] in murky or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
+            if not k[0] or not k[1] or k in seen or k in apart or k[0] in murky or any(t["live"].get("state") != "done" and float(t.get("shares") or 0) > 1e-9 for _, t in recs):
                 continue  # a working order with fills there: its fills and the holding are not settled against each other yet
             pk = po.get(k, 0.0)  # 1.131.5: the pre-open mode's fills there are post-only makers, no fee taken: the shortfall is the records' alone
             total, got = recorded.get(k, 0.0) - pk, (held[k] - pk if k in held else None)
@@ -6979,7 +7030,7 @@ class LiveBot(core.Bot):
             # one (100 涨 recorded, 3 跌 bought, 97 涨 held: "3 份手续费"), the 涨 records lost the 3 shares the merge paid back in USDT
             # — a win short by $3 in the P&L — while the records untrimmed were exact. What the other side lacks of its records, up to
             # this side's own shortfall, is taken as merged (the same shares gone on both sides); only the rest is a fee
-            merged = min(max(short, 0.0), sum(max(0.0, recorded.get(o, 0.0) - held.get(o, 0.0)) for o in recorded if o[0] == k[0] and o[1] != k[1]))
+            merged = min(max(short, 0.0), sum(max(0.0, recorded.get(o, 0.0) - held.get(o, 0.0)) for o in recorded if o[0] == k[0] and o[1] != k[1] and o not in apart))
             if merged > 1e-9:
                 short, got = short - merged, got + merged
             if short <= 0.01 or short > self.LIVE_TRIM_MAX * total:
@@ -7793,12 +7844,15 @@ class LiveBot(core.Bot):
             return bool(gap)
 
         def held_in(rows: list) -> float:
+            own = f"{mid}:{index_set}:{want.get('token') or ''}"
+            if (note := self.live_unlisted_notes().get(f"live:redeemed:{own}")) is not None:
+                return note["shares"]  # 1.155.51: its shares are on the chain, not in the list — what the list has on that side is another position's
             held = 0.0
             for row in rows:
                 if position_side(row) == (mid, index_set):
                     with contextlib.suppress(ValueError, TypeError):
                         held += from_wei(int(str(row.get("amount") or "0")))
-            for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}"):
+            for note_key in (f"live:redeemed:{mid}:{index_set}", f"{self.REDEEM_SENT}{mid}:{index_set}", f"live:redeemed:{own}", f"{self.REDEEM_SENT}{own}"):
                 # 1.155.14 (an outside audit, 12-07: C3): redeemed (or a redeem out) — what the outcome held then is its amount, gone
                 # from /positions since: read as held, a fill this order made before the result is still found (it was booked 0,
                 # "filled nothing", its cost out of the P&L and the day's loss stop). Nothing fills there after the result
@@ -8008,6 +8062,9 @@ class LiveBot(core.Bot):
         price: ``price`` stays None unless a row states one, and the page leaves the column out then."""
         rows, _ = self.live_positions
         recorded = self.live_recorded_by_outcome()
+        for note in self.live_unlisted_notes().values():  # (1.155.51: the records of these explain no listed ones)
+            k = (note["market_id"], note["index_set"])
+            recorded[k] = max(0.0, recorded.get(k, 0.0) - note["shares"])
         held: dict[tuple[str, int], dict] = {}
         for row in rows:
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
@@ -8349,6 +8406,241 @@ class LiveBot(core.Bot):
         else:  # the market said no (nothing at the limit in time, or the bot withdrew the rest): the short wait, not a failure's
             self.live_fail(tid, trade, f"吃单未成交（{st.get('cancel_why') or status or '不在盘口'}）", now_ms, retry=self.config.live_taker_retry)
 
+    # --- 1.155.51 (the third walk-through, 32): holdings Predict's list of positions does not have ------------------------------------
+    # A long-running market may move to Predict's new protocol before it resolves (its docs, "Migrated markets"). An account that did not
+    # opt in keeps its shares on the legacy contracts, GET /positions lists them no longer, and they are redeemed there after the result.
+    # Every redeem round goes by that list: a win there was never collected, and nothing was said of it. The bot's own records say what
+    # was bought (the token, its condition, its contracts), the chain what the account still holds of it and what that pays.
+    UNLISTED = "live:unlisted:"                 # + <market>:<index set>:<token>: such a holding, as the owner was told of it
+    LIVE_UNLISTED_MS = 5 * 60_000               # missing from the list, its records unchanged, for this long: the chain is asked...
+    LIVE_UNLISTED_ODD_MS = 30 * 60_000          # ...or this long, where the market is not known to have moved (a list that lags or lacks a day's)
+    LIVE_UNLISTED_AGAIN_MS = 10 * 60_000        # ...and again after this: one found on the chain, or not read; nothing left there, by two reads this far apart
+    LIVE_UNLISTED_TOLD_MS = core.DAY_MS         # told, listed again and missing again: not told anew within this
+    LIVE_UNLISTED_KEEP_MS = 14 * core.DAY_MS    # a settled winner's records say so for this long (its note, until it is collected)
+    LIVE_UNLISTED_READS = 10                    # such holdings read at a look; three times that at a redeem round
+    UNLISTED_FIELDS = {"market_id", "index_set", "token", "condition_id", "shares", "title", "outcome", "slug", "neg_risk", "yield_bearing", "moved", "told"}
+
+    def live_unlisted_notes(self) -> dict[str, dict]:
+        """The holdings told as missing from the list, by their redeem key: from the store once a process, then kept beside it."""
+        notes = self.__dict__.get("live_unlisted_kept")
+        if notes is None:
+            notes = self.live_unlisted_kept = {
+                "live:redeemed:" + k.removeprefix(self.UNLISTED): v for k, v in self.store.items(self.UNLISTED)
+                if isinstance(v, dict) and self.UNLISTED_FIELDS <= v.keys() and all(v[name] for name in ("market_id", "index_set", "token", "condition_id", "shares"))}
+        return notes
+
+    def live_unlisted_put(self, key: str, note: dict | None) -> None:
+        """A told holding written down, or (None) let go: listed again, redeemed, lost, or gone from the chain."""
+        kept, at = self.live_unlisted_notes(), self.UNLISTED + key.removeprefix("live:redeemed:")
+        if note is not None:
+            kept[key] = note
+            self.store.put(at, note)
+        elif (note := kept.pop(key, None)) is not None:
+            self.store.delete_keys([at])
+            self.live_unlisted_told[key] = note["told"]
+
+    def live_unlisted_mark(self, key: str, now_ms: int) -> dict:
+        """What this process knows of one: missing ``since``, asked for again at ``next`` (the minute's looks), last ``read`` by a redeem
+        round, first read as nothing left at ``zero`` (0: not so), how much of it is ``gone`` from the chain."""
+        return self.live_unlisted_seen.setdefault(key, {"since": now_ms, "next": 0, "read": 0, "zero": 0, "gone": 0.0})
+
+    def live_unlisted_wait(self, h: dict) -> int:
+        """How long one has to be missing from the list, its records unchanged, before it is asked for and told."""
+        return self.LIVE_UNLISTED_MS if h["moved"] else self.LIVE_UNLISTED_ODD_MS
+
+    def live_unlisted_fault(self, error: Exception) -> None:
+        """A look at them raised (a record nobody can read): said once an hour — the positions Predict lists are none of its business."""
+        if time.monotonic() - self.live_unlisted_noted >= self.LIVE_REDEEM_NOTE_SECONDS:
+            self.live_unlisted_noted = time.monotonic()
+            self.live_note_error(f"核对 Predict 没列出的持仓出错，这次跳过：{core.clean_error(error) or type(error).__name__}")
+
+    def live_unlisted_held(self, rows: list[dict], now_ms: int, settled: bool = True) -> dict[str, dict]:
+        """What the original strategy's records — and the notes — say is held, and ``rows`` (every position Predict lists) do not show,
+        by its redeem key: live:redeemed:<market>:<index set>:<token>, never the key of a position listed on that side of the market
+        (it may be another token's). The open records' and (``settled``) the settled winners'; none already redeemed or found lost."""
+        tokens: set[str] = set()
+        sides: set[tuple[str, int]] = set()  # the sides of the rows that name no token
+        for row in rows:
+            if self.position_shares(row) <= 0 and not amount_unread(row):
+                continue
+            # (Predict's docs: positionId is onChainId's value under the name its new exchange uses, onChainId goes with v1. Where a row
+            # should give two of them, it is the new protocol's)
+            outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
+            if token := str(outcome.get("positionId") or outcome.get("onChainId") or outcome.get("tokenId") or ""):
+                tokens.add(token)
+            else:
+                sides.add(position_side(row))
+        found: dict[str, dict] = {}
+        wanted = {"filled", "resting", "settled"} if settled else {"filled", "resting"}
+        for tid, t in self.sim_trades().items():
+            if (status := t.get("status")) not in wanted or not isinstance(live := t.get("live"), dict) or float(t.get("shares") or 0) <= 1e-9:
+                continue
+            if status == "settled" and (float(t.get("payout") or 0) <= 0 or now_ms - int(t.get("settled") or 0) > self.LIVE_UNLISTED_KEEP_MS):
+                continue
+            want = live.get("want") or {}
+            token, condition, mid = str(want.get("token") or ""), str(want.get("condition_id") or ""), str(want.get("market_id") or t.get("market_id") or "")
+            try:  # (one that lacks what a redeem names, or has it unreadable, is none of these)
+                index_set = int(want.get("index_set") or 0)
+                if not mid or index_set <= 0 or int(token) <= 0 or len(bytes.fromhex(condition.removeprefix("0x"))) != 32:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if token in tokens or (mid, index_set) in sides or predict_position(token, condition):
+                continue
+            key = f"live:redeemed:{mid}:{index_set}:{token}"
+            h = found.setdefault(key, {
+                "key": key, "market_id": mid, "index_set": index_set, "token": token, "condition_id": condition,
+                "neg_risk": bool(want.get("neg_risk")), "yield_bearing": bool(want.get("yield_bearing")), "title": str(t.get("item") or mid),
+                "outcome": str(t.get("label") or "")[1:] or str(index_set), "slug": str(t.get("market") or "").split("#", 1)[0], "shares": 0.0, "changed": 0})
+            h["shares"] += float(t["shares"])
+            h["changed"] = max(h["changed"], self.live_updated(tid, t))
+        notes = self.live_unlisted_notes()
+        for key, note in notes.items():
+            if note["token"] not in tokens and (note["market_id"], note["index_set"]) not in sides:
+                found.setdefault(key, {**note, "key": key, "changed": 0})
+        for key, h in list(found.items()):
+            h["moved"] = bool((notes.get(key) or {}).get("moved")) or core.protocol_of(h["slug"]) == core.PREDICT_PROTOCOL
+            # a mark under the listed position's key is this holding's too, unless it is of the new protocol's position on that side; one
+            # from before 1.155.51 does not say: the market moved, it may be
+            mark = self.store.get(key.rpartition(":")[0])
+            if self.store.get(key) or (isinstance(mark, dict) and not mark.get("predict", h["moved"])):
+                del found[key]
+        return found
+
+    async def live_unlisted_read(self, h: dict) -> tuple[int, int, int]:
+        """What the chain says of such a holding: (its balance in wei, what it pays, of how many — 0 of 0 before the result). (0, 0, 0):
+        nothing of it left there. A failed read raises."""
+        amount = await self.live.chain.outcome_balance(h["token"], h["neg_risk"], h["yield_bearing"])
+        if amount is None:
+            raise core.RemoteError("链上余额的应答不足一个字")
+        if from_wei(amount) <= self.LIVE_DUST_SHARES:
+            return 0, 0, 0
+        return amount, *await self.live.chain.outcome_payout(h["condition_id"], h["index_set"], h["neg_risk"], h["yield_bearing"])
+
+    def live_unlisted_gone(self, h: dict, now_ms: int) -> None:
+        """Nothing of one left on the chain, by a read: sold, merged or redeemed by hand, moved along to the new protocol — or a node behind
+        its purchase. Believed at the second such read, LIVE_UNLISTED_AGAIN_MS or more after the first with none between that found
+        it: its note let go, not asked for again."""
+        s = self.live_unlisted_mark(h["key"], now_ms)
+        if s["gone"]:  # (more was bought there since)
+            s["zero"], s["gone"] = 0, 0.0
+        s["zero"] = s["zero"] or now_ms
+        if now_ms - s["zero"] >= self.LIVE_UNLISTED_AGAIN_MS:
+            s["gone"] = h["shares"]
+            self.live_unlisted_put(h["key"], None)
+
+    def live_unlisted_found(self, h: dict, amount: int, whole: int, now_ms: int) -> None:
+        """...or ``amount`` wei of it there: once it has been missing for its while, written down for as long as its result is not on the
+        chain (``whole``) — anew where it is otherwise — for the owner to be told of (live_unlisted_tell), once a day at most."""
+        s, key = self.live_unlisted_mark(h["key"], now_ms), h["key"]
+        s["zero"], s["gone"] = 0, 0.0
+        if whole or self.store.get(key):
+            return
+        if (note := self.live_unlisted_notes().get(key)) is None:
+            if now_ms - max(s["since"], h["changed"]) < self.live_unlisted_wait(h):
+                return
+            told = self.live_unlisted_told.get(key, 0)
+            told = told if now_ms - told < self.LIVE_UNLISTED_TOLD_MS else 0
+        elif note["moved"] == h["moved"] and abs(note["shares"] - from_wei(amount)) <= self.LIVE_DUST_SHARES:
+            return
+        else:
+            told = note["told"]
+        self.live_unlisted_put(key, {**{k: v for k, v in h.items() if k not in ("key", "changed")}, "shares": round(from_wei(amount), 6), "told": told})
+
+    def live_unlisted_look(self, rows: list[dict], now_ms: int) -> None:
+        """The minute's check (live_late_fills), over the whole list: a holding of an open market missing from it is looked for on the
+        chain (live_unlisted_ask, beside the step: a node that does not answer holds no order up), and told once while it is there —
+        its note kept over a restart, let go once it is listed again, redeemed or gone."""
+        if not callable(getattr(self.live.chain, "outcome_payout", None)):
+            return  # (a stand-in chain without it)
+        found, seen, due = self.live_unlisted_held(rows, now_ms, settled=False), self.live_unlisted_seen, []
+        for key in [k for k in self.live_unlisted_notes() if k not in found]:
+            self.live_unlisted_put(key, None)
+        for key in [k for k, s in seen.items() if k not in found and not s["read"]]:  # (one a redeem round has read is the rounds' to drop)
+            del seen[key]
+        for key, h in found.items():
+            s = self.live_unlisted_mark(key, now_ms)
+            if h["shares"] > s["gone"] + self.LIVE_DUST_SHARES and now_ms >= s["next"] and now_ms - max(s["since"], h["changed"]) >= self.live_unlisted_wait(h):
+                due.append(h)
+        if due and (self.live_unlisted_task is None or self.live_unlisted_task.done()):
+            self.live_unlisted_task = asyncio.create_task(self.live_unlisted_ask(due[:self.LIVE_UNLISTED_READS], now_ms), name="live-unlisted")
+        else:
+            self.live_unlisted_tell(now_ms)  # (one no chat could be given)
+
+    async def live_unlisted_ask(self, due: list[dict], now_ms: int) -> None:
+        for h in due:
+            if (s := self.live_unlisted_seen.get(h["key"])) is None:
+                continue
+            s["next"] = now_ms + self.LIVE_UNLISTED_AGAIN_MS
+            try:
+                amount, _, whole = await self.live_unlisted_read(h)
+            except Exception:
+                break  # (the node: all of them again at a later look)
+            if amount:
+                self.live_unlisted_found(h, amount, whole, now_ms)
+            else:
+                self.live_unlisted_gone(h, now_ms)
+        self.live_unlisted_tell(now_ms)
+
+    def live_unlisted_tell(self, now_ms: int) -> None:
+        untold = {key: n for key, n in self.live_unlisted_notes().items() if not n["told"]}
+        if untold and self.live_notify("\n\n".join(self.live_unlisted_text(n) for n in untold.values()), key="unlisted"):
+            for key, n in untold.items():
+                self.live_unlisted_put(key, {**n, "told": now_ms})
+
+    def live_unlisted_text(self, note: dict) -> str:
+        what = f"{note['title']}｜{note['outcome']} {note['shares']:g} 份"
+        then = ("结算后赢了，机器人会自动从旧合约领取" if self.config.live_auto_redeem else "结算后赢了，发 /live redeem 从旧合约领取（自动领取关着）")
+        if note["moved"]:
+            return (f"📦 {what}：Predict 把这个市场搬到了新协议，这份持仓留在旧合约里，Predict 的持仓列表不再显示它。份数还在链上，没有丢；{then}。"
+                    "现在不用做什么，只是结算前不能再在 Predict 上卖它")
+        return f"⚠️ {what}：Predict 的持仓列表里没有它了，链上还在，没有丢。{then}。现在不用做什么"
+
+    def live_unlisted_lines(self) -> list[str]:
+        """...in /live positions and on the control page, a line each."""
+        then = "结算后赢了自动从那里领取" if self.config.live_auto_redeem else "结算后赢了发 /live redeem 从那里领取"
+        return [f"📦 {n['title']}｜{n['outcome']} {n['shares']:g} 份｜"
+                + (f"市场搬到新协议后 Predict 不再列出，份数还在旧合约里；{then}" if n["moved"] else f"Predict 的列表里没有，链上还在；{then}")
+                for n in self.live_unlisted_notes().values()]
+
+    async def live_unlisted_rows(self, rows: list[dict], now_ms: int, busy: set[str], dry_run: bool = False) -> list[dict]:
+        """For a redeem round: each such holding (live_unlisted_held) as the chain states it — ``amount``, and what it pays (``paid`` of
+        ``whole``), or the ``error`` of a read. ``busy``: the keys of the redeems booked this round, still out, or failed and waiting —
+        not read; nor is one left where the listed position on its side has such a redeem (it may be this very holding's). Those
+        not read for the longest first, the told ones among equals: each has its turn, whatever the node says of another. One with
+        nothing left on the chain (a winner redeemed by hand, or merged) is asked for no more once two reads have said so. A
+        ``dry_run`` leaves no trace."""
+        if not callable(getattr(self.live.chain, "outcome_payout", None)):
+            return []
+        out, notes, down, took = [], self.live_unlisted_notes(), "", 0  # (down: the node did not answer for one of them: not asked for the rest)
+        held = self.live_unlisted_held(rows, now_ms)
+        for key in [k for k in self.live_unlisted_seen if k not in held]:  # listed again, redeemed, lost, or its record's two weeks over
+            del self.live_unlisted_seen[key]
+        for key, h in sorted(held.items(), key=lambda kv: (self.live_unlisted_mark(kv[0], now_ms)["read"], kv[0] not in notes, -kv[1]["changed"])):
+            s = self.live_unlisted_mark(key, now_ms)
+            if (key.rpartition(":")[0] in busy or h["shares"] <= s["gone"] + self.LIVE_DUST_SHARES or took >= 3 * self.LIVE_UNLISTED_READS
+                    or (key not in notes and now_ms - h["changed"] < self.LIVE_UNLISTED_MS)):  # (its row may only be on its way into the list)
+                continue
+            took += 1
+            row = {**h, "amount": to_wei(h["shares"]), "paid": 0, "whole": 0, "error": down or "这一轮没去读"}
+            if key not in busy and not down:
+                if not dry_run:
+                    s["read"] = now_ms
+                try:
+                    row["amount"], row["paid"], row["whole"] = await self.live_unlisted_read(h)
+                except Exception as error:
+                    row["error"] = down = f"旧合约没读到（{core.clean_error(error) or type(error).__name__}）"
+                else:
+                    row["error"] = ""
+                    if not row["amount"]:
+                        if not dry_run:
+                            self.live_unlisted_gone(h, now_ms)
+                        continue
+                    if not dry_run:
+                        self.live_unlisted_found(h, row["amount"], row["whole"], now_ms)
+            out.append(row)
+        return out
+
     # --- redeeming resolved positions -------------------------------------------------------------------------------------
     REDEEM_KINDS = {"redeemed": "领了", "claimable": "可领取", "small": "小额暂不领", "failed": "领取失败", "waiting": "失败等重试",
                     "sent": "已发出待确认", "fields": "缺字段", "unclear": "结算读不出", "kept": "已领仍列着", "open": "未结算", "lost": "输掉的",
@@ -8487,7 +8779,7 @@ class LiveBot(core.Bot):
         return len(fees), sum(f[1] for f in fees), sum(f[2] for f in fees)
 
     def live_redeem_booked(self, key: str, tx: str, paid: int | None, amount: int, title: str, outcome: str, now_ms: int,
-                           done: list[str], sent_key: str = "", fee: int | None = None) -> dict:
+                           done: list[str], sent_key: str = "", fee: int | None = None, predict: bool = False) -> dict:
         """A mined redeem (status 1) booked: the mark (and the sent note gone, in the same transaction), the line said and
         pushed — 💵 with what it paid, or the words for one that paid nothing (RDM-PAYOUT-UNCHECKED). Its seen fields.
 
@@ -8500,9 +8792,12 @@ class LiveBot(core.Bot):
         # in hand says what was paid (its PayoutRedemption: no extra request). The mark is written whatever the payout — a
         # zero left unmarked would be redeemed again, for nothing, every round Predict still lists the row — but a zero is
         # said as such, not as 💵; a payout the receipt does not state (None) reads as before.
-        mark = {"at": now_ms, "tx": str(tx), "amount": str(amount), "title": title, **({"paid": str(paid)} if paid is not None else {}),
+        # (1.155.51: ``predict`` — of the new protocol's position on that side, or of the legacy one: live_unlisted_held)
+        mark = {"at": now_ms, "tx": str(tx), "amount": str(amount), "title": title, "predict": predict, **({"paid": str(paid)} if paid is not None else {}),
                 **({"fee_wei": str(fee)} if fee is not None else {})}
         self.store.replace([sent_key] if sent_key else [], [(key, mark), *([self.live_redeem_fee_pair(fee, now_ms)] if fee is not None else [])])
+        told = bool((self.live_unlisted_notes().get(key) or {}).get("told"))  # 1.155.51: one the positions list did not have, the owner told...
+        self.live_unlisted_put(key, None)
         shares = f"{title} {outcome} {from_wei(amount):g} 份"
         if paid == 0:
             line = (f"⚠️ 领取交易上链了，但没领到 USDT：{shares}（交易 {tx}）。链上已经没有这份持仓：多半已在网站上领过，"
@@ -8513,7 +8808,8 @@ class LiveBot(core.Bot):
             line = f"💵 已领取 {shares}" + (f"，到账 ${from_wei(paid):,.2f}" if paid else "") + f"：{tx}"
             fields = {"kind": "redeemed", "tx": str(tx)}
         done.append(line)
-        self.live_notify(line)
+        if not (told and self.live_notify(line, key="unlisted")):  # ...hears how it ended too, LIVE_NOTIFY off or not
+            self.live_notify(line)
         return fields
 
     async def live_redeem_sent(self, now_ms: int, done: list[str], errors: dict, unsent_runs: dict) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -8560,7 +8856,8 @@ class LiveBot(core.Bot):
                     self.__dict__.setdefault("live_redeem_untold", {}).pop(key, None)  # (RDM-NOTE-THROTTLE) booked: nothing left to tell or list
                     self.__dict__.setdefault("live_redeem_notes", {}).pop(key, None)
                     booked[key] = self.live_redeem_booked(key, tx, paid, int(str(note.get("amount") or "0")), title,
-                                                          str(note.get("outcome") or ""), now_ms, done, sent_key, Chain.receipt_fee(receipt, signed))
+                                                          str(note.get("outcome") or ""), now_ms, done, sent_key, Chain.receipt_fee(receipt, signed),
+                                                          bool(note.get("predict")))
                     continue
                 if status == 0:  # mined and reverted: its gas spent, nothing more to come of it — the failure's hour
                     fee = Chain.receipt_fee(receipt, signed)  # (GAS-STATS) counted with the note's going, in one store transaction
@@ -8685,7 +8982,10 @@ class LiveBot(core.Bot):
         balance = self.live.balance
         bnb = int(balance[1]) if balance is not None and len(balance) >= 2 else None
         gas_unread = ""
-        if not dry_run and (balance is None or len(balance) < 3 or time.time() - float(balance[2]) > self.LIVE_BALANCE_SECONDS):
+        # (1.155.51, the third walk, 37: a reading too low for a redeem is read again however fresh — BNB sent, /live redeem right
+        # after it: 不足 for the rest of that minute)
+        if not dry_run and (balance is None or len(balance) < 3 or time.time() - float(balance[2]) > self.LIVE_BALANCE_SECONDS
+                            or int(balance[1]) < self.LIVE_REDEEM_MIN_BNB_WEI):
             # 1.150.0 (audit RDM-GAS-STALE): the gas was judged on whatever reading was left when the re-read failed — USDT and BNB
             # are read together (refresh_balance), so one failing half stored neither, and an old LOW reading kept every round
             # at BNB 不足 and the ⛽ note asking for BNB already sent, while /live redeem check (its own read) said 够付 gas. The
@@ -8790,7 +9090,26 @@ class LiveBot(core.Bot):
             if pending := list(out.values()):
                 held, held_out = f"之前发出的领取交易 {str(pending[0].get('tx') or '?')} 还没上链", True
         market_of = lambda r: str((r.get("market") if isinstance(r.get("market"), dict) else {}).get("id") or r.get("marketId") or "")
-        for row in sorted(rows, key=lambda r: (market_of(r) not in first, read_round.get(market_of(r), 0), -self.position_time(r))):
+        listed_rows = sorted(rows, key=lambda r: (market_of(r) not in first, read_round.get(market_of(r), 0), -self.position_time(r)))
+
+        async def both() -> Any:
+            """The listed positions, and once they are done with the holdings the list does not have (1.155.51: a market moved to the new
+            protocol, its shares left on the legacy contracts), each shaped as a row, with what the records and the chain say of it
+            (``own``) in place of Predict's market: no listed one waits for the chain to be asked about these."""
+            for r in listed_rows:
+                yield r, None
+            if cut:
+                return
+            waiting = [] if force else [k for k, at in self.live_redeem_failed.items() if time.monotonic() - at < self.LIVE_REDEEM_RETRY_SECONDS]
+            try:
+                unlisted = await self.live_unlisted_rows(rows, now_ms, {*booked, *out, *waiting}, dry_run)
+            except Exception as error:  # (the round's bookkeeping, below, goes on)
+                self.live_unlisted_fault(error)
+                return
+            for h in unlisted:
+                yield {"market": {"id": h["market_id"], "title": h["title"] + ("（旧合约）" if h["moved"] else "（Predict 没列出）")}, "amount": str(h["amount"]),
+                       "outcome": {"name": h["outcome"], "indexSet": h["index_set"], "onChainId": h["token"]}}, h
+        async for row, own in both():
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
             mid = market_of(row)
@@ -8816,15 +9135,18 @@ class LiveBot(core.Bot):
                 index_set = int(outcome.get("indexSet") or 0)
             except (TypeError, ValueError, OverflowError):
                 index_set, unreadable = 0, f"持仓的 indexSet 读不懂（{core.brief_error(repr(outcome.get('indexSet')), 40)}），分不出是哪一边"
-            key = f"live:redeemed:{mid}:{index_set}"
+            key = own["key"] if own is not None else f"live:redeemed:{mid}:{index_set}"
+            token = str(outcome.get("positionId") or outcome.get("onChainId") or outcome.get("tokenId") or "")
             entry = {"title": str(market.get("title") or market.get("question") or mid), "outcome": str(outcome.get("name") or index_set or "?"),
-                     "shares": from_wei(amount), "market_id": mid, "index_set": index_set}
+                     "shares": from_wei(amount), "market_id": mid, "index_set": index_set, "key": key}
             if key in booked:  # (RDM-RECEIPT-POLL) its sent transaction looked up this round: booked (or failed) above
                 if booked[key]["kind"] == "failed":
                     unsettled.add(mid)
                 seen.append({**entry, **booked[key]})
                 continue
             mark = self.store.get(key)
+            if not mark and own is None and token:
+                mark = self.store.get(f"{key}:{token}")  # (1.155.51: this very token's, redeemed while the list did not have it)
             # 1.150.0 (audit RDM-MARKS-PERMANENT): a mark is for good — what stops a second redeem of a row Predict still lists and
             # a re-read of every listed loser (1.131.3) — but it is said in full (the whole hash, its age, the market id: the
             # check cut the hash to 14 characters and said 过 10 分钟还在 for ever), and a lost one can be lifted by the owner
@@ -8862,62 +9184,82 @@ class LiveBot(core.Bot):
             if per_share is not None and entry["shares"] * per_share < floor:  # (GAS-MIN-VALUE) a small winner judged before: no read
                 seen.append({**entry, "value": entry["shares"] * per_share, "kind": "small"})
                 continue
-            if mid not in markets:
-                if limited or len(markets) >= self.LIVE_REDEEM_READS:
-                    seen.append({**entry, "kind": "unread", "error": "限流，这一轮不再读" if limited else "这一轮读满了，下一轮再看"})
+            if own is not None:
+                # 1.155.51: judged by the legacy contracts' own word (live_unlisted_read), no market of Predict's read for it
+                if own["error"]:
+                    seen.append({**entry, "kind": "unread", "error": own["error"]})
                     continue
-                try:
-                    markets[mid] = await self.live.api.market(mid)
+                if not own["whole"]:
+                    seen.append({**entry, "kind": "open", "status": "", "own": True})
+                    continue
+                if not own["paid"]:
+                    if not dry_run:
+                        self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"], "status": "", "winner": "", "how": "旧合约"})
+                        if (self.live_unlisted_notes().get(key) or {}).get("told"):
+                            self.live_notify(f"📦 {own['title']}｜{own['outcome']} {entry['shares']:g} 份：市场结算了，这一边没赢，旧合约里没有可领的", key="unlisted")
+                        self.live_unlisted_put(key, None)
+                    seen.append({**entry, "kind": "lost"})
+                    continue
+                info, share = MarketInfo(mid, [], None, own["neg_risk"], own["yield_bearing"], own["condition_id"], "", 0.0), own["paid"] / own["whole"]
+            else:
+                if mid not in markets:
+                    if limited or len(markets) >= self.LIVE_REDEEM_READS:
+                        seen.append({**entry, "kind": "unread", "error": "限流，这一轮不再读" if limited else "这一轮读满了，下一轮再看"})
+                        continue
+                    try:
+                        markets[mid] = await self.live.api.market(mid)
+                    except Exception as error:
+                        markets[mid] = None
+                        read_errors[mid] = core.clean_error(error) or type(error).__name__
+                        limited = bool(getattr(error, "retry_after", 0) or http_status(error) == 429)  # rate-limited: nothing more asked of Predict this round
+                    if not dry_run and not limited:
+                        # read — or not readable (a delisted market's 404): the other markets' turn before it is read again. One the rate
+                        # limit stopped keeps its place: it is the next round's first
+                        read_round[mid] = this_round
+                        first.pop(mid, None)  # (a name is one read ahead: read now, back in the rotation)
+                raw = markets[mid]
+                if raw is None:
+                    seen.append({**entry, "kind": "unread", "error": read_errors.get(mid, "")})
+                    continue
+                try:  # (RDM-ROW-ABORT) the market's own JSON in a shape these cannot read: this position alone — not redeemed, not marked lost
+                    info = parse_market(raw, self.config.predict_fee_bps)
+                    resolved = core.predict_resolution(raw)
                 except Exception as error:
-                    markets[mid] = None
-                    read_errors[mid] = core.clean_error(error) or type(error).__name__
-                    limited = bool(getattr(error, "retry_after", 0) or http_status(error) == 429)  # rate-limited: nothing more asked of Predict this round
-                if not dry_run and not limited:
-                    # read — or not readable (a delisted market's 404): the other markets' turn before it is read again. One the rate
-                    # limit stopped keeps its place: it is the next round's first
-                    read_round[mid] = this_round
-                    first.pop(mid, None)  # (a name is one read ahead: read now, back in the rotation)
-            raw = markets[mid]
-            if raw is None:
-                seen.append({**entry, "kind": "unread", "error": read_errors.get(mid, "")})
-                continue
-            try:  # (RDM-ROW-ABORT) the market's own JSON in a shape these cannot read: this position alone — not redeemed, not marked lost
-                info = parse_market(raw, self.config.predict_fee_bps)
-                resolved = core.predict_resolution(raw)
-            except Exception as error:
-                seen.append({**entry, "kind": "fields", "error": f"市场详情读不懂（{core.clean_error(error) or type(error).__name__}），判断不了输赢"})
-                continue
-            settled = core.PredictFeed.market_settled({"status": info.status})
-            if not settled or resolved is None:
-                # 1.150.0 (audit RDM-OPEN-SHAPES): both signals must say "over" before anything is sent or written — the settled
-                # status word and a readable winner — and that stays: a named result without the settled word may still be a
-                # proposal (a redeem then could be mined for nothing if it flips; never a lost mark on less than settled). But half
-                # an answer read 未结算 for ever, with 结算后自动领取 in the check and nothing said: now its own kind with the
-                # missing half named, and told on Telegram once it has stood so (live_redeem_unclear, below). Neither half: 未结算.
-                if settled or resolved is not None:
-                    why = ("Predict 写了已结算，但读不出哪一边赢" if settled
-                           else f"Predict 写了结果（{resolved.get('name') or '?'}），但市场状态不是已结算")
-                    seen.append({**entry, "kind": "unclear", "status": info.status or "?", "error": why, "settled": settled})
-                else:
-                    seen.append({**entry, "kind": "open", "status": info.status or "?"})
-                continue
-            # (1.154.76, an outside audit, P1-9: the winner's own indexSet — a bit mask — not its place + 1)
-            won = resolved.get("split") or (resolved.get("index") is not None
-                                            and index_set == int(resolved.get("index_set") or 1 << int(resolved["index"])))
-            if not won:
-                if resolved.get("index") is not None and not dry_run:  # resolved against it: worth nothing, never read again
-                    self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"],
-                                         "status": info.status, "winner": str(resolved.get("name") or ""),
-                                         "how": str(resolved.get("how") or "")})  # (RDM-MARKS-PERMANENT) the read it rests on
-                seen.append({**entry, "kind": "lost"})
-                continue
-            entry["value"] = entry["shares"] * (0.5 if resolved.get("split") else 1.0)
+                    seen.append({**entry, "kind": "fields", "error": f"市场详情读不懂（{core.clean_error(error) or type(error).__name__}），判断不了输赢"})
+                    continue
+                settled = core.PredictFeed.market_settled({"status": info.status})
+                if not settled or resolved is None:
+                    # 1.150.0 (audit RDM-OPEN-SHAPES): both signals must say "over" before anything is sent or written — the settled
+                    # status word and a readable winner — and that stays: a named result without the settled word may still be a
+                    # proposal (a redeem then could be mined for nothing if it flips; never a lost mark on less than settled). But half
+                    # an answer read 未结算 for ever, with 结算后自动领取 in the check and nothing said: now its own kind with the
+                    # missing half named, and told on Telegram once it has stood so (live_redeem_unclear, below). Neither half: 未结算.
+                    if settled or resolved is not None:
+                        why = ("Predict 写了已结算，但读不出哪一边赢" if settled
+                               else f"Predict 写了结果（{resolved.get('name') or '?'}），但市场状态不是已结算")
+                        seen.append({**entry, "kind": "unclear", "status": info.status or "?", "error": why, "settled": settled})
+                    else:
+                        seen.append({**entry, "kind": "open", "status": info.status or "?"})
+                    continue
+                # (1.154.76, an outside audit, P1-9: the winner's own indexSet — a bit mask — not its place + 1)
+                won = resolved.get("split") or (resolved.get("index") is not None
+                                                and index_set == int(resolved.get("index_set") or 1 << int(resolved["index"])))
+                if not won:
+                    if resolved.get("index") is not None and not dry_run:  # resolved against it: worth nothing, never read again
+                        self.store.put(key, {"at": now_ms, "lost": True, "amount": str(amount), "title": entry["title"],
+                                             "status": info.status, "winner": str(resolved.get("name") or ""),
+                                             "how": str(resolved.get("how") or ""),  # (RDM-MARKS-PERMANENT) the read it rests on
+                                             **({"predict": predict_position(token, info.condition_id)} if token else {})})  # (1.155.51: live_unlisted_held)
+                    seen.append({**entry, "kind": "lost"})
+                    continue
+                share = 0.5 if resolved.get("split") else 1.0
+            entry["value"] = entry["shares"] * share
             if not info.condition_id:
                 seen.append({**entry, "kind": "fields", "error": "市场没写 conditionId，领取交易填不出来"})
                 continue
             if floor > 0 and entry["value"] < floor:  # (GAS-MIN-VALUE) under the owner's floor: left, unmarked, never claimable
                 if not dry_run:
-                    small[key] = 0.5 if resolved.get("split") else 1.0
+                    small[key] = share
                 seen.append({**entry, "kind": "small"})
                 continue
             if dry_run or low_gas or held or gas_unread or gas_high or ORDERS_SHUT:  # (RDM-GAS-STALE) no BNB figure to send on: none sent blind
@@ -8927,11 +9269,10 @@ class LiveBot(core.Bot):
                 # with the row; the kind stays (the counts, /live redeem, the ⛽ note count it as before).
                 seen.append({**entry, "kind": "claimable", **({"error": errors[key]} if key in errors else {})})
                 continue
-            token = str(outcome.get("positionId") or outcome.get("onChainId") or "")
             predict = predict_position(token, info.condition_id)  # 1.155.38: a position on Predict's new protocol — its Gateway's redeem
             if predict:
                 amount = await self.live_position_amount(token, amount)
-            elif info.neg_risk:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
+            elif info.neg_risk and own is None:  # (RDM-NEGRISK-AMOUNT) the chain's balance, not Predict's figure: what the adapter will pull
                 amount = await self.live_negrisk_amount(outcome, info, index_set, amount)
             sent_key = self.REDEEM_SENT + key.removeprefix("live:redeemed:")
 
@@ -9013,7 +9354,7 @@ class LiveBot(core.Bot):
             untold.pop(key, None)  # (RDM-NOTE-THROTTLE) redeemed: nothing left to tell or list for it
             notes.pop(key, None)
             seen.append({**entry, **self.live_redeem_booked(key, str(tx), getattr(tx, "payout", None), amount, entry["title"],
-                                                            str(outcome.get("name") or ""), now_ms, done, sent_key, getattr(tx, "fee", None))})
+                                                            str(outcome.get("name") or ""), now_ms, done, sent_key, getattr(tx, "fee", None), predict)})
         if dry_run:
             return done, seen
         for gone in set(read_round) - unsettled:
@@ -9022,12 +9363,12 @@ class LiveBot(core.Bot):
             del unsent_runs[gone]
         for gone in set(first) - unsettled:
             del first[gone]  # a name with nothing left to judge there (redeemed, lost, or not listed): forgotten
-        left_small = {f"live:redeemed:{s['market_id']}:{s['index_set']}" for s in seen if s["kind"] == "small"}
+        left_small = {s["key"] for s in seen if s["kind"] == "small"}
         for gone in set(small) - left_small:
             del small[gone]  # (GAS-MIN-VALUE) over the floor now, redeemed, or no longer listed: judged afresh if it comes back
         # (RDM-NOTE-THROTTLE) a problem line goes once its cause has: a position no longer listed (its own line), the gas, the
         # cut list, the unreadable settlements, a failed round (this one looked); a failure not yet told, once no longer listed
-        listed = {f"live:redeemed:{s['market_id']}:{s['index_set']}" for s in seen}
+        listed = {s.get("key") for s in seen}
         found = {s["kind"] for s in seen}
         over = ({"round", "loop"} | ({"gas"} if not low_gas else set()) | ({"gasprice"} if not gas_high else set()) | ({"cut"} if not cut else set())
                 | ({"unclear"} if "unclear" not in found else set()) | ({"fields"} if "fields" not in found else set())
@@ -9118,6 +9459,7 @@ class LiveBot(core.Bot):
         # 最近错误: it was looked at every round for good in silence, the money left to the owner's luck. Each such position is
         # told once (this process), a newcomer at the next hourly gate; the line in /live once an hour while one is new. Nothing
         # else changes for it: no mark (a field may come later), no back-off, no transaction.
+        who = lambda s: s.get("key") or (s["market_id"], s["index_set"])  # (1.155.51: a side may have two, one of them not listed)
         fields = [s for s in seen if s["kind"] == "fields"]
         told = self.__dict__.setdefault("live_redeem_fields_told", set())
         # A told position is forgotten once a round judges it otherwise (a field come since: claimable, redeemed …) or, the list
@@ -9125,10 +9467,10 @@ class LiveBot(core.Bot):
         # cap's rotation, a rate limit, a failed read) or its row past a cut list. Forgotten by every round that did not find it
         # 缺字段, a winner whose market was not read every round (the rotation over more markets than LIVE_REDEEM_READS) was
         # announced afresh at every hourly gate — a must-notice LIVE_NOTIFY cannot silence — with a /live line each time.
-        told -= {(s["market_id"], s["index_set"]) for s in seen if s["kind"] not in ("fields", "unread")}
+        told -= {who(s) for s in seen if s["kind"] not in ("fields", "unread")}
         if not cut:
-            told &= {(s["market_id"], s["index_set"]) for s in seen}
-        fresh = [s for s in fields if (s["market_id"], s["index_set"]) not in told]
+            told &= {who(s) for s in seen}
+        fresh = [s for s in fields if who(s) not in told]
         if fresh:
             text = (f"⚠️ 自动领取：{len(fields)} 个持仓缺字段，机器人领不了（{fresh[0]['title']}：{fresh[0]['error']}）："
                     "到 Predict 网站看一下，结算赢了的手动领取；/live redeem check 查看，并把它的回答发我")
@@ -9136,7 +9478,7 @@ class LiveBot(core.Bot):
                 self.live_redeem_fields_noted = time.monotonic()
                 self.live_redeem_note("fields", text)
             if self.live_notify(text, key="redeem:fields") is not False:  # (hourly: LIVE_NOTE_EVERY; False: no chat given it)
-                new = {(s["market_id"], s["index_set"]) for s in fresh}
+                new = {who(s) for s in fresh}
                 told |= new
                 self.live_note_given_back("redeem:fields", lambda new=new: told.difference_update(new))
         if cut and time.monotonic() - getattr(self, "live_cut_noted", -1e9) >= self.LIVE_REDEEM_NOTE_SECONDS:
@@ -9151,11 +9493,11 @@ class LiveBot(core.Bot):
         # once it has stood LIVE_REDEEM_UNCLEAR_SECONDS — twelve times that for a named result without the settled word, which a
         # proposal still in its dispute window looks like — an hour apart on its own timer. Nothing is sent or written for it.
         unclear_since = self.__dict__.setdefault("live_redeem_unclear", {})
-        kinds = {f"{s['market_id']}:{s['index_set']}": s["kind"] for s in seen}
+        kinds = {who(s): s["kind"] for s in seen}
         for gone in [k for k in unclear_since if kinds.get(k) not in ("unclear", "unread")]:
             del unclear_since[gone]
         stood = [s for s in seen if s["kind"] == "unclear"
-                 and time.monotonic() - unclear_since.setdefault(f"{s['market_id']}:{s['index_set']}", time.monotonic())
+                 and time.monotonic() - unclear_since.setdefault(who(s), time.monotonic())
                  >= self.LIVE_REDEEM_UNCLEAR_SECONDS * (1 if s.get("settled") else 12)]
         if stood and time.monotonic() - getattr(self, "live_unclear_noted", -1e9) >= self.LIVE_REDEEM_NOTE_SECONDS:
             self.live_unclear_noted = time.monotonic()
@@ -9334,6 +9676,7 @@ class LiveBot(core.Bot):
             if not items:
                 continue
             lines.append(f"{label}：")
+            items.sort(key=lambda s: not s.get("own"))  # (1.155.51: a holding Predict lists no longer first: its own app does not show it)
             for s in items[:cap]:
                 extra = {"claimable": f"，约 ${float(s.get('value') or 0):,.2f}"  # (RDM-CHECK-FORGETS-FAILURE) a failure remembered past its back-off
                                       + (f"｜上次领取失败：{s['error']}（{'下一轮自动再试' if c.live_auto_redeem else '自动领取关着，发 /live redeem 再试'}）"
@@ -9346,7 +9689,7 @@ class LiveBot(core.Bot):
                          "sent": f"（交易 {s.get('tx')}，{int(s.get('age_ms') or 0) // 60_000} 分钟前发出" + (f"；上一轮查到：{s['error']}" if s.get("error") else "") + "）",
                          "fields": f"：{s.get('error')}", "unclear": f"：{s.get('error')}（市场状态 {s.get('status')}）",
                          "kept": f"（{marked(s)}领取，交易 {s.get('tx') or '?'}" + ("，没领到 USDT" if s.get("paid") == "0" else "") + "）",  # (RDM-PAYOUT-UNCHECKED)
-                         "open": f"（市场状态 {s.get('status')}）", "unread": f"：{s.get('error')}", "lost": f"（{marked(s)}判定）"}[kind]
+                         "open": "（链上还没结算）" if s.get("own") else f"（市场状态 {s.get('status')}）", "unread": f"：{s.get('error')}", "lost": f"（{marked(s)}判定）"}[kind]
                 lines.append(f"  · {s['title']} / {s['outcome']} {s['shares']:g} 份{extra}")
             if len(items) > cap:
                 lines.append(f"  …另有 {len(items) - cap} 个")
@@ -9437,6 +9780,8 @@ class LiveBot(core.Bot):
                                 "safe",  # 1.155.44: the safe mode: whether what rests can be withdrawn
                                 "preopen:pages",  # 1.155.50: more open orders than the account's read will take soon: every placement would stop
                                 "kill", "preopen:unread", "preopen:read",  # 1.155.50: real trading stopped for the day; not opened while today's loss is not known, and again
+                                "unlisted",  # 1.155.51: a holding Predict's list of positions has no more (its market moved to the new protocol)
+                                "preopen:taken-off",  # 1.155.51: orders withdrawn on the website are placed again
                                 "preopen:reconcile", "web:key", "predict:protocol"})  # redeem:out, 1.155.14: every winner held behind one transaction; preopen:reconcile, 1.155.21: a fill
     #                                                    Predict made that the pre-open records lack, or record otherwise — the owner chose to be told of it)
     LIVE_NOTE_EVERY = {"redeem:gas": LIVE_REDEEM_NOTE_SECONDS, "redeem:fields": LIVE_REDEEM_NOTE_SECONDS,
@@ -9444,7 +9789,8 @@ class LiveBot(core.Bot):
                        "stall": 0, "preopen:crash": 3600, "preopen:start": 3600,  # (1.155.43; "stall": each kind an hour apart, stall_watch)
                        "preopen:pages": 12 * 3600,
                        "safe": 0,  # (once a start, and once more when a sign-in that failed then goes through)
-                       "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, core.protocol_skip)
+                       "unlisted": 0, "preopen:taken-off": 0,  # (each such holding once: its note; Controller.tell_taken_off's own pace)
+                       "predict:protocol": 0}  # (1.155.36: a series on Predict's new protocol — told once a series, live_protocol_note)
     LIVE_NOTE_TRIES = 3
     # 1.155.50 (the walkthrough of 1.155.49, 3): ...and the loss lines' stops and lifts, whose keys go on with a time or a card. After /pause,
     # with LIVE_NOTIFY off or no chat subscribed, the day's stop took every order off the book and nobody was told of it
@@ -10036,7 +10382,7 @@ class LiveBot(core.Bot):
                 "gate": (f"未就绪：{self.live.not_ready_why}" if not self.live.ready else self.live_balance_gate() or self.live_send_hold(now_ms)),
                 "balance_age_s": int(time.time() - self.live.balance[2]) if self.live.balance else None, "balance_error": self.live.balance_error,
                 "placed_today": tally["placed_today"] + gone_placed, "failed_today": tally["failed_today"] + gone_failed,
-                "orders": rows, "positions": self.position_lines(positions[:30], trades, now_ms, whole=positions),
+                "orders": rows, "positions": [*self.position_lines(positions[:30], trades, now_ms, whole=positions), *self.live_unlisted_lines()],
                 "positions_total": len(positions),  # 1.154.89: the page lists 30 of them at the most — and says so past that
                 "positions_at": core.stamp(at * 1000) if at else "", "errors": self.live_errors[-5:],
                 "last_test": str((self.store.get("live:test") or {}).get("text") or ""),
@@ -11430,15 +11776,19 @@ class LiveBot(core.Bot):
         # event loop at each build of the control page's data (/diag, 12-24: 36 in ten minutes, 11.7 s)
         by_token: dict[str, list] = {token: [] for r in rows if (token := self.position_token(r))}
         markets = {k[0] for r in rows if (k := position_side(r))[0]}
+        aside = {n["token"] for n in self.live_unlisted_notes().values()}  # (1.155.51: held, but not in the list: a line of their own, live_unlisted_lines)
+        by_side: dict[tuple[str, int], list] = {}  # (1.155.51: a market moved to the new protocol keeps its number, its outcomes get new tokens)
         recorded: dict[tuple[str, int], float] = {}  # ...and what the original strategy's records hold on these markets, by side
         for tid, t in trades.items() if by_token else ():
             if isinstance(live := t.get("live"), dict):
                 want = live.get("want") or {}
-                if (mine := by_token.get(str(want.get("token") or ""))) is not None:
+                if (mine := by_token.get(token := str(want.get("token") or ""))) is not None:
                     mine.append((tid, t))
-                if (mid := str(want.get("market_id") or t.get("market_id") or "")) in markets and t.get("status") in {"filled", "resting", "settled"}:
+                if (mid := str(want.get("market_id") or t.get("market_id") or "")) in markets and token not in aside:
                     k = (mid, int(want.get("index_set") or 0))
-                    recorded[k] = recorded.get(k, 0.0) + float(t.get("shares") or 0)
+                    by_side.setdefault(k, []).append((tid, t))
+                    if t.get("status") in {"filled", "resting", "settled"}:
+                        recorded[k] = recorded.get(k, 0.0) + float(t.get("shares") or 0)
         holds: dict[tuple[str, int], float] = {}
         for r in rows if whole is None else whole:
             if not amount_unread(r) and (k := position_side(r))[0] in markets:
@@ -11455,7 +11805,7 @@ class LiveBot(core.Bot):
             if not token:
                 out.append(line + "｜记录？（读不出结果代币，无法对照）")
                 continue
-            mine = by_token[token]
+            mine = by_token[token] or (by_side.get(position_side(r)) or [] if all(position_side(r)) else [])
             held = [(tid, t) for tid, t in mine if float(t.get("shares") or 0) > 1e-9 and t.get("status") in {"filled", "resting", "settled"}]
             tag = lambda tid, t: f"#{t['live']['order_id']}" if t["live"].get("order_id") else tid
             own = sum(float(t["shares"]) for _, t in held)
@@ -11486,9 +11836,9 @@ class LiveBot(core.Bot):
 
     def positions_text(self, rows: list[dict], now_ms: int) -> str:
         """/live positions: Predict's positions against the records (position_lines), a count of the matches first."""
-        lines = self.position_lines(rows[:30], self.sim_trades(), now_ms, whole=rows)
+        lines, apart = self.position_lines(rows[:30], self.sim_trades(), now_ms, whole=rows), self.live_unlisted_lines()
         if not lines:
-            return "Predict 上的持仓：无"
+            return "\n".join(["Predict 上的持仓：无", *apart])
         missing, differ, dust = sum("⚠️ 无记录" in l for l in lines), sum("比记录" in l for l in lines), sum("｜零头（" in l for l in lines)
         unsure = sum("，无法对照）" in l for l in lines)  # (1.155.47: they were counted among those that match)
         # 1.150.0 (audit RDM-CHECK-VERDICT): the head counted the lines listed (30 at most), so an account of 48 read 持仓 30 个
@@ -11496,7 +11846,7 @@ class LiveBot(core.Bot):
         head = (f"Predict 上的持仓共 {len(rows)} 个{whole}，只列出并核对前 {len(lines)} 个" if len(rows) > len(lines)
                 else f"Predict 上的持仓 {len(lines)} 个")
         return (f"{head}：{len(lines) - missing - differ - dust - unsure} 个与记录一致，{differ} 个份数不符，{missing} 个无记录"
-                + (f"，{unsure} 个无法核对" if unsure else "") + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join(lines))
+                + (f"，{unsure} 个无法核对" if unsure else "") + (f"，{dust} 个零头" if dust else "") + "\n" + "\n".join([*lines, *apart]))
 
     def live_text(self, now_ms: int) -> str:
         trades = self.sim_trades()
@@ -12998,7 +13348,7 @@ class LiveBot(core.Bot):
         (live_account_task), the pre-open mode's start retried (preopen_retry_task), the redeem's timer (live_redeem_loop_task) —
         none of them in run()'s list nor in stop_beside's, they ran on past the HTTP pools to asyncio.run's own end. 1.155.47:
         and any client's sign-in renewed beside its requests (PredictApi.renew_beside)."""
-        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping", "live_cost_task")]
+        own = [getattr(self, name, None) for name in ("live_account_task", "preopen_retry_task", "live_redeem_loop_task", "live_test_sweeping", "live_cost_task", "live_unlisted_task")]
         own += [task for task in PredictApi.RENEWALS if task.get_loop() is asyncio.get_running_loop()]
         return [*super().loose_tasks(), *(task for task in own if isinstance(task, asyncio.Task) and not task.done())]
 

@@ -1125,7 +1125,7 @@ async def payout_unchecked():
     bot, done, sent, txs = await one_round(801, [payout_log(ct, other, 999 * WEI, cond(801)), payout_log(ct, maker, 0, cond(801))], rounds=3)
     assert len(txs) == 1 and len(done) == 1 and "💵" not in done[0] and "没领到 USDT" in done[0] and txs[0] in done[0], done  # (before: 💵 已领取 …)
     assert [text for _, text in sent] == done and "没领到 USDT" in bot.live_errors[-1], (sent, bot.live_errors[-1:])
-    assert bot.store.get("live:redeemed:801:1") == {"at": NOW, "tx": txs[0], "amount": str(10 * WEI), "title": "window 801", "paid": "0"}
+    assert bot.store.get("live:redeemed:801:1") == {"at": NOW, "tx": txs[0], "amount": str(10 * WEI), "title": "window 801", "predict": False, "paid": "0"}
     assert bot.live_redeem_last["counts"] == {"kept": 1}, bot.live_redeem_last
     with node_for():
         report = await bot.live_redeem_report(NOW + 31 * MIN)
@@ -2614,7 +2614,7 @@ async def gas_stats():
     sent = notices(bot)
     bot.live.balance = (1000 * WEI, 10 ** 13, time.time())
     fake.positions_rows, fake.markets["827"] = [held(827)], mk(827, won=1)
-    with node_for():
+    with node_for(eth_getBalance=hex(10 ** 13)):  # (1.155.51: a low reading is read again before it counts)
         assert await bot.live_redeem(NOW + 80 * MIN) == []
     assert [text for k, text in sent if k == "redeem:gas"] == [
         "⛽ 签名钱包的 BNB 不足 0.0005，1 个已结算的持仓（约 $10.00）等着领取：暂不自动领取（近 24 小时每笔领取平均 gas 0.0001517 BNB）。"

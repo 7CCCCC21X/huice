@@ -88,7 +88,7 @@ async def run():
     cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT"})
     bot = m.Bot(cfg, m.Store(":memory:"), FM(NOW), None)
     card = bot.touches["NVDA-2027"]
-    assert isinstance(card, m.StockTouchMarket) and type(bot.touches["BTC-2027"]) is m.TouchMarket and card.GROUP == "contract"
+    assert isinstance(card, m.StockTouchMarket) and type(bot.touches["ETH"]) is m.TouchMarket and card.GROUP == "contract"
     assert "NVDA" not in bot.binance_streams["spot"].symbols() and ("spot", "NVDA") not in bot.pair_markets
     assert bot.predict_targets(NOW)["NVDA-2027"] == SPEC.slug
     assert "美股先触·NVDA" in [p[0] for p in bot.diag_probes(NOW)]

@@ -16,9 +16,9 @@ LIVE = {name: getattr(m, name) for name in ("TOUCH_MARKETS", "UPDOWN_MARKETS", "
                                             "FLIP_MARKETS", "CAP_MARKETS", "RANGE_MARKETS", "STOCK_HIT_MARKETS")}
 
 # "between August 25th, 2026 at 10:00 AM ET and October 25th, 2026 at 11:59 PM ET" (both EDT); and BNB, which fell to $700
-# first (11-04), its 12-31 deadline still ahead
-BTC_TOUCH, BNB_TOUCH = m.touch_spec("BTC"), m.touch_spec("BNB")
-assert BTC_TOUCH in m.TOUCH_SETTLED and BNB_TOUCH in m.TOUCH_SETTLED and BTC_TOUCH.fixed_start
+# first (11-04), its 12-31 deadline still ahead. 1.155.51: SOL ($60 first, 12-04) and the BTC of November ($70,000 first, 11-13)
+BTC_TOUCH, BNB_TOUCH, SOL_TOUCH, BTC27_TOUCH = (m.touch_spec(key) for key in ("BTC", "BNB", "SOL", "BTC-2027"))
+assert {BTC_TOUCH, BNB_TOUCH, SOL_TOUCH, BTC27_TOUCH} <= set(m.TOUCH_SETTLED) and BTC_TOUCH.fixed_start
 
 UPDOWN_MARKETS = (
     # "the Binance 1 minute candle for BTC/USDT Sep 30 '26 11:59 PM in the ET timezone" against the one for
@@ -35,6 +35,12 @@ FLIP_MARKETS = (
     # and SOL/USDC 1-minute closes with the same timestamp on Hyperliquid
     m.FlipSpec("HYPE-SOL", "will-hype-flip-sol-by-nov-26", "HYPE 反超 SOL", "HYPE", "SOL",
                et_ms(2026, 10, 2, 4, 0, -4), et_ms(2026, 10, 31, 23, 59, -4)),
+)
+
+FLIP_DECEMBER = (
+    # "at any point between market creation and November 30, 2026, 11:59 PM ET" (EST): the HYPE/USDC and SOL/USDC 1-minute
+    # closes with the same timestamp on Hyperliquid; the window opens at the market's creation, as Predict gives it (1.132.0)
+    m.FlipSpec("HYPE-SOL-12", "will-hype-flip-sol-by-december-2026", "HYPE 反超 SOL", "HYPE", "SOL", 0, et_ms(2026, 11, 30, 23, 59, -5), from_creation=True),
 )
 
 CAP_MARKETS = (
@@ -97,6 +103,26 @@ RANGE_OCTOBER = (
                 et_ms(2026, 10, 1, 0, 0, -4), et_ms(2026, 10, 31, 23, 59, -4)),
 )
 
+RANGE_NOVEMBER = (
+    # November opens in daylight time (it ends at 02:00 on Sunday 11-01) and closes in standard time: 11-01 04:00 UTC to 12-01
+    # 04:59 UTC. Each coin keeps October's source and default direction (BTC's rules came with "final Low ≤", the others' with
+    # "final High ≥": each level's own rules still decide)
+    m.RangeSpec("BTC-HIT-11", "what-price-will-bitcoin-hit-in-november-2026", "BTCUSDT", "spot", "BTC 11月价格",
+                et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5), "down"),
+    m.RangeSpec("ETH-HIT-11", "what-price-will-ethereum-hit-in-november-2026", "ETHUSDT", "spot", "ETH 11月价格",
+                et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
+    m.RangeSpec("SOL-HIT-11", "what-price-will-solana-hit-in-november-2026", "SOLUSDT", "spot", "SOL 11月价格",
+                et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
+    # HYPEUSDT on Binance futures (October's rules linked binance.com/en/futures/HYPEUSDT)
+    m.RangeSpec("HYPE-HIT-11", "what-price-will-hyperliquid-hit-in-november-2026", "HYPEUSDT", "futures", "HYPE 11月价格",
+                et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
+)
+
+# main's tables of the long-running cards as they stood until 1.155.50, for live(NOVEMBER): the checks of those cards on a bot built as
+# the deployed one was
+NOVEMBER = {"TOUCH_MARKETS": (SOL_TOUCH, *LIVE["TOUCH_MARKETS"], BTC27_TOUCH), "FLIP_MARKETS": FLIP_DECEMBER,
+            "RANGE_MARKETS": (*RANGE_NOVEMBER, *LIVE["RANGE_MARKETS"])}
+
 STOCK_HIT_MARKETS = (
     # "any TradingView 1 minute candle for STRC between market creation and the listed date, 11:59 PM ET, has a final
     # High of at least $100" (NASDAQ:STRC); over, taken out of main in 1.112.3. The window is read from Predict: the
@@ -114,7 +140,7 @@ def install() -> None:
     and test_risk read it."""
     touch = {s.key: s for s in LIVE["TOUCH_MARKETS"]}
     ranges = {s.key: s for s in LIVE["RANGE_MARKETS"]}
-    m.TOUCH_MARKETS = (BNB_TOUCH, touch["SOL"], BTC_TOUCH, touch["ETH"])
+    m.TOUCH_MARKETS = (BNB_TOUCH, SOL_TOUCH, BTC_TOUCH, touch["ETH"])
     m.UPDOWN_MARKETS = UPDOWN_MARKETS
     m.DAILY_UPDOWN_MARKETS = ()
     m.WINDOW_UPDOWN_MARKETS = ()
@@ -124,12 +150,20 @@ def install() -> None:
     m.STOCK_HIT_MARKETS = STOCK_HIT_MARKETS
 
 
+def november() -> None:
+    """main's tables of the long-running cards as they stood until 1.155.50 (NOVEMBER), from here on in this process: for the audits'
+    suites, written on bots that listed them."""
+    for name, table in NOVEMBER.items():
+        setattr(m, name, table)
+
+
 @contextlib.contextmanager
-def live():
+def live(others: dict = {}):
     """main's own tables for the length of a with block, the suite's fixtures back after it: a bot built and asked inside
-    it runs as the deployed one does (the tables are read whenever a bot is built or lists its markets)."""
+    it runs as the deployed one does (the tables are read whenever a bot is built or lists its markets). ``others`` stand in
+    place of main's (NOVEMBER)."""
     saved = {name: getattr(m, name) for name in LIVE}
-    for name, table in LIVE.items():
+    for name, table in {**LIVE, **others}.items():
         setattr(m, name, table)
     try:
         yield

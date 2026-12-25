@@ -2289,8 +2289,7 @@ class RuleTaker:
             if why := self.protocol_problem(market):  # 1.155.36: a round on Predict's new protocol (core.PROTOCOL_WORDS): no order, told once a series (1.155.39: unless switched on)
                 w["word"] = why
                 w["probe_ms"] = now + 10 * 60_000  # (as a title that does not match: looked at again in ten minutes)
-                if text := core.protocol_skip(slug, "规则吃单", now):
-                    self.notify(text, key="predict:protocol")
+                core.protocol_skip(slug, "规则吃单", now)
                 return
             w["market"], w["listed_ms"], w["status_ms"] = market, now, now  # the listing's own read carries the status
             if str(market.get("tradingStatus") or "").upper() == "OPEN":

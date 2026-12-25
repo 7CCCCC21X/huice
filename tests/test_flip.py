@@ -182,7 +182,9 @@ async def run():
     assert not any(i["name"] == "HYPE 反超 SOL" for i in off.odds_payload()["items"])
     # 1.132.0: HYPE 反超 SOL by December — the window opens at the market's creation, as Predict gives it; until it is read
     # the card checks nothing (no scan from 1970) and suggests nothing
-    (DEC,) = retired.LIVE["FLIP_MARKETS"]
+    # (1.155.51: over since 11-30 23:59 ET, off main's table, which lists none)
+    (DEC,) = retired.FLIP_DECEMBER
+    assert retired.LIVE["FLIP_MARKETS"] == ()
     assert (DEC.key, DEC.slug, DEC.from_creation, DEC.start_ms, DEC.end_ms) == ("HYPE-SOL-12", "will-hype-flip-sol-by-december-2026", True, 0, utc(2026, 12, 1, 4, 59))
     assert DEC.window() == "市场创建时起 – 11-30 23:59 ET（北京 12-01 12:59）", DEC.window()
     dm = m.FlipMarket(m.Store(":memory:"), DEC)

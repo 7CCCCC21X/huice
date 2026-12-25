@@ -189,9 +189,10 @@ class PredictRules(unittest.IsolatedAsyncioTestCase):
         w = t.track[SLUG]
         self.assertEqual((w["word"], w["market"]), (m.PROTOCOL_WORDS, None))
         self.assertIn("规则吃单要开“新协议的场次也买”才下单", m.PROTOCOL_WORDS)
-        told = [n for n in x.notes if "Predict 新协议" in n]
-        self.assertEqual(len(told), 1)
-        self.assertIn("规则吃单要打开“新协议的场次也买”", told[0])
+        # (1.155.51: noted by its series; the owner is told by the watchdog, of all the new series in one notice — LiveBot.live_protocol_note)
+        self.assertEqual([n for n in x.notes if "Predict 新协议" in n], [])
+        self.assertEqual({stem: list(row["rounds"].items()) for stem, row in m.PROTOCOL_SKIPS.items()}, {"xau-updown-15m": [(SLUG, {"规则吃单"})]})
+        self.assertIn("规则吃单要买它们，打开“新协议的场次也买”（默认关着", m.protocol_notice(m.PROTOCOL_SKIPS))
         self.assertIn("跳过（控制台“新协议的场次也买”关着", t.protocol_line())
         clock.ms += 5_000
         await t.tick()

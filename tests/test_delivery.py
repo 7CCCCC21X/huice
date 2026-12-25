@@ -10,12 +10,16 @@ D = m.D
 class RecTelegram(m.Telegram):
     """The real queue (lock, pacing, cool-down, freshness check); the network is faked."""
     def __init__(self):
-        super().__init__("1:x"); self.sent, self.fail = [], {}
+        super().__init__("1:x"); self.sent, self.fail, self.flood, self.calls = [], {}, {}, 0
     async def call(self, method, payload=None, timeout=15):
         chat = (payload or {}).get("chat_id")
+        self.calls += 1
         if self.fail.get(chat):
             self.fail[chat] -= 1
-            raise m.RemoteError("Telegram: Too Many Requests: retry after 1", 1)
+            raise m.RemoteError("HTTP 502: Bad Gateway")
+        if self.flood.get(chat):
+            self.flood[chat] -= 1
+            raise m.RemoteError("HTTP 429: Too Many Requests: retry after 1", 1)
         self.sent.append((chat, payload["text"]))
         return True
 
@@ -133,6 +137,71 @@ async def run():
     gbot.notice("5:0", sub, "X", None); await gbot.drain_deliveries()
     assert len(gtg.sent) == 2 and "数据恢复" in gtg.sent[1][1], gtg.sent
     m.NOTICE_GRACE_SECONDS = 0
+
+    # --- 1.155.51: told to slow down (429), Telegram did not take the message: it goes out once the cool-down is over -----------
+    assert m.telegram_flood(m.RemoteError("HTTP 429: Too Many Requests: retry after 9", 9)) and m.telegram_flood(m.RemoteError("Telegram: Too Many Requests: retry after 1", 1))
+    assert not m.telegram_flood(m.RemoteError("HTTP 502: Bad Gateway")) and not m.telegram_flood(m.RemoteError("HTTP 503: x", 30))
+    assert not m.telegram_flood(m.RemoteError("HTTP 429: x")) and not m.telegram_flood(ValueError("429"))
+    assert m.Telegram.FLOOD_TRIES == 4
+    m.Telegram.CHAT_GAP = 0.01
+    ftg = RecTelegram(); fbot = m.Bot(cfg, m.Store(":memory:"), Market(cfg), ftg)
+    ftg.flood[7] = 1
+    began = time.monotonic()
+    got = await asyncio.gather(fbot.tell(7, 0, "the answer"), fbot.tell(7, 0, "the next one"), fbot.tell(8, 0, "another chat"))
+    assert got == [True, True, True] and [x for x in ftg.sent if x[0] == 7] == [(7, "the answer"), (7, "the next one")], ftg.sent  # in its place, not behind
+    assert ftg.sent[0] == (8, "another chat") and 1.0 <= time.monotonic() - began < 3.0, (ftg.sent, time.monotonic() - began)
+    # ...a price that no longer holds by then is not sent late, and what it says of "now" is of the moment it goes out
+    ftg.sent.clear(); ftg.flood[7] = 1; asked = []
+    assert not await fbot.tell(7, 0, "old", fresh=lambda: asked.append(1) or len(asked) < 3) and not ftg.sent and len(asked) == 3, (asked, ftg.sent)
+    ftg.flood[7] = 1; made = []
+    assert await fbot.tell(7, 0, "", render=lambda: made.append(1) or f"rendering {len(made)}")
+    assert ftg.sent == [(7, f"rendering {len(made)}")] and len(made) == 3, (made, ftg.sent)  # (planned, tried, sent)
+    # ...a long message: only the part it refused is sent again
+    ftg.sent.clear(); body = "\n".join(f"line {i:04d}" for i in range(500))
+    ftg.flood[7] = 1
+    assert await fbot.tell(7, 0, body) and "\n".join(text for _, text in ftg.sent) == body and len(ftg.sent) == 2, [len(x[1]) for x in ftg.sent]
+    # ...a card's edits stay in order: the last press' text is the one that stands
+    ftg.sent.clear(); ftg.flood[7] = 1
+    await asyncio.gather(ftg.edit(7, 1, "first press"), ftg.edit(7, 1, "second press"))
+    assert ftg.sent == [(7, "first press"), (7, "second press")], ftg.sent
+    # ...refused again and again: given up after FLOOD_TRIES, the reason kept
+    m.Telegram.FLOOD_TRIES = 2
+    ftg.sent.clear(); ftg.flood[7] = 5; ftg.calls = 0
+    assert not await fbot.tell(7, 0, "no luck") and ftg.calls == 2 and not ftg.sent and "429" in fbot.last_send_error, (ftg.calls, fbot.last_send_error)
+    ftg.flood[7] = 0
+    # ...any other failure once, as before: whether it was taken is not known
+    ftg.fail[7] = 1; ftg.calls = 0
+    assert not await fbot.tell(7, 0, "lost") and ftg.calls == 1 and not ftg.sent
+    # ...and a file (/samples, /export)
+    posts, real = [], m.http_multipart
+
+    async def multipart(url, fields, files, timeout=60):
+        posts.append(fields["chat_id"])
+        if len(posts) in floods:
+            raise m.RemoteError("HTTP 429: Too Many Requests: retry after 1", 1)
+        if len(posts) in others:
+            raise m.RemoteError("HTTP 502: Bad Gateway")
+        return {"ok": True}
+    m.http_multipart = multipart
+    try:
+        doc = m.Document("a.csv", b"1,2\n", "text/csv", "x")
+        m.Telegram.FLOOD_TRIES = 4
+        for floods, others, n in ((set(), set(), 1), ({1}, set(), 2)):  # taken: once, the time Telegram asked for waited out
+            posts.clear()
+            began = time.monotonic()
+            await ftg.send_document(7, 0, doc)
+            assert posts == ["7"] * n and n - 1 <= time.monotonic() - began < n, (posts, time.monotonic() - began)
+        m.Telegram.FLOOD_TRIES = 2
+        for floods, others, n in (({1, 2, 3}, set(), 2), (set(), {1}, 1)):
+            posts.clear()
+            try:
+                await ftg.send_document(7, 0, doc)
+            except m.RemoteError:
+                assert len(posts) == n, (posts, n)
+            else:
+                raise AssertionError("a file never taken passed for sent")
+    finally:
+        m.http_multipart, m.Telegram.FLOOD_TRIES, m.Telegram.CHAT_GAP = real, 4, 1.1
 
     # --- a chat Telegram refuses for good pauses its subscription instead of being retried every cycle --------------
     class GoneTelegram(RecTelegram):

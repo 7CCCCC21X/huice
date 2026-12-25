@@ -1002,21 +1002,53 @@ async def preopen_counts() -> None:
     stuck = ctl.stuck_pairs(clock.ms)
     assert len(stuck) == 12 and "分钟未结清：3 场 12 档：" in ctl.check(), ctl.check()
     told: list = []
-    ctl.notify = lambda text, key="", **kw: told.append(text)
+    takes = [True]
+    ctl.notify = lambda text, key="", **kw: told.append((key, text)) or takes[0]
     ctl.check_stuck(clock.ms)
-    assert len(told) == 3 and all("（另有 9 档同样未结清" in x for x in told), told
-    # ...the notice whole: how long, each side's state, why it was withdrawn, the mode's last problem; three of them, nobody else
-    p = stuck[0]
-    words = lambda n, why: (f"⚠️ 预挂 {p['name']} 撤单 {n} 分钟后仍未结清：up removed/down removed；{why}；最近问题：无")
-    minutes = (clock.ms - p["cancel_ms"]) // 60_000
-    many = ctl.stuck_pairs
-    for k, reason, end in ((3, "到时撤单", ""), (1, None, ""), (4, "到时撤单", "（另有 1 档同样未结清，/preopen check 查看）")):
+    # ...the notice whole, 1.155.51 one for all of them (three a minute before): how long, each side's state, why it was withdrawn, the
+    # mode's last problem; three of them by name, the rest counted
+    line = lambda p, why: (f"{p['name']}" + (f" 第 {p['level'] + 1} 档" if p.get("level") else "") + f" 撤单 {(clock.ms - p['cancel_ms']) // 60_000} 分钟后仍未结清："
+                           + "涨：已撤，成交还没核对；跌：已撤，成交还没核对" + (f"（{why}）" if why else ""))
+    end = "\n会一直自动重试。最近问题：无"
+    names = lambda rows: "\n".join("· " + line(p, p.get("reason") or "") for p in rows)
+    assert told == [("preopen:stuck", f"⚠️ 预挂有 12 档撤单很久了还没结清：\n{names(stuck[:3])}\n另有 9 档同样没结清，发 /preopen check 查看{end}")], told
+    assert {p.get("level") for p in stuck[:4]} == {0, 1, 2, 3} and " 第 2 档 撤单" in told[0][1], "the levels of a round told apart"
+    # ...not said again for the same ones for an hour; for one more, yes; again once the hour is over; a notice nobody took is not said
+    clock.ms += P.STUCK_AGAIN_MS - 1
+    ctl.check_stuck(clock.ms)
+    assert len(told) == 1
+    clock.ms += 1
+    takes[0] = False
+    ctl.check_stuck(clock.ms); ctl.check_stuck(clock.ms)
+    assert len(told) == 3, "nobody took it: asked again at the next look"
+    takes[0] = True
+    ctl.check_stuck(clock.ms); ctl.check_stuck(clock.ms)
+    assert len(told) == 4
+    many, p = ctl.stuck_pairs, stuck[0]
+    for k, reason, more in ((2, "到时撤单", ""), (3, "到时撤单", ""), (4, "到时撤单", "\n另有 1 档同样没结清，发 /preopen check 查看")):
         p["reason"] = reason
         ctl.stuck_pairs = lambda now, k=k: stuck[:k]
         told.clear()
+        ctl.stuck_told = {x["slug"] for x in stuck[:k - 1]}  # (one more than was told)
         ctl.check_stuck(clock.ms)
-        assert len(told) == min(k, 3) and told[0] == words(minutes, reason or "") + end, (told, words(minutes, reason or "") + end)
+        assert [x for _, x in told] == [f"⚠️ 预挂有 {k} 档撤单很久了还没结清：\n{names(stuck[:min(k, 3)])}{more}{end}"], told
+        ctl.check_stuck(clock.ms)
+        assert len(told) == 1 and ctl.stuck_told == {x["slug"] for x in stuck[:k]}
+    for reason in ("到时撤单", None):  # ...a single one
+        p["reason"] = reason
+        ctl.stuck_pairs, ctl.stuck_told = (lambda now: stuck[:1]), set()
+        told.clear()
+        ctl.check_stuck(clock.ms)
+        assert [x for _, x in told] == [f"⚠️ 预挂 {line(p, reason)}{end}"], told
+    ctl.stuck_pairs = lambda now: []  # ...all settled: nothing to say, and the next one is news
+    told.clear()
+    ctl.check_stuck(clock.ms)
+    assert (told, ctl.stuck_told) == ([], set())
+    ctl.stuck_pairs = lambda now: stuck[:1]
+    ctl.check_stuck(clock.ms)
+    assert len(told) == 1, "it was settled meanwhile: news again"
     ctl.stuck_pairs = many
+    clock.ms = start + 3 * 3_600_000
     # filled, waiting for the result: rounds
     for p in rows[:8]:
         for o in p["orders"].values():

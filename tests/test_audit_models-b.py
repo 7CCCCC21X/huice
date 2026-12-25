@@ -3,6 +3,8 @@ import sys, math, random, re
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
+import retired
+retired.november()  # 1.155.51: the long-running cards over since are off main's tables; this suite's bots list them
 
 
 # --- MOD-FIT-WALKFORWARD-STRIKE: /calib's proxy-fit walk-forward must price P(close > shown ref), the reference the

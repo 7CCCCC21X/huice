@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.50"
+VERSION = "1.155.51"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -84,6 +84,18 @@ def number(value: Any, label: str = "数值", *, zero_ok: bool = False) -> D:
     if not result.is_finite() or result < 0 or (result == 0 and not zero_ok):
         raise ValueError(f"{label}必须是{'非负' if zero_ok else '正'}的有限数字")
     return result
+
+
+CLOSE_PRICES = D("0.00000001"), D(100_000_000)  # 1.155.51: what a close typed in may be (close_price) — far past either end of any contract's or share's price
+
+
+def close_price(value: Any, label: str) -> D:
+    """A close typed in (/setclose, /setexchange), or one kept from before: a price, not any number. 1.155.51 (the third walk, 36):
+    1e400 was taken, and the probability page's data, /status and /prob failed whole until the right one was typed."""
+    price = number(value, label)
+    if not CLOSE_PRICES[0] <= price <= CLOSE_PRICES[1]:
+        raise ValueError(f"{label} {brief_error(str(value), 24)} 不像真的价格（只收 {fmt(CLOSE_PRICES[0])}～{fmt(CLOSE_PRICES[1])}）；没有保存，核对后再发一次")
+    return price
 
 
 def fmt(value: Any) -> str:
@@ -4626,7 +4638,7 @@ def manual_baseline(record: dict | None, now_ms: int, kind: str = "manual") -> B
     today = beijing_day(now_ms / 1000)
     if not record or record.get("valid_date") != today:
         raise ValueError(f"缺少 {today} 的{label}；请用 {command} 设置，不能沿用过期价格")
-    value = number(record.get("value"), label)
+    value = close_price(record.get("value"), label)
     until = dt.datetime.combine(dt.date.fromisoformat(today) + dt.timedelta(days=1),
                                 dt.time(), BEIJING)
     close_ms = 0
@@ -4695,8 +4707,12 @@ class Binance:
             raise RemoteError(f"币安错误 {data['code']}: {clean_error(data.get('msg', '请求失败'))}")
         return data
 
+    CLOCK_EVERY_S = 600.0   # Binance's time is asked this often...
+    CLOCK_SLOW_MS = 1000    # 1.155.51: ...an answer longer than this on its way does not set the clock (sync_clock),
+    CLOCK_AGAIN_S = 30.0    # and is asked for again this much later
+
     async def sync_clock(self) -> None:
-        if time.monotonic() - self.clock_checked < 600:
+        if time.monotonic() - self.clock_checked < self.CLOCK_EVERY_S:
             return
         start = int(time.time() * 1000)
         data = await self.get("/fapi/v1/time")
@@ -4705,6 +4721,14 @@ class Binance:
             server = int(data["serverTime"])
         except (KeyError, TypeError, ValueError):
             raise ValueError("币安服务器时间格式异常") from None
+        if end - start > self.CLOCK_SLOW_MS:
+            # 1.155.51 (the third walk, 38): the middle of the wait stood for the moment of the server's stamp, however long the wait:
+            # an answer 6 s on its way back set the clock 3 s late for ten minutes, and every withdrawal at its time with it. The stamp is
+            # from somewhere between the two ends: all it says is that the offset is within [server - end, server - start]. The one in
+            # use stands while it is (the machine's own clock at a start: 0), else it goes to the nearer end; a quicker answer is asked for soon.
+            self.offset_ms = min(max(self.offset_ms, server - end), server - start)
+            self.clock_checked = time.monotonic() - self.CLOCK_EVERY_S + self.CLOCK_AGAIN_S
+            return
         self.offset_ms = server - ((start + end) // 2)
         self.clock_checked = time.monotonic()
 
@@ -7247,6 +7271,8 @@ class CnIndex:
                     and dt.time(9, 30) <= local.time() < dt.time(15, 0))
         if local.date() in holidays or local.weekday() >= 5:
             return "休市"
+        if local.time() < dt.time(9, 30):  # 1.155.51: 已收盘 stood there all morning, the opening auction's price moving beside it
+            return "未开盘" if local.time() < dt.time(9, 15) else "集合竞价"
         return "交易中" if open_now else "已收盘"
 
     def line(self, now_ms: int, style: str, holidays: frozenset) -> str:
@@ -9873,14 +9899,15 @@ def category_record(data: Any) -> bool:
 # or could never settle (signed for the legacy exchange, while the market's positions live on the new one). So a round on the new
 # protocol is passed over by every real-order path — the pre-open mode (preopen.candidate_problem), the rule-taker (rules.py) and
 # the model trader (LiveBot.live_room, live_send_block) — and build_order refuses its tokens whoever asks; the owner is told once a
-# series (protocol_skip), /preopen and /diag name the series and the rounds. The owner's choice of 12-18 ("先做提醒和跳过"): no
-# support for the new protocol yet.
+# series (protocol_notice: LiveBot.live_protocol_note), /preopen and /diag name the series and the rounds. The owner's choice of
+# 12-18 ("先做提醒和跳过"): no support for the new protocol yet.
 PREDICT_PROTOCOL = "PREDICT"
 PROTOCOL_KEEP = 20_000            # categories (and new-protocol outcome tokens) remembered; past it the oldest half let go
 PROTOCOL_ROUNDS_KEEP = 500        # a series' passed-over rounds kept by name (past it the oldest counted, not kept)
 PROTOCOLS: dict[str, str] = {}    # category slug -> the protocol its markets trade on, as its latest read stated it
 PROTOCOL_TOKENS: dict[str, str] = {}  # an outcome token (onChainId / positionId) of a new-protocol market -> its category's slug
-PROTOCOL_SKIPS: dict[str, dict] = {}  # series (a round's slug less its start) -> the rounds passed over: first_ms, last_ms, slug, rounds {slug: {who}}, gone
+PROTOCOL_SKIPS: dict[str, dict] = {}  # series (a round's slug less its start) -> the rounds passed over: first_ms, last_ms, slug, name, rounds {slug: {who}}, gone
+PROTOCOL_SERIES_SHOWN = 40        # series named in the owner's notice at the most (protocol_notice)
 PROTOCOL_WORDS = ("新协议场次：Predict 12-17 起新市场陆续改走新的“Predict 协议”（新的下单接口和签名），这一场跳过"
                   "（预挂要在控制台开“新协议的场次也挂”、规则吃单要开“新协议的场次也买”才下单；原策略还不会在新协议上下单）")  # (1.155.38: the pre-open mode can, switched on; 1.155.39: the rule taker too)
 
@@ -9929,36 +9956,53 @@ def token_protocol_refusal(token: Any) -> str:
 
 
 def protocol_series(slug: str) -> str:
-    """A round's series: its slug less the start time at its end (btc-updown-15m-1797640200 → btc-updown-15m)."""
+    """A round's series: its slug less the start time at its end (btc-updown-15m-1797640200 → btc-updown-15m) or, 1.155.51, the date
+    (…-up-or-down-on-december-28-2026, …-december-28-2026-3am-et: a daily card's every day was a series of its own, told by itself)."""
+    if dated := re.search(r"-(?:" + "|".join(MONTHS) + r")(?:-\d{1,2})?(?:-\d{4})?(?:-\d{1,2}(?:am|pm)-et)?$", str(slug)):
+        return str(slug)[:dated.start()]
     head, _, tail = str(slug).rpartition("-")
     return head if head and tail.isdigit() else str(slug)
 
 
 def protocol_series_name(slug: str) -> str:
     """The series a round belongs to, by its pre-open card's name where it has one (BTC-15M), else by its slug's stem."""
-    return next((card.key for card in preopen_cards() if card.start_of(slug) is not None), protocol_series(slug))
+    return next((card.key for card in preopen_cards() if card.start_of(slug) is not None), protocol_series(slug).removesuffix("-on").removesuffix("-in"))
 
 
-def protocol_skip(slug: str, who: str, now_ms: int | None = None) -> str:
-    """A round on the new protocol that a trader (``who``: 预挂 / 规则吃单 / 原策略) passed over, kept by its series: the owner's notice
-    the first time a series is passed over, else "" (a series is told once a process; /preopen and /diag keep naming it)."""
+def protocol_skip(slug: str, who: str, now_ms: int | None = None, name: str = "") -> None:
+    """A round on the new protocol that a trader (``who``: 预挂 / 规则吃单 / 原策略) passed over, kept by its series (``name``: the card's
+    own, where it has no pre-open card): the owner is told of a series once (LiveBot.live_protocol_note), /preopen and /diag keep naming it."""
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     stem = protocol_series(slug)
     row = PROTOCOL_SKIPS.get(stem)
-    first = row is None
-    if first:
-        row = PROTOCOL_SKIPS[stem] = {"first_ms": now_ms, "last_ms": now_ms, "slug": str(slug), "rounds": {}, "gone": 0}
+    if row is None:
+        row = PROTOCOL_SKIPS[stem] = {"first_ms": now_ms, "last_ms": now_ms, "slug": str(slug), "name": "", "rounds": {}, "gone": 0}
+    row["name"] = row["name"] or str(name)
     row["rounds"].setdefault(str(slug), set()).add(str(who))
     row["last_ms"] = max(int(row["last_ms"]), now_ms)
     if len(row["rounds"]) > PROTOCOL_ROUNDS_KEEP:
         row["rounds"].pop(next(iter(row["rounds"])))
         row["gone"] += 1
-    if not first:
-        return ""
-    return (f"⚠️ Predict 新协议：{protocol_series_name(slug)} 有场次改走 Predict 12-17 上线的新协议了（第一场 {slug}）。"
-            "这个系列走新协议的场次：原策略还不会下单，跳过；预挂要在控制台打开“新协议的场次也挂”、规则吃单要打开“新协议的场次也买”才下单"
-            "（默认都关，开之前先发 /live approve 授权）；"
-            "旧协议的场次照常。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+
+
+def protocol_row_name(row: dict) -> str:
+    """A passed-over series as the owner knows it: its pre-open card's name (BTC-15M), the card's (恒生指数), else its slug's stem."""
+    carded = any(card.start_of(row["slug"]) is not None for card in preopen_cards())
+    return protocol_series_name(row["slug"]) if carded or not row.get("name") else row["name"]
+
+
+def protocol_notice(stems: Iterable[str]) -> str:
+    """1.155.51 (the third walk-through, 34): the owner's one notice of these series' first rounds on the new protocol — Predict moves many
+    series at once, and each was a message of its own (twenty-two in half a minute), all of them again after every restart."""
+    rows = [PROTOCOL_SKIPS[stem] for stem in stems]
+    names = list(dict.fromkeys(protocol_row_name(row) for row in rows))
+    by = {who for row in rows for whos in row["rounds"].values() for who in whos}
+    how = "；".join(words for who, words in (("预挂", "预挂要挂它们，在控制台打开“新协议的场次也挂”"), ("规则吃单", "规则吃单要买它们，打开“新协议的场次也买”"),
+                                             ("原策略", "原策略还不会在新协议上下单")) if who in by)
+    return (f"⚠️ Predict 新协议：{'、'.join(names[:PROTOCOL_SERIES_SHOWN])}" + (f" 等 {len(names)} 个系列" if len(names) > PROTOCOL_SERIES_SHOWN else "")
+            + f" 有场次改走 Predict 12-17 上线的新协议了（{'第一场' if len(rows) == 1 else '比如'} {rows[0]['slug']}）。走新协议的场次先跳过，不下单；旧协议的场次照常。\n"
+            + how + ("（默认关着，打开之前先发 /live approve 授权）" if by & {"预挂", "规则吃单"} else "")
+            + "。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
 
 
 def protocol_skips(who: str = "") -> list[tuple[str, int]]:
@@ -9967,7 +10011,7 @@ def protocol_skips(who: str = "") -> list[tuple[str, int]]:
     for row in sorted(PROTOCOL_SKIPS.values(), key=lambda r: -int(r["last_ms"])):
         n = sum(1 for whos in row["rounds"].values() if not who or who in whos) + (int(row["gone"]) if not who else 0)
         if n:
-            out.append((protocol_series_name(row["slug"]), n))
+            out.append((protocol_row_name(row), n))
     return out
 
 
@@ -12288,14 +12332,8 @@ class TouchSpec:
 
 
 TOUCH_MARKETS = (
-    TouchSpec("SOL", "will-solana-hit-60-or-140-first", "SOLUSDT", D("60"), D("140"),
-              int(dt.datetime(2026, 3, 12, 13, 27, 8, 415000, tzinfo=dt.timezone.utc).timestamp() * 1000)),
     # window opens at the market's creation (from Predict; the rules give no date)
     TouchSpec("ETH", "will-ethereum-hit-1k-or-3k-first", "ETHUSDT", D("1000"), D("3000")),
-    # "between November 5th 2026 at 9:00 AM ET and May 5th, 2027 at 11:59 PM ET" (EST, then EDT): Binance BTC/USDT 1-minute
-    # High / Low; neither hit → 50/50. Its own key: the earlier BTC 70k/90k (Aug 25 – Oct 25) stays "BTC" in TOUCH_SETTLED (1.132.0)
-    TouchSpec("BTC-2027", "will-btc-hit-70000-or-90000-first-before-may-6-2027", "BTCUSDT", D("70000"), D("90000"),
-              et_ms(2026, 11, 5, 9, 0, -5), et_ms(2027, 5, 5, 23, 59, -4), -4, fixed_start=True),
 )
 # Touch markets no longer listed: no card, no book, no trading. Kept only so that a trade bought on one is still settled
 # on Predict's result, whose outcome names ("$700" / "$900") are read against the market's two lines (touch_spec).
@@ -12317,6 +12355,14 @@ TOUCH_SETTLED = (
     # US stock's touch market — the suites list this one again as its fixture)
     TouchSpec("NVDA-2027", "will-nvidia-nvda-stock-hit-160-or-210-first", "NVDA", D("160"), D("210"), 0,
               et_ms(2027, 4, 30, 23, 59, -4), -4, stock=True),
+    # 1.155.51: decided and taken off the page (the owner, 12-25). SOL fell to $60 on 12-04 (its low that day 52.00, never 140 since
+    # the market's creation, 2026-03-12), its 12-31 deadline still ahead; BTC to $70,000 on 11-13 (67,568, never 90,000):
+    TouchSpec("SOL", "will-solana-hit-60-or-140-first", "SOLUSDT", D("60"), D("140"),
+              int(dt.datetime(2026, 3, 12, 13, 27, 8, 415000, tzinfo=dt.timezone.utc).timestamp() * 1000)),
+    # ..."between November 5th 2026 at 9:00 AM ET and May 5th, 2027 at 11:59 PM ET" (EST, then EDT): Binance BTC/USDT 1-minute
+    # High / Low; neither hit → 50/50. Its own key: the earlier BTC 70k/90k (Aug 25 – Oct 25) is "BTC" above (1.132.0)
+    TouchSpec("BTC-2027", "will-btc-hit-70000-or-90000-first-before-may-6-2027", "BTCUSDT", D("70000"), D("90000"),
+              et_ms(2026, 11, 5, 9, 0, -5), et_ms(2027, 5, 5, 23, 59, -4), -4, fixed_start=True),
 )
 
 
@@ -14909,12 +14955,9 @@ class FlipSpec:
                 f"{stamp(self.end_ms, seconds=False)}）")
 
 
-FLIP_MARKETS: tuple[FlipSpec, ...] = (
-    # "at any point between market creation and November 30, 2026, 11:59 PM ET" (EST): the HYPE/USDC and SOL/USDC 1-minute
-    # closes with the same timestamp on Hyperliquid; the window opens at the market's creation, as Predict gives it (1.132.0).
-    # Its own key: the October one (will-hype-flip-sol-by-nov-26, "HYPE-SOL") ended 10-31; tests/retired.py keeps its line
-    FlipSpec("HYPE-SOL-12", "will-hype-flip-sol-by-december-2026", "HYPE 反超 SOL", "HYPE", "SOL", 0, et_ms(2026, 11, 30, 23, 59, -5), from_creation=True),
-)
+# None listed now: HYPE 反超 SOL by October ("HYPE-SOL") and by December ("HYPE-SOL-12", ended 11-30 23:59 ET, taken off in 1.155.51) are over;
+# tests/retired.py keeps their lines, each an example of its kind (a window the rules date, one that opens at the market's creation)
+FLIP_MARKETS: tuple[FlipSpec, ...] = ()
 
 
 def short_price(value: D | None) -> str:
@@ -15779,20 +15822,8 @@ class RangeSpec:
 
 
 RANGE_MARKETS = (
-    # "from 00:00 AM ET on the first day to 11:59 PM ET on the last", Binance 1m candles. November opens in daylight time
-    # (it ends at 02:00 on Sunday 11-01) and closes in standard time: 11-01 04:00 UTC to 12-01 04:59 UTC. The October
-    # ladders of the same four coins ended 10-31 23:59 ET (tests/retired.py keeps their lines); each coin keeps October's
-    # source and default direction (BTC's rules came with "final Low ≤", the others' with "final High ≥": each level's
-    # own rules still decide)
-    RangeSpec("BTC-HIT-11", "what-price-will-bitcoin-hit-in-november-2026", "BTCUSDT", "spot", "BTC 11月价格",
-              et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5), "down"),
-    RangeSpec("ETH-HIT-11", "what-price-will-ethereum-hit-in-november-2026", "ETHUSDT", "spot", "ETH 11月价格",
-              et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
-    RangeSpec("SOL-HIT-11", "what-price-will-solana-hit-in-november-2026", "SOLUSDT", "spot", "SOL 11月价格",
-              et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
-    # HYPEUSDT on Binance futures (October's rules linked binance.com/en/futures/HYPEUSDT)
-    RangeSpec("HYPE-HIT-11", "what-price-will-hyperliquid-hit-in-november-2026", "HYPEUSDT", "futures", "HYPE 11月价格",
-              et_ms(2026, 11, 1, 0, 0, -4), et_ms(2026, 11, 30, 23, 59, -5)),
+    # (the monthly ladders of BTC, ETH, SOL and HYPE, October's and November's, are over: tests/retired.py keeps their lines, each an
+    # example for the next month's — November's, ended 11-30 23:59 ET, taken off in 1.155.51)
     # "between November 24, 2025, 14:00 and December 31, 2026, 23:59 in the ET timezone" (EST at both ends), a High at or
     # over the level: the whole of 2026 on one card
     RangeSpec("BTC-HIT-2027", "what-price-will-bitcoin-hit-before-2027", "BTCUSDT", "spot", "BTC 2027前价格",
@@ -18508,7 +18539,7 @@ def path_family(p: Mapping) -> tuple:
     hedge each other; two families do not, each counts at its own worst (group_worst_case), as two settlement events do
     (event_of). Until now every path-decided position of a driver shared one path, and that path could not tell them
     apart: a first-touch market's own lines are not among its levels (any rise counted as the high line reached first),
-    and a level counted as touched whatever its ladder's window. BTCUSDT carries BTC 先触 70k/90k, BTC 11月价格 and BTC
+    and a level counted as touched whatever its ladder's window. BTCUSDT carried BTC 先触 70k/90k, BTC 11月价格 and BTC
     2027前价格: 「90k」 with No on 11月 ↑ $85k read as hedged (worst $0) — a rise to 85k and then a fall through 70k
     loses both; 「70k」 with No on ↓ $75k likewise (down to 75k, then up through 90k); Yes on 11月 ↑ $100k with No on
     2027前 ↑ $100k read as a sure gain — no 100k in November and 100k in December loses both. SIM_GROUP_USD (on paper
@@ -25906,6 +25937,11 @@ def chat_gone(error: BaseException) -> str:
     return next((reason for reason in CHAT_GONE if reason in text), "")
 
 
+def telegram_flood(error: BaseException) -> bool:
+    """Whether Telegram refused a request only for the pace (429, with how long to wait): not taken, to be sent again then."""
+    return getattr(error, "retry_after", 0) > 0 and ("429" in str(error) or "too many requests" in str(error).lower())
+
+
 class StaleMessage(Exception):
     """A queued message whose data went stale while it waited to be sent: dropped, never delivered late."""
 
@@ -25917,6 +25953,7 @@ class Telegram:
     CHAT_GAP = 1.1    # seconds between two messages to the same chat (Telegram allows about one per second there)
     GLOBAL_GAP = 0.1  # seconds between any two messages (Telegram's overall limit is about 30 per second)
     PARALLEL = 4      # requests in flight at once: one chat's slow or hanging sendMessage never holds the others' back
+    FLOOD_TRIES = 4   # a message Telegram answers 429 (told to slow down: not taken) goes out again after its cool-down, this many times in all
 
     def __init__(self, token: str):
         self.root = f"https://api.telegram.org/bot{token}/"
@@ -25941,7 +25978,8 @@ class Telegram:
         next send slot; the request itself runs outside it, up to PARALLEL at a time, so one chat's send that hangs
         for its 15-second timeout does not stall every other chat's alerts, command replies and card edits behind it.
         A message with a freshness check is re-validated after the wait, right before it is sent (StaleMessage when its
-        data no longer holds); one with a renderer is rebuilt then."""
+        data no longer holds); one with a renderer is rebuilt then. 1.155.51 (the third walk-through): one Telegram answers 429 is
+        sent again once the cool-down is over, in its place among the chat's messages — a command was carried out and its answer lost."""
         if self.shut:
             raise RemoteError(TELEGRAM_SHUT)
         chat = payload.get("chat_id")
@@ -25949,26 +25987,28 @@ class Telegram:
             self.chat_locks = {c: lock for c, lock in self.chat_locks.items() if lock.locked()}
             self.chat_next = {c: t for c, t in self.chat_next.items() if t > time.monotonic()}
         async with self.chat_locks.setdefault(chat, asyncio.Lock()):
-            await asyncio.sleep(max(0, self.chat_next.get(chat, 0) - time.monotonic()))
-            async with self.lock:  # reserve the slot; the wait for it happens with the lock released
-                slot = max(self.next_send, time.monotonic())
-                self.next_send = slot + self.GLOBAL_GAP
-            await asyncio.sleep(max(0, slot - time.monotonic()))
-            async with self.sends:
-                check = SEND_CHECK.get()  # right before the request goes out, after every wait
-                if check is not None and not check():
-                    raise StaleMessage("排队等待发送期间数据已失效，未发送")
-                render = SEND_RENDER.get()
-                if render is not None and "text" in payload:
-                    payload = {**payload, "text": split_text(render(), html_mode=payload.get("parse_mode") == "HTML")[0]}
-                    SEND_RENDER.set(None)
-                try:
-                    return await self.call(method, payload)
-                except RemoteError as error:
-                    self.chat_next[chat] = time.monotonic() + max(self.CHAT_GAP, error.retry_after)
-                    raise
-                finally:
-                    self.chat_next[chat] = max(self.chat_next.get(chat, 0), time.monotonic() + self.CHAT_GAP)
+            render = SEND_RENDER.get()
+            for left in range(self.FLOOD_TRIES - 1, -1, -1):
+                await asyncio.sleep(max(0, self.chat_next.get(chat, 0) - time.monotonic()))
+                async with self.lock:  # reserve the slot; the wait for it happens with the lock released
+                    slot = max(self.next_send, time.monotonic())
+                    self.next_send = slot + self.GLOBAL_GAP
+                await asyncio.sleep(max(0, slot - time.monotonic()))
+                async with self.sends:
+                    check = SEND_CHECK.get()  # right before the request goes out, after every wait
+                    if check is not None and not check():
+                        raise StaleMessage("排队等待发送期间数据已失效，未发送")
+                    if render is not None and "text" in payload:
+                        payload = {**payload, "text": split_text(render(), html_mode=payload.get("parse_mode") == "HTML")[0]}
+                        SEND_RENDER.set(None)
+                    try:
+                        return await self.call(method, payload)
+                    except RemoteError as error:
+                        self.chat_next[chat] = time.monotonic() + max(self.CHAT_GAP, error.retry_after)
+                        if not left or not telegram_flood(error):
+                            raise
+                    finally:
+                        self.chat_next[chat] = max(self.chat_next.get(chat, 0), time.monotonic() + self.CHAT_GAP)
 
     async def send(self, chat: int, thread: int, text: str, reply_markup: dict | None = None,
                    parse_mode: str | None = None) -> None:
@@ -26011,7 +26051,14 @@ class Telegram:
         doc = await document_fit(doc)
         fields = {"chat_id": str(chat), **({"message_thread_id": str(thread)} if thread else {}),
                   **({"caption": doc.caption[:1024]} if doc.caption else {})}
-        data = await http_multipart(self.root + "sendDocument", fields, {"document": (doc.filename, doc.data, doc.mime)}, DOCUMENT_TIMEOUT_S)
+        for left in range(self.FLOOD_TRIES - 1, -1, -1):  # (1.155.51: as paced)
+            try:
+                data = await http_multipart(self.root + "sendDocument", fields, {"document": (doc.filename, doc.data, doc.mime)}, DOCUMENT_TIMEOUT_S)
+                break
+            except RemoteError as error:
+                if not left or not telegram_flood(error):
+                    raise
+                await asyncio.sleep(error.retry_after)
         if not isinstance(data, dict) or not data.get("ok"):
             msg = data.get("description", "未知错误") if isinstance(data, dict) else "响应格式异常"
             raise RemoteError(f"Telegram: {clean_error(msg)}")
@@ -26389,7 +26436,7 @@ def parse_close_entries(raw: str, now_ms: int, command: str = "/setclose") -> li
     for tokens in entries:
         if len(tokens) < 2:
             raise ValueError(usage)
-        alias, value = tokens[0], number(tokens[1], f"{tokens[0]} 价格")
+        alias, value = tokens[0], close_price(tokens[1], f"{tokens[0]} 价格")
         tail, rest = parse_close_tail(tokens[2:], default, now_ms)
         if rest:
             raise ValueError(f"无法识别「{' '.join(rest)}」\n{usage}")
@@ -30877,31 +30924,7 @@ class Bot:
         items, hidden = [], 0
         for title, odds in (self.odds_items(now_ms) if self.config.probability else []):
             name, _, symbol = title.partition("｜")
-            base = {"name": name, "symbol": symbol, "group": "contract" if symbol else "index"}
-            book = self.predict_payload(title, odds, now_ms)
-            if book:
-                base["predict"] = book
-            market = self.item_market(title)
-            if market:
-                holidays = self.config.holidays.get(market, frozenset())
-                if auction_running(market, now_ms, holidays):
-                    base["auction"] = (auction_window(market, now_ms) or AUCTIONS[market])[2]
-                elif state := session_state(market, now_ms, holidays):
-                    base["trading"] = state
-            if isinstance(odds, str):
-                target = self.predict_day(title, now_ms)
-                items.append({**base, "missing": odds, **(day_fields(target, now_ms) if target else {})})
-                continue
-            close_ms, close_label = self.target_close(title, odds.target)
-            ref_day = re.search(r"\b\d\d-\d\d\b", odds.ref_note)
-            items.append({
-                **base, **day_fields(odds.target, now_ms), "ref_day": ref_day.group(0) if ref_day else "",
-                "ref_rel": ref_relative(ref_day.group(0) if ref_day else "", odds.target, now_ms),
-                "target": odds.target.strftime("%m-%d"), "unit": odds.unit or self.card_currency(symbol),
-                "close_ms": close_ms, "close_label": close_label, "ref_note": odds.ref_note,
-                "sigma_daily": odds.sigma_daily, "sigma_note": odds.sigma_note,
-                **self.odds_numbers(title, name, odds),
-            })
+            items.append(self.safe_card(name, symbol, "contract" if symbol else "index", self.odds_card, title, odds, now_ms))
         if self.config.touch:  # one broken card must not take the whole page down with it
             items.extend(self.safe_card(f"{t.spec.symbol.removesuffix('USDT')} 先触", t.spec.key, t.GROUP, self.touch_payload, t, now_ms)
                          for t in self.touches.values())
@@ -30951,6 +30974,35 @@ class Bot:
                          if self.config.probability else "概率功能已关闭（PROBABILITY=off）。")
                         + (f"｜没有策略在做的 15 分钟 / 5 分钟涨跌卡 {hidden} 张没显示（控制台“没人做的 15 分钟 / 5 分钟涨跌卡”选“跟并显示”恢复）。" if hidden else "")}
 
+    def odds_card(self, title: str, odds: CloseOdds | str, now_ms: int) -> dict:
+        """A daily card's entry of data.json (1.155.51: under safe_card as every other card's: one that could not be built — a
+        figure no price could be — took the whole page's data with it)."""
+        name, _, symbol = title.partition("｜")
+        base = {"name": name, "symbol": symbol, "group": "contract" if symbol else "index"}
+        book = self.predict_payload(title, odds, now_ms)
+        if book:
+            base["predict"] = book
+        market = self.item_market(title)
+        if market:
+            holidays = self.config.holidays.get(market, frozenset())
+            if auction_running(market, now_ms, holidays):
+                base["auction"] = (auction_window(market, now_ms) or AUCTIONS[market])[2]
+            elif state := session_state(market, now_ms, holidays):
+                base["trading"] = state
+        if isinstance(odds, str):
+            target = self.predict_day(title, now_ms)
+            return {**base, "missing": odds, **(day_fields(target, now_ms) if target else {})}
+        close_ms, close_label = self.target_close(title, odds.target)
+        ref_day = re.search(r"\b\d\d-\d\d\b", odds.ref_note)
+        return {
+            **base, **day_fields(odds.target, now_ms), "ref_day": ref_day.group(0) if ref_day else "",
+            "ref_rel": ref_relative(ref_day.group(0) if ref_day else "", odds.target, now_ms),
+            "target": odds.target.strftime("%m-%d"), "unit": odds.unit or self.card_currency(symbol),
+            "close_ms": close_ms, "close_label": close_label, "ref_note": odds.ref_note,
+            "sigma_daily": odds.sigma_daily, "sigma_note": odds.sigma_note,
+            **self.odds_numbers(title, name, odds),
+        }
+
     def odds_numbers(self, title: str, name: str, odds: CloseOdds) -> dict:
         """A daily card's figures that move with every quote: shared by data.json and the event stream (live.json), so
         the page can patch a card's headline in place between full answers."""
@@ -30979,10 +31031,8 @@ class Bot:
             key = self.predict_key(title)
             book = self.daily_book(key, odds)[0] if self.config.predict and self.predict.slugs.get(key) else None
             market = {"market_id": str(book.market_id) if book is not None and book.market_id not in (None, "") else ""}
-            if isinstance(odds, str):
-                items.append({"name": name, "symbol": symbol, **market, "missing": odds})
-            else:
-                items.append({"name": name, "symbol": symbol, **market, **self.odds_numbers(title, name, odds)})
+            card = {"missing": odds} if isinstance(odds, str) else self.safe_card(name, symbol, "contract" if symbol else "index", self.odds_numbers, title, name, odds)
+            items.append({"name": name, "symbol": symbol, **market, **{k: v for k, v in card.items() if k != "group"}})
         return {"server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）", "items": items}
 
     def safe_card(self, name: str, key: str, group: str, build: Any, *args: Any) -> dict:
@@ -36990,7 +37040,13 @@ class Bot:
         if off:
             if not args[:-1]:  # (1.155.50: it answered 默认 没有单独的门槛，无需取消)
                 return "ℹ️ 默认门槛取消不了，只能改（/edge 6）。不想收优势提醒：这里的提醒全停发 /pause，只关优势提醒在部署变量里设 EDGE_ALERT=off。\n" + self.edge_text()
-            key, name = self.edge_target(args[:-1], bars)  # also a bar saved under the level as typed (never matched a card)
+            try:
+                key, name = self.edge_target(args[:-1], bars)  # also a bar saved under the level as typed (never matched a card)
+            except ValueError:  # 1.155.51: one set on a card the page has no more (its market over): by the name it was saved under, or its code
+                typed = " ".join(args[:-1]).lower()
+                key, name = next(((k, said) for k, said in names.items() if k in bars and typed in (str(said).lower(), k.partition(":")[2].replace("|", " ").lower())), ("", ""))
+                if not key:
+                    raise
             if key not in bars:
                 return f"ℹ️ {name} 没有单独的门槛，无需取消。\n" + self.edge_text()
             bars.pop(key, None); names.pop(key, None)
@@ -37851,13 +37907,14 @@ class Bot:
             if odds is None or (named is not None and title not in named):
                 continue
             lines.append("\n" + bold(f"📍 {title}"))
-            rows = odds.detail() if isinstance(odds, CloseOdds) else [f"概率暂缺：{odds}"]
             key = self.predict_key(title)
-            if key in self.predict.slugs:
-                book, why = self.daily_book(key, odds)
-                rows += book_lines(book, why or self.predict.errors.get(key, ""), odds, now_ms, "",
-                                   self.edge_costs(), self.config.predict_min_edge)
-            lines.extend(tree(rows))
+            with self.card_guard("概率详情", key, title.partition("｜")[0]) as look:  # 1.155.51: its own error, not the whole answer's
+                rows = odds.detail() if isinstance(odds, CloseOdds) else [f"概率暂缺：{odds}"]
+                if key in self.predict.slugs:
+                    book, why = self.daily_book(key, odds)
+                    rows += book_lines(book, why or self.predict.errors.get(key, ""), odds, now_ms, "",
+                                       self.edge_costs(), self.config.predict_min_edge)
+            lines.extend(tree([f"⚠️ 这张卡写不出来（{look.why}）"] if look.why else rows))
         lines.append("\n⚠️ 目标日跳过周末和已配置的交易所假期（HOLIDAYS_*），每个假日按半天方差计入；σ 为历史估计；代理与结算标的之间有基差。")
         return Reply("\n".join(lines), html=True)
 
@@ -37950,15 +38007,16 @@ class Bot:
             if age > self.config.max_age or now_ms >= base.valid_until_ms:
                 lines.append("└ ⚠️ 缓存已过期，等待有效的新行情/基准；不应据此判断当前涨跌")
                 continue
-            change = percent(quote.price, base.value)
-            rows = [quote.price_row(now_ms),
-                    f"基准 {fmt(base.value)}（{baseline_brief(base)}）→ {pct_text(change, style, strong=True, digits=3)}"]
-            for kind in REFERENCE_KINDS:
-                rows.extend(self.reference_status(kind, symbol, quote.price, now_ms))
-            if symbol in self.config.hl_tickers:
-                rows.append(self.hl_line(symbol, quote.price))
-            rows.append(self.odds_row(self.contract_odds(symbol, quote.price, now_ms, source=quote.source)))
-            lines.extend(tree(rows))
+            with self.card_guard("状态", symbol, NAMES.get(symbol, symbol)) as look:  # 1.155.51: its own error, not the whole answer's
+                change = percent(quote.price, base.value)
+                rows = [quote.price_row(now_ms),
+                        f"基准 {fmt(base.value)}（{baseline_brief(base)}）→ {pct_text(change, style, strong=True, digits=3)}"]
+                for kind in REFERENCE_KINDS:
+                    rows.extend(self.reference_status(kind, symbol, quote.price, now_ms))
+                if symbol in self.config.hl_tickers:
+                    rows.append(self.hl_line(symbol, quote.price))
+                rows.append(self.odds_row(self.contract_odds(symbol, quote.price, now_ms, source=quote.source)))
+            lines.extend(tree([f"⚠️ 这张卡写不出来（{look.why}）"] if look.why else rows))
         used = tuple(dict.fromkeys(STOCK_MARKETS[t.market].currency for t in self.config.tickers.values()))
         lines.append("\n💱 " + self.fx.summary(used or ("CNY", "HKD", "KRW")))
         lines.append("仅价格提醒；不会自动撤单/交易。")
@@ -38868,8 +38926,10 @@ class Bot:
         if self.config.touch:
             jobs.append(("先触市场", lambda: self.refresh_touch(now())))
             jobs.append(("涨跌市场", lambda: self.refresh_updown(now())))
-            jobs.append(("反超市场", lambda: self.refresh_flip(now())))
-            jobs.append(("市值阶梯", lambda: self.refresh_caps(now())))
+            if self.flips:  # (1.155.51: a kind with no card listed has no job, and no line in /diag saying it went well)
+                jobs.append(("反超市场", lambda: self.refresh_flip(now())))
+            if self.caps:
+                jobs.append(("市值阶梯", lambda: self.refresh_caps(now())))
             jobs.append(("价格阶梯", lambda: self.refresh_ranges(now())))
         if self.config.sim and self.config.predict:
             jobs.append(("模拟交易", lambda: self.sim_step(now())))

@@ -4,17 +4,17 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 import retired  # 1.95.0: the October ladders left main's table when their window ended; they stay this suite's examples
 D = m.D
-LIVE = retired.LIVE["RANGE_MARKETS"]  # what main lists: the four November ladders and the two "before 2027"
+LIVE = retired.LIVE["RANGE_MARKETS"]  # what main lists: the two "before 2027" (1.155.51: November's four over too, retired.RANGE_NOVEMBER)
 retired.install()
 BTC, ETH, SOL, HYPE, BTC27, ZEC27 = m.RANGE_MARKETS
 H = 3_600_000
 utc = lambda *a: int(dt.datetime(*a, tzinfo=dt.timezone.utc).timestamp() * 1000)
 
 # --- the table main runs with. 1.95.0: the October ladders ended 10-31 23:59 ET and were taken out, as every market whose
-# window is over, ETH's November ladder taking its October one's place; 1.96.0: BTC's, SOL's and HYPE's November ones too
-NOV = LIVE[:4]
+# window is over, November's taking their place (1.95.0 / 1.96.0) until they ended 11-30 23:59 ET (out in 1.155.51)
+NOV = retired.RANGE_NOVEMBER
 BTC11, ETH11, SOL11, HYPE11 = NOV
-assert [s.key for s in LIVE] == ["BTC-HIT-11", "ETH-HIT-11", "SOL-HIT-11", "HYPE-HIT-11", "BTC-HIT-2027", "ZEC-HIT-2027"] and LIVE[4:] == (BTC27, ZEC27)
+assert LIVE == (BTC27, ZEC27) and [s.key for s in LIVE] == ["BTC-HIT-2027", "ZEC-HIT-2027"] and [s.key for s in NOV] == ["BTC-HIT-11", "ETH-HIT-11", "SOL-HIT-11", "HYPE-HIT-11"]
 assert [s.slug for s in NOV] == [f"what-price-will-{c}-hit-in-november-2026" for c in ("bitcoin", "ethereum", "solana", "hyperliquid")]
 assert [(s.symbol, s.venue) for s in NOV] == [("BTCUSDT", "spot"), ("ETHUSDT", "spot"), ("SOLUSDT", "spot"), ("HYPEUSDT", "futures")]
 assert [s.name for s in NOV] == ["BTC 11月价格", "ETH 11月价格", "SOL 11月价格", "HYPE 11月价格"]
@@ -24,7 +24,7 @@ assert [s.default_dir for s in NOV] == ["down", "up", "up", "up"]  # as each coi
 assert ETH11.start_ms == utc(2026, 11, 1, 4, 0) and ETH11.end_ms == utc(2026, 12, 1, 4, 59) and ETH11.start_ms % H == 0
 assert all((s.start_ms, s.end_ms) == (ETH11.start_ms, ETH11.end_ms) for s in NOV)
 assert ETH11.label(ETH11.start_ms) == "11-01 00:00 ET（北京 11-01 12:00）" and ETH11.label(ETH11.end_ms) == "11-30 23:59 ET（北京 12-01 12:59）"
-assert all(s.end_ms > utc(2026, 11, 4) for s in LIVE)  # nothing listed had ended when the ended ones were taken out
+assert all(s.end_ms > utc(2026, 12, 25) for s in LIVE)  # nothing listed had ended when the ended ones were taken out
 
 # --- the four October markets as their rules state them -----------------------------------------------------------
 assert BTC.start_ms == utc(2026, 10, 1, 4, 0) and BTC.end_ms == utc(2026, 11, 1, 3, 59)  # 10-01 00:00 → 10-31 23:59 EDT
@@ -876,10 +876,10 @@ async def creation_window():
 
 
 async def november():
-    """1.95.0 / 1.96.0: the November ladders main lists. Their window opens in daylight time and closes in standard time
+    """1.95.0 / 1.96.0: the November ladders, as main listed them until 1.155.50. Their window opens in daylight time and closes in standard time
     (11-01 00:00 EDT = 04:00 UTC to the 1-minute candle of 11-30 23:59 EST = 12-01 04:59 UTC): the hourly candles are
     read from its first hour through its last, October's last hour and December's first never count, and once it is
-    read to its end the levels it never reached are worth 0 (ETH's, read here). The bot built from main's own tables
+    read to its end the levels it never reached are worth 0 (ETH's, read here). The bot built from main's tables of then
     shows the cards BTC / ETH / SOL / HYPE 11月价格 (HYPE through the bot's Binance futures feed), beside the three 先触
     cards, the three daily 涨跌 cards (1.97.0) and the two "before 2027" ladders: no 反超, 市值阶梯 or US stock card
     (STRC 触及 $100 is over, 1.112.3)."""
@@ -931,11 +931,11 @@ async def november():
             self.paths.append((path, params))
             return {"symbol": params.get("symbol"), "price": "45.12"}
 
-    with retired.live():
+    with retired.live(retired.NOVEMBER):
         cfg = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off"})
         market = FakeMarket()
         bot = m.Bot(cfg, m.Store(":memory:"), market, None)
-        assert list(bot.ranges) == [s.key for s in LIVE] and list(bot.touches) == ["SOL", "ETH", "BTC-2027"]  # 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off; 1.146.0: NVIDIA 160/210; 1.101.1: BNB 先触 decided, taken off; 1.112.3: STRC over; 1.132.0: BTC 70k/90k to May 2027; 1.132.2: BNB 600/800
+        assert list(bot.ranges) == [s.key for s in (*NOV, *LIVE)] and list(bot.touches) == ["SOL", "ETH", "BTC-2027"]  # 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off; 1.146.0: NVIDIA 160/210; 1.101.1: BNB 先触 decided, taken off; 1.112.3: STRC over; 1.132.0: BTC 70k/90k to May 2027; 1.132.2: BNB 600/800
         assert list(bot.updowns) == ["BTC-DAY", "ETH-DAY", "BNB-DAY", "UNITREE-15M", "SKHYNIX-15M", "BTC-15M", "ETH-15M", "BNB-15M", "XAU-15M", "CL-15M", "ZHIPU-15M", "MU-15M", "SNDK-15M", "AVGO-15M", "SPCX-15M", "NVDA-15M", "GOOGL-15M", "META-15M", "TSM-15M", "AMZN-15M", "QQQ-15M", "SPY-15M", "MSFT-15M", "BTC-5M", "ETH-5M", "BNB-5M"] and list(bot.flips) == ["HYPE-SOL-12"] and not bot.caps  # 1.97.0: the daily up/down cards; 1.102.0 / 1.103.0 / 1.109.0: the 15-minute ones; 1.132.0: HYPE 反超 SOL by December
         targets = bot.predict_targets(MID)
         assert all(targets[s.key] == s.slug and s.key in bot.predict.ladder_keys for s in NOV) and not any(k.endswith("-HIT-10") for k in targets)
@@ -976,8 +976,39 @@ async def november():
     print("NOVEMBER_OK")
 
 
+async def december():
+    """1.155.51 (the owner, 12-25: the ended long-running cards off the page): the bot of main's own tables — of the long-running
+    cards the ETH first touch and the two "before 2027" ladders; nothing of the seven asked of Predict, Binance or Hyperliquid, shown,
+    traded, or offered as a chip; HYPE's own Binance pair and the flip's Hyperliquid coins go with them."""
+    now = utc(2026, 12, 25, 4)
+
+    class FakeMarket:
+        def __init__(self): self.config = None
+        def now_ms(self): return now
+
+    with retired.live():
+        bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "PREDICT_FOLLOW_UNTRADED": "off"}),
+                    m.Store(":memory:"), FakeMarket(), None)
+        gone = {s.key for table in retired.NOVEMBER.values() for s in table} - {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"}
+        assert len(gone) == 7 and not gone & {*bot.touches, *bot.flips, *bot.ranges, *bot.caps, *bot.card_names(), *bot.predict_targets(now), *bot.predict.ladder_keys}
+        shown = [(i["group"], i["name"]) for i in bot.odds_payload()["items"] if i["group"] in {"crypto", "levels", "ladder"}]
+        assert shown == [("crypto", "ETH 先触 1k/3k"), ("crypto", "BTC 12-25 涨跌"), ("crypto", "ETH 12-25 涨跌"), ("crypto", "BNB 12-25 涨跌"),
+                         ("levels", "BTC 2027前价格"), ("levels", "ZEC 2027前价格")], shown
+        assert {r["key"] for r in bot.sim_catalog(now) if r["kind"] in {"touch", "flip", "range", "ladder"}} == {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"}
+        assert "SOLUSDT" not in bot.binance_streams["spot"].symbols() and "HYPEUSDT" not in bot.binance_streams["futures"].symbols()
+        assert not {"HYPE", "SOL"} & set(bot.hl_stream.coins()) and ("futures", "HYPEUSDT") not in bot.pair_markets
+        jobs = [name for name, _ in bot.reference_jobs()]
+        assert {"先触市场", "涨跌市场", "价格阶梯"} <= set(jobs) and not {"反超市场", "市值阶梯"} & set(jobs), jobs
+        await bot.refresh_flip(now)  # (nothing to do, nothing said)
+        # a card left out by a saved choice that is off the page now: the choice reads on, nothing refused
+        kept = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "SIM_SKIP": "SOL,BTC-HIT-11,HYPE-SOL-12,HSI"})
+        assert kept.sim_skip == {"SOL", "BTC-HIT-11", "HYPE-SOL-12", "HSI"}
+    print("DECEMBER_OK")
+
+
 bot = asyncio.run(run())
 asyncio.run(browser_check(bot))
 asyncio.run(creation_window())
 asyncio.run(november())
+asyncio.run(december())
 print("RANGE_OK")

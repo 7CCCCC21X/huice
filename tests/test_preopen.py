@@ -2550,9 +2550,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ctl.stuck_pairs(clock.ms + 30 * 60_000)), 2)
         ctl.ledger.delete(filled["slug"])
         ctl.check_stuck(clock.ms)
-        self.assertEqual(notes[-1][0], "preopen:stuck:btc-updown-15m-stuck")
+        self.assertEqual(notes[-1][0], "preopen:stuck")
         text = ctl.check()
-        self.assertTrue("未结清：1 场" in text and "状态未知的订单：1 张" in text and "up unknown" in notes[-1][1], text)
+        self.assertTrue("未结清：1 场" in text and "状态未知的订单：1 张" in text and "BTC 15分涨跌 08:00–08:15 撤单 20 分钟后仍未结清：涨：下单结果还不知道；跌：已撤，成交还没核对（到时撤单）" in notes[-1][1], (text, notes[-1]))
         await self.finish(ctl)
 
     async def test_a_fill_on_one_side_never_withdraws_the_other(self):
