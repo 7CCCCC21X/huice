@@ -374,8 +374,41 @@ async def topped_up_among_many() -> None:
         assert await bot.live_redeem(NOW + 20 * MIN) == [] and bot.live_redeem_last["counts"] == {"failed": 1} and bot.live_redeem_known == {}, (how, bot.live_redeem_last)
 
 
+async def named_by_its_card() -> None:
+    """The walk-through of 1.155.51: "💵 已领取 ↓ $66,000 No 109.065 份" — of which card? Predict titles a level of a price ladder so, and
+    no more; the bot's own messages say "BTC 2027前价格 ↓ $66k"."""
+    card = m.RANGE_MARKETS[0]
+    level = {"id": 71, "title": "↓ $66,000", "question": "Will BTC hit $66,000 before 2027?", "categorySlug": card.slug}
+    other = {"id": 72, "title": "$20M", "question": "Will it raise $20M?", "categorySlug": "some-other-ladder"}
+    for market, said in ((level, f"{card.name} ↓ $66,000"), (other, "Will it raise $20M?"), ({**other, "categorySlug": None}, "Will it raise $20M?"),
+                         ({**level, "title": ""}, "Will BTC hit $66,000 before 2027?"), ({"title": "恒生指数 12-25", "question": "HSI up?"}, "恒生指数 12-25"),
+                         ({"title": " BTC 5分涨跌 13:00–13:05 "}, "BTC 5分涨跌 13:00–13:05"), ({"question": "Up?"}, "Up?"), ({}, ""), ({"title": None, "question": None}, "")):
+        assert L.market_said(market) == said, (market, L.market_said(market))
+    named = f"{card.name} ↓ $66,000"
+    bot = make_bot()
+    await bot.live_prepare()
+    notes: list = []
+    bot.live_notify = lambda text, key="", **kw: notes.append(text)
+    won = {**market_json("71", status="RESOLVED"), "conditionId": "0x" + "71".rjust(64, "0"),
+           "outcomes": [{**o, "status": "WON" if o["indexSet"] == 1 else "LOST"} for o in market_json("71")["outcomes"]]}
+    bot.live.api.markets.update({"71": won, "72": market_json("72")})
+    up = lambda market, amount: {"id": f"p{market['id']}", "market": market, "outcome": {"name": "Yes", "indexSet": 1, "onChainId": str(9000 + market["id"])}, "amount": str(amount * WEI)}
+    bot.live.api.positions_rows = rows = [up(level, 10), up(other, 5)]
+    report = await bot.live_redeem_report(NOW)
+    assert f"  · {named} / Yes 10 份，约 $10.00" in report and "  · Will it raise $20M? / Yes 5 份" in report, report
+    text = bot.positions_text(rows, NOW)
+    assert f"{named}｜Yes 10 份" in text and "Will it raise $20M?｜Yes 5 份" in text, text
+    fills = await bot.live_fills_report(NOW)
+    assert f"{named} / Yes" in fills and "Will it raise $20M? / Yes" in fills, fills
+    bot.live_positions = (rows, NOW)
+    assert [h["name"] for h in bot.live_unrecorded_positions()] == [f"{named} / Yes", "Will it raise $20M? / Yes"], bot.live_unrecorded_positions()
+    done = await bot.live_redeem(NOW, manual=True)
+    assert len(done) == 1 and done[0].startswith(f"💵 已领取 {named} Yes 10 份") and done[0] in notes, (done, notes)
+    assert bot.store.get("live:redeemed:71:1")["title"] == named, bot.store.get("live:redeemed:71:1")
+
+
 async def main() -> None:
-    for check in (typed_close, one_card_fails, jobs_with_cards, slow_clock, slow_clock_in_a_cycle, topped_up, topped_up_among_many):
+    for check in (typed_close, one_card_fails, jobs_with_cards, slow_clock, slow_clock_in_a_cycle, topped_up, topped_up_among_many, named_by_its_card):
         await check()
         print("ok", check.__name__)
     print("WALK_SLIPS_OK")

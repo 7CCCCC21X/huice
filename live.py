@@ -2140,12 +2140,21 @@ def position_unread(row: dict) -> str:
     return "没写是哪一边" if stated in (None, "", 0, "0") else f"分不出是哪一边（写的是 {core.brief_error(repr(stated), 40)}）"
 
 
+def market_said(market: dict) -> str:
+    """A position's market as a message names it. Predict titles a level of a price ladder "↓ $66,000" and no more: behind its card's name
+    (1.155.51, its walk-through: 💵 已领取 ↓ $66,000 No — of which card?), or, of a ladder that is no card here, its question. The longer of
+    the two for any other (1.152.2)."""
+    title, question, slug = (str(market.get(k) or "").strip() for k in ("title", "question", "categorySlug"))
+    card = next((spec.name for spec in core.RANGE_MARKETS if spec.slug == slug), "") if title and slug else ""
+    return f"{card} {title}" if card else question if len(question) > len(title) else title
+
+
 def position_name(row: dict) -> str:
     """A position row's market and outcome, as it names them."""
     market = row.get("market") if isinstance(row.get("market"), dict) else {}
     outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
     mid, index_set = position_side(row)
-    return f"{market.get('title') or market.get('question') or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
+    return f"{market_said(market) or market.get('slug') or mid} / {outcome.get('name') or outcome.get('title') or index_set}"
 
 
 def no_such_word(command: str, word: str, rest: str) -> str:
@@ -8085,8 +8094,7 @@ class LiveBot(core.Bot):
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
             k, gap = position_side(row), position_unread(row)  # (1.155.47: a row that does not say which outcome: listed, and said so)
-            title, question = str(market.get("title") or "").strip(), str(market.get("question") or "").strip()
-            h = held.setdefault(k, {"name": f"{(question if len(question) > len(title) else title) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
+            h = held.setdefault(k, {"name": f"{market_said(market) or market.get('slug') or k[0]} / {outcome.get('name') or outcome.get('title') or k[1]}"
                                             + (f"（{gap}，没法和记录对）" if gap else ""),
                                     "shares": 0.0, "price": None, "at": 0, "value": None, "url": "", "status": ""})
             shares = self.position_shares(row)
@@ -9172,7 +9180,7 @@ class LiveBot(core.Bot):
             except ValueError:
                 amount = None  # stated, but no whole number of wei: unreadable, which is not "nothing held"
             if amount is None or (not mid and amount > 0):
-                seen.append({"title": str(market.get("title") or market.get("question") or mid or "?"), "outcome": str(outcome.get("name") or "?"),
+                seen.append({"title": market_said(market) or mid or "?", "outcome": str(outcome.get("name") or "?"),
                              "shares": 0.0 if amount is None else from_wei(amount), "market_id": mid, "index_set": 0, "kind": "fields",
                              "error": f"持仓的份数（amount）读不懂（{core.brief_error(repr(row.get('amount')), 40)}）" if amount is None else "持仓没写市场编号"})
                 continue
@@ -9188,7 +9196,7 @@ class LiveBot(core.Bot):
             if own is None and token and not self.store.get(key) and (
                     (mine := f"{key}:{token}") in booked or mine in out or mine in self.live_redeem_failed or self.store.get(mine)):
                 key = mine  # (1.155.51: this very token's — redeemed, sent or failed while the list did not have it: that goes on)
-            entry = {"title": str(market.get("title") or market.get("question") or mid), "outcome": str(outcome.get("name") or index_set or "?"),
+            entry = {"title": market_said(market) or mid, "outcome": str(outcome.get("name") or index_set or "?"),
                      "shares": from_wei(amount), "market_id": mid, "index_set": index_set, "key": key}
             if key in booked:  # (RDM-RECEIPT-POLL) its sent transaction looked up this round: booked (or failed) above
                 if booked[key]["kind"] == "failed":
@@ -11741,7 +11749,7 @@ class LiveBot(core.Bot):
         except ValueError:
             shares = 0.0
         value = row.get("valueUsd") or row.get("value")
-        return (f"{market.get('title') or row.get('marketId') or '?'}｜{outcome.get('name') or '?'} {shares:g} 份"
+        return (f"{market_said(market) or row.get('marketId') or '?'}｜{outcome.get('name') or '?'} {shares:g} 份"
                 + (f"｜≈${float(value):,.2f}" if value not in (None, "") else "") + (f"｜{outcome.get('status')}" if outcome.get("status") else ""))
 
     @staticmethod
