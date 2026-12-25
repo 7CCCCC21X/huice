@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import types
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -668,6 +669,26 @@ async def in_the_loop() -> None:
     ctl.tell_taken_off = lambda now: asked.append(now) or ctl.owner.stopping.set()
     await asyncio.wait_for(ctl.cancellation_turns(), 10)
     assert asked == [clock.ms], asked
+    await finish(ctl)
+    # a fault in the words of either notice: logged once, and the withdrawals behind it go out in that very turn
+    ctl, api, clock, told = await book(1)
+    turns, pair = [], next(iter(ctl.ledger.rows.values()))
+
+    def broken(*_):
+        raise KeyError("name")
+    ctl.stuck_pairs = ctl.taken_off_text = broken
+    ctl.account_at = clock.ms
+    ctl.taken_off.update(since_ms=clock.ms - 1 - p.TAKEN_OFF_MOST_MS, last_ms=clock.ms - 1 - p.TAKEN_OFF_QUIET_MS, said_ms=-p.TAKEN_OFF_AGAIN_MS)
+    due = ctl.due
+    ctl.due = lambda now: (turns.append(now), len(turns) == 2 and ctl.owner.stopping.set(), due(now))[2]
+    clock.ms = pair["start_ms"] - 1000
+    ctl.stuck_checked_ms = clock.ms - 60_000
+    with unittest.TestCase().assertLogs(p.LOG, "WARNING") as logs:
+        await asyncio.wait_for(ctl.cancellation_turns(), 10)
+    said = [x.split("：", 1)[1] for x in logs.output if "一条提醒没说成" in x]
+    assert said == ["一条提醒没说成（check_stuck）：'name'", "一条提醒没说成（tell_taken_off）：'name'"], logs.output
+    assert len(turns) == 2 and ctl.taken_off["since_ms"] == 0 and not told, (turns, ctl.taken_off, told)
+    assert pair["phase"] != "active" and api.removed, (pair["phase"], api.removed)
     await finish(ctl)
 
 

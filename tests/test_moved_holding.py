@@ -1193,7 +1193,6 @@ async def its_time_starts_anew():
 
 async def rounds_alone():
     """No minute's look (no open record, or a list cut short): the redeem rounds tell of one, and let its note go, themselves."""
-    tokens = ADDR["CONDITIONAL_TOKENS"]
     bot, node = await bought()
     with node:
         for at in (10, 20, 30):
@@ -1337,6 +1336,11 @@ async def none_holds_another():
         bot.live_unlisted_noted -= 3601
         assert await bot.live_redeem(NOW + 46 * MIN) == [] and bot.live_redeem_last["counts"] == {"kept": 1}, bot.live_redeem_last
         assert len(bot.live_errors) == 3 and bot.live_errors[-1].endswith("核对 Predict 没列出的持仓出错，这次跳过：'slug'"), bot.live_errors
+        # ...the telling of them included: the round's own bookkeeping, behind it, is done
+        del bot.live_unlisted_held
+        bot.live_unlisted_tell, bot.live_unlisted_noted = broken, bot.live_unlisted_noted - 3601
+        bot.live_redeem_last = {}
+        assert await bot.live_redeem(NOW + 47 * MIN) == [] and bot.live_redeem_last["counts"] == {"kept": 1} and len(bot.live_errors) == 4, bot.live_errors
     # the listed ones first: their redeems wait for no question about these
     bot, node = await bought(moved=False)
     more(bot, 12, status="settled", payout=1.0, settled=NOW + MIN)

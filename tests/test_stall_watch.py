@@ -765,8 +765,13 @@ class Watch(unittest.IsolatedAsyncioTestCase):
         self.assertIn("停摆检查出错（stall_preopen）：", logged[-1][1])
         bot.preopen = None
 
-        def broken(now_ms):
+        def broken(now_ms=0):
             raise ValueError("odd")
+        # (1.155.51: nor do the notices sent from the same look hold the parts up)
+        bot.live_notes_send = bot.live_protocol_note = broken
+        logged.clear()
+        self.assertEqual([at for at, _ in await over(bot, 70, run)], [59.0], "said an hour after the first, both of them raising")
+        self.assertEqual({(key, text) for key, text in logged if key.startswith("stall")}, {("stall:补发提醒", "补发提醒出错：odd"), ("stall:新协议提醒", "新协议提醒出错：odd")})
         bot.stall_watch = broken
         bot.stopping.clear()
         bot.last_cycle_mono = bot.started_mono = time.monotonic()

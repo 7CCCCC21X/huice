@@ -5592,6 +5592,16 @@ class Controller:
             return text + "——和余额关系不大：没超过余额的档位被作废得差不多一样多，原因另找"
         return text + "——还说不准，再看一阵"
 
+    def say_one(self, tell: Any, now_ms: int) -> bool:
+        """1.155.51: a notice of the housekeeping (``tell``: check_stuck, tell_taken_off). A fault in its words is logged, and stops no
+        withdrawal: raised, it ended the loop that sends them at their time, and the next controller met it again. False: it raised."""
+        try:
+            tell(now_ms)
+            return True
+        except Exception as error:
+            LOG.warning("开盘前预挂：一条提醒没说成（%s）：%s", getattr(tell, "__name__", "?"), core.clean_error(error) or type(error).__name__)
+            return False
+
     def check_stuck(self, now_ms: int) -> None:
         """The stuck pairs announced, all of them in one notice: when one has become stuck since the last, ten minutes apart at the least
         (LiveBot.LIVE_NOTE_SECONDS), and every STUCK_AGAIN_MS while any is. 1.155.51: each was a notice of its own, three a minute."""
@@ -10188,8 +10198,9 @@ class Controller:
             yielding = self.yielding() > 0  # 1.154.23: the housekeeping after the rule taker's seconds (the cancels at their time go on)
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
                 self.stuck_checked_ms = now
-                self.check_stuck(now)
-            self.tell_taken_off(now)
+                self.say_one(self.check_stuck, now)
+            if not self.say_one(self.tell_taken_off, now):
+                self.taken_off["since_ms"] = 0  # (told with the next ones found: not tried at every turn)
             self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
             self.check_card_stops(now)  # 1.155.24: ...and each card's own (card_stopped: due withdraws that card's windows of the day below)
             due = self.due(now)

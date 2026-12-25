@@ -4772,8 +4772,11 @@ class LiveBot(core.Bot):
         look in one message — one outage of Predict stops several at once. 1.155.50: and what Telegram did not take, tried again."""
         if self.stopping.is_set():
             return
-        self.live_notes_send()
-        self.live_protocol_note(now_ms)
+        for what, tell in (("补发提醒", self.live_notes_send), ("新协议提醒", lambda: self.live_protocol_note(now_ms))):
+            try:
+                tell()
+            except Exception as error:  # 1.155.51: (their own as well: the parts are looked at all the same)
+                self.log_limited(f"stall:{what}", f"{what}出错：{core.clean_error(error) or type(error).__name__}")
         looks: list[tuple[str, float, bool, str]] = []
         for part in (self.stall_store, self.stall_trader, self.stall_preopen):
             try:
@@ -9165,7 +9168,10 @@ class LiveBot(core.Bot):
                 yield {"market": {"id": h["market_id"], "title": h["title"] + ("（旧合约）" if h["moved"] else "（Predict 没列出）")}, "amount": str(h["amount"]),
                        "outcome": {"name": h["outcome"], "indexSet": h["index_set"], "onChainId": h["token"]}}, h
             if not dry_run:  # (those still there, judged: the minute's look tells of none while no record is open, or its list is cut)
-                self.live_unlisted_tell(now_ms)
+                try:
+                    self.live_unlisted_tell(now_ms)
+                except Exception as error:
+                    self.live_unlisted_fault(error)
         async for row, own in both():
             market = row.get("market") if isinstance(row.get("market"), dict) else {}
             outcome = row.get("outcome") if isinstance(row.get("outcome"), dict) else {}
