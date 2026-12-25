@@ -10430,6 +10430,8 @@ class Controller:
                   else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
         held = [k for k, (_, c) in self.parked.items() if not c.get("deep_wait")]  # (1.154.94: a listing's deeper levels' seconds apart)
         room = self.room_line()
+        soon = ("，新发布的先挂，其余按开场先后补挂中" + (f"（在等的 {len(held)} 档除外）" if held else "") if state == "运行"
+                else "，恢复后再挂：新发布的先挂，其余按开场先后" if self.alive and not self.winding else "，不再挂")  # 1.155.51: (补挂中 was said through a pause)
         # 1.155.51 (the walk-through of 12-25): the lines below that say why they wait — "见暂不新挂" was said whatever it was, and with the
         # balance short or a stock halted there is no such line. "最近问题": a level dearer than the first one's own check, or an error
         waits = ("开头的状态" if state != "运行" else
@@ -10467,7 +10469,7 @@ class Controller:
                 + self.loss_text()
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
-                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中" + (f"（在等的 {len(held)} 档除外）" if held else "")) if pairs_left else "")
+                + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else soon) if pairs_left else "")
                 + room
                 + self.finals_line()
                 + self.speed_line(pairs_left)

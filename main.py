@@ -10007,7 +10007,7 @@ def protocol_notice(stems: Iterable[str], waiting: Iterable[str] = ()) -> str:
         how.append("原策略还不会在新协议上下单")
     return (f"⚠️ Predict 新协议：{'、'.join(names[:PROTOCOL_SERIES_SHOWN])}" + (f" 等 {len(names)} 个系列" if len(names) > PROTOCOL_SERIES_SHOWN else "")
             + f" 有场次改走 Predict 12-17 上线的新协议了（{'第一场' if len(rows) == 1 else '比如'} {rows[0]['slug']}）。走新协议的场次先跳过，不下单；旧协议的场次照常。\n"
-            + "；".join(how) + "。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+            + "；".join(how) + f"。{'/preopen 和 ' if '预挂' in by else ''}/diag 里的“新协议”一行会列出跳过了哪些场次")  # (/preopen's: its own alone)
 
 
 def protocol_skips(who: str = "") -> list[tuple[str, int]]:

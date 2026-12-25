@@ -3648,7 +3648,9 @@ class LiveBot(core.Bot):
             return c.safe_head  # 1.155.44: before LIVE=pause's own words (改成 LIVE=on 才会下单)
         if why := core.protocol_refusal(slug):
             # 1.155.36: a round on Predict's new protocol — this bot signs legacy orders only; the paper trade stands (paper only)
-            core.protocol_skip(slug, "原策略", name=str(getattr(mk, "item", "") or ""))
+            # (a ladder's by its card's name, 1.155.51: the whole category moved, and the notice named one level — "BTC 2027前价格 ↓ $53k 有场次改走…")
+            card = getattr(self, {"range": "ranges", "ladder": "caps"}.get(mk.kind, ""), {}).get(mk.key)
+            core.protocol_skip(slug, "原策略", name=card.spec.name if card else str(getattr(mk, "item", "") or ""))
             return why
         if not self.live.ready:
             return f"真实交易未就绪：{self.live.not_ready_why}"

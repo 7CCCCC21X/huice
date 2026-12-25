@@ -162,14 +162,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                          "预挂要挂它们，在控制台打开“新协议的场次也挂”（默认关着，打开之前先发 /live approve 授权）。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
         m.protocol_skip("hang-seng-index-up-or-down-on-december-28-2026", "原策略", 2, name="恒生指数")
         self.assertEqual(m.protocol_notice(["hang-seng-index-up-or-down-on"]).split("\n")[1],
-                         "原策略还不会在新协议上下单。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次", "nothing to switch on for it")
+                         "原策略还不会在新协议上下单。/diag 里的“新协议”一行会列出跳过了哪些场次", "nothing to switch on for it; /preopen's line has its own rounds alone")
         m.protocol_skip("eth-updown-5m-1797640200", "规则吃单", 3)
         both = m.protocol_notice(m.PROTOCOL_SKIPS)
         self.assertTrue(both.startswith("⚠️ Predict 新协议：BTC-15M、恒生指数、ETH-5M 有场次改走") and f"（比如 {BTC}）" in both, both)
         self.assertIn("\n预挂要挂它们，在控制台打开“新协议的场次也挂”；规则吃单要买它们，在控制台打开“新协议的场次也买”（都默认关着，打开之前先发 /live approve 授权）；原策略还不会在新协议上下单。", both)
         # ...and of those that have not come to a round of it yet
         self.assertIn("\n预挂要挂它们，在控制台打开“新协议的场次也挂”；规则吃单要买它们，在控制台打开“新协议的场次也买”（都默认关着，打开之前先发 /live approve 授权）。/preopen", m.protocol_notice(["btc-updown-15m"], {"规则吃单"}))
-        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）。/preopen", m.protocol_notice(["eth-updown-5m"], {"规则吃单"}))
+        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）。/diag 里的", m.protocol_notice(["eth-updown-5m"], {"规则吃单"}))
         for i in range(60):
             m.protocol_skip(f"coin{i:02d}-updown-1d-1797640200", "原策略", 10 + i)
         many = m.protocol_notice(m.PROTOCOL_SKIPS)
@@ -268,7 +268,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         m.protocol_skip("xau-updown-15m-1797640200", "原策略", 1)
         bot.live_protocol_note(10 * 60_000)
         self.assertEqual(len(said), 1)
-        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）；原策略还不会在新协议上下单。/preopen", said[0])
+        self.assertIn("\n规则吃单要买它们，在控制台打开“新协议的场次也买”（默认关着，打开之前先发 /live approve 授权）；原策略还不会在新协议上下单。/diag 里的", said[0])
 
     async def test_the_watch_tells_of_them(self):
         """...asked twice a minute by the look at what stands still (LiveBot.stall_watch), as a must-notice."""
@@ -457,6 +457,21 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.live_room({}, mk, "down", 0.5, 20), m.PROTOCOL_WORDS)
         self.assertEqual(notes, [], "(told by live_protocol_note)")
         self.assertEqual(m.protocol_skips("原策略"), [(mk.item, 1)], "by the card's own name")
+        # 1.155.51: a ladder's by its card's — the whole category moved, and the notice named the one level the trader had looked at
+        cap = types.SimpleNamespace(spec=types.SimpleNamespace(key="NIULAI", name="$牛来 市值", slug="what-market-cap-will-niulai-hit"))  # (none listed now)
+        bot.caps["NIULAI"] = cap
+        for kind, card in (("range", next(iter(bot.ranges.values()))), ("ladder", cap)):
+            level = dataclasses.replace(mk, kind=kind, key=card.spec.key, item=f"{card.spec.name} ↓ $53k", market=f"{card.spec.slug}#7",
+                                        book=dataclasses.replace(mk.book, slug=card.spec.slug))
+            m.note_protocol(card.spec.slug, category(card.spec.slug, "PREDICT"))
+            self.assertEqual(bot.live_room({}, level, "down", 0.5, 20), m.PROTOCOL_WORDS)
+            self.assertIn((card.spec.name, 1), m.protocol_skips("原策略"))
+            self.assertIn(f"⚠️ Predict 新协议：{card.spec.name} 有场次改走", m.protocol_notice([m.protocol_series(card.spec.slug)]))
+            m.PROTOCOL_SKIPS.pop(m.protocol_series(card.spec.slug))
+            self.assertEqual(bot.live_room({}, dataclasses.replace(level, key="gone"), "down", 0.5, 20), m.PROTOCOL_WORDS)
+            self.assertIn((f"{card.spec.name} ↓ $53k", 1), m.protocol_skips("原策略"), "no such card any more: as the trader has it")
+            m.PROTOCOL_SKIPS.pop(m.protocol_series(card.spec.slug))
+        del bot.caps["NIULAI"]
         pending = {"market": slug, "side": "up", "maker": True, "price": 0.5, "order": 20.0, "settle": None, "key": "HSI",
                    "live": {"state": "pending", "want": {"shares": 20.0}, "events": [{"at": now}]}}
         self.assertEqual(bot.live_send_block(pending, {}, now), m.PROTOCOL_WORDS)

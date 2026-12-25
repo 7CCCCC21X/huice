@@ -976,7 +976,15 @@ async def preopen_counts() -> None:
     ctl.card_holds.clear()
     blocked, ctl.blocked = ctl.blocked, lambda: "手动暂停"
     assert waits() == "开头的状态" and ctl.status().startswith("开盘前自动预挂：暂停，手动暂停") and "\n暂不新挂：" not in ctl.status(), ctl.status()
+    left = lambda: next(x for x in ctl.status().split("\n") if x.startswith("已发布未挂：3 场 12 档，约 ")).partition("U，")[2]
+    assert left() == "恢复后再挂：新发布的先挂，其余按开场先后", ctl.status()  # (it was 补挂中 all through a pause)
     ctl.account_at, ctl.blocked = read_at, blocked
+    ctl.winding = "这台不再挂新的"
+    assert left() == "不再挂" and waits() == "开头的状态", ctl.status()
+    ctl.winding = ""
+    ctl.settings = dataclasses.replace(ctl.settings, max_open_usd=500.0)
+    assert "已发布未挂：3 场 12 档，约 " in ctl.status() and "；预挂资金上限调到 " in ctl.status() and "补挂中" not in ctl.status(), ctl.status()
+    ctl.settings = dataclasses.replace(ctl.settings, max_open_usd=0)
     ctl.parked.clear()
     assert "在等" not in ctl.status() and "其余按开场先后补挂中\n" in ctl.status(), ctl.status()
     for c in items:
