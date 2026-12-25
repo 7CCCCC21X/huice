@@ -5600,18 +5600,32 @@ class Controller:
             return  # (paused, or winding up: nothing is placed again, nothing to say)
         now = self.now()
         off = self.taken_off
-        off["new"], off["all"], off["last_ms"] = off["new"] + 1, off["all"] + 1, now
-        off["since_ms"] = off["since_ms"] or now
+        off["all"], off["last_ms"] = off["all"] + 1, now
+        if self.left_list.get(oid, now) > off["said_ms"]:  # (else: among those the last notice said were being looked at — taken_off_unread)
+            off["new"], off["since_ms"] = off["new"] + 1, off["since_ms"] or now
+
+    def taken_off_unread(self) -> int:
+        """The orders of rounds still resting, by the records, that are off the account's list and whose own record has not been read since
+        (monitor_pair, two at a time: thousands withdrawn at once take the better part of half an hour) — most of them withdrawn with the ones found, a few filled."""
+        return sum(1 for pair in self.ledger.pending() if pair["phase"] == "active" for order in pair["orders"].values()
+                   if order["state"] == "open" and order.get("id") in self.left_list and order["id"] not in self.listed_ids)
 
     def tell_taken_off(self, now_ms: int) -> None:
         """The owner told that orders withdrawn on Predict's website are placed again by the settings, and what stops that: once no more
-        are found (TAKEN_OFF_QUIET_MS, TAKEN_OFF_MOST_MS), a notice every TAKEN_OFF_AGAIN_MS at the most."""
+        are found (TAKEN_OFF_QUIET_MS, TAKEN_OFF_MOST_MS), a notice every TAKEN_OFF_AGAIN_MS at the most. One of a wave (taken_off_unread):
+        with how many more are being looked at — those are not told of again."""
         off = self.taken_off
         if not off["new"] or now_ms - off["said_ms"] < TAKEN_OFF_AGAIN_MS or (
                 now_ms - off["last_ms"] < TAKEN_OFF_QUIET_MS and now_ms - off["since_ms"] < TAKEN_OFF_MOST_MS):
             return
-        if self.blocked() or self.winding or self.notify(  # (paused meanwhile: nothing is placed again, nothing to say)
-                f"ℹ️ 有 {off['new']:,} 张预挂单被撤掉了，不是机器人撤的，多半是你在 Predict 网站上撤的。预挂还开着，几分钟内会按设置重新挂上（快开场的场次不再挂）。\n"
+        if self.blocked() or self.winding:  # (paused meanwhile: nothing is placed again, nothing to say)
+            off.update(new=0, since_ms=0)
+            return
+        more = self.taken_off_unread()
+        if self.notify(
+                f"ℹ️ 有 {off['new']:,} 张预挂单被撤掉了，不是机器人撤的，多半是你在 Predict 网站上撤的。"
+                + (f"另外 {more:,} 张也不在挂单列表里了，正在逐张核对。" if more else "") + "预挂还开着，"
+                + ("核对完的会按设置陆续重新挂上" if more else "几分钟内会按设置重新挂上") + "（快开场的场次不再挂）。\n"
                 "不想让它再挂：发 /preopen pause（还挂着的也一起撤掉，恢复发 /preopen resume），或者在控制台关掉“开盘前预挂”", key="preopen:taken-off"):
             off.update(new=0, since_ms=0, said_ms=now_ms)
 

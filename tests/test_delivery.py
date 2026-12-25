@@ -10,7 +10,7 @@ D = m.D
 class RecTelegram(m.Telegram):
     """The real queue (lock, pacing, cool-down, freshness check); the network is faked."""
     def __init__(self):
-        super().__init__("1:x"); self.sent, self.fail, self.flood, self.calls = [], {}, {}, 0
+        super().__init__("1:x"); self.sent, self.fail, self.flood, self.calls, self.wait = [], {}, {}, 0, 1
     async def call(self, method, payload=None, timeout=15):
         chat = (payload or {}).get("chat_id")
         self.calls += 1
@@ -19,7 +19,7 @@ class RecTelegram(m.Telegram):
             raise m.RemoteError("HTTP 502: Bad Gateway")
         if self.flood.get(chat):
             self.flood[chat] -= 1
-            raise m.RemoteError("HTTP 429: Too Many Requests: retry after 1", 1)
+            raise m.RemoteError(f"HTTP 429: Too Many Requests: retry after {self.wait}", self.wait)
         self.sent.append((chat, payload["text"]))
         return True
 
@@ -178,7 +178,7 @@ async def run():
     async def multipart(url, fields, files, timeout=60):
         posts.append(fields["chat_id"])
         if len(posts) in floods:
-            raise m.RemoteError("HTTP 429: Too Many Requests: retry after 1", 1)
+            raise m.RemoteError(f"HTTP 429: Too Many Requests: retry after {ftg.wait}", ftg.wait)
         if len(posts) in others:
             raise m.RemoteError("HTTP 502: Bad Gateway")
         return {"ok": True}
@@ -200,6 +200,46 @@ async def run():
                 assert len(posts) == n, (posts, n)
             else:
                 raise AssertionError("a file never taken passed for sent")
+
+        # --- 1.155.51: the process stops while a chat cools down: what could go out only once it is gone is given up at once (what has to
+        # be told is kept for the next start: test_walk_notices) — a stop stood its whole grace for it, the orders behind it
+        assert m.SHUTDOWN_GRACE_SECONDS == 8 and m.Telegram("1:x").stopping is None
+        m.Telegram.FLOOD_TRIES = 4
+
+        async def stopped(what, wait: float, after: float = 0.05):
+            """``what(bot, its Telegram)`` under way, chat 7 cooling down for ``wait`` seconds, the bot stopped ``after`` seconds in: the answers, how
+            long the stop waited for them."""
+            nonlocal ftg, floods, others
+            ftg = RecTelegram()
+            ftg.wait, ftg.flood[7], floods, others = wait, 1, {1}, set()
+            posts.clear()
+            bot = m.Bot(cfg, m.Store(":memory:"), Market(cfg), ftg)
+            assert ftg.stopping is bot.stopping
+            jobs = asyncio.gather(*what(bot, ftg), return_exceptions=True)
+            await asyncio.sleep(after)
+            bot.stopping.set()
+            at = time.monotonic()
+            return await jobs, time.monotonic() - at, bot
+        got, took, bot = await stopped(lambda b, t: (b.tell(7, 0, "the answer"), b.tell(7, 0, "the next one"), b.tell(8, 0, "another chat")), 30)
+        assert got == [False, False, True] and took < 0.5 and ftg.sent == [(8, "another chat")] and ftg.calls == 2, (got, took, ftg.sent, ftg.calls)
+        assert bot.last_send_error.endswith("chat 7：Telegram 限流中，进程停止前发不出去"), bot.last_send_error
+        assert await bot.tell(8, 0, "in the stop's grace") and not await bot.tell(7, 0, "still cooling"), "the other chats' go on"
+        # ...one that ends within the grace is waited for
+        got, took, _ = await stopped(lambda b, t: (b.tell(7, 0, "the answer"), b.tell(7, 0, "the next one")), 1)
+        assert got == [True, True] and 0.5 < took < 2 and [x for _, x in ftg.sent] == ["the answer", "the next one"], (got, took, ftg.sent)
+        grace, m.SHUTDOWN_GRACE_SECONDS = m.SHUTDOWN_GRACE_SECONDS, 0.5
+        try:
+            got, took, _ = await stopped(lambda b, t: (b.tell(7, 0, "x"),), 1)
+            assert got == [False] and took < 0.3 and not ftg.sent, (got, took)
+            got, took, _ = await stopped(lambda b, t: (b.tell(7, 0, "x"),), 1, after=0.7)  # (0.3 s of it left)
+            assert got == [True] and 0.1 < took < 0.6, (got, took)
+        finally:
+            m.SHUTDOWN_GRACE_SECONDS = grace
+        # ...a file as well
+        got, took, _ = await stopped(lambda b, t: (t.send_document(7, 0, doc),), 30)
+        assert isinstance(got[0], m.RemoteError) and str(got[0]) == "Telegram 限流中，进程停止前发不出去" and took < 0.5 and posts == ["7"], (got, took, posts)
+        got, took, _ = await stopped(lambda b, t: (t.send_document(7, 0, doc),), 1)
+        assert got == [None] and 0.5 < took < 1.5 and posts == ["7", "7"], (got, took, posts)
     finally:
         m.http_multipart, m.Telegram.FLOOD_TRIES, m.Telegram.CHAT_GAP = real, 4, 1.1
 

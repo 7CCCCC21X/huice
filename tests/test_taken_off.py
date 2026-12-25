@@ -136,6 +136,72 @@ async def pace() -> None:
     await finish(ctl)
 
 
+async def a_large_one() -> None:
+    """Withdrawn faster than their records are read (two at a time: thousands take the better part of half an hour): one notice, with how many
+    more are being looked at — those not told of again, half an hour on, as if withdrawn then. What leaves the list after it is."""
+    ctl, api, clock, told = await book(6)
+    pairs = list(ctl.ledger.rows.values())
+    sides = lambda pair: [o["id"] for o in pair["orders"].values()]
+    withdraw(api, [oid for pair in pairs[:5] for oid in sides(pair)])
+    clock.ms += 10_000
+    await ctl.account()
+    assert ctl.taken_off_unread() == 10 and ctl.taken_off["new"] == 0, "nothing told of on this alone: filled ones leave the list too"
+    ctl.tell_taken_off(clock.ms)
+    first = clock.ms
+    for pair in pairs[:2]:
+        await ctl.monitor_pair(pair)
+    assert (ctl.taken_off["new"], ctl.taken_off_unread()) == (4, 6), (ctl.taken_off, ctl.taken_off_unread())
+    clock.ms = first + p.TAKEN_OFF_QUIET_MS
+    ctl.tell_taken_off(clock.ms)
+    assert len(told) == 1 and told[0][1].split("\n")[0] == (
+        "ℹ️ 有 4 张预挂单被撤掉了，不是机器人撤的，多半是你在 Predict 网站上撤的。另外 6 张也不在挂单列表里了，正在逐张核对。"
+        "预挂还开着，核对完的会按设置陆续重新挂上（快开场的场次不再挂）。"), told
+    assert told[0][1].split("\n")[1].startswith("不想让它再挂：发 /preopen pause（")
+    said = clock.ms
+    for pair in pairs[2:]:
+        await ctl.monitor_pair(pair)
+    assert ctl.taken_off_unread() == 0 and (ctl.taken_off["new"], ctl.taken_off["all"], ctl.taken_off["since_ms"]) == (0, 10, 0), ctl.taken_off
+    assert "不是机器人撤的预挂单：10 张" in ctl.status()
+    ctl.tell_taken_off(said + 10 * p.TAKEN_OFF_AGAIN_MS)
+    assert len(told) == 1, "the six were in the notice"
+    # ...gone from the list after the notice: told of, half an hour after it
+    clock.ms = said + 20_000
+    withdraw(api, sides(pairs[5]))
+    await look(ctl, clock)
+    assert (ctl.taken_off["new"], ctl.taken_off["all"]) == (2, 12)
+    ctl.tell_taken_off(said + p.TAKEN_OFF_AGAIN_MS)
+    assert len(told) == 2 and "有 2 张预挂单" in told[1][1] and "另外" not in told[1][1] and "几分钟内会按设置重新挂上（快" in told[1][1], told
+    await finish(ctl)
+    # what is not waiting to be looked at: on the list, withdrawn by the bot itself, read already, a round being withdrawn
+    ctl, api, clock, told = await book(4)
+    a, b, c, d = ctl.ledger.rows.values()
+    clock.ms += 10_000
+    ctl.left_list = {oid: clock.ms for pair in (a, b, c, d) for oid in sides(pair)}
+    assert ctl.taken_off_unread() == 0, "all of them on the list again"
+    ctl.listed_ids = set(sides(a))
+    b["phase"] = "closing"
+    c["orders"]["up"]["state"] = "removed"
+    d["orders"]["down"]["id"] = ""
+    assert ctl.taken_off_unread() == 2, ctl.taken_off_unread()
+    del ctl.left_list[c["orders"]["down"]["id"]]
+    assert ctl.taken_off_unread() == 1, "never seen on the list, or longer than LEFT_LIST_MS off it"
+    await finish(ctl)
+    # paused before it was told: nothing said — and the next ones, once it goes on, not half an hour late for a notice nobody had
+    ctl, api, clock, told = await book(2)
+    pairs = list(ctl.ledger.rows.values())
+    withdraw(api, sides(pairs[0]))
+    await look(ctl, clock)
+    ctl.withdrawing = lambda: "暂停"
+    ctl.tell_taken_off(clock.ms + p.TAKEN_OFF_QUIET_MS)
+    del ctl.withdrawing
+    assert not told and ctl.taken_off["new"] == ctl.taken_off["since_ms"] == 0 and ctl.taken_off["said_ms"] < 0, ctl.taken_off
+    withdraw(api, sides(pairs[1]))
+    await look(ctl, clock)
+    ctl.tell_taken_off(clock.ms + p.TAKEN_OFF_QUIET_MS)
+    assert len(told) == 1 and "有 2 张预挂单" in told[0][1], told
+    await finish(ctl)
+
+
 async def not_these() -> None:
     """Predict's refusals, an order that expired or filled, a removal of the bot's own that its records do not hold: not counted."""
     for status, more in (("INVALIDATED", {}), ("REJECTED", {}), ("FAILED", {}), ("EXPIRED", {}), ("FILLED", {"amountFilled": None}), ("CANCELLED", {"amountFilled": "part"})):
@@ -297,7 +363,7 @@ def before_the_open() -> None:
 
 async def main() -> None:
     before_the_open()
-    for check in (by_hand, pace, not_these, the_list, in_the_loop, the_status, in_words):
+    for check in (by_hand, pace, a_large_one, not_these, the_list, in_the_loop, the_status, in_words):
         await check()
     print("TAKEN_OFF_OK")
 

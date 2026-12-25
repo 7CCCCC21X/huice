@@ -4728,6 +4728,16 @@ class LiveBot(core.Bot):
     PROTOCOL_TOLD = "predict:protocol-told"  # the series the owner was told of, with when: over a restart too
     PROTOCOL_GATHER_MS = (25_000, 180_000)   # a new one told once no other has come for this long, or this long after the first
 
+    def protocol_waiting(self, stems: list[str]) -> set[str]:
+        """The traders running with any of these series among their cards and their own switch for the new protocol off."""
+        names, out = {core.protocol_row_name(core.PROTOCOL_SKIPS[stem]) for stem in stems}, set()
+        mode, taker = self.preopen, self.rules
+        if (mode is not None and mode.alive and not mode.winding and not mode.settings.predict_protocol and names & set(mode.settings.markets)):
+            out.add("预挂")
+        if taker is not None and not taker.settings.predict_protocol and names & taker.buys_on():
+            out.add("规则吃单")
+        return out
+
     def live_protocol_note(self, now_ms: int) -> None:
         """1.155.51: the series first met on Predict's new protocol (core.protocol_skip) told in one notice (core.protocol_notice), once each."""
         if not core.PROTOCOL_SKIPS:
@@ -4741,7 +4751,7 @@ class LiveBot(core.Bot):
         quiet, most = self.PROTOCOL_GATHER_MS
         if not new or (now_ms - max(firsts) < quiet and now_ms - min(firsts) < most):
             return
-        if self.live_notify(core.protocol_notice(new), key="predict:protocol"):
+        if self.live_notify(core.protocol_notice(new, self.protocol_waiting(new)), key="predict:protocol"):
             told.update(dict.fromkeys(new, now_ms))
             self.store.put(self.PROTOCOL_TOLD, dict(told))
 

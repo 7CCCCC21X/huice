@@ -1532,6 +1532,7 @@ class LineTests(unittest.TestCase):
     def test_the_positions_records_found_in_one_pass(self):
         """/live positions and the control page: line for line what each position asked alone says."""
         bot = L.LiveBot.__new__(L.LiveBot)
+        bot.store = m.Store(":memory:")  # (1.155.51: the notes of holdings the list no longer gives)
         info = types.SimpleNamespace(outcomes=[{"token": "501", "index_set": 1}, {"token": "502", "index_set": 2}])
         bot.live = types.SimpleNamespace(markets={"9": info})
         now = TP.NOW

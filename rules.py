@@ -2115,6 +2115,10 @@ class RuleTaker:
         if self.stream.merge(mid, bids, asks, asked):
             self.verify_diffs += 1
 
+    def buys_on(self) -> set[str]:
+        """The cards it buys on by its settings, as ``plan`` follows them; none while it is off."""
+        return set() if self.settings.mode == "off" else {r.card for r in RULES if live_rule(self.settings, r) or self.live_cents(r) > 0}
+
     def plan(self, now: int) -> None:
         """The windows of the enabled rules from now to a day on (HORIZON_MS); a window of a rule switched off is dropped, and so
         is one this close to its start (STOP_MS) — or, for a rule that buys in its windows' course too (1.154.14), to its end

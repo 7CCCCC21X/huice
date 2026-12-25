@@ -446,6 +446,29 @@ class Kept(Case):
         await asyncio.gather(task, return_exceptions=True)
         self.assertEqual([r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]], ["🛑 停机"])
 
+    async def test_a_stop_while_telegram_says_slow_down(self):
+        """1.155.51: a chat cooling down for longer than the stop's grace (429): nothing waits for it — the stop finds no delivery left — and
+        what has to be told is kept once, the lines too, for the next run to send."""
+        bot = await sw.ready(LIVE_NOTIFY="on")
+        sub_id, asked = subscribe(bot), []
+
+        class Flooded(m.Telegram):
+            async def call(self, method, payload=None, timeout=15):
+                asked.append(payload["text"])
+                raise m.RemoteError("HTTP 429: Too Many Requests: retry after 40", 40)
+        bot.telegram = Flooded("1:x")
+        bot.telegram.stopping = bot.stopping
+        bot.live_notify("🛑 停机", key="kill")
+        bot.live_notify("⚠️ 停摆", key="stall")
+        bot.live_notify("✅ 成交 1")
+        await asyncio.sleep(0.05)
+        bot.live_notify("✅ 成交 2")
+        self.assertEqual(len([t for t in bot.deliveries.values() if not t.done()]), 3)
+        bot.stopping.set()
+        done, waiting = await asyncio.wait(bot.deliveries.values(), timeout=1)
+        self.assertEqual((len(waiting), len(asked)), (0, 1), "all given up at once, nothing asked of Telegram again")
+        self.assertEqual(sorted(r["text"] for r in bot.store.get(bot.LIVE_NOTES_KEPT)[sub_id]["rows"]), ["✅ 成交 1", "✅ 成交 2", "🛑 停机"])
+
     async def test_what_came_while_a_message_waited(self):
         """One batch a chat at a time: the lines behind a message go in the next one — at once, that one refused or taken; past the
         buffer's size the oldest are counted. What was taken is not kept."""

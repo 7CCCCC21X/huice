@@ -9991,18 +9991,23 @@ def protocol_row_name(row: dict) -> str:
     return protocol_series_name(row["slug"]) if carded or not row.get("name") else row["name"]
 
 
-def protocol_notice(stems: Iterable[str]) -> str:
+def protocol_notice(stems: Iterable[str], waiting: Iterable[str] = ()) -> str:
     """1.155.51 (the third walk-through, 34): the owner's one notice of these series' first rounds on the new protocol — Predict moves many
-    series at once, and each was a message of its own (twenty-two in half a minute), all of them again after every restart."""
+    series at once, and each was a message of its own (twenty-two in half a minute), all of them again after every restart. ``waiting``:
+    the traders that have these series among theirs and have not come to a round of them yet (LiveBot.protocol_waiting) — a series is
+    told of once, so their switch is named as well."""
     rows = [PROTOCOL_SKIPS[stem] for stem in stems]
     names = list(dict.fromkeys(protocol_row_name(row) for row in rows))
-    by = {who for row in rows for whos in row["rounds"].values() for who in whos}
-    how = "；".join(words for who, words in (("预挂", "预挂要挂它们，在控制台打开“新协议的场次也挂”"), ("规则吃单", "规则吃单要买它们，打开“新协议的场次也买”"),
-                                             ("原策略", "原策略还不会在新协议上下单")) if who in by)
+    by = {who for row in rows for whos in row["rounds"].values() for who in whos} | set(waiting)
+    how = [words for who, words in (("预挂", "预挂要挂它们，在控制台打开“新协议的场次也挂”"),
+                                    ("规则吃单", "规则吃单要买它们，在控制台打开“新协议的场次也买”")) if who in by]
+    if how:
+        how[-1] += f"（{'都' if len(how) > 1 else ''}默认关着，打开之前先发 /live approve 授权）"
+    if "原策略" in by:
+        how.append("原策略还不会在新协议上下单")
     return (f"⚠️ Predict 新协议：{'、'.join(names[:PROTOCOL_SERIES_SHOWN])}" + (f" 等 {len(names)} 个系列" if len(names) > PROTOCOL_SERIES_SHOWN else "")
             + f" 有场次改走 Predict 12-17 上线的新协议了（{'第一场' if len(rows) == 1 else '比如'} {rows[0]['slug']}）。走新协议的场次先跳过，不下单；旧协议的场次照常。\n"
-            + how + ("（默认关着，打开之前先发 /live approve 授权）" if by & {"预挂", "规则吃单"} else "")
-            + "。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
+            + "；".join(how) + "。/preopen 和 /diag 里的“新协议”一行会列出跳过了哪些场次")
 
 
 def protocol_skips(who: str = "") -> list[tuple[str, int]]:
@@ -25963,6 +25968,22 @@ class Telegram:
         self.chat_next: dict[Any, float] = {}          # chat -> no message to it before this (its 429 cool-down)
         self.chat_locks: dict[Any, asyncio.Lock] = {}  # chat -> its messages keep their order
         self.shut = False  # 1.155.44: the token is refused, or bound to another service (Bot.telegram_first): no message goes out with it
+        self.stopping: asyncio.Event | None = None  # the bot's, set by it: a stop under way (cooled)
+
+    async def cooled(self, until: float) -> None:
+        """Wait for ``until`` (monotonic: a chat's next message, the end of its 429 cool-down) — unless the process is stopping and gone by
+        then (SHUTDOWN_GRACE_SECONDS): 1.155.51: given up at once. A stop stood its whole grace for a message that could not go out in
+        it; what has to be told is kept and sent by the next start (LiveBot.live_note_keep), and the stop goes on to the orders."""
+        while (wait := until - time.monotonic()) > 0:
+            if self.stopping is None:
+                await asyncio.sleep(wait)
+            elif not self.stopping.is_set():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.stopping.wait(), wait)
+            elif wait > SHUTDOWN_GRACE_SECONDS:
+                raise RemoteError("Telegram 限流中，进程停止前发不出去")
+            else:
+                await asyncio.sleep(wait)
 
     async def call(self, method: str, payload: dict | None = None, timeout: int = 15) -> Any:
         data = await http_json(self.root + method, payload or {}, timeout)
@@ -25989,7 +26010,7 @@ class Telegram:
         async with self.chat_locks.setdefault(chat, asyncio.Lock()):
             render = SEND_RENDER.get()
             for left in range(self.FLOOD_TRIES - 1, -1, -1):
-                await asyncio.sleep(max(0, self.chat_next.get(chat, 0) - time.monotonic()))
+                await self.cooled(self.chat_next.get(chat, 0))
                 async with self.lock:  # reserve the slot; the wait for it happens with the lock released
                     slot = max(self.next_send, time.monotonic())
                     self.next_send = slot + self.GLOBAL_GAP
@@ -26058,7 +26079,7 @@ class Telegram:
             except RemoteError as error:
                 if not left or not telegram_flood(error):
                     raise
-                await asyncio.sleep(error.retry_after)
+                await self.cooled(time.monotonic() + error.retry_after)
         if not isinstance(data, dict) or not data.get("ok"):
             msg = data.get("description", "未知错误") if isinstance(data, dict) else "响应格式异常"
             raise RemoteError(f"Telegram: {clean_error(msg)}")
@@ -26844,6 +26865,8 @@ class Bot:
         self.beta_snaps: dict[str, dict] = {}  # 1.155.33: index -> its after-hours snapshots the fit reads, kept between refits (beta_snapshots)
         self.vol_errors: dict[str, str] = {}  # symbol -> why its exchange daily bars could not be read (σ is the prior)
         self.stopping = asyncio.Event()
+        if isinstance(telegram, Telegram):
+            telegram.stopping = self.stopping  # 1.155.51 (Telegram.cooled)
         self.started = time.time()
         self.last_cycle = 0.0
         # 1.155.18 (sixth outside audit P3-14): the watchdog's own stamps, on the monotonic clock — a wall clock set forward by
