@@ -253,9 +253,7 @@ class PriceTrail:
 
     def add(self, ms: int, price: float) -> None:
         self.at[ms // 1000] = price
-        if len(self.at) > 3 * core.PREOPEN_SURGE_BACK_S:
-            oldest = ms // 1000 - 2 * core.PREOPEN_SURGE_BACK_S
-            self.at = {second: p for second, p in self.at.items() if second >= oldest}
+        self.trim()
 
     def fill(self, rows: Any) -> None:
         """Candles as Binance answers them (open time, open, high, low, close, …); a second that has a price keeps it."""
@@ -263,6 +261,13 @@ class PriceTrail:
             with contextlib.suppress(TypeError, ValueError, IndexError, KeyError):
                 if (price := float(row[4])) > 0:
                     self.at.setdefault(int(row[0]) // 1000, price)
+        self.trim()
+
+    def trim(self) -> None:
+        """What is past any look's reach let go of, by the latest second there is — whoever it came from (a push that stopped long ago adds none)."""
+        if len(self.at) > 3 * core.PREOPEN_SURGE_BACK_S:
+            oldest = max(self.at) - 2 * core.PREOPEN_SURGE_BACK_S
+            self.at = {second: price for second, price in self.at.items() if second >= oldest}
 
     def near(self, second: int, within: int = SURGE_GAP_S) -> float | None:
         """The price at ``second`` — the last one before it, at most ``within`` seconds older, where it has none."""

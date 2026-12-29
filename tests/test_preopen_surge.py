@@ -243,6 +243,11 @@ def the_trail() -> None:
         t.add(now + s * S, 100.0)
     assert len(t.at) <= 900 and min(t.at) > now // S + 1000, (len(t.at), min(t.at) - now // S)
     assert t.move(now + 1999 * S) == 0.0
+    t, stale = p.PriceTrail(), START - 86_400 * S  # the push gone silent a day ago: its last second stays, the candles alone go on
+    for k in range(40):
+        t.add(stale, 90.0)
+        t.fill([[now + (300 * k + s) * S, 0, 0, 0, "100", 0] for s in range(300)])
+    assert len(t.at) <= 900 and t.move(now + (300 * 40 - 1) * S) == 0.0, len(t.at)
 
 
 # --- the look -----------------------------------------------------------------------------------------------------------------------
