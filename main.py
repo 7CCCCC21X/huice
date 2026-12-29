@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.52"
+VERSION = "1.155.53"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1033,6 +1033,13 @@ PREOPEN_CANCEL_GAP = 1  # ...and the cancel time at least this much more
 # (PreopenSettings.entry_cutoff): an order sent there was refused, one of its level's attempts spent (90 and 120, the page's presets
 # of the entry cut-off, were such: a level quoted again in a window's last two minutes)
 PREOPEN_MIN_LIFE_S = 125
+# 1.155.53 (the owner's go-ahead of 12-29, after thirty days of BTC 5-minute's own fills were worked through again) — 急涨急跌时撤掉一边: a round's
+# bids on the side BTC has just run to are withdrawn before its cancel time (preopen.Controller.check_surge). The move is measured over
+# PREOPEN_SURGE_BACK_S; how large (PREOPEN_BTC5_SURGE_PCT) and how long before the start it is looked for (PREOPEN_BTC5_SURGE_SECONDS) are set
+PREOPEN_SURGE_CARD = "BTC-5M"
+PREOPEN_SURGE_BACK_S = 300
+PREOPEN_SURGE_PCT, PREOPEN_SURGE_PCT_MIN, PREOPEN_SURGE_PCT_MAX = 0.25, 0.05, 5.0
+PREOPEN_SURGE_S, PREOPEN_SURGE_S_MIN, PREOPEN_SURGE_S_MAX = 90, 5, 300  # (the most: a round's own length — the next round alone is looked at)
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
 # name, its group on the control page). Each the same seven: the first level's price and shares, the deeper levels, the cancel
@@ -1142,6 +1149,32 @@ def preopen_timing_problem(cancel: int, expiry: int, entry: int) -> str:
     return ""
 
 
+def preopen_surge_of(e: Mapping, cancel: int, cutoff: int) -> dict[str, Any]:
+    """1.155.53: 急涨急跌时撤掉一边 as set — PreopenSettings' surge, surge_pct and surge_seconds. ``cancel``, ``cutoff``: BTC 5-minute's own cancel
+    time and entry cut-off in force, in seconds before the start. With the switch on the move is looked for between the two alone: later
+    the orders are on their way out anyway; earlier a level placed after the look would stand where the others were withdrawn."""
+    on = str(e.get("PREOPEN_BTC5_SURGE", "off")).strip().lower() in {"on", "1", "true", "yes"}
+    head = "BTC 5 分钟“急涨急跌时撤掉一边”："
+    text = str(e.get("PREOPEN_BTC5_SURGE_PCT", "")).strip().removesuffix("%").strip()
+    try:
+        pct = float(text) if text else PREOPEN_SURGE_PCT
+    except ValueError:
+        pct = math.nan
+    if not PREOPEN_SURGE_PCT_MIN <= pct <= PREOPEN_SURGE_PCT_MAX:  # (nor a nan)
+        raise ValueError(f"{head}涨跌满百分之几（PREOPEN_BTC5_SURGE_PCT）要填 {PREOPEN_SURGE_PCT_MIN:g}～{PREOPEN_SURGE_PCT_MAX:g}，现在是“{text[:24]}”")
+    text = str(e.get("PREOPEN_BTC5_SURGE_SECONDS", "")).strip()
+    try:
+        seconds = int(text) if text else PREOPEN_SURGE_S
+    except ValueError:
+        seconds = 0
+    if not PREOPEN_SURGE_S_MIN <= seconds <= PREOPEN_SURGE_S_MAX:
+        raise ValueError(f"{head}只看开场前最后几秒（PREOPEN_BTC5_SURGE_SECONDS）要填 {PREOPEN_SURGE_S_MIN}～{PREOPEN_SURGE_S_MAX} 的整数，现在是“{text[:24]}”")
+    if on and not cancel < seconds <= cutoff:
+        raise ValueError(f"{head}开着时，“只看开场前最后几秒”要比这张卡的撤单时间（现在 {cancel} 秒）大、不超过它的新挂截止（现在 {cutoff} 秒），现在是 {seconds}。"
+                         "先把“只看开场前最后几秒”改到这两个数之间并保存，或者先关掉这个开关，再改别的")
+    return {"surge": on, "surge_pct": pct, "surge_seconds": seconds}
+
+
 @dataclasses.dataclass(frozen=True)
 class PreopenSettings:
     """The pre-open quoting mode's settings (preopen.py), read with the rest of Config from the environment and the control
@@ -1207,6 +1240,11 @@ class PreopenSettings:
     # read into ``own``. Not compared: a pick that brings no value of its own changes nothing quoted, and the mode is not started again for
     # it (LiveBot.preopen_apply restarts on a change of the settings); one that does changes ``own``
     own_picked: frozenset = dataclasses.field(default=PREOPEN_OWN_DEFAULT, compare=False)
+    # 1.155.53: PREOPEN_BTC5_SURGE (off, the default / on), PREOPEN_BTC5_SURGE_PCT, PREOPEN_BTC5_SURGE_SECONDS. Not compared, and read at every
+    # look (Controller.check_surge): nothing that rests or is placed goes by them, so a change starts nothing again and holds at once
+    surge: bool = dataclasses.field(default=False, compare=False)
+    surge_pct: float = dataclasses.field(default=PREOPEN_SURGE_PCT, compare=False)
+    surge_seconds: int = dataclasses.field(default=PREOPEN_SURGE_S, compare=False)
 
     def own_of(self, key: str) -> PreopenOwn:
         """A card's own settings (PREOPEN_OWN; 1.155.17: any card picked, preopen_own_table); nothing of its own for any other card."""
@@ -1405,6 +1443,10 @@ class PreopenSettings:
             item = PreopenOwn(*t, levels=rung(mine), price=D(o_cents) / 100, shares=D(o_shares), deep=None if o_deep is None else rung(o_deep), whole=rung(whole))
             if item != PREOPEN_NOTHING_OWN:
                 own.append((key, item))
+        surge = {}
+        if PREOPEN_SURGE_CARD in own_picked:  # 1.155.53 (one of the card's own settings: unread while it is not picked, as they are)
+            timed = dict(own).get(PREOPEN_SURGE_CARD, PREOPEN_NOTHING_OWN)
+            surge = preopen_surge_of(e, timed.cancel_seconds or cancel, max(timed.entry_seconds or entry, (timed.expiry_seconds or expiry) + PREOPEN_MIN_LIFE_S))
         # 1.155.40: the US stock cards' pre-market cancel time — in force before a card's own (timing), so it must stand with every card's
         # signed expiry and entry cut-off it meets: the general ones, and those of a US card timed by itself
         us_pre = int_of("PREOPEN_US_PRE_CANCEL_SECONDS", "0", True)
@@ -1419,7 +1461,7 @@ class PreopenSettings:
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
                    weekend_mode=weekend_mode, weekend_pick=weekend_pick, off_hours=off_hours, balance_cap=balance_cap, keep_placed=keep_placed, predict_protocol=predict_protocol, us_hours=us_hours, us_pre_cancel_seconds=us_pre, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
-                   app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked)
+                   app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own), own_picked=own_picked, **surge)
 
     @classmethod
     def from_config(cls, config: "Config", force: bool = False) -> "PreopenSettings":
@@ -1894,6 +1936,13 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
     preopen_own_loss_key("BTC5", "BTC 5 分钟"),  # 1.155.24
+    ("PREOPEN_BTC5_SURGE", "BTC 5 分钟：急涨急跌时撤掉一边", "只管 BTC 5 分钟卡（1.155.53）。on = 开场前最后一段时间里，BTC 比 5 分钟前涨满下面填的百分比，就把马上开场那一场的买涨单全部撤掉；"
+     "跌满就撤买跌单。另一边照挂到撤单时间；撤掉的这一场不再挂回，后面的场次不动。防的是行情刚冲完一段，跟着冲的那一边被人挑着吃。"
+     "代价是成交会变少：按 11-30～12-29 的真实成交重算，0.25%、90 秒大约少三成。拿不到 BTC 现价时不判断，照挂到撤单时间。off = 不撤（默认）。改了马上生效，不动已挂的单"),
+    ("PREOPEN_BTC5_SURGE_PCT", "BTC 5 分钟：5 分钟里涨跌满百分之几才撤", "“急涨急跌时撤掉一边”开着才用（1.155.53）。0.05～5，默认 0.25：BTC 现价（币安现货）跟 300 秒前比。"
+     "填小了撤得多、成交更少，填大了只管更猛的行情。改了马上生效"),
+    ("PREOPEN_BTC5_SURGE_SECONDS", "BTC 5 分钟：只看开场前最后几秒", "“急涨急跌时撤掉一边”开着才用（1.155.53）。默认 90：从开场前 90 秒看到这张卡的撤单时间，每半秒看一次。"
+     "5～300，开着时要比这张卡的撤单时间大、不超过它的新挂截止（再早还会有新单挂上）。改了马上生效"),
     *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
     *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),
     *preopen_own_control_keys("BNB15", "BNB 15 分钟", "1.155.5"),
@@ -13631,6 +13680,7 @@ def preopen_own_setting_cards() -> dict[str, str]:
     shows a card's while it is picked (PREOPEN_OWN_MARKETS), and a save that picks one weighs the values it had (Bot.control_woken)."""
     out = {f"PREOPEN_{stem}_{part}": key for key, stem, _, _ in preopen_own_table() for part in PREOPEN_OWN_PARTS}
     out["PREOPEN_BTC5_LEVELS"] = "BTC-5M"
+    out.update(dict.fromkeys(("PREOPEN_BTC5_SURGE", "PREOPEN_BTC5_SURGE_PCT", "PREOPEN_BTC5_SURGE_SECONDS"), PREOPEN_SURGE_CARD))  # 1.155.53
     return out
 
 
@@ -17161,6 +17211,9 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_BTC5_ENTRY_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["0", "150", "180", "240", "300"], "unit": "秒", "zero": "跟所有卡一样"},
     "PREOPEN_BTC5_AHEAD_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": "跟所有卡一样",
                                    "captions": {"1440": "挂满：一发布就挂"}},  # 1.152.2: every listed window, each placed the moment it is listed
+    "PREOPEN_BTC5_SURGE": {"kind": "choice", "group": "预挂5", "options": [["off", "off 不撤（照挂到撤单时间）"], ["on", "on 撤掉顺着行情的那一边"]]},  # 1.155.53
+    "PREOPEN_BTC5_SURGE_PCT": {"kind": "number", "group": "预挂5", "presets": ["0.2", "0.25", "0.3", "0.4", "0.5"], "unit": "%"},
+    "PREOPEN_BTC5_SURGE_SECONDS": {"kind": "number", "group": "预挂5", "presets": ["60", "90", "120", "180"], "unit": "秒"},
     "PREOPEN_BTC5_MAX_DAILY_LOSS_USD": preopen_own_loss_form("预挂5"),  # 1.155.24
     **preopen_own_forms("ETH5", "预挂E5"), **preopen_own_forms("ETH15", "预挂E15"),  # 1.154.75: ETH 5- and 15-minute's own, each a group
     **preopen_own_forms("BTC15", "预挂15"), **preopen_own_forms("BNB5", "预挂B5"), **preopen_own_forms("BNB15", "预挂B15"),  # 1.155.5: BTC 15-minute's, BNB 5- and 15-minute's
@@ -28699,7 +28752,7 @@ class Bot:
     TALLY_LINES = 15      # /tally over several cards: this many cards' own lines (the most filled windows first), the rest counted
     PREOPEN_RECORD_COLUMNS = ("场次", "卡片", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "状态", "挂出涨", "挂出跌", "成交涨", "成交跌",
                               "成交份数", "成交额", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "按五五开预期", "返佣预估", "挂出时距开场（分钟）",
-                              "首次成交距开场（分钟）", "撤单用时（秒）",
+                              "首次成交距开场（分钟）", "撤单用时（秒）", "急涨急跌撤单",  # (the last: 1.155.53)
                               # 1.154.90 (/preopen 排队): a record placed the moment its window was listed — the moments around the listing,
                               # and what stood ahead on the book as it rested (preopen.look_queue); empty on the others
                               "发布就挂", "上次查还没发布", "查到发布", "两边挂上", "查到→挂上（秒）", "Predict创建时间",
@@ -28712,7 +28765,7 @@ class Bot:
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
                            "首次成交距开场（秒）", "涨边首次成交距开场（秒）", "跌边首次成交距开场（秒）", "首次成交时刻", "首次成交时标的价", "起点价", "终点价",
-                           "首次成交到开场标的涨跌（%）", "场内涨跌（%）", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "挂出时距开场（分钟）")
+                           "首次成交到开场标的涨跌（%）", "场内涨跌（%）", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "挂出时距开场（分钟）", "急涨急跌撤单")
     PREOPEN_SUMMARY_COLUMNS = ("表", "行", "挂出记录", "场次", "还挂着", "有成交记录", "成交份数", "成交额", "待结算记录", "待结算成本", "已结算记录", "赢", "输", "平",
                                "盈亏", "返佣预估", "已撤没成交", "档位价", "每边份数", "已结算份数", "按五五开预期", "偏离σ", "两边都成交场次", "两边都成交盈亏",
                                "只成交一边场次", "只成交一边赢", "只成交一边盈亏")
@@ -29044,7 +29097,7 @@ class Bot:
         only read after the record's own cancel went out (the read after it: a minute or minutes on, past the start) has no
         moment — its price and move blank, 首次成交时刻 撤单后才读到（时刻不详）. Read at the candle of that read, its "price at the
         fill" was the window's own first minutes, and its move to the start that move backwards."""
-        from preopen import cancel_study, cancel_study_text, quote_of
+        from preopen import cancel_study, cancel_study_text, pulled_words, quote_of
         d0, d1, rest, _, _ = self.export_days(words, "30d", TALLY_MAX_DAYS)
         if rest:
             cards, problem = self.tally_cards_named(rest)
@@ -29091,7 +29144,7 @@ class Bot:
                                               r4(fill_px), r4(start_px), r4(end_px), pct(fill_px, start_px), pct(start_px, end_px),
                                               result.get(q["result"], ""), r4(q["pnl"]),
                                               r4(q["side_pnl"]["up"]) if q["filled_up"] > 0 else "", r4(q["side_pnl"]["down"]) if q["filled_down"] > 0 else "",
-                                              "" if q["lead_min"] is None else round(q["lead_min"], 1)]))
+                                              "" if q["lead_min"] is None else round(q["lead_min"], 1), pulled_words(pair)]))
         span = journal_days_label(d0, d1, when(self.market.now_ms()).date())
         names = "、".join(tally_name(c) for c in cards)
         if not out:
@@ -29109,7 +29162,7 @@ class Bot:
         the earliest window first: those of the windows starting in [lo, hi) (every one with None), those with a fill — every
         record an order of which went out with ``everything``. (the file, its records, those with a fill.) EXPORT_SLICE
         records at a time, the file itself written in a thread; ``keep`` (1.154.87) is given each record's quote_of."""
-        from preopen import NEVER_PLACED, quote_of
+        from preopen import NEVER_PLACED, pulled_words, quote_of
         when = lambda ms: dt.datetime.fromtimestamp(ms / 1000, BEIJING)
         r4 = lambda v: "" if v is None else round(float(v), 4)
         result = {"up": "涨", "down": "跌", "split": "50/50"}
@@ -29135,7 +29188,7 @@ class Bot:
                                 r4((0.5 - q["price"]) * q["filled"]) if q["filled"] > 0 else "",
                                 r4(q["rebate"]) if q["filled"] > 0 else "",  # 1.155.20 (preopen.maker_rebate)
                                 "" if q["lead_min"] is None else round(q["lead_min"], 1), "" if q["fill_lead_min"] is None else round(q["fill_lead_min"], 1),
-                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1), *self.preopen_listing_cells(pair)]))
+                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1), pulled_words(pair), *self.preopen_listing_cells(pair)]))
         out.sort(key=lambda x: x[0])
         return await _blocking(self.export_csv, self.PREOPEN_RECORD_COLUMNS, [row for _, row in out]), len(out), filled
 
@@ -37604,6 +37657,8 @@ class Bot:
                   "PREOPEN_BTC5_PRICE_CENTS": f"{float(c.preopen.btc5_price) * 100:g}", "PREOPEN_BTC5_SHARES": plain(float(c.preopen.btc5_shares)),
                   "PREOPEN_BTC5_DEEP_LEVELS": ("" if c.preopen.btc5_deep is None else "none" if not c.preopen.btc5_deep
                                                else ",".join(f"{float(p) * 100:g}x{float(s):g}" for p, s in c.preopen.btc5_deep)),
+                  "PREOPEN_BTC5_SURGE": flag(c.preopen.surge), "PREOPEN_BTC5_SURGE_PCT": plain(c.preopen.surge_pct),  # 1.155.53
+                  "PREOPEN_BTC5_SURGE_SECONDS": str(c.preopen.surge_seconds),
                   **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
                   "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),

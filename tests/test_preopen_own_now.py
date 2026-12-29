@@ -277,7 +277,8 @@ async def browser_check() -> None:
         assert g["预挂B15"]["now"][:3] == ["当前 49¢" + a, "当前 320 份" + a, "当前 只挂第一档" + env("none")], (name, g["预挂B15"]["now"])
         # BTC 5-minute's with its whole ladder of 1.154.37 still set: the first level's price and the deeper ones are that ladder's
         w = "（按“整串价格档位”） 默认值"
-        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满：一发布就挂）" + a], (name, g["预挂5"]["now"])
+        assert g["预挂5"]["now"] == ["当前 47¢" + w, "当前 30 份" + env(30), "当前 43x40" + w, "当前 25 秒" + a, "当前 10 秒" + a, "当前 180 秒" + a, "当前 1440 分钟（挂满：一发布就挂）" + a,
+                                    "当前 off 默认值", "当前 0.25 % 默认值", "当前 90 秒 默认值"], (name, g["预挂5"]["now"])  # (the last three: 1.155.53)
         # the general group's own cards: themselves, as ever — and nothing on the page reads 当前 0 of these any more
         assert not any("跟所有卡一样" in line or "整串价格档位" in line for line in g["预挂"]["now"]) and f"当前 {LONG}" + env(LONG) in g["预挂"]["now"], (name, g["预挂"]["now"])
         # (全部: the forty-two less the four with a value of their own — thirty-six every card's, two the whole ladder's)
