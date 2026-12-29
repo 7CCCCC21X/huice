@@ -356,6 +356,8 @@ async def its_fills_are_booked() -> None:
     assert all(pair["phase"] == "active" for pair in pairs(ctl)) and len(api.batches) == 1, "the other side rests on"
     assert [p.pulled_words(pair) for pair in pairs(ctl)] == ["开场前 80 秒撤涨（+0.30%）", "开场前 80 秒要撤涨，没撤到（+0.30%）", "开场前 80 秒撤涨（+0.30%）"]
     assert p.pulled_words(pairs(ctl, 1)[0]) == "" == p.pulled_words({})
+    both = {"up": {"pulled": {"at": START - 39 * S, "move": 0.005, "done": START - 39 * S}}, "down": {"pulled": {"at": START - 90 * S, "move": -0.0062, "done": START - 90 * S}}}
+    assert p.pulled_words({"start_ms": START, "orders": both}) == "开场前 90 秒撤跌（-0.62%）；开场前 39 秒撤涨（+0.50%）", "in the order they went"
     await finish(ctl)
 
 

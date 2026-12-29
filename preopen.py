@@ -281,10 +281,10 @@ class PriceTrail:
 
 def pulled_words(pair: dict) -> str:
     """1.155.53: the side of a record withdrawn as BTC ran to it (Controller.check_surge), for the exports: "开场前 62 秒撤涨（+0.31%）" — "要撤涨，没撤到"
-    for one filled first, or left to the cancel time; "" for none."""
+    for one filled first, or left to the cancel time; both sides, one after the other: in that order; "" for none."""
+    marks = sorted(((mark, side) for side, order in (pair.get("orders") or {}).items() if (mark := order.get("pulled"))), key=lambda x: int(x[0]["at"]))
     return "；".join(f"开场前 {max(0, int(pair.get('start_ms') or 0) - int(mark['at'])) / 1000:.0f} 秒{'' if mark.get('done') else '要'}撤{SIDE_WORDS.get(side, side)}"
-                    f"{'' if mark.get('done') else '，没撤到'}（{float(mark['move']):+.2%}）"
-                    for side, order in (pair.get("orders") or {}).items() if (mark := order.get("pulled")))
+                    f"{'' if mark.get('done') else '，没撤到'}（{float(mark['move']):+.2%}）" for mark, side in marks)
 
 
 def final_order(row: dict) -> bool:
