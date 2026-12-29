@@ -16,20 +16,27 @@ async def run():
         tg.sent.clear(); await bot.process_message({"text": text, "chat": {"id": 1}, "from": {"id": 42}, "date": time.time()}); return tg.sent[-1]
     def rec(sym, day=today): return store.get(f"manual:{sym}:{day}")
     yday = (dt.date.fromisoformat(today) - dt.timedelta(days=1)); yd = f"{yday.month:02d}-{yday.day:02d}"
+    # 1.155.53: the applicable days from the day the suite runs on — written out as 12-29 to 12-31, from 12-30 on the first was a day gone by,
+    # whose reply says so with "收盘" once more an entry: the suite failed, and an image's build with it
+    ahead = lambda n: (dt.date.fromisoformat(today) + dt.timedelta(days=n)).isoformat()
 
     # per-entry close time with short date
     r = await ask(f"/setclose UNITREE 75 {yd} 16:00")
     assert rec("UNITREEUSDT") == {"value": "75", "valid_date": today, "close_at": f"{yday.isoformat()}T16:00"}, rec("UNITREEUSDT")
     assert f"收盘 {yd} 16:00（北京时间）" in r, r
     # full-date close time + explicit applicable day
-    r = await ask(f"/setclose SHEIN 40 {yday.isoformat()} 15:30 2026-12-31")
-    assert rec("HK0625USDT", "2026-12-31")["close_at"] == f"{yday.isoformat()}T15:30" and "适用日 2026-12-31" in r, r
+    r = await ask(f"/setclose SHEIN 40 {yday.isoformat()} 15:30 {ahead(3)}")
+    assert rec("HK0625USDT", ahead(3))["close_at"] == f"{yday.isoformat()}T15:30" and f"适用日 {ahead(3)}" in r, r
     # applicable day first, then close time
-    r = await ask(f"/setclose CXMT 8 2026-12-30 {yd} 15:00"); assert rec("CXMTUSDT", "2026-12-30")["close_at"].endswith("T15:00")
+    r = await ask(f"/setclose CXMT 8 {ahead(2)} {yd} 15:00"); assert rec("CXMTUSDT", ahead(2))["close_at"].endswith("T15:00")
     # global header: day + close time, per-line override
-    r = await ask(f"/setclose 2026-12-29 {yd} 16:00\nUNITREE 70\nSHEIN 39 {yd} 15:30\nCXMT 7")
-    assert rec("UNITREEUSDT", "2026-12-29")["close_at"].endswith("T16:00") and rec("HK0625USDT", "2026-12-29")["close_at"].endswith("T15:30")
-    assert rec("CXMTUSDT", "2026-12-29")["close_at"].endswith("T16:00") and r.count("收盘") == 3, r
+    r = await ask(f"/setclose {ahead(1)} {yd} 16:00\nUNITREE 70\nSHEIN 39 {yd} 15:30\nCXMT 7")
+    assert rec("UNITREEUSDT", ahead(1))["close_at"].endswith("T16:00") and rec("HK0625USDT", ahead(1))["close_at"].endswith("T15:30")
+    assert rec("CXMTUSDT", ahead(1))["close_at"].endswith("T16:00") and r.count("收盘") == 3, r
+    assert "这一天已经过去" not in r, r
+    # 1.155.50: a day gone by is of no use, and each entry says so
+    r = await ask(f"/setclose {yday.isoformat()} {yd} 16:00\nUNITREE 70\nCXMT 7")
+    assert r.count("⚠️ 这一天已经过去，用不上") == 2 and f"适用日 {yday.isoformat()}" in r, r
     # global close time only (today applies)
     r = await ask(f"/setclose {yd} 14:30 SKHYNIX 1300"); assert rec("SKHYNIXUSDT")["close_at"].endswith("T14:30") and rec("SKHYNIXUSDT")["valid_date"] == today
     # no close time -> record without close_at, reply says so
