@@ -10,6 +10,7 @@ import copy
 import csv
 import datetime as dt
 import io
+import json
 import re
 import sys
 import tempfile
@@ -119,6 +120,12 @@ def ids(ctl, side: str, k: int = 0) -> list[str]:
 
 def pairs(ctl, k: int = 0) -> list[dict]:
     return sorted(ctl.ledger.window_rows(f"btc-updown-5m-{START // 1000 + 300 * k}"), key=lambda x: x["level"])
+
+
+def saved(ctl, k: int = 0) -> list[dict]:
+    """The same as the ledger's file has them."""
+    rows = [json.loads(body) for (body,) in ctl.ledger.conn.execute("SELECT body FROM pairs")]
+    return sorted((x for x in rows if x["start_ms"] == START + 300 * S * k), key=lambda x: x["level"])
 
 
 async def finish(ctl) -> None:
@@ -343,6 +350,7 @@ async def its_fills_are_booked() -> None:
         await ctl.monitor_pair(pair)
     assert asked == [up[0], up[2]], asked
     assert (first["state"], first["filled"], third["state"], third["filled"]) == ("final", 4.0, "final", 0.0)
+    assert [x["orders"] for x in saved(ctl)] == [x["orders"] for x in pairs(ctl)], "what was read is written down"
     assert first["fill_ms"] == START - 80 * S and first["fills_seen"] == [[START - 80 * S, 4.0]], "not a minute after it left the book"
     assert not ctl.taken and not any(o.get("taken_off") or o.get("refused") for pair in pairs(ctl) for o in pair["orders"].values()), "nobody else's doing, no refusal"
     assert all(pair["phase"] == "active" for pair in pairs(ctl)) and len(api.batches) == 1, "the other side rests on"
@@ -362,12 +370,17 @@ async def asked_again_till_it_is_gone() -> None:
     async def fails(wanted):
         if api.fails:
             api.fails -= 1
+            assert [x["orders"]["up"].get("pulled") for x in saved(ctl)] == [{"at": clock.ms, "move": 0.003, "asked": clock.ms}] * 3, "written down before it is asked for"
             api.batches.append((clock.ms, list(wanted)))
             raise m.RemoteError("timeout: no answer")
         return await fine(wanted)
     api.remove_orders = fails
     await look(ctl, clock, 60, +0.3)
     assert len(api.batches) == 1 and "timeout" in ctl.error and all(pair["orders"]["up"]["state"] == "open" for pair in pairs(ctl))
+    # off the account's list meanwhile (its answer lost): not one of those the owner may have withdrawn on the website
+    ctl.left_list, ctl.listed_ids = dict.fromkeys([*up, *ids(ctl, "down")[:1]], clock.ms), set()
+    assert ctl.taken_off_unread() == 1, "the other side's alone"
+    ctl.left_list = {}
     await look(ctl, clock, 58.5, 0.0)
     assert len(api.batches) == 1, "not at every turn"
     api.stuck = {up[2]}  # ...and one Predict will not take off: noop, its record OPEN
@@ -387,7 +400,7 @@ async def asked_again_till_it_is_gone() -> None:
     # its answer lost, the request itself carried out: the next one finds it gone — withdrawn, by its record
     ctl, api, clock = await book(**ON)
     flat(ctl)
-    fine = api.remove_orders
+    fine, reading, read = api.remove_orders, api.order, []
     api.fails = 1
 
     async def lost(wanted):
@@ -395,11 +408,18 @@ async def asked_again_till_it_is_gone() -> None:
         if api.fails:
             api.fails -= 1
             raise m.RemoteError("timeout: no answer")
+        pairs(ctl)[2]["orders"]["down"].update(state="final")  # (one the round's own look has read to its end while the request was out)
         return {"removed": [], "noop": list(wanted)}
-    api.remove_orders = lost
+
+    async def order(oid, digest=""):
+        read.append(oid)
+        return await reading(oid, digest)
+    api.remove_orders, api.order = lost, order
     await look(ctl, clock, 60, -0.3)
     await look(ctl, clock, 58, -0.3)
-    assert all((pair["orders"]["down"]["state"], pair["orders"]["down"]["pulled"]["done"]) == ("removed", START - 58 * S) for pair in pairs(ctl))
+    down = [pair["orders"]["down"] for pair in pairs(ctl)]
+    assert [(o["state"], o["pulled"].get("done")) for o in down] == [("removed", START - 58 * S)] * 2 + [("final", None)] and read == ids(ctl, "down")[:2], (down, read)
+    assert [x["orders"]["down"] for x in saved(ctl)[:2]] == down[:2], "written down"
     await look(ctl, clock, 50, -0.3)
     assert len(api.batches) == 2
     await finish(ctl)
@@ -588,6 +608,9 @@ async def in_the_dark() -> None:
     ctl.check_surge(clock.ms)
     assert ctl.told[1:] == [("preopen:surge:back", "✅ BTC 现价回来了，BTC 5 分钟的“急涨急跌时撤掉一边”接着判断。")] and ctl.surge_dark == 0 and ctl.surge_error == ""
     assert "拿不到" not in ctl.surge_line() and "；眼下 +0.00%" in ctl.surge_line()
+    clock.ms += 500
+    ctl.check_surge(clock.ms)
+    assert len(ctl.told) == 2, "said once"
     await finish(ctl)
     # a first look a moment before the first read's answer is no round in the dark
     ctl, api, clock = await book(**ON)
@@ -676,6 +699,17 @@ async def the_exports() -> None:
     assert (n, filled) == (6, 0) and [r["急涨急跌撤单"] for r in col] == ["开场前 62 秒撤跌（-0.31%）"] * 3 + [""] * 3, col
     assert m.Bot.PREOPEN_RECORD_COLUMNS.index("急涨急跌撤单") == len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_LISTING_CELLS - 1
     assert m.Bot.FILL_DETAIL_COLUMNS[-1] == "急涨急跌撤单"
+    # /export 预挂明细: at the end of a settled fill's row
+    row = rows[0]
+    row.update(phase="closed", accounted=True, result="down", pnl=4.9)
+    row["orders"]["up"].update(state="final", filled=0.0)
+    row["orders"]["down"].update(state="final", filled=5.0, fill_ms=row["orders"]["down"]["pulled"]["done"])
+    whole = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: START + 3_600 * S, config=None), None)
+    whole.preopen_rows, whole.tally_fetch = (lambda: rows), (lambda *a: None)
+    doc, _ = await whole.cmd_export(m.Request("export", ["预挂明细", "btc", "5分", "7d"], 1, 0, 1))
+    table = list(csv.reader(io.StringIO(doc.data.decode("utf-8-sig"))))
+    assert len(table) == 2 and tuple(table[0]) == m.Bot.FILL_DETAIL_COLUMNS and len(table[1]) == len(table[0]), table
+    assert (table[1][-1], table[1][table[0].index("首次成交时刻")], table[1][table[0].index("首次成交距开场（秒）")]) == ("开场前 62 秒撤跌（-0.31%）", "撤单前", "62.0"), table[1]
     await finish(ctl)
 
 
