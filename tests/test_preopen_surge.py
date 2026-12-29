@@ -8,6 +8,7 @@ Run: python tests/test_preopen_surge.py
 import asyncio
 import copy
 import csv
+import dataclasses
 import datetime as dt
 import io
 import json
@@ -155,6 +156,8 @@ def the_settings() -> None:
         refused("要填 0.05～5，现在是“" + bad, PREOPEN_BTC5_SURGE_PCT=bad)  # (switch off or on: a value that says nothing is said at once)
     for bad in ("4", "301", "-90", "abc", "60.5"):
         refused("要填 5～300 的整数，现在是“" + bad, PREOPEN_BTC5_SURGE_SECONDS=bad)
+    ends = [env(PREOPEN_BTC5_SURGE_PCT=a, PREOPEN_BTC5_SURGE_SECONDS=b) for a, b in (("0.05", "5"), ("5", "300"))]
+    assert [(s.surge_pct, s.surge_seconds) for s in ends] == [(0.05, 5), (5.0, 300)], "both ends of each are taken"
     # on, with no time between the card's own cancel time and its entry cut-off in force: it does nothing and says why; no value fails to read for it
     def clash(cancel: int, cutoff: int, seconds: int, **kw) -> None:
         kw["PREOPEN_BTC5_SURGE_SECONDS"] = str(seconds)
@@ -293,6 +296,18 @@ async def off_and_quiet() -> None:
         await look(ctl, clock, before_s, move)
         assert not api.batches, (before_s, move)
     assert not any(o.get("pulled") for pair in ctl.ledger.rows.values() for o in pair["orders"].values())
+    # its seconds past the card's entry cut-off (180), or the card not one of the mode's: not a look, though the switch is on
+    card = ctl.settings.markets
+    for env, markets in (({"PREOPEN_BTC5_SURGE_SECONDS": "200"}, card), ({"PREOPEN_BTC5_SURGE_SECONDS": "90"}, frozenset({"ETH-5M"}))):
+        ctl.owner.config = m.Config.from_env({**ctl.owner.config.env, **env})
+        ctl.settings = dataclasses.replace(ctl.settings, markets=markets)
+        for before_s in (195, 170, 60):
+            await look(ctl, clock, before_s, +3.0)
+        assert not api.batches and not api.candles.asked and ctl.surge_start == 0, env
+        assert ctl.surge_line() == ("" if markets != card else f"BTC 5 分钟急涨急跌撤一边：开着，但没起作用：⚠️ {ctl.owner.config.preopen.surge_clash}；近 24 小时还没撤过\n"), ctl.surge_line()
+    ctl.settings = dataclasses.replace(ctl.settings, markets=card)
+    await look(ctl, clock, 60, +3.0)
+    assert len(api.batches) == 1, "...and as soon as both are right"
     await finish(ctl)
 
 
@@ -573,6 +588,28 @@ async def refused_before_it() -> None:
         await ctl.monitor_pair(first)
         assert order["state"] == "final" and len(ctl.refusals) == 1 and first["phase"] == "active"
         await finish(ctl)
+    # its record not to be had, or closed by Predict with some of it filled: no refusal, the first read again
+    ctl, api, clock = await book(**ON)
+    flat(ctl)
+    up = ids(ctl, "up")
+    row = {r["id"]: r for r in api.rows.values()}
+    row[up[1]].update(status="INVALIDATED", amountFilled=str(2 * 10 ** 18))
+    api.stuck = set(up[:2])
+    reading = p.read_order
+
+    async def none_of_the_first(client, order, pair, *a, **kw):
+        return None if order["id"] == up[0] else await reading(client, order, pair, *a, **kw)
+    p.read_order = none_of_the_first
+    try:
+        await look(ctl, clock, 60, +0.3)
+    finally:
+        p.read_order = reading
+    first, second, third = (pair["orders"]["up"] for pair in pairs(ctl))
+    assert (first["state"], second["filled"], third["state"]) == ("open", 2.0, "removed") and ctl.error in (None, "") and not ctl.refusals, (first, second, ctl.error)
+    assert not any(o.get("refused") for o in (first, second, third))
+    await look(ctl, clock, 58, +0.3)
+    assert api.batches[1][1] == up[:1], api.batches
+    await finish(ctl)
     # one of the new protocol that rested to its signed expiry: its reason is none of the account's own, and no refusal either
     ctl, api, clock = await book(**ON)
     flat(ctl)
@@ -736,6 +773,33 @@ async def the_candles() -> None:
         ctl.check_surge(clock.ms)
         await drain(ctl)
     assert len(api.candles.asked) == 1 and not api.batches, api.candles.asked
+    await finish(ctl)
+    # the last push two seconds old is the price now; three, and it is read
+    ctl, api, clock = await book(**ON)
+    flat(ctl, last_s=62)  # (the last second with one: 63 before the start)
+    ctl.owner.binance_streams = None
+    await look(ctl, clock, 61, None)
+    assert not api.candles.asked, api.candles.asked
+    await look(ctl, clock, 60, None)
+    assert [q["startTime"] for _, _, q in api.candles.asked] == [START - 65 * S], api.candles.asked
+    # one read at a time, however long its answer takes
+    gate, answer = asyncio.Event(), m.binance_spot
+
+    async def slow(path, **params):
+        rows = await answer(path, **params)
+        await gate.wait()
+        return rows
+    m.binance_spot = slow
+    for before_s in (57, 54.5, 52, 40):
+        clock.ms = int(START - before_s * S)
+        ctl.check_surge(clock.ms)
+        await asyncio.sleep(0)
+    assert len(api.candles.asked) == 2, api.candles.asked
+    gate.set()
+    await drain(ctl)
+    ctl.check_surge(clock.ms + 500)
+    await drain(ctl)
+    assert len(api.candles.asked) == 3
     await finish(ctl)
 
 
