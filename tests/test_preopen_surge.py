@@ -784,6 +784,33 @@ async def across_a_restart() -> None:
         await finish(again)
 
 
+async def what_a_start_makes_of_the_others() -> None:
+    """A lone side is taken over because its other one filled, or was let go of by this mode; ended with nothing any other way, or partly filled
+    and still resting, a pair is weighed against the settings as ever."""
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(Path(folder) / "state.sqlite3")
+        ctl, api, clock = await book(db=db, **ON)
+        flat(ctl)
+        await look(ctl, clock, 60, +0.3)
+        gone, partly, whole = pairs(ctl, 1)
+        gone["orders"]["up"].update(state="final", filled=0.0)
+        partly["orders"]["up"].update(filled=2.0)
+        ctl.keep([gone, partly])
+        ctl.keep_on_stop = True
+        await ctl.on_stop()
+        ctl.ledger.close()
+        again, _, clock2 = TP.controller(**{**BASE, "STATE_DB": db, **ON, "PREOPEN_LEVELS": "48x25,47x30"})  # (the second level's size changed)
+        clock2.ms = START - 55 * S
+        again.owner.live_notify = lambda text, key="", **kw: True
+        again.api = again.cancel_api = api
+        api.ctl, api.candles.clock = again, clock2
+        again.account_at = clock2.ms
+        again.adopt()
+        assert [pair["phase"] for pair in pairs(again)] == ["active"] * 3, "Up let go of: the other side rests on, whatever the settings say now"
+        assert [pair["phase"] for pair in pairs(again, 1)] == ["closing", "closing", "active"], [(pair["phase"], pair.get("reason")) for pair in pairs(again, 1)]
+        await finish(again)
+
+
 # --- where the price comes from -----------------------------------------------------------------------------------------------------
 async def the_candles() -> None:
     """After a start, or with the push silent: read beside the loop, once for all that is missing; a push that comes is used at once."""
@@ -1023,7 +1050,7 @@ async def main() -> None:
         the_trail()
         for case in (off_and_quiet, one_side_goes, the_other_side_rests_to_its_cancel_time, its_fills_are_booked, asked_again_till_it_is_gone,
                      seen_gone_by_the_look, said_gone_and_still_there, refused_before_it, not_these,
-                     new_protocol, across_a_restart, the_candles, in_the_dark, in_the_loop, the_line, the_exports):
+                     new_protocol, across_a_restart, what_a_start_makes_of_the_others, the_candles, in_the_dark, in_the_loop, the_line, the_exports):
             await case()
     finally:
         m.binance_spot = real
