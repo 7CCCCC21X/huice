@@ -776,6 +776,8 @@ async def in_the_dark() -> None:
     await a_round(6)
     assert ctl.told[1:] == [("preopen:surge:back", "✅ BTC 现价回来了，BTC 5 分钟的“急涨急跌时撤掉一边”接着判断。")] and ctl.surge_dark == 0, ctl.told
     assert "拿不到" not in ctl.surge_line() and "；眼下 +0.00%" in ctl.surge_line()
+    await a_round(7)
+    assert len(ctl.told) == 2, "said once"
     await finish(ctl)
     # half of a round's looks without a price are not most of them
     ctl, api, clock = await book(**ON)
