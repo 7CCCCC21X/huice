@@ -335,8 +335,8 @@ async def the_preopen_files() -> None:
                      "成交额": "47.0", "结果": "涨", "盈亏": "53.0", "涨边盈亏": "53.0", "跌边盈亏": "", "按五五开预期": "3.0",
                      "返佣预估": "0.235",  # (1.155.20: 25% of its takers' fee, 2% × 47¢ a share: 100 × 0.0094 × 0.25)
                      "挂出时距开场（分钟）": "1433.3",
-                     "首次成交距开场（分钟）": "10.0", "撤单用时（秒）": "0.6", "急涨急跌撤单": "",  # (1.155.53: tests/test_preopen_surge.py)
-                     **{c: "" for c in m.Bot.PREOPEN_RECORD_COLUMNS[-m.Bot.PREOPEN_LISTING_CELLS:]}}, first  # (1.154.90: not placed at its listing — none of 发布就挂's)
+                     "首次成交距开场（分钟）": "10.0", "撤单用时（秒）": "0.6",
+                     **{c: "" for c in m.Bot.PREOPEN_RECORD_COLUMNS[-m.Bot.PREOPEN_LISTING_CELLS - 1:]}}, first  # (1.154.90: not placed at its listing — none of 发布就挂's; 1.155.53: nor 急涨急跌撤单)
     assert [col(r)["开场时间"] for r in recs[1:]] == sorted(col(r)["开场时间"] for r in recs[1:]), "the earliest window first"
     by = {(col(r)["开场时间"][-8:], col(r)["档位价"]): col(r) for r in recs[2:]}
     assert (by[("00:55:00", "0.47")]["结果"], by[("00:55:00", "0.47")]["盈亏"]) == ("跌", "-14.1")                       # 30 shares of the losing side at 47¢

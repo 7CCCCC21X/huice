@@ -222,7 +222,7 @@ SURGE_GAP_S = 5      # a second without a price of its own goes by one at most t
 SURGE_FRESH_S = 2    # ...and once the price now is older than this it is read, beside the loop (read_btc)
 SURGE_WARM_S = 45    # what the looks at a round will want is seen to from this long before the first of them
 SURGE_READ_MS, SURGE_READ_MAX_MS = 2_000, 30_000  # Binance's 1-second candles are read this often at the most, after a failure twice as late each time
-SURGE_DARK_ROUNDS = 2  # this many rounds on end without a price to look by: the owner is told (price_dark)
+SURGE_DARK_ROUNDS = 2  # this many rounds on end most of whose looks had no price: the owner is told (price_dark)
 FREE_REASONS = ("设置不同", "预挂模式停止", "到时撤单或真实交易暂停", "距涨停", "距跌停", "临停")  # withdrawals that were not the window's doing (counts_against)
 MISS_STOP = 4          # discover: a card's coming windows are asked in start order; this many unlisted in a row end the card's full scan
 READ_APART_MS = 400      # 1.155.47: a window whose read failed is asked again beside the passes (Controller.read_apart) this soon — by the fast poll's next pass...
@@ -279,12 +279,20 @@ class PriceTrail:
         return now / then - 1 if now and then else None
 
 
+def pulled_marks(pair: dict) -> list[tuple[dict, str, int]]:
+    """1.155.53: the orders of a record let go of as BTC ran to their side (Controller.check_surge), in the order they were: the mark (when, on what move),
+    the side, and when it was known off the book by that — 0: filled whole first, or still there at the round's cancel time. Not one
+    Predict had ended before (refused)."""
+    cancel, shares = int(pair.get("cancel_ms") or 0), pair_quote(pair)[1]
+    out = [(mark, side, gone if (gone := int(o.get("gone_ms") or 0)) < cancel and float(o.get("filled") or 0) < shares - 1e-9 else 0)
+           for side, o in (pair.get("orders") or {}).items() if (mark := o.get("pulled")) and not o.get("refused")]
+    return sorted(out, key=lambda x: int(x[0]["at"]))
+
+
 def pulled_words(pair: dict) -> str:
-    """1.155.53: the side of a record withdrawn as BTC ran to it (Controller.check_surge), for the exports: "开场前 62 秒撤涨（+0.31%）" — "要撤涨，没撤到"
-    for one filled first, or left to the cancel time; both sides, one after the other: in that order; "" for none."""
-    marks = sorted(((mark, side) for side, order in (pair.get("orders") or {}).items() if (mark := order.get("pulled"))), key=lambda x: int(x[0]["at"]))
-    return "；".join(f"开场前 {max(0, int(pair.get('start_ms') or 0) - int(mark['at'])) / 1000:.0f} 秒{'' if mark.get('done') else '要'}撤{SIDE_WORDS.get(side, side)}"
-                    f"{'' if mark.get('done') else '，没撤到'}（{float(mark['move']):+.2%}）" for mark, side in marks)
+    """...in the exports' words: "开场前 62 秒撤涨（+0.31%）", "开场前 62 秒要撤涨，没撤到（+0.31%）"; "" for none."""
+    return "；".join(f"开场前 {max(0, int(pair.get('start_ms') or 0) - int(mark['at'])) / 1000:.0f} 秒{'' if gone else '要'}撤{SIDE_WORDS.get(side, side)}"
+                    f"{'' if gone else '，没撤到'}（{float(mark['move']):+.2%}）" for mark, side, gone in pulled_marks(pair))
 
 
 def final_order(row: dict) -> bool:
@@ -5079,7 +5087,8 @@ class Controller:
         self.singles = asyncio.Semaphore(CANCEL_SINGLES)
         self.trail = PriceTrail()  # 1.155.53: BTC's price over the last minutes, while 急涨急跌时撤掉一边 is on (check_surge)
         self.surge_read_ms, self.surge_wait_ms, self.surge_error = 0, SURGE_READ_MS, ""  # ...its next read of the candles at the soonest, the wait after one, why the last failed (read_btc)
-        self.surge_start, self.surge_dark, self.surge_told = 0, 0, False  # ...the round looked at last, the rounds on end without a price to look by, whether the owner knows (price_dark)
+        # ...the round looked at last, its looks and those without a price, the rounds on end that were mostly such, whether the owner knows (price_dark)
+        self.surge_start, self.surge_looks, self.surge_dark, self.surge_told = 0, [0, 0], 0, False
         self.bulk_progress: dict = {}  # the batch withdrawal under way (live.remove_in_batches), for the status
         self.bulk_last: dict = {}  # ...and the last one's figures
         self.winding = ""  # why the mode winds down (switched off with orders out): every order withdrawn, the final fills read, then it stops itself
@@ -8344,7 +8353,8 @@ class Controller:
         before = float(order.get("filled") or 0)
         order["filled"] = max(before, float(shares * filled / amount))
         if order["filled"] > before:  # 1.151.0: when a fill was first seen (the snapshot's pace: seconds, a minute with thousands of orders) — the review's 成交时距开场
-            seen = int((order.get("pulled") or {}).get("done") or self.now())  # (1.155.53: one withdrawn alone filled before it was off the book, however late that is read)
+            # (1.155.53: one withdrawn alone (check_surge) filled before it was off the book, however late its last word is read)
+            seen = (int(order.get("gone_ms") or 0) if order.get("pulled") and final_order(row) else 0) or self.now()
             order.setdefault("fill_ms", seen)
             # 1.155.18 (the sixth outside audit, P2-10): what it took, when it was learned (spent_since: this mode's balance checks and the
             # other strategies' — the wallet is one, its balance read now and then)
@@ -8560,10 +8570,10 @@ class Controller:
         if save:
             self.keep(pair)
 
-    async def read_final(self, order: dict, pair: dict, late: bool = False) -> None:
+    async def read_final(self, order: dict, pair: dict, late: bool = False) -> dict | None:
         """An order's own record, for its final fills: final → "final" once that record is its last word (ended: "removed",
         to be read again, till then); none, past the give-up — never placed (no id) or final as known (an id Predict no
-        longer answers to).
+        longer answers to). The record, for the caller (None: Predict showed none).
 
         ``late`` (1.154.54): the read LATE_FILL_MS after a withdrawal, of an order already off the book (cancel_pair) —
         nothing waits on it but the pair's release and its window's next quote. 11-26: a changed setting withdrew 9,400
@@ -8608,6 +8618,7 @@ class Controller:
                 order.update(state="final", note="撤单后按编号查不到记录，按已知成交记账")
             else:
                 order.update(state="not_found", note="按哈希查不到，签名已过期：视为从未下单")
+        return row
 
     async def behind_placements(self) -> None:
         """Before a withdrawn order's late final read (read_final): waits while a pair is being placed or a known window
@@ -8846,8 +8857,8 @@ class Controller:
             # an open order — or one this look found ended a while ago (with a fill: the pair rests on), now that a read of its record can end it (ended)
             if order["state"] != "open" and not (order["state"] == "removed" and self.now() >= self.final_read_ms(order, pair)):
                 continue
-            if order.get("pulled"):  # 1.155.53: withdrawn by this mode, that side alone (check_surge): not refused, nobody else's doing — its last word read, the other side rests on
-                await self.read_final(order, pair)
+            if order.get("pulled"):  # 1.155.53: let go of by this mode, that side alone (check_surge): nobody else's doing, the other side rests on
+                await self.read_pulled(order, pair)
                 read = True
                 continue
             if order.get("id") in self.listed_ids and self.now() - self.account_at <= self.account_stale_ms():
@@ -8866,25 +8877,7 @@ class Controller:
                         self.note_taken_off(pair, order)  # (partly filled, its rest withdrawn: one of those taken off as well)
                 else:
                     rejected = True
-                    # 1.155.41: ...and on Predict's new protocol an order the book itself closed. There a post-only order that
-                    # would cross is answered 201 and closed right after as CANCELLED with statusReason REJECTED_POST_ONLY — no
-                    # status of REFUSED_STATUSES — so it was not taken for a refusal: nothing said why, and the level was quoted
-                    # again as soon as the pair was accounted (a minute on) at the same price into the same book, five times in a
-                    # few minutes (MAX_ATTEMPTS), each two orders, a removal and the reads. Any reason but the account's own
-                    # removal (USER through the API, ONCHAIN on the Exchange) is Predict's doing ("a value you don't recognise:
-                    # a closed order", its docs say)
-                    if (str(row.get("status") or "").upper() in REFUSED_STATUSES
-                            or (pair_v2(pair) and str(row.get("statusReason") or "").upper() not in PREDICT_OWN_REASONS)):
-                        # Predict's deferred refusal (a post-only order that would cross) — what its record says of it, and when
-                        # (1.154.65: the status's reasons; quoted again REFUSED_RETRY_MS on, supersedable)
-                        order["refused"] = True
-                        why = next((str(row.get(f)) for f in REFUSAL_FIELDS if row.get(f)), "")
-                        order["refused_why"] = (str(row.get("status") or "").upper() + (f"：{why}" if why else ""))[:120]
-                        pair["refused_ms"] = self.now()
-                        order["refused_ctx"] = ctx = self.refusal_context(pair, order)  # 1.154.81: the market's bids and the balance then
-                        self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
-                        self.refusals.append(ctx)
-                    elif withdrawn:
+                    if not self.note_refusal(order, row, pair) and withdrawn:
                         self.note_taken_off(pair, order)
         if read:
             # Audit PRE-MONITOR-SAVES: saved only when a record was read (a fill or a final state may have changed). checked_ms
@@ -8895,6 +8888,36 @@ class Controller:
             self.keep(pair)
         if rejected:
             await self.cancel_many([pair], "一边未成交即结束，撤掉另一边")
+
+    def note_refusal(self, order: dict, row: dict, pair: dict) -> bool:
+        """An order of a pair still resting that its record shows ended with nothing filled: noted, when that was Predict's doing — its deferred
+        refusal (a post-only order that would cross) — with what the record says of it, and when (1.154.65: the status's reasons; quoted
+        again REFUSED_RETRY_MS on, supersedable). False: it was not, the account itself took it off.
+
+        1.155.41: on Predict's new protocol an order the book itself closed is one too. There a post-only order that would cross is
+        answered 201 and closed right after as CANCELLED with statusReason REJECTED_POST_ONLY — no status of REFUSED_STATUSES — so it
+        was not taken for a refusal: nothing said why, and the level was quoted again as soon as the pair was accounted (a minute on)
+        at the same price into the same book, five times in a few minutes (MAX_ATTEMPTS), each two orders, a removal and the reads.
+        Any reason but the account's own removal (USER through the API, ONCHAIN on the Exchange) is Predict's doing ("a value you
+        don't recognise: a closed order", its docs say)."""
+        if not (str(row.get("status") or "").upper() in REFUSED_STATUSES
+                or (pair_v2(pair) and str(row.get("statusReason") or "").upper() not in PREDICT_OWN_REASONS)):
+            return False
+        order["refused"] = True
+        why = next((str(row.get(f)) for f in REFUSAL_FIELDS if row.get(f)), "")
+        order["refused_why"] = (str(row.get("status") or "").upper() + (f"：{why}" if why else ""))[:120]
+        pair["refused_ms"] = self.now()
+        order["refused_ctx"] = ctx = self.refusal_context(pair, order)  # 1.154.81: the market's bids and the balance then
+        self.note_refused(pair, ctx, why)  # 1.154.82: into refusal_line's table, by the level's placement
+        self.refusals.append(ctx)
+        return True
+
+    async def read_pulled(self, order: dict, pair: dict) -> None:
+        """1.155.53: the record of an order this mode let go of alone (check_surge) — by the pair's look, or when Predict says there is nothing to
+        remove: its fills and its end booked as any order's. Ended by Predict before the request came, it is a refusal like another."""
+        row = await self.read_final(order, pair, late=order["state"] == "removed")
+        if row and pair["phase"] == "active" and final_order(row) and not order["filled"] and not order.get("refused"):
+            self.note_refusal(order, row, pair)
 
     def check_surge(self, now_ms: int) -> None:
         """1.155.53, 急涨急跌时撤掉一边 (PREOPEN_BTC5_SURGE), at every turn of the cancellation loop: over the last seconds before the next BTC
@@ -8907,11 +8930,15 @@ class Controller:
         and a half cost 45¢ a share and won 45% of the time to 12-16, a third of it since 12-17; the other side's fills, and either side's
         in quiet minutes, were not like that.
 
+        Each look goes by what BTC did over the five minutes before it, as the replay of those fills did: a round in which it runs one way
+        and then the other loses both sides, one after the other (one round in fifty of those with a side withdrawn; what the second had
+        still filled came to nothing either way).
+
         A side is let go of by the marks on its orders (pulled: when, on what move), kept with the records: one whose removal is not
-        confirmed is asked for again every SPRINT_MS, by the next controller too, till the round's cancel time takes both sides."""
+        confirmed is asked for again every SPRINT_MS, by the next controller too, till the round's cancel time takes what is left."""
         s, card = Settings.from_config(self.owner.config), core.PREOPEN_SURGE_CARD  # (as they are at each look: a change of them starts nothing again)
-        if not s.surge or card not in self.settings.markets:
-            self.surge_start, self.surge_dark, self.surge_told = 0, 0, False
+        if not s.surge or s.surge_clash or card not in self.settings.markets:
+            self.surge_start, self.surge_looks, self.surge_dark, self.surge_told = 0, [0, 0], 0, False
             return
         rolling = next(r for r in core.preopen_cards() if r.key == card)
         row = getattr((getattr(self.owner, "binance_streams", None) or {}).get(rolling.venue), "latest", {}).get(rolling.symbol) or {}
@@ -8949,14 +8976,12 @@ class Controller:
             self.settling[key] = asyncio.create_task(self.pull(out), name=key)
 
     async def pull(self, by_id: dict[str, tuple[dict, dict]]) -> None:
-        """These orders withdrawn, each pair's other side left as it is (check_surge); done: when it was known off the book. One Predict says
-        is not there has its record read (filled whole, or gone by a request whose answer was lost); one the answer left out, or a
-        request that failed, is check_surge's to ask for again."""
+        """These orders withdrawn, each pair's other side left as it is (check_surge). One Predict says is not there has its record read (filled whole,
+        or gone by a request whose answer was lost); one the answer left out, or a request that failed, is check_surge's to ask for again."""
         def answered(removed: list[str], noop: list[str]) -> None:
             touched = [by_id[oid] for oid in removed if oid in by_id and by_id[oid][1]["state"] not in TERMINAL]
             for _, order in touched:
                 self.off_book(order)
-                order["pulled"]["done"] = self.now()
             self.keep([pair for pair, _ in touched])
         try:
             result = await self.remove_ids(self.cancel_now(), list(by_id), {oid for oid, (pair, _) in by_id.items() if pair_v2(pair)},
@@ -8964,9 +8989,7 @@ class Controller:
                                            answer_s=lambda ids: CANCEL_ANSWER_S)
             for pair, order in [by_id[oid] for oid in result["noop"] if oid in by_id]:
                 if order["state"] not in TERMINAL:
-                    await self.read_final(order, pair)
-                    if order["state"] in TERMINAL and float(order.get("filled") or 0) < pair_quote(pair)[1]:
-                        order["pulled"]["done"] = self.now()
+                    await self.read_pulled(order, pair)
                     self.keep(pair)
             if result["errors"]:
                 self.error = result["errors"][-1]
@@ -8995,45 +9018,50 @@ class Controller:
         self.settling["surge:read"] = asyncio.create_task(read(), name="surge:read")
 
     def price_dark(self, start: int, move: float | None) -> None:
-        """The rounds on end whose looks have had no price (surge_dark, this one among them): both sides rest then, as with the switch off. The
-        owner told as the round after SURGE_DARK_ROUNDS of them begins without one too, and once there is a price again."""
-        if move is not None:
-            self.surge_dark = 0
-            if self.surge_told:
+        """The rounds on end most of whose looks have had no price (surge_dark; a round is counted as the next one's looks begin): at such a look
+        both sides rest, as with the switch off. The owner told once SURGE_DARK_ROUNDS of them have gone by, and once one has had its price again."""
+        if start != self.surge_start:
+            looks, dark = self.surge_looks
+            self.surge_dark = self.surge_dark + 1 if dark * 2 > looks else 0
+            if self.surge_dark >= SURGE_DARK_ROUNDS and not self.surge_told:
+                self.surge_told = self.notify(f"⚠️ BTC 5 分钟的“急涨急跌时撤掉一边”开着，但连着 {self.surge_dark} 场大半时间拿不到 BTC 现价，没法判断"
+                                              + (f"（{self.surge_error}）" if self.surge_error else "") + "。拿不到的时候两边都照挂到撤单时间；现价回来后自动接着判断。",
+                                              key="preopen:surge:dark")
+            elif self.surge_told and not self.surge_dark:
                 self.surge_told = False
                 self.notify("✅ BTC 现价回来了，BTC 5 分钟的“急涨急跌时撤掉一边”接着判断。", key="preopen:surge:back")
-        elif start != self.surge_start:
-            if self.surge_dark >= SURGE_DARK_ROUNDS and not self.surge_told:
-                self.surge_told = self.notify(f"⚠️ BTC 5 分钟的“急涨急跌时撤掉一边”开着，但连着 {self.surge_dark} 场拿不到 BTC 现价，没法判断"
-                                              + (f"（{self.surge_error}）" if self.surge_error else "") + "。这期间两边都照挂到撤单时间；现价回来后自动接着判断。",
-                                              key="preopen:surge:dark")
-            self.surge_dark += 1
-        self.surge_start = start
+            self.surge_start, self.surge_looks = start, [0, 0]
+        self.surge_looks[0] += 1
+        self.surge_looks[1] += move is None
 
     def surge_line(self) -> str:
         """/preopen's line of it: how it is set, where BTC stands now, what it withdrew over the last day. "" while off with nothing withdrawn."""
         now, s, card = self.now(), Settings.from_config(self.owner.config), core.PREOPEN_SURGE_CARD
         on = s.surge and card in self.settings.markets
-        # (an order each: when, on what move, its round, its side, when it was known off the book)
-        day = [(int(mark["at"]), float(mark["move"]), int(p["start_ms"]), side, int(mark["done"])) for p in self.ledger.rows.values()
-               if p.get("key") == card and now - int(p.get("start_ms") or 0) < core.DAY_MS
-               for side, o in p["orders"].items() if (mark := o.get("pulled")) and mark.get("done")]
-        if not on and not day:
+        # (an order each: when it was let go of, on what move, its round, its side, when it was known off the book by that — 0: not)
+        marks = [(int(mark["at"]), float(mark["move"]), int(p["start_ms"]), side, gone) for p in self.ledger.rows.values()
+                 if p.get("key") == card and now - int(p.get("start_ms") or 0) < core.DAY_MS for mark, side, gone in pulled_marks(p)]
+        if not on and not marks:
             return ""
         text = "BTC 5 分钟急涨急跌撤一边：" + ("开着" if on else "关着")
-        if on:
+        if on and s.surge_clash:
+            text += f"，但没起作用：⚠️ {s.surge_clash}"
+        elif on:
             text += (f"，开场前 {s.surge_seconds}～{self.settings.timing(card).cancel_seconds} 秒里，BTC 比 5 分钟前涨满 {s.surge_pct:g}% 就撤买涨、跌满就撤买跌，"
-                     "另一边照挂到撤单时间")
+                     "没撤的照挂到撤单时间")
             if self.surge_dark:
-                text += f"；⚠️ 最近 {self.surge_dark} 场拿不到 BTC 现价，没法判断" + (f"（{self.surge_error}）" if self.surge_error else "")
+                text += f"；⚠️ 最近 {self.surge_dark} 场大半时间拿不到 BTC 现价，没法判断" + (f"（{self.surge_error}）" if self.surge_error else "")
             elif (move := self.trail.move(now)) is not None:
                 text += f"；眼下 {move:+.2%}"
+        day = [x for x in marks if x[4]]
+        left = f"{len(marks) - len(day)} 张没撤到（先被吃完，或没确认撤掉）" if len(marks) > len(day) else ""
         if not day:
-            return text + "；近 24 小时还没撤过\n"
+            return text + "；近 24 小时" + (f"有 {left}" if left else "还没撤过") + "\n"
         rounds = {side: len({x[2] for x in day if x[3] == side}) for side in ("up", "down")}
         at, move, start, side, _ = max(day)
         last = [x[4] for x in day if x[2:4] == (start, side)]
-        return (text + f"；近 24 小时撤了 {len({x[2] for x in day})} 场（买涨 {rounds['up']} 场、买跌 {rounds['down']} 场，共 {len(day):,} 张），最近一次 {day_hms(at, now)}："
+        return (text + f"；近 24 小时撤了 {len({x[2] for x in day})} 场（买涨 {rounds['up']} 场、买跌 {rounds['down']} 场，共 {len(day):,} 张"
+                + (f"，另有 {left}" if left else "") + f"），最近一次 {day_hms(at, now)}："
                 f"BTC {move:+.2%}，开场前 {(start - at) / 1000:.0f} 秒撤买{SIDE_WORDS.get(side, side)} {len(last)} 张，{(max(last) - at) / 1000:.1f} 秒撤完\n")
 
     async def cancel_all(self, reason: str, free: bool = False, deadline_s: float | None = None) -> dict:
@@ -9217,7 +9245,9 @@ class Controller:
         by_id: dict[str, tuple[dict, dict]] = {}
         for pair in pairs:
             for order in pair["orders"].values():
-                if order.get("id") and order["state"] not in TERMINAL:
+                # (1.155.53: one let go of alone (check_surge) and its last word not read yet is asked for again with the pair's other side: Predict's
+                # word that it went taken for false (read_final), its record is read again only after the start)
+                if order.get("id") and (order["state"] not in TERMINAL or order["state"] == "removed" and order.get("pulled")):
                     by_id[str(order["id"])] = pair, order
         patient = len(by_id) > BULK_MIN_IDS if patient is None else patient
         for pair, _ in by_id.values():

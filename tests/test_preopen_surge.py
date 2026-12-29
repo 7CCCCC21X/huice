@@ -16,6 +16,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
@@ -154,16 +155,24 @@ def the_settings() -> None:
         refused("要填 0.05～5，现在是“" + bad, PREOPEN_BTC5_SURGE_PCT=bad)  # (switch off or on: a value that says nothing is said at once)
     for bad in ("4", "301", "-90", "abc", "60.5"):
         refused("要填 5～300 的整数，现在是“" + bad, PREOPEN_BTC5_SURGE_SECONDS=bad)
-    # on: between the card's own cancel time and its entry cut-off in force; off: neither is asked
-    between = lambda cancel, cutoff, now: (f"（现在 {cancel} 秒）大", f"（现在 {cutoff} 秒），现在是 {now}。", "先把“只看开场前最后几秒”改到这两个数之间并保存，或者先关掉这个开关")
-    refused(*between(20, 180, 20), PREOPEN_BTC5_SURGE_SECONDS="20", **ON)
-    refused(*between(20, 180, 181), PREOPEN_BTC5_SURGE_SECONDS="181", **ON)
-    refused(*between(90, 180, 90), PREOPEN_BTC5_CANCEL_SECONDS="90", **ON)
-    refused(*between(3, 126, 127), PREOPEN_CANCEL_SECONDS="3", PREOPEN_EXPIRY_SECONDS="1", PREOPEN_BTC5_ENTRY_SECONDS="100", PREOPEN_BTC5_SURGE_SECONDS="127", **ON)
+    # on, with no time between the card's own cancel time and its entry cut-off in force: it does nothing and says why; no value fails to read for it
+    def clash(cancel: int, cutoff: int, seconds: int, **kw) -> None:
+        kw["PREOPEN_BTC5_SURGE_SECONDS"] = str(seconds)
+        assert env(**ON, **kw).surge_clash == (f"“只看开场前最后几秒”（{seconds} 秒）要比 BTC 5 分钟的撤单时间（{cancel} 秒）大、不超过它的新挂截止（{cutoff} 秒）"), (kw, env(**ON, **kw).surge_clash)
+        assert env(**ON, **kw).surge and env(**kw).surge_clash == "", "off: neither is asked"
+    clash(20, 180, 20)
+    clash(20, 180, 181)
+    clash(90, 180, 90, PREOPEN_BTC5_CANCEL_SECONDS="90")
+    clash(3, 126, 127, PREOPEN_CANCEL_SECONDS="3", PREOPEN_EXPIRY_SECONDS="1", PREOPEN_BTC5_ENTRY_SECONDS="100")
     for good in ({"PREOPEN_BTC5_SURGE_SECONDS": "21"}, {"PREOPEN_BTC5_SURGE_SECONDS": "180"}, {"PREOPEN_BTC5_CANCEL_SECONDS": "89"},
                  {"PREOPEN_ENTRY_SECONDS": "400", "PREOPEN_BTC5_SURGE_SECONDS": "300"}, {"PREOPEN_BTC5_ENTRY_SECONDS": "300", "PREOPEN_BTC5_SURGE_SECONDS": "300"}):
-        assert env(**ON, **good).surge, good
-    assert not env(PREOPEN_BTC5_SURGE_SECONDS="20").surge and env(PREOPEN_BTC5_CANCEL_SECONDS="90").btc5_cancel_seconds == 90
+        s = env(**ON, **good)
+        assert s.surge and s.surge_clash == "", (good, s.surge_clash)
+    # the switch among Railway's variables under a cancel time saved on the page: that stands, nothing saved is dropped at the start
+    base = {"TELEGRAM_BOT_TOKEN": "offline", "STATE_DB": ":memory:", "PREOPEN_15M": "on", **ON}
+    for saved_, cancel in (({"PREOPEN_BTC5_CANCEL_SECONDS": "100"}, 100), ({"PREOPEN_CANCEL_SECONDS": "110"}, 110)):
+        config, dropped = m.Bot.control_prune(base, saved_)
+        assert not dropped and config.preopen.timing("BTC-5M").cancel_seconds == cancel and config.preopen.surge_clash, (saved_, dropped)
     # one of the card's own settings: unread while it is not picked (PREOPEN_OWN_MARKETS)
     s = env(PREOPEN_OWN_MARKETS="btc", PREOPEN_BTC5_SURGE_PCT="abc", **ON)
     assert (s.surge, s.surge_pct) == (False, 0.25)
@@ -216,7 +225,8 @@ async def the_page() -> None:
     assert bot.preopen is mode and mode.alive and mode.owner.config.preopen.surge_pct == 0.4, "the same controller, the new figures"
     # a value that no longer stands with it: refused with the way out, nothing changed
     got = bot.control_set({"PREOPEN_BTC5_CANCEL_SECONDS": "100"})
-    assert not got["ok"] and "“只看开场前最后几秒”要比这张卡的撤单时间（现在 100 秒）大" in got["message"], got
+    assert not got["ok"] and got["message"] == ("BTC 5 分钟“急涨急跌时撤掉一边”开着时，“只看开场前最后几秒”（90 秒）要比 BTC 5 分钟的撤单时间（100 秒）大、不超过它的新挂截止（180 秒）。"
+                                                "先把“只看开场前最后几秒”改到这两个数之间并保存，或者先关掉这个开关，再改别的"), got
     assert bot.config.preopen.btc5_cancel_seconds == 0 and bot.config.preopen.surge
     # the card without settings of its own: its three are not shown and not in force; back with it
     assert bot.control_set({"PREOPEN_OWN_MARKETS": "btc"})["ok"] and not bot.config.preopen.surge and not set(mine) & set(get())
@@ -226,6 +236,18 @@ async def the_page() -> None:
     assert bot.control_set({"PREOPEN_BTC5_CANCEL_SECONDS": "12"})["ok"]
     await applied()
     assert bot.preopen is not mode and not mode.alive and len(Mode.made) == 2
+    await bot.preopen_stop("test")
+    await applied()
+    bot.store.close()
+    # with the mode off too; and one there already (Railway's variables) keeps no other save back
+    bot = TR["make_bot"](PREOPEN_15M="off", **ON)
+    assert not bot.control_set({"PREOPEN_BTC5_CANCEL_SECONDS": "100"})["ok"] and bot.control_set({"PREOPEN_BTC5_CANCEL_SECONDS": "80"})["ok"]
+    bot.store.close()
+    bot = TR["make_bot"](PREOPEN_15M="on", PREOPEN_BTC5_CANCEL_SECONDS="100", **ON)
+    bot.preopen_factory = Mode
+    assert bot.config.preopen.surge_clash and bot.control_set({"PREOPEN_SHARES": "15"})["ok"] and bot.control_set({"PREOPEN_BTC5_SURGE_SECONDS": "110"})["ok"]
+    assert bot.config.preopen.surge_clash == ""
+    await applied()
     await bot.preopen_stop("test")
     await applied()
     bot.store.close()
@@ -282,7 +304,7 @@ async def one_side_goes() -> None:
     await look(ctl, clock, 90, +0.25)
     assert api.batches == [(START - 90 * S, up)], "every level's bid on Up, in one request; no other"
     marks = [pair["orders"]["up"] for pair in pairs(ctl)]
-    assert all(o["state"] == "removed" and o["pulled"] == {"at": START - 90 * S, "move": 0.0025, "asked": START - 90 * S, "done": START - 90 * S} for o in marks), marks
+    assert all(o["state"] == "removed" and o["pulled"] == {"at": START - 90 * S, "move": 0.0025, "asked": START - 90 * S} and o["gone_ms"] == START - 90 * S for o in marks), marks
     assert all(pair["phase"] == "active" and pair["orders"]["down"]["state"] == "open" and "pulled" not in pair["orders"]["down"] for pair in pairs(ctl))
     assert all(pair["phase"] == "active" and all(o["state"] == "open" for o in pair["orders"].values()) for pair in pairs(ctl, 1)), "the next round is left alone"
     # whatever BTC does next, that side stays off and nothing is asked twice; nothing is placed that near the start either
@@ -306,7 +328,7 @@ async def the_other_side_rests_to_its_cancel_time() -> None:
     due = ctl.due(clock.ms)
     assert sorted(x["slug"] for x in due) == sorted(x["slug"] for x in pairs(ctl))
     await ctl.cancel_many(due, "到时撤单或真实交易暂停", free=True, patient=False)
-    assert sorted(api.batches[-1][1], key=int) == down and len(api.batches) == 2, api.batches
+    assert sorted(api.batches[-1][1], key=int) == sorted(ids(ctl, "up") + down, key=int) and len(api.batches) == 2, api.batches
     ctl.check_surge(clock.ms)
     assert len(api.batches) == 2, "past the cancel time: no look"
     clock.ms = START + 58 * S
@@ -332,8 +354,8 @@ async def its_fills_are_booked() -> None:
     api.stuck.add(up[1])                                        # ...so Predict answers noop
     await look(ctl, clock, 80, +0.3)
     first, second, third = (pair["orders"]["up"] for pair in pairs(ctl))
-    assert (first["state"], first["filled"], first["pulled"]["done"]) == ("removed", 0.0, START - 80 * S)
-    assert (second["state"], second["filled"]) == ("final", 20.0) and "done" not in second["pulled"] and second["fill_ms"] == START - 80 * S
+    assert (first["state"], first["filled"], first["gone_ms"]) == ("removed", 0.0, START - 80 * S)
+    assert (second["state"], second["filled"]) == ("final", 20.0) and second["fill_ms"] == START - 80 * S
     assert third["state"] == "removed" and ctl.error == ""
     # a minute on, still before the start: the resting pair's look reads what was withdrawn (monitor_pair), and only that
     clock.ms = START - 19 * S
@@ -356,8 +378,11 @@ async def its_fills_are_booked() -> None:
     assert all(pair["phase"] == "active" for pair in pairs(ctl)) and len(api.batches) == 1, "the other side rests on"
     assert [p.pulled_words(pair) for pair in pairs(ctl)] == ["开场前 80 秒撤涨（+0.30%）", "开场前 80 秒要撤涨，没撤到（+0.30%）", "开场前 80 秒撤涨（+0.30%）"]
     assert p.pulled_words(pairs(ctl, 1)[0]) == "" == p.pulled_words({})
-    both = {"up": {"pulled": {"at": START - 39 * S, "move": 0.005, "done": START - 39 * S}}, "down": {"pulled": {"at": START - 90 * S, "move": -0.0062, "done": START - 90 * S}}}
-    assert p.pulled_words({"start_ms": START, "orders": both}) == "开场前 90 秒撤跌（-0.62%）；开场前 39 秒撤涨（+0.50%）", "in the order they went"
+    both = {"up": {"pulled": {"at": START - 39 * S, "move": 0.005}, "gone_ms": START - 39 * S}, "down": {"pulled": {"at": START - 90 * S, "move": -0.0062}, "gone_ms": START - 90 * S}}
+    pair = {"start_ms": START, "cancel_ms": START - 3 * S, "price": 0.48, "shares": 10, "orders": both}
+    assert p.pulled_words(pair) == "开场前 90 秒撤跌（-0.62%）；开场前 39 秒撤涨（+0.50%）", "in the order they went"
+    both["up"]["gone_ms"] = START - 3 * S  # still there at the round's cancel time: that took it off
+    assert p.pulled_words(pair) == "开场前 90 秒撤跌（-0.62%）；开场前 39 秒要撤涨，没撤到（+0.50%）"
     await finish(ctl)
 
 
@@ -388,8 +413,8 @@ async def asked_again_till_it_is_gone() -> None:
     api.stuck = {up[2]}  # ...and one Predict will not take off: noop, its record OPEN
     await look(ctl, clock, 58, 0.0)
     assert api.batches[1:] == [(START - 58 * S, up)], "BTC back where it was: that side goes all the same"
-    first = pairs(ctl)[0]["orders"]["up"]["pulled"]
-    assert (first["at"], first["asked"], first["done"], first["move"]) == (START - 60 * S, START - 58 * S, START - 58 * S, 0.003), first
+    first = pairs(ctl)[0]["orders"]["up"]
+    assert (first["pulled"], first["gone_ms"]) == ({"at": START - 60 * S, "move": 0.003, "asked": START - 58 * S}, START - 58 * S), first
     assert [pair["orders"]["up"]["state"] for pair in pairs(ctl)] == ["removed", "removed", "open"]
     await look(ctl, clock, 56, -0.1)
     await look(ctl, clock, 55, -0.1)
@@ -397,7 +422,7 @@ async def asked_again_till_it_is_gone() -> None:
     await look(ctl, clock, 54, -0.1)
     await look(ctl, clock, 52, -0.1)
     assert api.batches[2:] == [(START - 56 * S, [up[2]]), (START - 54 * S, [up[2]])], api.batches
-    assert "done" in pairs(ctl)[2]["orders"]["up"]["pulled"]
+    assert pairs(ctl)[2]["orders"]["up"]["gone_ms"] == START - 54 * S
     await finish(ctl)
     # its answer lost, the request itself carried out: the next one finds it gone — withdrawn, by its record
     ctl, api, clock = await book(**ON)
@@ -420,7 +445,7 @@ async def asked_again_till_it_is_gone() -> None:
     await look(ctl, clock, 60, -0.3)
     await look(ctl, clock, 58, -0.3)
     down = [pair["orders"]["down"] for pair in pairs(ctl)]
-    assert [(o["state"], o["pulled"].get("done")) for o in down] == [("removed", START - 58 * S)] * 2 + [("final", None)] and read == ids(ctl, "down")[:2], (down, read)
+    assert [(o["state"], o.get("gone_ms")) for o in down] == [("removed", START - 58 * S)] * 2 + [("final", None)] and read == ids(ctl, "down")[:2], (down, read)
     assert [x["orders"]["down"] for x in saved(ctl)[:2]] == down[:2], "written down"
     await look(ctl, clock, 50, -0.3)
     assert len(api.batches) == 2
@@ -440,6 +465,137 @@ async def asked_again_till_it_is_gone() -> None:
     await finish(ctl)
 
 
+async def seen_gone_by_the_look() -> None:
+    """The pair's own look (every five seconds) reads the record between a removal and its answer, or after an answer that was lost: withdrawn by this
+    mode all the same — said so in the exports and counted."""
+    for answer_lost in (False, True):
+        ctl, api, clock = await book(**ON)
+        flat(ctl)
+        up, fine, arrived = ids(ctl, "up"), api.remove_orders, asyncio.Event()
+        out = asyncio.Event()
+
+        async def slow(wanted):
+            got = await fine(wanted)
+            out.set()
+            await arrived.wait()
+            if answer_lost:
+                raise m.RemoteError("timeout: no answer")
+            return got
+        api.remove_orders = slow
+        clock.ms = START - 60 * S
+        price(ctl, BTC * 1.003)
+        ctl.check_surge(clock.ms)
+        await out.wait()
+        clock.ms += 300
+        ctl.account_at, ctl.listed_ids = clock.ms, set(up) | set(ids(ctl, "down"))  # (a snapshot from before the removal: it lists them all)
+        first, *rest = pairs(ctl)
+        for pair in pairs(ctl) if answer_lost else [first]:
+            assert ctl.monitor_reads(pair, clock.ms, True)
+            await ctl.monitor_pair(pair)
+        clock.ms += 200
+        arrived.set()
+        await drain(ctl)
+        assert [(x["orders"]["up"]["state"], x["orders"]["up"]["gone_ms"]) for x in pairs(ctl)] == [("removed", START - 60 * S + 300)] + [
+            ("removed", START - 60 * S + (300 if answer_lost else 500))] * 2, pairs(ctl)
+        assert [p.pulled_words(x) for x in pairs(ctl)] == ["开场前 60 秒撤涨（+0.30%）"] * 3, [p.pulled_words(x) for x in pairs(ctl)]
+        assert "近 24 小时撤了 1 场（买涨 1 场、买跌 0 场，共 3 张），最近一次" in ctl.surge_line() and f"{0.3 if answer_lost else 0.5} 秒撤完" in ctl.surge_line(), ctl.surge_line()
+        api.remove_orders = fine
+        await look(ctl, clock, 57, +0.3)
+        assert len(api.batches) == 1, "gone: not asked for again"
+        await finish(ctl)
+
+
+async def said_gone_and_still_there() -> None:
+    """Predict's word that an order was removed, taken for false a minute on (read_final): what filled meanwhile is dated when it was seen, the order is
+    asked for again, counted once it is gone. Withdrawn within the last minute, the word is not checked before the start: the round's cancel time asks once more."""
+    ctl, api, clock = await book(**ON)
+    flat(ctl)
+    up, down = ids(ctl, "up"), ids(ctl, "down")
+    await look(ctl, clock, 90, +0.3)
+    order, pair = pairs(ctl)[0]["orders"]["up"], pairs(ctl)[0]
+    api.rows[order["hash"]].update(status="OPEN", amountFilled=str(L.to_wei(4)))
+    clock.ms = START - 30 * S
+    ctl.account_at, ctl.listed_ids = clock.ms, set(up) | set(down)
+    await ctl.monitor_pair(pair)
+    assert (order["state"], order["filled"], order["fill_ms"]) == ("open", 4.0, START - 30 * S) and "gone_ms" not in order, order
+    assert p.pulled_words(pair) == "开场前 90 秒要撤涨，没撤到（+0.30%）" and "共 2 张，另有 1 张没撤到（先被吃完，或没确认撤掉）），最近一次" in ctl.surge_line(), ctl.surge_line()
+    await look(ctl, clock, 29, 0.0)
+    assert api.batches[1:] == [(START - 29 * S, [order["id"]])] and p.pulled_words(pair) == "开场前 90 秒撤涨（+0.30%）" and "共 3 张）" in ctl.surge_line(), api.batches
+    await finish(ctl)
+    ctl, api, clock = await book(**ON)
+    flat(ctl)
+    up, down = ids(ctl, "up"), ids(ctl, "down")
+    await look(ctl, clock, 50, +0.3)
+    clock.ms = START - 3 * S
+    await ctl.cancel_many(ctl.due(clock.ms), "到时撤单或真实交易暂停", free=True, patient=False)
+    assert [(at, sorted(wanted, key=int)) for at, wanted in api.batches[1:]] == [(clock.ms, sorted(up + down, key=int))], api.batches
+    assert all(x["orders"]["up"]["gone_ms"] == START - 50 * S for x in pairs(ctl)), "...which moves nothing that was known"
+    assert [p.pulled_words(x) for x in pairs(ctl)] == ["开场前 50 秒撤涨（+0.30%）"] * 3
+    # their last word read: nothing left to ask for
+    for x in pairs(ctl):
+        x["orders"]["up"]["state"] = "final"
+        x["orders"]["down"]["state"] = "open"
+    n = len(api.batches)
+    await ctl.remove_pairs(pairs(ctl), patient=False)
+    assert [sorted(wanted, key=int) for _, wanted in api.batches[n:]] == [down], api.batches[n:]
+    await finish(ctl)
+
+
+async def refused_before_it() -> None:
+    """A bid Predict had closed by then, the account's list not showing it yet: noted as the refusal it is, by whichever read finds it; not one this mode
+    withdrew. The pair's other side rests on, as every level's."""
+    for found_by_the_look in (False, True):
+        ctl, api, clock = await book(**ON)
+        flat(ctl)
+        up, down = ids(ctl, "up"), ids(ctl, "down")
+        row = {r["id"]: r for r in api.rows.values()}
+        row[up[0]].update(status="INVALIDATED")
+        api.stuck = {up[0]}  # (nothing to remove: noop)
+        first = pairs(ctl)[0]
+        if found_by_the_look:
+            async def lost(wanted):
+                raise m.RemoteError("timeout: no answer")
+            fine, api.remove_orders = api.remove_orders, lost
+        await look(ctl, clock, 85, +0.3)
+        if found_by_the_look:
+            api.remove_orders = fine
+            assert first["orders"]["up"]["state"] == "open"
+            ctl.account_at, ctl.listed_ids = clock.ms, set(up[1:]) | set(down)
+            await ctl.monitor_pair(first)
+        order = first["orders"]["up"]
+        assert (order["state"], order.get("refused"), order["refused_why"][:11]) == ("removed", True, "INVALIDATED") and len(ctl.refusals) == 1, order
+        assert p.pulled_words(first) == "" and first["phase"] == "active" and first["orders"]["down"]["state"] == "open"
+        await look(ctl, clock, 82, +0.3)
+        assert "撤了 1 场（买涨 1 场、买跌 0 场，共 2 张）" in ctl.surge_line(), ctl.surge_line()
+        # a minute on its record's last word is read: noted once
+        clock.ms = START - 20 * S
+        ctl.account_at, ctl.listed_ids = clock.ms, set(down)
+        await ctl.monitor_pair(first)
+        assert order["state"] == "final" and len(ctl.refusals) == 1 and first["phase"] == "active"
+        await finish(ctl)
+    # one of the new protocol that rested to its signed expiry: its reason is none of the account's own, and no refusal either
+    ctl, api, clock = await book(**ON)
+    flat(ctl)
+    await look(ctl, clock, 60, +0.3)
+    first = pairs(ctl)[0]
+    kept, p.pair_v2 = p.pair_v2, lambda pair: True
+    try:
+        order = first["orders"]["up"]
+        order["state"], first["phase"] = "open", "closing"
+        api.rows[order["hash"]].update(status="EXPIRED", statusReason="EXPIRED")
+        reading, api.order = api.order, None
+        rows = {order["id"]: api.rows[order["hash"]]}
+
+        async def read(client, asked, pair, digest=None):
+            return rows[asked["id"]]
+        real, p.read_order = p.read_order, read
+        await ctl.read_pulled(order, first)
+    finally:
+        p.pair_v2, p.read_order, api.order = kept, real, reading
+    assert order["state"] in ("removed", "final") and not order.get("refused") and not ctl.refusals
+    await finish(ctl)
+
+
 async def not_these() -> None:
     """An order without an id yet, a level still being placed: at a later look. Another card's round, a round with nothing out: none."""
     ctl, api, clock = await book(**ON)
@@ -454,7 +610,7 @@ async def not_these() -> None:
     ctl.placing.clear()
     await look(ctl, clock, 59, 0.0)
     assert api.batches[1:] == [(START - 59 * S, up[:2])], "the round's side stays let go of: what turns up of it goes as well"
-    assert a["orders"]["up"]["pulled"] == {"at": START - 59 * S, "move": 0.003, "asked": START - 59 * S, "done": START - 59 * S}
+    assert a["orders"]["up"]["pulled"] == {"at": START - 59 * S, "move": 0.003, "asked": START - 59 * S} and a["orders"]["up"]["gone_ms"] == START - 59 * S
     await finish(ctl)
     ctl, api, clock = await book(0, **{**ON, "PREOPEN_MARKETS": "btc,btc5"})
     api.markets = {"77": TP.market(at=START, mid=77)}  # (BTC 15-minute's round of the same moment)
@@ -543,7 +699,7 @@ async def across_a_restart() -> None:
         # the cancel time: the other side, all of it
         clock2.ms = clock.ms = START - 3 * S
         await again.cancel_many(again.due(clock2.ms), "到时撤单或真实交易暂停", free=True, patient=False)
-        assert sorted(api.batches[-1][1], key=int) == down
+        assert sorted(api.batches[-1][1], key=int) == sorted(up + down, key=int), "...and what Predict said it had taken off, asked for once more"
         assert "近 24 小时撤了 1 场（买涨 1 场、买跌 0 场，共 3 张）" in again.surge_line(), again.surge_line()
         await finish(again)
 
@@ -584,45 +740,57 @@ async def the_candles() -> None:
 
 
 async def in_the_dark() -> None:
-    """No price at all: both sides rest, read again ever later; told after two rounds of it, and when there is one again."""
-    ctl, api, clock = await book(5, **ON)
+    """No price for most of a round's looks: both sides rest, read again ever later; told after two such rounds, and when one has had its price again."""
+    ctl, api, clock = await book(8, **ON)
     api.candles.down = m.RemoteError("HTTP 451: restricted")
-    seen = []
-    for k in range(4):
+    async def a_round(k: int, lit: Any = lambda half: False) -> None:
         for half in range(2 * 135, 2 * 3, -1):
             clock.ms = START + k * 300 * S - half * 500
+            if lit(half):
+                price(ctl, BTC)
+            else:
+                ctl.owner.binance_streams = {}
             ctl.check_surge(clock.ms)
             await drain(ctl)
+    seen = []
+    for k in range(4):
+        await a_round(k)
         seen.append((ctl.surge_dark, len(ctl.told)))
         assert not api.batches
-        if k == 0:
-            assert "；⚠️ 最近 1 场拿不到 BTC 现价，没法判断（HTTP 451: restricted）" in ctl.surge_line(), ctl.surge_line()
-    assert seen == [(1, 0), (2, 0), (3, 1), (4, 1)], seen
-    assert ctl.told == [("preopen:surge:dark", "⚠️ BTC 5 分钟的“急涨急跌时撤掉一边”开着，但连着 2 场拿不到 BTC 现价，没法判断（HTTP 451: restricted）。"
-                         "这期间两边都照挂到撤单时间；现价回来后自动接着判断。")], ctl.told
+        if k == 1:
+            assert "；⚠️ 最近 1 场大半时间拿不到 BTC 现价，没法判断（HTTP 451: restricted）；近 24 小时" in ctl.surge_line(), ctl.surge_line()
+    assert seen == [(0, 0), (1, 0), (2, 1), (3, 1)], (seen, "a round is counted as the next one's looks begin")
+    assert ctl.told == [("preopen:surge:dark", "⚠️ BTC 5 分钟的“急涨急跌时撤掉一边”开着，但连着 2 场大半时间拿不到 BTC 现价，没法判断（HTTP 451: restricted）。"
+                         "拿不到的时候两边都照挂到撤单时间；现价回来后自动接着判断。")], ctl.told
     waits = [b[0] - a[0] for a, b in zip(api.candles.asked, api.candles.asked[1:])]
     assert waits[:5] == [2 * S, 4 * S, 8 * S, 16 * S, 30 * S] and min(waits[4:]) == 30 * S, waits
+    # a price for a moment does not make it one with a price...
+    for s in range(90, 78, -1):  # (what the pushes had left of five minutes before that moment)
+        ctl.trail.add(START + (4 * 300 - 300 - s) * S, BTC)
+    await a_round(4, lambda half: 2 * 80 < half <= 2 * 84)
+    assert ctl.surge_dark == 4 and len(ctl.told) == 1 and ctl.surge_looks[1] < ctl.surge_looks[0], (ctl.surge_dark, ctl.surge_looks)
+    # ...most of a round's looks with one do: said as the next begins, once
     api.candles.down = None
-    clock.ms = START + 4 * 300 * S - 90 * S
-    ctl.check_surge(clock.ms)
-    await drain(ctl)
-    clock.ms += 500
-    ctl.check_surge(clock.ms)
-    assert ctl.told[1:] == [("preopen:surge:back", "✅ BTC 现价回来了，BTC 5 分钟的“急涨急跌时撤掉一边”接着判断。")] and ctl.surge_dark == 0 and ctl.surge_error == ""
+    await a_round(5)
+    assert ctl.surge_dark == 5 and ctl.surge_looks[1] * 2 < ctl.surge_looks[0] and ctl.surge_error == "", (ctl.surge_dark, ctl.surge_looks)
+    await a_round(6)
+    assert ctl.told[1:] == [("preopen:surge:back", "✅ BTC 现价回来了，BTC 5 分钟的“急涨急跌时撤掉一边”接着判断。")] and ctl.surge_dark == 0, ctl.told
     assert "拿不到" not in ctl.surge_line() and "；眼下 +0.00%" in ctl.surge_line()
-    clock.ms += 500
-    ctl.check_surge(clock.ms)
-    assert len(ctl.told) == 2, "said once"
     await finish(ctl)
-    # a first look a moment before the first read's answer is no round in the dark
+    # half of a round's looks without a price are not most of them
     ctl, api, clock = await book(**ON)
-    clock.ms = START - 80 * S
-    ctl.check_surge(clock.ms)
-    assert ctl.surge_dark == 1
-    await drain(ctl)
-    clock.ms += 500
-    ctl.check_surge(clock.ms)
-    assert ctl.surge_dark == 0 and not ctl.told
+    ctl.surge_start, ctl.surge_looks = START - 300 * S, [174, 87]
+    await look(ctl, clock, 90, 0.0)
+    assert ctl.surge_dark == 0 and ctl.surge_start == START and ctl.surge_looks == [1, 1], ctl.surge_looks
+    ctl.surge_start, ctl.surge_looks = START - 300 * S, [174, 88]
+    await look(ctl, clock, 89, 0.0)
+    assert ctl.surge_dark == 1 and ctl.surge_looks == [1, 0], "(the first look a moment before the first read's answer: no round in the dark by itself)"
+    # switched off with the owner told: nothing more to say of it, and afresh once it is on again
+    ctl.surge_dark, ctl.surge_told = 3, True
+    for on in ("off", "on"):
+        ctl.owner.config = m.Config.from_env({**ctl.owner.config.env, "PREOPEN_BTC5_SURGE": on})
+        await look(ctl, clock, 60, 0.0)
+        assert (ctl.surge_dark, ctl.surge_told, ctl.told) == (0, False, []), on
     await finish(ctl)
 
 
@@ -653,7 +821,7 @@ async def in_the_loop() -> None:
     ctl.check_surge = lambda now_ms: 1 / 0
     clock.ms = START - 3 * S
     await run(lambda: len(api.batches) >= 2)
-    assert sorted(api.batches[1][1], key=int) == down and ctl.error == "急涨急跌撤一边：division by zero", ctl.error
+    assert set(down) <= set(api.batches[1][1]) and ctl.error == "急涨急跌撤一边：division by zero", ctl.error
     ctl.check_surge = kept
     await finish(ctl)
 
@@ -662,7 +830,7 @@ async def the_line() -> None:
     """/preopen's line: how it is set, where BTC stands, what it withdrew over a day."""
     ctl, api, clock = await book(3, **ON)
     flat(ctl)
-    head = "BTC 5 分钟急涨急跌撤一边：开着，开场前 90～3 秒里，BTC 比 5 分钟前涨满 0.25% 就撤买涨、跌满就撤买跌，另一边照挂到撤单时间"
+    head = "BTC 5 分钟急涨急跌撤一边：开着，开场前 90～3 秒里，BTC 比 5 分钟前涨满 0.25% 就撤买涨、跌满就撤买跌，没撤的照挂到撤单时间"
     clock.ms = START - 100 * S
     assert ctl.surge_line() == head + "；眼下 +0.00%；近 24 小时还没撤过\n", ctl.surge_line()
     assert "\n" + head in ctl.status(), ctl.status()
@@ -675,7 +843,7 @@ async def the_line() -> None:
     price(ctl, BTC * 0.99)
     ctl.check_surge(clock.ms)
     await drain(ctl)
-    pairs(ctl, 1)[1]["orders"]["down"]["pulled"]["done"] += 1500
+    pairs(ctl, 1)[1]["orders"]["down"]["gone_ms"] += 1500
     line = ctl.surge_line()
     assert "；近 24 小时撤了 2 场（买涨 1 场、买跌 1 场，共 6 张），最近一次 23:34:40：BTC -1.00%，开场前 20 秒撤买跌 3 张，1.5 秒撤完\n" in line or re.search(
         r"；近 24 小时撤了 2 场（买涨 1 场、买跌 1 场，共 6 张），最近一次 23:34:40：BTC -1\.\d\d%，开场前 20 秒撤买跌 3 张，1\.5 秒撤完\n$", line), line
@@ -699,13 +867,12 @@ async def the_exports() -> None:
     table = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
     col = [dict(zip(table[0], r)) for r in table[1:]]
     assert (n, filled) == (6, 0) and [r["急涨急跌撤单"] for r in col] == ["开场前 62 秒撤跌（-0.31%）"] * 3 + [""] * 3, col
-    assert m.Bot.PREOPEN_RECORD_COLUMNS.index("急涨急跌撤单") == len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_LISTING_CELLS - 1
-    assert m.Bot.FILL_DETAIL_COLUMNS[-1] == "急涨急跌撤单"
+    assert m.Bot.PREOPEN_RECORD_COLUMNS[-1] == m.Bot.FILL_DETAIL_COLUMNS[-1] == "急涨急跌撤单", "the last of both: every other column where it was"
     # /export 预挂明细: at the end of a settled fill's row
     row = rows[0]
     row.update(phase="closed", accounted=True, result="down", pnl=4.9)
     row["orders"]["up"].update(state="final", filled=0.0)
-    row["orders"]["down"].update(state="final", filled=5.0, fill_ms=row["orders"]["down"]["pulled"]["done"])
+    row["orders"]["down"].update(state="final", filled=5.0, fill_ms=row["orders"]["down"]["gone_ms"])
     whole = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x"}), m.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: START + 3_600 * S, config=None), None)
     whole.preopen_rows, whole.tally_fetch = (lambda: rows), (lambda *a: None)
     doc, _ = await whole.cmd_export(m.Request("export", ["预挂明细", "btc", "5分", "7d"], 1, 0, 1))
@@ -721,7 +888,8 @@ async def main() -> None:
         the_settings()
         await the_page()
         the_trail()
-        for case in (off_and_quiet, one_side_goes, the_other_side_rests_to_its_cancel_time, its_fills_are_booked, asked_again_till_it_is_gone, not_these,
+        for case in (off_and_quiet, one_side_goes, the_other_side_rests_to_its_cancel_time, its_fills_are_booked, asked_again_till_it_is_gone,
+                     seen_gone_by_the_look, said_gone_and_still_there, refused_before_it, not_these,
                      new_protocol, across_a_restart, the_candles, in_the_dark, in_the_loop, the_line, the_exports):
             await case()
     finally:

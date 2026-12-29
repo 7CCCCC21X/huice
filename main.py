@@ -1149,10 +1149,8 @@ def preopen_timing_problem(cancel: int, expiry: int, entry: int) -> str:
     return ""
 
 
-def preopen_surge_of(e: Mapping, cancel: int, cutoff: int) -> dict[str, Any]:
-    """1.155.53: 急涨急跌时撤掉一边 as set — PreopenSettings' surge, surge_pct and surge_seconds. ``cancel``, ``cutoff``: BTC 5-minute's own cancel
-    time and entry cut-off in force, in seconds before the start. With the switch on the move is looked for between the two alone: later
-    the orders are on their way out anyway; earlier a level placed after the look would stand where the others were withdrawn."""
+def preopen_surge_of(e: Mapping) -> dict[str, Any]:
+    """1.155.53: 急涨急跌时撤掉一边 as set — PreopenSettings' surge, surge_pct and surge_seconds (surge_clash: whether they go with the card's own times)."""
     on = str(e.get("PREOPEN_BTC5_SURGE", "off")).strip().lower() in {"on", "1", "true", "yes"}
     head = "BTC 5 分钟“急涨急跌时撤掉一边”："
     text = str(e.get("PREOPEN_BTC5_SURGE_PCT", "")).strip().removesuffix("%").strip()
@@ -1169,9 +1167,6 @@ def preopen_surge_of(e: Mapping, cancel: int, cutoff: int) -> dict[str, Any]:
         seconds = 0
     if not PREOPEN_SURGE_S_MIN <= seconds <= PREOPEN_SURGE_S_MAX:
         raise ValueError(f"{head}只看开场前最后几秒（PREOPEN_BTC5_SURGE_SECONDS）要填 {PREOPEN_SURGE_S_MIN}～{PREOPEN_SURGE_S_MAX} 的整数，现在是“{text[:24]}”")
-    if on and not cancel < seconds <= cutoff:
-        raise ValueError(f"{head}开着时，“只看开场前最后几秒”要比这张卡的撤单时间（现在 {cancel} 秒）大、不超过它的新挂截止（现在 {cutoff} 秒），现在是 {seconds}。"
-                         "先把“只看开场前最后几秒”改到这两个数之间并保存，或者先关掉这个开关，再改别的")
     return {"surge": on, "surge_pct": pct, "surge_seconds": seconds}
 
 
@@ -1245,6 +1240,19 @@ class PreopenSettings:
     surge: bool = dataclasses.field(default=False, compare=False)
     surge_pct: float = dataclasses.field(default=PREOPEN_SURGE_PCT, compare=False)
     surge_seconds: int = dataclasses.field(default=PREOPEN_SURGE_S, compare=False)
+
+    @property
+    def surge_clash(self) -> str:
+        """1.155.53: why 急涨急跌时撤掉一边, switched on, has no time to look in — "" when it has, or is off. BTC's move is looked for between the
+        card's entry cut-off (sooner, a level placed after the look would stand where the others were withdrawn) and its cancel time (later,
+        the orders are on their way out anyway). It then does nothing, and /preopen says so; the card's own times stand, whichever was set last
+        and wherever: raised as a value that does not read, the switch among Railway's variables had a cancel time saved on the page dropped
+        at the start (control_prune: the orders rested on past it), and the two together among them switched real trading off (safe_config).
+        A save on the page that would bring it about is refused (control_set)."""
+        timed = self.timing(PREOPEN_SURGE_CARD)
+        cancel, cutoff = timed.cancel_seconds, timed.entry_cutoff
+        return "" if not self.surge or cancel < self.surge_seconds <= cutoff else (
+            f"“只看开场前最后几秒”（{self.surge_seconds} 秒）要比 BTC 5 分钟的撤单时间（{cancel} 秒）大、不超过它的新挂截止（{cutoff} 秒）")
 
     def own_of(self, key: str) -> PreopenOwn:
         """A card's own settings (PREOPEN_OWN; 1.155.17: any card picked, preopen_own_table); nothing of its own for any other card."""
@@ -1445,8 +1453,7 @@ class PreopenSettings:
                 own.append((key, item))
         surge = {}
         if PREOPEN_SURGE_CARD in own_picked:  # 1.155.53 (one of the card's own settings: unread while it is not picked, as they are)
-            timed = dict(own).get(PREOPEN_SURGE_CARD, PREOPEN_NOTHING_OWN)
-            surge = preopen_surge_of(e, timed.cancel_seconds or cancel, max(timed.entry_seconds or entry, (timed.expiry_seconds or expiry) + PREOPEN_MIN_LIFE_S))
+            surge = preopen_surge_of(e)
         # 1.155.40: the US stock cards' pre-market cancel time — in force before a card's own (timing), so it must stand with every card's
         # signed expiry and entry cut-off it meets: the general ones, and those of a US card timed by itself
         us_pre = int_of("PREOPEN_US_PRE_CANCEL_SECONDS", "0", True)
@@ -1936,8 +1943,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
     preopen_own_loss_key("BTC5", "BTC 5 分钟"),  # 1.155.24
-    ("PREOPEN_BTC5_SURGE", "BTC 5 分钟：急涨急跌时撤掉一边", "开场前最后一段时间里，BTC 急涨就撤掉买涨单，急跌就撤掉买跌单，另一边照挂到撤单时间。只管 BTC 5 分钟卡，默认关（1.155.53）。"
-     "急涨、急跌 = 比 5 分钟前涨满、跌满下面填的百分比；撤的是马上开场那一场的所有档，这一场不再挂回，后面的场次不动。防的是行情刚冲完一段，跟着冲的那一边被人挑着吃。"
+    ("PREOPEN_BTC5_SURGE", "BTC 5 分钟：急涨急跌时撤掉一边", "开场前最后一段时间里，BTC 急涨就撤掉买涨单，急跌就撤掉买跌单，没撤的照挂到撤单时间。只管 BTC 5 分钟卡，默认关（1.155.53）。"
+     "急涨、急跌 = 比 5 分钟前涨满、跌满下面填的百分比；撤的是马上开场那一场的所有档，撤了不再挂回，后面的场次不动。一场里先急涨又急跌，两边会先后都撤。防的是行情刚冲完一段，跟着冲的那一边被人挑着吃。"
      "代价是成交会变少：按 11-30～12-29 的真实成交重算，0.25%、90 秒大约少三成。拿不到 BTC 现价时不判断，照挂到撤单时间。改了马上生效，不动已挂的单"),
     ("PREOPEN_BTC5_SURGE_PCT", "BTC 5 分钟：5 分钟里涨跌满百分之几才撤", "BTC 现价（币安现货）比 300 秒前涨满这么多就撤买涨、跌满就撤买跌；“急涨急跌时撤掉一边”开着才用（1.155.53）。0.05～5，默认 0.25。"
      "填小了撤得多、成交更少，填大了只管更猛的行情。改了马上生效"),
@@ -28752,7 +28759,7 @@ class Bot:
     TALLY_LINES = 15      # /tally over several cards: this many cards' own lines (the most filled windows first), the rest counted
     PREOPEN_RECORD_COLUMNS = ("场次", "卡片", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "状态", "挂出涨", "挂出跌", "成交涨", "成交跌",
                               "成交份数", "成交额", "结果", "盈亏", "涨边盈亏", "跌边盈亏", "按五五开预期", "返佣预估", "挂出时距开场（分钟）",
-                              "首次成交距开场（分钟）", "撤单用时（秒）", "急涨急跌撤单",  # (the last: 1.155.53)
+                              "首次成交距开场（分钟）", "撤单用时（秒）",
                               # 1.154.90 (/preopen 排队): a record placed the moment its window was listed — the moments around the listing,
                               # and what stood ahead on the book as it rested (preopen.look_queue); empty on the others
                               "发布就挂", "上次查还没发布", "查到发布", "两边挂上", "查到→挂上（秒）", "Predict创建时间",
@@ -28760,7 +28767,8 @@ class Bot:
                               # 1.154.91: the book again as matching came on (preopen.look_open) — at most this many still ahead at our price
                               "撮合开启时涨前面最多还剩", "撮合开启时涨更高价份数", "撮合开启时跌前面最多还剩", "撮合开启时跌更高价份数", "撮合开启时读盘口时刻",
                               # 1.154.93: read by its market's id before the category answered (preopen.sniff_round) — when, its status, its book then
-                              "按编号读到", "按编号读到时状态", "按编号读到时盘口买单份数", "按编号读到时盘口卖单份数")
+                              "按编号读到", "按编号读到时状态", "按编号读到时盘口买单份数", "按编号读到时盘口卖单份数",
+                              "急涨急跌撤单")  # 1.155.53 (preopen.pulled_words)
     # 1.154.75 (/export 预挂明细): a settled record with a fill a row — when each side's first fill was seen, the underlying's price then and at the
     # window's start and end (Binance's 1-minute candles, as the card reads them)
     FILL_DETAIL_COLUMNS = ("卡片", "场次", "场次名", "开场时间", "星期", "档位价", "每边份数", "第几次挂", "成交涨", "成交跌", "先成交的一边",
@@ -29188,15 +29196,15 @@ class Bot:
                                 r4((0.5 - q["price"]) * q["filled"]) if q["filled"] > 0 else "",
                                 r4(q["rebate"]) if q["filled"] > 0 else "",  # 1.155.20 (preopen.maker_rebate)
                                 "" if q["lead_min"] is None else round(q["lead_min"], 1), "" if q["fill_lead_min"] is None else round(q["fill_lead_min"], 1),
-                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1), pulled_words(pair), *self.preopen_listing_cells(pair)]))
+                                "" if q["cancel_s"] is None else round(q["cancel_s"], 1), *self.preopen_listing_cells(pair), pulled_words(pair)]))
         out.sort(key=lambda x: x[0])
         return await _blocking(self.export_csv, self.PREOPEN_RECORD_COLUMNS, [row for _, row in out]), len(out), filled
 
-    PREOPEN_LISTING_CELLS = 20  # PREOPEN_RECORD_COLUMNS' last ones: 发布就挂 to 按编号读到时盘口卖单份数 (preopen_listing_cells)
+    PREOPEN_LISTING_CELLS = 20  # PREOPEN_RECORD_COLUMNS' from 发布就挂 to 按编号读到时盘口卖单份数 (preopen_listing_cells)
 
     @staticmethod
     def preopen_listing_cells(pair: dict) -> list:
-        """1.154.90: a record's 发布就挂 columns (PREOPEN_RECORD_COLUMNS' last PREOPEN_LISTING_CELLS) — the moments around its window's
+        """1.154.90: a record's 发布就挂 columns (PREOPEN_LISTING_CELLS of PREOPEN_RECORD_COLUMNS) — the moments around its window's
         listing to the millisecond (Beijing), what stood ahead of it on each side as it rested (preopen.queue_figures), and
         (1.154.91) what at most was still ahead as matching came on (preopen.look_open); empty for a record not placed at its
         listing, a figure the record has not got empty too."""
@@ -37994,6 +38002,8 @@ class Bot:
                     pass
                 else:
                     return {"ok": False, "message": control_named(clean_error(error))}
+        if (why := config.preopen.surge_clash) and not self.config.preopen.surge_clash:  # 1.155.53 (one already there never blocks a save, as above)
+            return {"ok": False, "message": f"BTC 5 分钟“急涨急跌时撤掉一边”开着时，{why}。先把“只看开场前最后几秒”改到这两个数之间并保存，或者先关掉这个开关，再改别的"}
         config = dataclasses.replace(config, env=self.config.env)
         if page is not None and (why := self.control_unasked(page, config)):
             return {"ok": False, "message": why}

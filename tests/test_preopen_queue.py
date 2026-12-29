@@ -214,7 +214,7 @@ async def controller_flow() -> None:
     assert cells == ["是", "2026-11-06 09:00:00.000", "2026-11-06 09:00:00.600", "2026-11-06 09:00:01.000", 0.4, "2026-11-06 09:00:00.300",
                      0.0, 0.0, 30.0, 10.0, "2026-11-06 09:00:01.000", "", "", "", "", "", "", "", "", ""], cells  # (matching not on yet, not read by id)
     assert m.Bot.preopen_listing_cells({"slug": "x"}) == [""] * 20 == [""] * m.Bot.PREOPEN_LISTING_CELLS
-    assert len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 20
+    assert len(m.Bot.PREOPEN_RECORD_COLUMNS) - m.Bot.PREOPEN_RECORD_COLUMNS.index("发布就挂") == 21  # (1.155.53: 急涨急跌撤单 after them)
 
     # 1.154.91 — matching comes on: the book once more, what at most is still ahead (no more than stood there as ours came on,
     # nor than stands there now besides ours; none once ours has a fill)
