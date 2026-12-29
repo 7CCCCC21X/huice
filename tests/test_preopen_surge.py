@@ -839,7 +839,7 @@ async def the_candles() -> None:
         await asyncio.sleep(0)
     assert len(api.candles.asked) == 2, api.candles.asked
     gate.set()
-    await drain(ctl)
+    await asyncio.gather(*ctl.settling.values())  # (answered; the loop's sweep of what has ended is still to come)
     ctl.check_surge(clock.ms + 500)
     await drain(ctl)
     assert len(api.candles.asked) == 3
@@ -996,6 +996,10 @@ async def the_exports() -> None:
     col = [dict(zip(table[0], r)) for r in table[1:]]
     assert (n, filled) == (6, 0) and [r["急涨急跌撤单"] for r in col] == ["开场前 62 秒撤跌（-0.31%）"] * 3 + [""] * 3, col
     assert m.Bot.PREOPEN_RECORD_COLUMNS[-1] == m.Bot.FILL_DETAIL_COLUMNS[-1] == "急涨急跌撤单", "the last of both: every other column where it was"
+    assert [(r["挂出时距开场（分钟）"], r["撤单用时（秒）"]) for r in col] == [("10.0", "")] * 3 + [("15.0", "")] * 3, col[0]  # (...and the cells beside it)
+    done = dict(copy.deepcopy(rows[0]), cancel_sent_ms=START - 3 * S, cancel_done_ms=START - 1750)
+    data, _, _ = await m.Bot.preopen_records_csv(bot, [done], None, None, True)
+    assert [r["撤单用时（秒）"] for r in csv.DictReader(io.StringIO(data.decode("utf-8-sig")))] == ["1.2"]
     # /export 预挂明细: at the end of a settled fill's row
     row = rows[0]
     row.update(phase="closed", accounted=True, result="down", pnl=4.9)
@@ -1007,6 +1011,7 @@ async def the_exports() -> None:
     table = list(csv.reader(io.StringIO(doc.data.decode("utf-8-sig"))))
     assert len(table) == 2 and tuple(table[0]) == m.Bot.FILL_DETAIL_COLUMNS and len(table[1]) == len(table[0]), table
     assert (table[1][-1], table[1][table[0].index("首次成交时刻")], table[1][table[0].index("首次成交距开场（秒）")]) == ("开场前 62 秒撤跌（-0.31%）", "撤单前", "62.0"), table[1]
+    assert table[1][table[0].index("挂出时距开场（分钟）")] == "10.0"
     await finish(ctl)
 
 
