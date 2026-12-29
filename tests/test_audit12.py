@@ -64,7 +64,7 @@ def paper(**env) -> m.Bot:
 
 
 def jwt(n: int) -> str:
-    return "x." + base64.urlsafe_b64encode(json.dumps({"exp": 1800000000, "n": n}).encode()).decode().rstrip("=") + ".y"
+    return "x." + base64.urlsafe_b64encode(json.dumps({"exp": 4102444800, "n": n}).encode()).decode().rstrip("=") + ".y"
 
 
 def refused(call, *words: str) -> str:

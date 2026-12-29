@@ -152,8 +152,9 @@ finally:
     m.TRADE_AUDIT = _audit
 
 # --- small parsers ----------------------------------------------------------------------------------------------------------
-tok = "x." + base64.urlsafe_b64encode(json.dumps({"exp": 1800000000}).encode()).decode().rstrip("=") + ".y"
-assert L.jwt_expiry(tok) == 1800000000 and L.jwt_expiry("bad") == 0 and L.jwt_expiry("") == 0
+# (1.155.53: good till 2100 — it ended on 2027-01-15, from when on every suite built on this one's fakes would have failed, and an image's build with them)
+tok = "x." + base64.urlsafe_b64encode(json.dumps({"exp": 4102444800}).encode()).decode().rstrip("=") + ".y"
+assert L.jwt_expiry(tok) == 4102444800 and L.jwt_expiry("bad") == 0 and L.jwt_expiry("") == 0
 assert L.http_status(m.RemoteError("HTTP 401: nope")) == 401 and L.http_status(m.RemoteError("网络错误")) == 0
 assert L.order_fill({"amount": str(100 * WEI), "amountFilled": str(30 * WEI), "status": "open"}, 100) == (30.0, "OPEN")
 assert L.order_fill({"amount": "0", "status": "FILLED"}, 60) == (60.0, "FILLED") and L.order_fill({"status": "CANCELLED"}, 60) == (0.0, "CANCELLED")
@@ -213,7 +214,7 @@ async def api_checks():
     server["answers"]["/auth/message"] = {"success": True, "data": {"message": "Sign in to Predict\nNonce: abc123"}}
     server["answers"]["/auth"] = lambda body: {"success": True, "data": {"token": tok}} if body == {
         "signer": ADDR, "signature": w.sign_text("Sign in to Predict\nNonce: abc123"), "message": "Sign in to Predict\nNonce: abc123"} else {"success": False}
-    assert await api.authenticate() == tok and api.jwt_exp == 1800000000 and api.auth_error == ""
+    assert await api.authenticate() == tok and api.jwt_exp == 4102444800 and api.auth_error == ""
     assert server["calls"][0][2] == {"x-api-key": "key-1"} and api.headers() == {"x-api-key": "key-1", "Authorization": f"Bearer {tok}"}
     # a 401 signs in again, once; a 429 pauses every request
     server["answers"]["/orders?status=OPEN&first=50"] = {"success": True, "cursor": None, "data": [{"id": "7", "status": "OPEN"}]}

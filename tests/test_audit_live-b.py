@@ -259,7 +259,7 @@ async def live_auth_singleflight():
     import live as L, base64, json as J
 
     def token(n):
-        return "x." + base64.urlsafe_b64encode(J.dumps({"exp": 1800000000, "n": n}).encode()).decode().rstrip("=") + ".y"
+        return "x." + base64.urlsafe_b64encode(J.dumps({"exp": 4102444800, "n": n}).encode()).decode().rstrip("=") + ".y"
 
     class StubWallet:
         maker = "0x8fd379246834eac74B8419FfdA202CF8051F7A03"
@@ -295,7 +295,7 @@ async def live_auth_singleflight():
     # a token the server refuses, shared by five requests in flight → one re-sign-in, all five succeed
     for revoke_old in (False, True):
         api, st = make(revoke_old)
-        api.jwt, api.jwt_exp = "stale", 1800000000
+        api.jwt, api.jwt_exp = "stale", 4102444800
         out = await asyncio.gather(*(api.authed("POST", "/orders", {}, priority=True) for _ in range(5)), return_exceptions=True)
         assert all(isinstance(r, dict) and r.get("success") for r in out), (revoke_old, out, st)
         assert st["signins"] == 1 and st["orders"] == 5 and st["no_auth"] == 0, (revoke_old, st)
