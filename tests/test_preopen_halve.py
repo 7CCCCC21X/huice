@@ -1010,12 +1010,59 @@ async def record_by_record() -> None:
     assert ctl.half_window(window) == {0.49: 10, 0.46: 10, 0.44: 10}, ctl.half_window(window)
     window = put((0, {**rests_, "shares": "15", "half": "30"}), (1, {**rests_, "shares": "30"}), (2, {**rests_, "shares": "30"}))
     assert ctl.half_window(window) == {0.49: 30, 0.47: 30} and ctl.half_window(window) is ctl.half_window(window), "worked out once"
+    # (a round quoted from the first while its card was on half: all it has is the half — not with one of them quoted on the card's whole size, nor at
+    # half its level's shares: whole again once the card was let back, or to be)
+    on = {**rests_, "trip": T}
+    for others, half in (([(2, on), (4, on)], {0.49: 10, 0.47: 20, 0.45: 20}), ([(2, on), (4, rests_)], {0.49: 10, 0.45: 20}), ([(2, rests_), (4, on)], {0.49: 10, 0.45: 20}),
+                         ([(2, {**on, "half": "40"})], {0.49: 5, 0.47: 20})):
+        window = put((0, on), *others)
+        assert ctl.half_window(window) == half, (others, ctl.half_window(window))
     # (one at half its shares among what a start reads is not forgotten for a whole one read after it)
     ctl.small = False
     for row in ({"slug": "a", "window": "a", "trip": T, "half": "30"}, {"slug": "b", "window": "b", "trip": T}):
         assert ctl.halved_before(row, True) is False
     assert ctl.small and ctl.halved_rounds["a"] == ctl.halved_rounds["b"] == T
     await finish(ctl)
+
+
+# --- ...one first quoted while its card was on half, its ladder changed since, the line raised and reached again: on half already, not once more -----------
+async def quoted_on_half_and_kept() -> None:
+    for another_start in (False, True):
+        with tempfile.TemporaryDirectory() as folder:
+            db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+            ctl, api, clock, notes = controller(markets(NIGHT), **HALF, **db)
+            api.unlisted = {slug("btc", NIGHT[1])}  # (23:45 is listed once the card is on half)
+            await quote_all(ctl)
+            lose(ctl, clock)
+            await loop_until(ctl, lambda: len(api.removed) >= 4)
+            await read_back(ctl, clock)
+            api.unlisted, ctl.full_scan_ms = set(), 0
+            await quote_all(ctl)
+            assert [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、47¢×20、45¢×20"] * 2
+            await finish(ctl)
+            ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+            old, late = slug("btc", NIGHT[0]), slug("btc", NIGHT[1])
+            first = ids(ctl, rounds("btc", NIGHT[1:2], KEPT))
+            for line, lost in ((60, "s2"), (70, "s3")):
+                # raised: the first round whole again, by its own ladder; the other as it is — nothing says what else its ladder had
+                set_lines(ctl, line)
+                ctl.check_card_stops(clock.ms)
+                await quote_all(ctl)
+                assert [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、48¢×10、47¢×20、46¢×20、45¢×20", "49¢×10、47¢×20、45¢×20"] and ctl.due(clock.ms) == []
+                if another_start:
+                    await finish(ctl)
+                    ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40", **KEEP, PREOPEN_CARD_MAX_DAILY_LOSS_USD=str(line))
+                    ctl.check_card_stops(clock.ms)
+                    assert ctl.frozen_window(old) and ctl.frozen_window(late)
+                # reached again: the first round is halved, the same two gone; the other is the half it was
+                before = len(api.removed)
+                lose(ctl, clock, -10.0, lost)
+                assert ctl.cards_halved() == ["BTC 15 分钟"] and [p["slug"] for p in ctl.due(clock.ms)] == rounds("btc", NIGHT[:1], GONE), [p["slug"] for p in ctl.due(clock.ms)]
+                await loop_until(ctl, lambda: len(api.removed) >= before + 4)
+                await read_back(ctl, clock)
+                assert await quote_all(ctl) == ([], []) and [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、47¢×20、45¢×20"] * 2
+                assert ids(ctl, rounds("btc", NIGHT[1:2], KEPT)) == first, "the very orders it was first quoted with"
+            await finish(ctl)
 
 
 # --- ...some of what a halved round kept taken off by another hand: the round stays its own ladder's while anything of it stands ------------------------
@@ -1619,6 +1666,7 @@ async def main() -> None:
     await kept_as_placed()
     await kept_and_changed_since()
     await record_by_record()
+    await quoted_on_half_and_kept()
     await kept_in_part()
     await kept_no_longer()
     await changed_the_same_day()
