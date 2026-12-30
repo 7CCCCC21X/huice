@@ -24416,7 +24416,8 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
   const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":"")
-    +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
+    +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
+    +(data.preopen&&(data.preopen.card_halves||[]).length?"开盘前预挂的 "+data.preopen.card_halves.join("、")+" 今天到了自己的当日止损线，按约一半份数挂：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
   if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
 // the page is scrolled (the bar's own figures are renderBar's; this button is put after them)

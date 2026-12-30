@@ -6096,7 +6096,7 @@ class Controller:
         """What a card on half its size goes on with, as its notice says it: the shares a side before and after, which levels stay."""
         (was, now), whole, half = self.half_sizes(key), self.settings.levels_for(key), self.half_levels(key)
         if now >= was:
-            return f"不过它每档已经是 Predict 收的最小份数（每边 {was:,.12g} 份），没法再减，今天照原样挂"
+            return f"它每档已经是 Predict 收的最小份数（每边 {was:,.12g} 份），没法再减，今天照原样挂"
         words = f"它今天剩下的场次，每边从 {was:,.12g} 份减到 {now:,.12g} 份："
         if len(half) < len(whole):
             words += f"留 {ladder_words(half)}，另外 {len(whole) - len(half)} 档撤掉（留下的单不动，排队位置还在；已有成交的档不动）"

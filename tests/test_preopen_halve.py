@@ -371,7 +371,7 @@ async def a_single_level() -> None:
     await quote_all(ctl)
     ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -55.0))
     ctl.check_card_stops(clock.ms)
-    assert notes == [half_note("BTC 15 分钟", "−$55.00", "$50", "不过它每档已经是 Predict 收的最小份数（每边 3 份），没法再减，今天照原样挂", how_all("BTC 15 分钟", "$55"))], notes
+    assert notes == [half_note("BTC 15 分钟", "−$55.00", "$50", "它每档已经是 Predict 收的最小份数（每边 3 份），没法再减，今天照原样挂", how_all("BTC 15 分钟", "$55"))], notes
     assert ctl.due(clock.ms) == [] and ctl.cards_halved() == ["BTC 15 分钟"]
     await finish(ctl)
 
@@ -645,7 +645,7 @@ async def the_bot() -> None:
 CHECK = r"""
 const { chromium } = require('playwright');
 (async () => {
-  const [url, key, wide] = process.argv.slice(2);
+  const [url, key, wide, going] = process.argv.slice(2);
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: Number(wide), height: 900 } });
   const errors = [];
@@ -656,6 +656,13 @@ const { chromium } = require('playwright');
   await page.waitForSelector('#livelines .k', { timeout: 15000 });
   const r = { errors };
   r.rows = await page.$$eval('#livelines .k', ks => ks.map(k => [k.textContent, k.nextElementSibling.textContent]));
+  if (going) {  // the pause lifted since the page was read (its button is off with none): no question, the cards on half their size named
+    await page.evaluate(() => { resumeAsk(); });
+    await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('不需要恢复'), null, { timeout: 8000 });
+    r.ask = await page.$eval('#toast', e => e.textContent);
+    console.log(JSON.stringify(r));
+    return browser.close();
+  }
   await page.click('[data-act="resume"]');
   await page.waitForSelector('#dlgtext', { timeout: 8000 });
   r.ask = await page.$eval('#dlgtext', e => e.textContent);
@@ -708,9 +715,9 @@ async def browser_check() -> None:
             script = pathlib.Path(tmp, "check.js")
             script.write_text(CHECK, encoding="utf-8")
 
-            async def look(wide: int) -> dict:
+            async def look(wide: int, *going: str) -> dict:
                 r.__dict__.pop("preopen_page_held", None)
-                proc = await asyncio.create_subprocess_exec(node, str(script), f"http://127.0.0.1:{port}/p/{token}/control", key, str(wide),
+                proc = await asyncio.create_subprocess_exec(node, str(script), f"http://127.0.0.1:{port}/p/{token}/control", key, str(wide), *going,
                                                             stdout=asyncio.subprocess.PIPE, env={**os.environ})
                 out, _ = await asyncio.wait_for(proc.communicate(), 150)
                 seen = json.loads(out.decode().strip().splitlines()[-1])
@@ -720,6 +727,8 @@ async def browser_check() -> None:
             seen = await look(1280)
             ctl.check_card_stops(now)
             picked = (r.config.preopen_card_halves, r.preopen is ctl, ctl.cards_halved(), ctl.cards_stopped())
+            assert "已恢复" in await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1))
+            going = await look(1280, "going")
     finally:
         await web.stop()
         ctl.ledger.close()
@@ -741,6 +750,8 @@ async def browser_check() -> None:
         assert page["below"] >= 0 and page["over"] <= 0, (page["below"], page["over"])
     assert seen["after"] == ["BTC", "BNB", "BTC 5分", "ETH 5分"], seen["after"]
     assert picked == ({"BTC-15M", "BNB-15M", "BTC-5M", "ETH-5M"}, True, ["BNB 15 分钟", "BTC 15 分钟"], []), picked
+    assert going["ask"].removesuffix("×") == ("现在没有暂停，也没有停机：不需要恢复。开盘前预挂的 BNB 15 分钟、BTC 15 分钟 今天到了自己的当日止损线，按约一半份数挂："
+                                             "把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。"), going["ask"]
     print("browser ok")
 
 
