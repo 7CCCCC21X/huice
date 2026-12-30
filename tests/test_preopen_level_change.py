@@ -289,6 +289,24 @@ async def a_new_price_in_place() -> None:
         assert d.places(plain) == {49: "", 48: "#1", 44: "#2@1", 45: "#2"}, d.places(plain)
 
 
+# --- a level Predict refused, its place in the ladder another one now: asked for again once its ten minutes are over, not before ---------------
+async def refused_elsewhere() -> None:
+    async with desk(LADDER) as d:
+        at = d.rounds[-1]
+        pair = d.ctl.ledger.rows[slug("btc", at) + "#3"]  # (46¢: it would have crossed)
+        d.api.rows[pair["orders"]["up"]["hash"]]["status"] = "REJECTED"
+        await d.minutes(3)
+        assert P.refused_pair(pair) and pair.get("accounted") and d.places(at) == {49: "", 48: "#1", 47: "#2", 45: "#4"}, d.places(at)
+        ctl = await d.start(PREOPEN_LEVELS="48x20,46x40,45x50")  # 47¢ taken out: 46¢ belongs on #2 now
+        due, early = int(pair["refused_ms"]) + P.REFUSED_RETRY_MS, 0
+        while d.clock.ms < due:
+            assert await d.minutes(1) == [], (d.clock.ms - due, d.places(at))
+            early += 1
+            windows, pairs, usd = ctl.unplaced()
+            assert (windows, pairs, round(usd, 2)) == (1, 1, 36.8), "waiting for its time, and said to be"
+        assert early >= 5 and await d.minutes(1) == [slug("btc", at) + "#2"] and d.places(at) == {49: "", 48: "#1", 46: "#2", 45: "#3"}, (early, d.places(at))
+
+
 # --- everything withdrawn (a pause), the ladder edited meanwhile -------------------------------------------------------------------------------
 async def edited_while_paused() -> None:
     async with desk(LADDER) as d:
@@ -691,8 +709,8 @@ async def main() -> None:
     if len(sys.argv) == 4:
         print(dict(await anything(*map(int, sys.argv[1:]))))
         return
-    for part in (one_side_filled, taken_out_twice_over, both_sides_over, put_back_otherwise, the_first_level, a_new_price_in_place, edited_while_paused,
-                 never_the_same_order, kept_as_placed, left_by_the_versions_before, what_is_said, cut_short):
+    for part in (one_side_filled, taken_out_twice_over, both_sides_over, put_back_otherwise, the_first_level, a_new_price_in_place, refused_elsewhere,
+                 edited_while_paused, never_the_same_order, kept_as_placed, left_by_the_versions_before, what_is_said, cut_short):
         await part()
     done = await anything(14, 12, 12)
     assert all(done[act] for act in ("edit", "fill", "website", "pause", "keep", "same", "half", "stopped", "lifted", "cut short")), done
