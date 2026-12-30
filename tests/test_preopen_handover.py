@@ -193,9 +193,8 @@ class GoesOnTests(Mode):
         await self.save(PREOPEN_CANCEL_SECONDS="15")
         self.assertIsNot(self.bot.preopen, first)
         self.assertEqual(self.bot.review_stamp(), stamp)
-        self.bot.preopen.relevelled = 3
+        self.bot.preopen.ledger.levels_moved += 3
         self.assertNotEqual(self.bot.review_stamp(), stamp, "levels moved to another place as it began: made again")
-        self.bot.preopen.relevelled = 0
         with mock.patch.object(L.LiveBot, "preopen_hand_over", return_value=False):
             await self.save(PREOPEN_CANCEL_SECONDS="16")
         self.assertNotEqual(self.bot.review_stamp(), stamp, "read afresh: other records")
@@ -477,12 +476,12 @@ class EndTests(Mode):
 class AdoptTests(Mode):
     """A start's look at the records it finds (Controller.adopting): a round's rules once a round, the event loop's turn in between."""
 
-    async def left(self, n: int = 5, **env) -> P.Controller:
-        """A controller on what the one before left: ``n`` rounds resting, 49¢ and two deeper levels each, its settings changed by ``env``."""
+    async def left(self, n: int = 5, below: tuple = ("0.47", "0.45"), **env) -> P.Controller:
+        """A controller on what the one before left: ``n`` rounds resting, 49¢ and two deeper levels each (``below``), its settings changed by ``env``."""
         ctl = await self.begin(n)
         await self.bot.preopen_stop("test", keep=True)
         for slug, row in list(on_file(self.path).items()):
-            for level, price in ((1, "0.47"), (2, "0.45")):
+            for level, price in enumerate(below, 1):
                 deep = copy.deepcopy(row)
                 deep.update(slug=f"{slug}#{level}", level=level, price=price)
                 for side, order in deep["orders"].items():
@@ -494,8 +493,21 @@ class AdoptTests(Mode):
         self.bot.config = self.configured(**{"PREOPEN_PRICE_CENTS": "49", "PREOPEN_LEVELS": "47x10,45x10", **env})
         ctl = P.Controller(types.SimpleNamespace(**{**vars(ctl.owner), "config": self.bot.config}) if not isinstance(ctl.owner, L.LiveBot) else self.bot)
         self.addCleanup(ctl.ledger.close)
-        self.assertEqual(len(ctl.ledger.rows), 3 * n)
+        self.assertEqual(len(ctl.ledger.rows), (1 + len(below)) * n)
+        starts = [row["start_ms"] for row in ctl.ledger.rows.values()]
+        self.assertEqual((ctl.listed_until_ms, ctl.listed_by_card, min(starts) < max(starts)), (max(starts), {"BTC-15M": max(starts)}, True), "how far it was listed")
         return ctl
+
+    async def test_how_far_it_was_listed(self):
+        """The latest round on record, over all cards and card by card, as a controller begins (the status's 发布到, the discovery's horizon)."""
+        ctl = await self.left(2)
+        row = max(ctl.ledger.rows.values(), key=lambda r: r["start_ms"])
+        for key, by in (("ETH-15M", 900_000), ("BNB-15M", -900_000)):
+            ctl.ledger.save({**copy.deepcopy(row), "slug": f"{key}-{by}", "key": key, "start_ms": row["start_ms"] + by})
+        again = P.Controller(ctl.owner)
+        self.addCleanup(again.ledger.close)
+        at = row["start_ms"]
+        self.assertEqual((again.listed_until_ms, again.listed_by_card), (at + 900_000, {"BTC-15M": at, "ETH-15M": at + 900_000, "BNB-15M": at - 900_000}))
 
     async def test_a_round_judged_once(self):
         ctl = await self.left()
@@ -540,6 +552,63 @@ class AdoptTests(Mode):
         file = on_file(self.path)
         self.assertEqual([row["cancel_ms"] - row["start_ms"] for row in file.values()], [-15_000] * 7 + [-20_000] * 8)
         self.assertEqual(file, json.loads(json.dumps(ctl.ledger.rows)))
+
+    async def test_the_levels_move_round_by_round(self):
+        """A level taken out of the ladder: those below it move to the place before in every round — some rounds a transaction, the event
+        loop's turn after each, no round half written; cut off between two, the next start moves the rest."""
+        ctl = await self.left(below=("0.47", "0.45", "0.43"), PREOPEN_LEVELS="45x10,43x10")
+        before = on_file(self.path)
+        rounds = sorted(slug for slug in before if "#" not in slug)
+        self.assertEqual(len(rounds), 5)
+
+        def moved(rows: dict) -> list[str]:
+            """The rounds moved — every round as it was or moved whole."""
+            out = []
+            for slug in rounds:
+                mine = {key[len(slug):]: (row["price"], row["level"], row["phase"], row["orders"]["up"]["id"]) for key, row in rows.items() if key.startswith(slug)}
+                was = {key[len(slug):]: (row["price"], row["level"], row["phase"], row["orders"]["up"]["id"]) for key, row in before.items() if key.startswith(slug)}
+                if mine != was:
+                    self.assertEqual(mine, {"": was[""], "#1@0": was["#1"], "#1": ("0.45", 1, "active", was["#2"][3]), "#2": ("0.43", 2, "active", was["#3"][3])}, slug)
+                    out.append(slug)
+            return out
+        seen = []
+        with mock.patch.object(P, "RELEVEL_CHUNK", 4):  # (a round writes three: the one that steps aside, the two that move)
+            for _ in ctl.relevel({}):
+                self.assertEqual(moved(on_file(self.path)), moved(ctl.ledger.rows), "on file as in memory, at each turn of the loop")
+                seen.append(len(moved(ctl.ledger.rows)))
+        self.assertEqual((seen, len(moved(on_file(self.path))), ctl.relevelled, ctl.ledger.levels_moved), ([2, 4], 5, 10, 10))
+        self.assertTrue(ctl.ledger.in_step())
+        whole = P.Controller(ctl.owner)
+        self.addCleanup(whole.ledger.close)
+        whole.adopt()
+        want = on_file(self.path)
+        self.assertEqual((whole.relevelled, whole.resumed, sum(row["phase"] == "closing" for row in want.values())), (0, 15, 5))
+
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:  # as it was before
+            conn.execute("DELETE FROM pairs")
+            conn.executemany("INSERT INTO pairs VALUES (?,?)", [(slug, json.dumps(row)) for slug, row in before.items()])
+        cut = P.Controller(ctl.owner)
+        self.addCleanup(cut.ledger.close)
+        with mock.patch.object(P, "RELEVEL_CHUNK", 4), contextlib.closing(cut.adopting()) as steps:
+            next(steps)
+        self.assertEqual((len(moved(on_file(self.path))), cut.relevelled), (2, 4))
+        rest = P.Controller(ctl.owner)
+        self.addCleanup(rest.ledger.close)
+        rest.adopt()
+        self.assertEqual((rest.relevelled, rest.resumed, on_file(self.path)), (6, 15, want))
+
+    async def test_the_levels_moved_and_moved_back(self):
+        """The count the review page's sliced figures go by (LiveBot.review_stamp) is the ledger's, over every start: as many moved back are no
+        less moved."""
+        ctl = await self.left(PREOPEN_LEVELS="45x10")
+        ctl.adopt()
+        ledger, had = ctl.ledger, ctl.relevelled
+        self.bot.config = self.configured(PREOPEN_PRICE_CENTS="49", PREOPEN_LEVELS="46x10,45x10")
+        self.bot.preopen_opened = ledger
+        again = P.Controller(self.bot)
+        self.assertIs(again.ledger, ledger)
+        again.adopt()
+        self.assertEqual((had, again.relevelled, ledger.levels_moved), (5, 5, 10))
 
     async def test_the_modes_own_run(self):
         """run gives the loop its turn between two steps — and stopped there, by its stop or cut off, ends as at any other time."""

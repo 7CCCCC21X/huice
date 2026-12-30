@@ -248,6 +248,7 @@ PURGE_PAGE = 200
 PURGE_BUDGET_S = 0.05
 PURGED_KEY, PURGED_N_KEY, PURGE_AT_KEY = "archive_purged", "archive_purged_n", "archive_purge_at"  # the ledger's settings: their counts, how many, where the last pass stopped
 ADOPT_CHUNK = 1000  # the records a start saves in one transaction (Controller.adopt, 1.154.42): a commit a thousand, not one each
+RELEVEL_CHUNK = 400  # 1.155.55: ...and the fewest that move to another place in the ladder in one (Controller.relevel: whole rounds, so some more)
 ADOPT_SLICE_S = 0.05  # 1.155.55: ...and how long it looks at them before the event loop has its turn (Controller.adopting)
 
 
@@ -389,6 +390,7 @@ class Ledger:
         self.token_name: dict[str, str] = {}
         self.seq: dict[str, int] = {}  # a record's place in ``rows`` (its order of entry): what the walks' own order was
         self.seq_next = 0
+        self.levels_moved = 0  # 1.155.55: the records moved to another place in the ladder since the file was opened (relevel; LiveBot.review_stamp)
         # 1.154.22 — the model trader's positions check asks, once a minute, which outcomes hold a fill of this mode's not read for
         # certain yet and what this mode's orders filled these thirty days (unverified_outcomes, fills_by_outcome): two walks of
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
@@ -7563,7 +7565,7 @@ class Controller:
         # returned, are the same; one saved here twice (an old one given its price, then its cancel time) is written once.
         changed: dict[str, dict] = {}
         rounds: dict[tuple[str, int], tuple[int, int] | None] = {}  # (differs: a round's rules looked up once)
-        self.relevel(rounds)  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
+        yield from self.relevel(rounds)  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
         yield
         keeps, now, began = bool(getattr(self.settings, "keep_placed", False)), self.now(), time.perf_counter()
         try:
@@ -7626,7 +7628,7 @@ class Controller:
             return False
         return bool([halved.pop("own", None), pair.pop("own", None)] != [None, None])
 
-    def relevel(self, rounds: dict | None = None) -> None:
+    def relevel(self, rounds: dict | None = None) -> Iterator[None]:
         """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
         a resting deeper level is judged by its place in the ladder (window#<index>: resumable) — a level put in above it, or one
         taken out, moved every level after it, and adopt withdrew them all to quote each again: their queue positions lost, every
@@ -7639,7 +7641,11 @@ class Controller:
         left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says.
 
         1.155.4 (PREOPEN_KEEP_PLACED): a record standing on the place that adopt will keep there as placed does not step aside —
-        the level stays where it is, kept as well; a move to a place left free is made as ever."""
+        the level stays where it is, kept as well; a move to a place left free is made as ever.
+
+        1.155.55: some RELEVEL_CHUNK records a transaction, whole rounds, and the event loop's turn after each (adopting): every level
+        below one taken out of the ladder moves in every round of a day ahead, and 4,300 at once held the loop for 0.7 s. Each round is
+        written whole, so a stop or a crash between two leaves rounds moved and rounds not — the next start moves those."""
         moves: list[tuple[dict, str, int]] = []  # (the pair, its key now, its place now)
         for pair in list(self.ledger.rows.values()):
             index = int(pair.get("level") or 0)
@@ -7680,24 +7686,32 @@ class Controller:
         if not moves:
             return
         moving = {str(pair["slug"]) for pair, _, _ in moves}
-        aside: list[tuple[str, str]] = []
-        for _, key, _ in moves:
-            held = self.ledger.rows.get(key)
-            if held is not None and key not in moving:
-                name = f"{key}@{int(held.get('attempt') or 0)}"
-                if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
-                    held["attempt"] = self.ledger.attempt_after(key)
-                    name = f"{key}@{held['attempt']}"
-                aside.append((key, name))
-        ups = sorted((m for m in moves if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
-        downs = sorted((m for m in moves if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
-        renames = []
-        for pair, key, at in [*ups, *downs]:
-            renames.append((str(pair["slug"]), key))
-            pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
-        self.move([*aside, *renames])
-        self.relevelled += len(renames)
-        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
+        of_round: dict[str, list[tuple[dict, str, int]]] = {}  # (1.155.55: a round's moves together — its keys are its own)
+        for move in moves:
+            of_round.setdefault(window_of(move[0]), []).append(move)
+        batch: list[tuple[str, str]] = []
+        for part in of_round.values():
+            for _, key, _ in part:
+                held = self.ledger.rows.get(key)
+                if held is not None and key not in moving:
+                    name = f"{key}@{int(held.get('attempt') or 0)}"
+                    if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
+                        held["attempt"] = self.ledger.attempt_after(key)
+                        name = f"{key}@{held['attempt']}"
+                    batch.append((key, name))
+            ups = sorted((m for m in part if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
+            downs = sorted((m for m in part if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
+            for pair, key, at in [*ups, *downs]:
+                batch.append((str(pair["slug"]), key))
+                pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
+            self.relevelled += len(part)
+            self.ledger.levels_moved += len(part)
+            if len(batch) >= RELEVEL_CHUNK:
+                self.move(batch)
+                batch = []
+                yield
+        self.move(batch)
+        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(moves))
 
     def supersedable(self, pair: dict, strikes: int | None = None) -> bool:
         """A pair withdrawn before its window — a stop, a pause, a settings change, an external cancel — with the start

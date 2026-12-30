@@ -13121,7 +13121,7 @@ class LiveBot(core.Bot):
         ledger = getattr(self.preopen, "ledger", None)
         share = getattr(self, "preopen_share", None)
         today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
-        return (ledger, int(getattr(self.preopen, "relevelled", 0) or 0), int(getattr(ledger, "archived_count", 0) or 0),
+        return (ledger, int(getattr(ledger, "levels_moved", 0) or 0), int(getattr(ledger, "archived_count", 0) or 0),
                 getattr(share, "count", None), getattr(share, "top", None), getattr(share, "plain", None), today)
 
     def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
