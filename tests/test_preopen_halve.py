@@ -384,6 +384,11 @@ async def a_single_level() -> None:
                          "场次不动），撤掉还没重新挂的，场次还没到“距开场不足几秒不再新挂”的会重新挂。这张卡今天再亏到 −$60.00 会再减半"], notes
         assert await quote_all(ctl) == ([], []) and P.pair_quote(ctl.ledger.rows[slug("btc", NIGHT[1])]) == (0.49, 15.0)
         await finish(ctl)
+        # ...a start with another size, or another price: neither the whole of it nor its half — as after any change of the ladder
+        for other in ({"PREOPEN_SHARES": "40"}, {"PREOPEN_PRICE_CENTS": "48"}):
+            ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, **other}, **db)
+            assert ctl.half_levels("BTC-15M")[0][1] == int(other.get("PREOPEN_SHARES", 30)) / 2 and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder", other
+            await finish(ctl)
         # ...and the next start, half its size no more: at 15 shares it is not as the settings say
         ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "60"}, **db)
         assert ctl.card_stops == {} and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder"
