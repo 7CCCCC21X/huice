@@ -1380,6 +1380,12 @@ async def the_line() -> None:
     assert ("；今天减半（只减它自己，北京时间 0 点恢复原份数，或改大它的线）：BTC 15 分钟（23:20 亏到 −$60.00，线 $50，现在 −$35.00；每边 5 份，原来 10 份）"
             in ctl.card_loss_text()), ctl.card_loss_text()
     await finish(ctl)
+    # (the page's figures: to the cent)
+    ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
+    ctl.ledger.save(settled("a", "BTC-15M", clock.ms, -60.126))
+    ctl.check_card_stops(clock.ms)
+    assert ctl.card_day() == {"pnl": {"BTC-15M": -60.13}, "stops": {"BTC-15M": {"at": clock.ms, "pnl": -60.13, "line": 50.0, "half": True}}}, ctl.card_day()
+    await finish(ctl)
     # more than six of them named: the first six and how many
     many = "btc,eth,bnb,btc5,eth5,bnb5,btc1h,eth1h"
     ctl, api, clock, notes = controller(markets(NIGHT), PREOPEN_MARKETS=many + ",xau", PREOPEN_HALVE_MARKETS=many, PREOPEN_CARD_MAX_DAILY_LOSS_USD="50")
