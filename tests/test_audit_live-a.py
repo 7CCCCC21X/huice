@@ -1065,7 +1065,9 @@ async def resume_rearms_loss_stop():
                                       withdrawing=lambda: "已达到今日真实亏损上限")
     settled(f, "l1", 30); check(f)  # −$30 of the model's and −$30 of the mode's
     assert f.live_killed() == "今日已结算亏损 −$60.00 达到 LIVE_MAX_DAILY_LOSS_USD $50"
-    assert await resume(f) == lifted("−$60.00", "−$110.00") + "开盘前预挂模式仍不挂单：已达到今日真实亏损上限。"
+    # (1.155.55: ...and says that the mode's own pause went with it, before the rest; why the mode still quotes nothing stands once)
+    assert await resume(f) == (lifted("−$60.00", "−$110.00").replace(RESUMED, RESUMED + "；开盘前预挂的手动暂停也一起解除了")
+                               + "开盘前预挂模式仍不挂单：已达到今日真实亏损上限。")
     assert f.preopen.manual_pause is False and record(f)["resumed_pnl"] == -60.0  # (the mode's manual pause ends with the command, as documented)
     day["pnl"] = -79.5; check(f)
     assert f.live_killed() == "" and blocked(f) == ""
