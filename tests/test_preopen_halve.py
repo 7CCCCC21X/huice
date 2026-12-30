@@ -102,6 +102,9 @@ def the_settings() -> None:
         assert part in hint, part
     form = m.CONTROL_FORMS["PREOPEN_HALVE_MARKETS"]
     assert form["kind"] == "multi" and form["group"] == "预挂" and form["none"] == "none" and form["options"] is m.CONTROL_FORMS["PREOPEN_MARKETS"]["options"], form
+    assert form["nonecap"] == "无（到线都停到明天）" and "今天已经减半的卡马上停，今天开场的挂单撤掉" in form["offask"], form
+    own = next(hint for k, _, hint in m.CONTROL_KEYS if k == "PREOPEN_BTC5_MAX_DAILY_LOSS_USD")
+    assert "在“到线后减半继续的卡”里点亮了它的话，到线不停、减半接着挂（1.155.54）" in own, own
     line = next(hint for k, _, hint in m.CONTROL_KEYS if k == "PREOPEN_CARD_MAX_DAILY_LOSS_USD")
     assert "在下面“到线后减半继续的卡”里点亮它（1.155.54）" in line, line
     rows = {x["card"]: x for x in m.preopen_card_line_rows(m.Config.from_env({**base, "PREOPEN_HALVE_MARKETS": "btc5"}))}
@@ -531,6 +534,10 @@ async def kept_as_placed() -> None:
         ctl.check_card_stops(clock.ms)
         assert {s: ids(ctl, [s]) for s in active(ctl)} == resting and ctl.due(clock.ms) == [] and notes == []
         assert await quote_all(ctl) == ([], [])
+        assert set(ctl.half_windows) == {slug("btc", NIGHT[0])}  # (looked at twice a second: worked out once)
+        clock.ms = bj(10, 0, 0, 1)
+        ctl.check_card_stops(clock.ms)
+        assert ctl.half_windows == {}, "the day's rounds are not kept in memory for good"
         await finish(ctl)
     # a round of one level, kept as placed at 30 shares where the settings say 20 now: whole levels make no half of it — withdrawn whole, and
     # (nothing of the old ladder left in it) quoted again as the settings' half says; one with no time for that rests as it is
