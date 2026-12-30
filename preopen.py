@@ -1715,25 +1715,48 @@ def half_shares(price: Any, shares: Any) -> D:
     return min(shares, max(shares // 2, least))
 
 
-def half_ladder(ladder: Mapping[int, tuple]) -> dict[int, tuple[D, D]]:
+def half_ladder(ladder: Mapping[int, tuple], stay: Iterable[tuple[D, D]] | None = None) -> dict[int, tuple[D, D]]:
     """1.155.54 (the owner, 12-30: "我宁愿把每次的仓位降低一半，长期持续运行，也不愿意每天因为亏损达到某个金额就停止交易"): what a round keeps of
     its levels, {level: (price, shares)}, once its card goes on with half its size (Controller.card_half). Whole levels are left out — what
     stays was never touched and keeps its place in the queue: from the first level down, one is kept when the shares kept are then as near
     half of all so far as without it (a tie keeps it: the first level always), so of levels alike every second one stays. Where that leaves
     no half — a single level, one far larger than the rest: under a third or over two thirds of the shares kept, give or take a point (levels
     that double, 10, 20, 40, 80, 160, keep 67.7%) — every level at half its shares (half_shares): withdrawn and quoted again, at the end of
-    the queue."""
+    the queue.
+
+    ``stay``: what was kept as the card went on half (none: every level at half its shares), for its ladder changed since. The half stays of
+    that kind, and those levels, where they are in the ladder still, are the half as long as they make one: a level put in, taken out or
+    changed moves none of the others. Where they do not, others join them from the first down, while that brings it nearer; and where
+    that does not either, the half is worked out anew."""
     levels = {int(i): (D(str(price)), D(str(shares))) for i, (price, shares) in sorted(ladder.items())}
-    total = kept = D(0)
-    out: dict[int, tuple[D, D]] = {}
+    total = sum((shares for _, shares in levels.values()), D(0))
+    near = lambda kept: 32 * total <= 100 * kept <= 68 * total
+    if stay is not None and (stay := set(stay)) and (out := {i: level for i, level in levels.items() if level in stay}):
+        kept = sum((shares for _, shares in out.values()), D(0))
+        if not near(kept):
+            for i, (price, shares) in levels.items():
+                if i not in out and abs(2 * (kept + shares) - total) < abs(2 * kept - total):
+                    out[i] = (price, shares)
+                    kept += shares
+        if near(kept):
+            return dict(sorted(out.items()))
+    kept = so_far = D(0)
+    out = {}
     for i, (price, shares) in levels.items():
-        total += shares
-        if 2 * kept + shares <= total:
+        so_far += shares
+        if 2 * kept + shares <= so_far:
             out[i] = (price, shares)
             kept += shares
-    if 32 * total <= 100 * kept <= 68 * total:
+    if near(kept) and stay != set():
         return out
     return {i: (price, half_shares(price, shares)) for i, (price, shares) in levels.items()}
+
+
+def whole_quote(pair: dict) -> tuple[float, float]:
+    """1.155.54: a pair's price and its level's whole shares: its own (pair_quote), or for one quoted while its card was on half its size those
+    of its level (``half``: Controller.enqueue)."""
+    price, shares = pair_quote(pair)
+    return price, float(pair.get("half") or shares)
 
 
 def ladder_words(ladder: Mapping[int, tuple]) -> str:
@@ -4879,8 +4902,10 @@ class Controller:
         kept_cards = self.ledger.kept(CARD_STOP_KEY)  # 1.155.24: the cards their own loss line stopped today (check_card_stops): a restart keeps them
         self.card_stops: dict[str, dict] = {str(k): dict(v) for k, v in kept_cards.items() if isinstance(v, dict)} if isinstance(kept_cards, dict) else {}
         self.card_stop_until: dict[str, int] = {}  # card key -> the end (ms) of the Beijing day its line tripped on: its windows starting before it are stopped (card_stopped)
-        self.card_half: dict[str, tuple[int, dict]] = {}  # 1.155.54: ...and of a card that goes on with half its size instead -> (that end, what its rounds keep: half_ladder)
-        self.half_windows: dict[str, dict] = {}  # ...what the rounds resting as placed under another ladder keep of it (over_half), worked out once
+        self.card_half: dict[str, tuple[int, dict, int]] = {}  # 1.155.54: ...and of a card that goes on with half its size instead -> (that end, what its rounds keep: half_ladder, since when)
+        self.half_windows: dict[str, dict] = {}  # ...what the rounds resting as placed under another ladder keep of it (half_window), worked out once
+        self.halved_rounds: dict[str, int] = {}  # ...those of them that have been halved, or were quoted on half -> since when their card was (to_halve): not again
+        self.small = False  # ...whether a pair quoted at half its shares may rest: due looks for the ones to be whole again (half_over)
         self.next_cancel_ms: float = float("inf")  # 1.155.41: the soonest cancel time still ahead among the resting pairs (due notes it; the cancellation loop wakes for it: cancel_nap)
         self.windows_kept: dict = {}  # 1.155.41: window_starts' verdicts, kept across the discovery passes (its ``kept``)
         self.mark_card_stops()
@@ -5802,11 +5827,12 @@ class Controller:
             return "filled"
         if core.protocol_refusal(window_of(pair)) and not self.settings.predict_protocol:
             return "protocol"
-        half = self.half_of(card, start)
-        if self.card_stopped(card, start) or half is not None and int(pair.get("level") or 0) not in half:
+        if self.card_stopped(card, start):
             return "stopped"
         if self.frozen and self.frozen_window(window_of(pair)):
             return "kept"
+        if (half := self.half_of(card, start)) is not None and int(pair.get("level") or 0) not in half:
+            return "stopped"
         unread = 0 if pair.get("accounted") else 1
         if start - self.now() < self.settings.timing(card).entry_cutoff * 1000 + unread * LATE_FILL_MS:
             return "late"
@@ -6032,25 +6058,33 @@ class Controller:
         a card whose trip says ``half`` is not stopped — card_half, till that same end."""
         ends = {key: day_end_ms(str(rec.get("day") or "")) for key, rec in self.card_stops.items()}
         self.card_stop_until = {key: end for key, end in ends.items() if not self.card_stops[key].get("half")}
-        self.card_half = {key: (end, self.half_levels(key)) for key, end in ends.items() if self.card_stops[key].get("half")}
+        self.card_half = {key: (end, self.half_levels(key), int(self.card_stops[key].get("since") or self.card_stops[key].get("at") or 0))
+                          for key, end in ends.items() if self.card_stops[key].get("half")}
         self.half_windows = {}
 
     # 1.155.54 (the owner, 12-30: "我宁愿把每次的仓位降低一半，长期持续运行，也不愿意每天因为亏损达到某个金额就停止交易"; asked how, he chose
     # "到线后减半继续", card by card): a card of PREOPEN_HALVE_MARKETS is not stopped at its line — its rounds of the rest of the Beijing day go
-    # on with about half their shares (half_ladder), tomorrow's as ever. The same trip, kept and lifted as a stop is; none picked: as before
+    # on with about half their shares (half_ladder), tomorrow's as ever. The same trip, kept and lifted as a stop is; none picked: as before.
+    #
+    # The records say what the halving did (note_halved, enqueue): a level it withdrew (``halved``), one quoted at half its shares (``half``: the
+    # whole of them), one quoted while its card was on half (``trip``: since when that was). So a restart or a level changed since halves
+    # nothing twice — a round resting as placed under another ladder (PREOPEN_KEEP_PLACED) included: halved by its own, once, and its own
+    # comes back (own_left) — and once the card is off half, one quoted at half its shares makes room for the whole (half_over)
     def halved_cards(self) -> frozenset:
         """PREOPEN_HALVE_MARKETS: the cards that go on with half their size at their own daily loss line, instead of stopping. Read at use,
         as the lines are (card_lines)."""
         return frozenset(getattr(self.owner.config, "preopen_card_halves", ()) or ())
 
     def half_levels(self, key: str) -> dict[int, tuple[D, D]]:
-        """What a round of the card keeps of its levels on half its size (half_ladder)."""
-        return half_ladder(dict(enumerate(self.settings.levels_for(key))))
+        """What a round of the card keeps of its levels on half its size (half_ladder) — as it was as the card came to its line, where its
+        ladder has been changed since (the trip's ``keep``: keep_card_stops)."""
+        keep = (self.card_stops.get(key) or {}).get("keep")
+        return half_ladder(dict(enumerate(self.settings.levels_for(key))), None if keep is None else [(D(str(price)), D(str(shares))) for price, shares in keep])
 
     def half_of(self, key: str, start_ms: int) -> dict[int, tuple[D, D]] | None:
         """What a round of the card keeps of its levels while the card is on half its size (half_ladder); None when it is not, or the
         round starts after that Beijing day: quoted as ever."""
-        until, half = self.card_half.get(key, (0, None))
+        until, half, _ = self.card_half.get(key, (0, None, 0))
         return half if start_ms < until else None
 
     def levels_now(self, key: str, start_ms: int) -> dict[int, tuple[D, D]]:
@@ -6061,31 +6095,120 @@ class Controller:
         half = self.half_of(key, start_ms)
         return dict(enumerate(self.settings.levels_for(key))) if half is None else half
 
-    def half_window(self, window: str) -> dict[int, tuple[D, D]]:
-        """...and what a round resting as placed under another ladder keeps (PREOPEN_KEEP_PLACED: frozen_window): the half of its own levels,
-        those withdrawn since among them (its records: a restart leaves out no second half). Where whole levels make no half, nothing of
-        it (no shares at any level): nothing is added to such a round, so it goes, and is quoted again as the settings' half."""
+    def round_levels(self, window: str, key: str, start_ms: int) -> dict[int, tuple[D, D]]:
+        """The levels a round is to be quoted at now: its card's (levels_now) — or, for one resting as placed under another ladder
+        (PREOPEN_KEEP_PLACED: frozen_window), what the halving took of its own (own_left) and nothing else."""
+        if self.card_stopped(key, start_ms):
+            return {}
+        return self.own_left(window)[1] if self.frozen and self.frozen_window(window) else self.levels_now(key, start_ms)
+
+    def own_left(self, window: str) -> tuple[bool, dict[int, tuple[D, D]]]:
+        """Of a round the halving has been at while it rested as placed under another ladder (``halved``'s ``own``): whether it is still that
+        ladder's, and the levels of it to be quoted now — those the halving withdrew, at half their shares while the card is on half (those with
+        a ``back``), whole once it no longer is. It is while a pair of before the halving stands (resting, filled, or its withdrawal not
+        read to its end), or one quoted by that ladder since (``own``); or, nothing standing, while all it had was taken by the halving and
+        comes back. Whatever else withdrew its pairs — a pause, a change of the settings — makes it the settings', as ever. By the price: a level
+        put in or taken out since has moved the places (relevel); one whose place is held now takes the next free one."""
+        rows = self.ledger.window_rows(window)
+        last: dict[float, dict] = {}
+        for p in rows:
+            price = pair_quote(p)[0]
+            if price not in last or int(p.get("created_ms") or 0) >= int(last[price].get("created_ms") or 0):
+                last[price] = p
+        stands = lambda p: p["phase"] == "active" or not p.get("accounted")
+        taken = [p for p in last.values() if p.get("halved") and p["phase"] != "active"]
+        since = max((int(p["halved"].get("ms") or 0) for p in rows if (p.get("halved") or {}).get("own")), default=0)
+        left = any(stands(p) and (p.get("own") or int(p.get("created_ms") or 0) <= since) for p in rows)
+        others = [p for p in last.values() if p["phase"] != "active" and not p.get("halved") and not has_fill(p)]
+        if any(not p.get("accounted") for p in others) or others and not any(p["phase"] == "active" for p in last.values()):
+            return left, {}
+        back = {id(p) for p in taken}
+        held = {int(p.get("level") or 0) for p in rows if "@" not in str(p.get("slug") or "") and (stands(p) or has_fill(p)) and id(p) not in back}
+        out: dict[int, tuple[D, D]] = {}
+        for p in sorted(taken, key=lambda p: -pair_quote(p)[0]):
+            on_half = self.half_of(str(p.get("key") or ""), int(p.get("start_ms") or 0)) is not None
+            shares = D(str(p["halved"].get("back") or 0)) if on_half else D(f"{whole_quote(p)[1]:.12g}")
+            if shares > 0:
+                own = int(p.get("level") or 0)
+                level = own if own not in held else next((i for i in range(1, core.PREOPEN_MAX_LEVELS) if i not in held), None)
+                if level is not None:
+                    held.add(level)
+                    out[level] = (D(str(p["price"])), shares)
+        return left or bool(since and out), dict(sorted(out.items()))
+
+    def half_window(self, window: str) -> dict[float, D]:
+        """The half of such a round's own levels, {price: shares}: of those resting, filled, on their way off the book, or taken by the
+        halving, at their whole shares."""
         if window not in self.half_windows:
-            own = {int(p.get("level") or 0): pair_quote(p) for p in self.ledger.window_rows(window) if "@" not in str(p["slug"])}
-            half = half_ladder(own)
-            whole = all(float(shares) == own[level][1] for level, (_, shares) in half.items())
-            self.half_windows[window] = half if whole else {level: (price, D(0)) for level, (price, _) in half.items()}
+            own: dict[float, float] = {}
+            for p in self.ledger.window_rows(window):
+                if p["phase"] == "active" or not p.get("accounted") or p.get("halved") or has_fill(p):
+                    price, shares = whole_quote(p)
+                    own[price] = max(own.get(price, 0.0), shares)
+            half = half_ladder(dict(enumerate((f"{price:.12g}", f"{shares:.12g}") for price, shares in sorted(own.items(), reverse=True))))
+            self.half_windows[window] = {float(price): shares for price, shares in half.values()}
         return self.half_windows[window]
+
+    def whole_shares(self, window: str, key: str, level: int, price: D, shares: D) -> D:
+        """The shares of a level on its card's whole size, for one to be quoted at ``shares``: the settings' — or, in a round as placed under
+        another ladder, those it was placed with there."""
+        if self.frozen and self.frozen_window(window):
+            return max([shares, *(D(f"{whole_quote(p)[1]:.12g}") for p in self.ledger.window_rows(window) if whole_quote(p)[0] == float(price))])
+        ladder = self.settings.levels_for(key)
+        return max(shares, ladder[level][1]) if level < len(ladder) and ladder[level][0] == price else shares
+
+    def half_here(self, pair: dict, half: Mapping[int, tuple]) -> D:
+        """The shares a pair's level keeps on half its card's size (0: it goes): of ``half``, the card's — or of the round's own ladder."""
+        if self.frozen and self.frozen_window(window := window_of(pair)):
+            return self.half_window(window).get(pair_quote(pair)[0], D(0))
+        return half.get(int(pair.get("level") or 0), (D(0), D(0)))[1]
+
+    def time_again(self, pair: dict) -> bool:
+        """Whether a pair withdrawn now can be quoted again before the entry cut-off (HALF_AGAIN_MS)."""
+        return int(pair.get("start_ms") or 0) - self.now() >= self.settings.timing(str(pair.get("key") or "")).entry_cutoff * 1000 + HALF_AGAIN_MS
 
     def over_half(self, pair: dict, resting: bool = True) -> bool:
         """Whether a pair (or a candidate for one) is past the half its card goes on with (half_of): withdrawn, or not sent. Never one with
-        a fill: its other side, once filled, makes the round whole — withdrawn, the fill would stand alone. A level to be quoted again
-        at half its shares: one ``resting`` with no time for that before the entry cut-off (HALF_AGAIN_MS) stays as it is."""
-        key, start = str(pair.get("key") or ""), int(pair.get("start_ms") or 0)
-        half = self.half_of(key, start)
-        if half is None:
+        a fill: its other side, once filled, makes the round whole — withdrawn, the fill would stand alone. Nor one quoted on half already
+        (``half``). A level to be quoted again at half its shares: one ``resting`` with no time for that (time_again) stays as it is."""
+        half = self.half_of(str(pair.get("key") or ""), int(pair.get("start_ms") or 0))
+        if half is None or pair.get("half") or has_fill(pair):
             return False
-        if self.frozen and self.frozen_window(window := window_of(pair)):
-            half = self.half_window(window)
-        keep = half.get(int(pair.get("level") or 0))
-        if keep is not None and pair_quote(pair)[1] <= float(keep[1]) + 1e-9 or has_fill(pair):
-            return False
-        return keep is None or not resting or start - self.now() >= self.settings.timing(key).entry_cutoff * 1000 + HALF_AGAIN_MS
+        keep = self.half_here(pair, half)
+        return pair_quote(pair)[1] > float(keep) + 1e-9 and (not keep or not resting or self.time_again(pair))
+
+    def to_halve(self, pair: dict) -> bool:
+        """Whether a resting pair is withdrawn now for its card's half: past it — and its round, where that rests as placed under another
+        ladder, not halved since the card went on half (halved_rounds)."""
+        until, _, since = self.card_half.get(str(pair.get("key") or ""), (0, None, 0))
+        return int(pair["start_ms"]) < until and self.halved_rounds.get(window_of(pair)) != since and self.over_half(pair)
+
+    def half_over(self, pair: dict) -> bool:
+        """Whether a pair (or a candidate for one) quoted at half its level's shares is to make room for the whole: its card is on half no
+        longer — the line raised, or taken off (check_card_stops) — it has no fill, and there is time to quote it again (time_again)."""
+        price, whole = whole_quote(pair)
+        return (whole > pair_quote(pair)[1] + 1e-9 and self.half_of(str(pair.get("key") or ""), int(pair.get("start_ms") or 0)) is None
+                and not has_fill(pair) and self.time_again(pair))
+
+    def note_halved(self, pairs: list[dict]) -> None:
+        """The pairs the halving is about to withdraw say so on their records (``halved``, written with the withdrawal: cancel_many,
+        cancel_pair): since when their card is on half (``since``: 0 for one making room for the whole once that is over), when it was (``ms``),
+        the shares the level comes back at while the card is on half (``back``: "0" for none), and whether its round was resting as placed
+        under another ladder (``own``: own_left) — that round has been halved with it. Not a stopped card's pairs."""
+        now = self.now()
+        for pair in pairs:
+            key, start, window = str(pair.get("key") or ""), int(pair.get("start_ms") or 0), window_of(pair)
+            if self.card_stopped(key, start):
+                continue
+            half, since, back = self.half_of(key, start), 0, D(f"{pair_quote(pair)[1]:.12g}")
+            own = bool(self.frozen) and self.frozen_window(window)
+            if half is not None:
+                since, back = self.card_half[key][2], self.half_here(pair, half)
+            pair["halved"] = {"since": since, "ms": now, "back": f"{back:f}", **({"own": True} if own else {})}
+            if own:
+                self.frozen[window].add(str(pair["slug"]))
+                if since:
+                    self.halved_rounds[window] = since
 
     def half_sizes(self, key: str) -> tuple[float, float]:
         """The shares a side of a card's rounds: as ever, and on half its size."""
@@ -6093,17 +6216,33 @@ class Controller:
         return tuple(float(sum((D(str(shares)) for _, shares in ladder), D(0))) for ladder in (whole, half))
 
     def half_words(self, key: str) -> str:
-        """What a card on half its size goes on with, as its notice says it: the shares a side before and after, which levels stay."""
-        (was, now), whole, half = self.half_sizes(key), self.settings.levels_for(key), self.half_levels(key)
+        """What a card on half its size goes on with, as its notice says it: the shares a side before and after, which levels stay — with the
+        whole mode held (withdrawing: its own loss line, the day's stop, a pause), what it goes on with once that is over."""
+        (was, now), whole, half, held = self.half_sizes(key), self.settings.levels_for(key), self.half_levels(key), bool(self.withdrawing())
         if now >= was:
-            return f"它每档已经是 Predict 收的最小份数（每边 {was:,.12g} 份），没法再减，今天照原样挂"
+            return (f"它每档已经是 Predict 收的最小份数（每边 {was:,.12g} 份），没法再减，今天照原样挂"
+                    + ("——不过预挂现在整个停着，恢复以后才挂" if held else ""))
         words = f"它今天剩下的场次，每边从 {was:,.12g} 份减到 {now:,.12g} 份："
-        if len(half) < len(whole):
+        if held:
+            words = f"不单独停它；不过预挂现在整个停着，什么都不挂，恢复以后，{words}按 {ladder_words(half)} 挂"
+        elif len(half) < len(whole):
             words += f"留 {ladder_words(half)}，另外 {len(whole) - len(half)} 档撤掉（留下的单不动，排队位置还在；已有成交的档不动）"
         else:
-            near = math.ceil((self.settings.timing(key).entry_cutoff * 1000 + HALF_AGAIN_MS) / 60_000)
-            words += f"撤掉后按 {ladder_words(half)} 重新挂（要两三分钟，重新排队；{near} 分钟内开场的、已有成交的不动）"
+            words += f"撤掉后按 {ladder_words(half)} 重新挂（{self.again_words(key)}）"
+        if not held and (n := len(self.own_rounds(key))):  # (PREOPEN_KEEP_PLACED: rounds as placed under another ladder)
+            words += f"。其中 {n} 场是按旧设置挂的，照它们自己的档位减半"
         return words + "。明天（北京时间 0 点以后）开场的场次照原份数"
+
+    def again_words(self, key: str) -> str:
+        """What comes with a level withdrawn to be quoted again at another size (time_again)."""
+        near = math.ceil((self.settings.timing(key).entry_cutoff * 1000 + HALF_AGAIN_MS) / 60_000)
+        return f"要两三分钟，重新排队；{near} 分钟内开场的、已有成交的不动"
+
+    def own_rounds(self, key: str) -> list[str]:
+        """The card's rounds of today still ahead that rest as placed under another ladder (frozen_window)."""
+        until, now = self.card_half.get(key, (0, None, 0))[0] or day_end_ms(self.beijing_day()), self.now()
+        return [window for window in list(self.frozen) if any(p.get("key") == key and now < int(p.get("start_ms") or 0) < until for p in self.ledger.window_rows(window)[:1])
+                and self.frozen_window(window)]
 
     def card_stopped(self, key: str, start_ms: int) -> bool:
         """Whether a window is not quoted for its card's own loss line: the card tripped it (check_card_stops) and the window starts
@@ -6112,15 +6251,17 @@ class Controller:
         return start_ms < self.card_stop_until.get(key, 0)
 
     def card_stop_text(self, key: str) -> str:
-        """Why a window of a stopped card is not sent (before_send)."""
+        """Why a window of a stopped card is not sent (before_send). 1.155.54: or a level of one that goes on with half its size."""
         line = float((self.card_stops.get(key) or {}).get("line") or 0)
-        return f"{card_name(key)}今天亏到了这张卡的当日止损线 {usd_short(line)}，今天" + ("减半挂：这一档不挂" if key in self.card_half else "不再挂这张卡")
+        return f"{card_name(key)}今天亏到了这张卡的当日止损线 {usd_short(line)}，今天" + ("减半挂：这一单超出一半的份数" if key in self.card_half else "不再挂这张卡")
 
     def line_holds(self, pair: dict, resting: bool = False) -> str:
         """Why a pair of a card at its own daily loss line is not sent, or withdrawn as soon as it is (``resting``): the card stopped, or
-        (1.155.54) on half its size and this pair past that half; "" for any other."""
+        (1.155.54) on half its size and this pair past that half — or no longer, and this pair at half its level's shares; "" for any other."""
         key = str(pair.get("key") or "")
-        return self.card_stop_text(key) if self.card_stopped(key, int(pair.get("start_ms") or 0)) or self.over_half(pair, resting) else ""
+        if self.card_stopped(key, int(pair.get("start_ms") or 0)) or self.over_half(pair, resting):
+            return self.card_stop_text(key)
+        return f"{card_name(key)}今天的减半已解除：这一档按原来的份数重新挂" if pair.get("half") and self.half_over(pair) else ""
 
     def check_card_stops(self, now: int) -> None:
         """Each card's own loss line, judged as check_loss_stop judges the mode's — from the cancellation loop, twice a second, and
@@ -6145,32 +6286,44 @@ class Controller:
             line, pnl, rec = float(own[key]) if key in own else general, by_card.get(key, 0.0), stops.get(key)
             name, mine, half = card_name(key), bool(own.get(key)), {"half": True} if key in halves else {}
             if rec is not None and (not line or (line > float(rec.get("line") or 0) and pnl > -line)):
+                open_yet = "还没到“距开场不足几秒不再新挂”的会重新挂"
+                if not rec.get("half"):
+                    again = "恢复挂这张卡，撤掉的场次" + open_yet
+                elif self.half_sizes(key)[1] >= self.half_sizes(key)[0]:
+                    again = "它本来就没减（每档已经是最小份数），照原样挂"
+                elif len(self.half_levels(key)) < len(self.settings.levels_for(key)):
+                    again = "恢复原来的份数，撤掉的档，场次" + open_yet
+                else:
+                    again = f"恢复原来的份数：今天按一半挂着的，撤掉后按原来的份数重新挂（{self.again_words(key)}）"
+                if rec.get("half") and self.withdrawing():
+                    again += "——不过预挂现在整个停着，恢复以后才挂"
                 del stops[key]
-                # (levels at half their shares: those rounds quoted again already rest as they are — withdrawn, they would queue a second time)
-                again = ("恢复挂这张卡，撤掉的场次" if not rec.get("half") else "恢复原来的份数，撤掉的档，场次"
-                         if len(self.half_levels(key)) < len(self.settings.levels_for(key)) else "恢复原来的份数（今天已经按一半重新挂上的场次不动），撤掉还没重新挂的，场次")
                 rec = None
                 self.notify(f"▶️ 开盘前预挂：{name}的止损已解除——这张卡的当日止损线现在是 "
                             f"{usd_short(line) if line else '不停（这张卡选了不设线）' if key in own else '0（不设）'}，"
-                            f"它今天预挂已结算 {live.money(pnl)}；{again}还没到“距开场不足几秒不再新挂”的会重新挂"
+                            f"它今天预挂已结算 {live.money(pnl)}；{again}"
                             + (f"。这张卡今天再亏到 {live.money(-line)} 会再{'减半' if half else '停'}" if line else ""), key=f"preopen:card:lift:{key}:{now}")
             if line and pnl <= -line and (rec is None or line > float(rec.get("line") or 0)):
-                stops[key] = {"day": day, "line": line, "pnl": round(pnl, 6), "at": now, **half}
+                on = {k: rec[k] for k in ("since", "keep") if k in rec} if half and rec is not None and rec.get("half") else {}  # (on half already: as it is)
+                stops[key] = {"day": day, "line": line, "pnl": round(pnl, 6), "at": now, **half, **on}
                 # (how it is lifted today — 1.155.25: every card's own line in the table under every card's line, picked or not; a card
                 # held by every card's line may also be let go by that line, which is every card's)
                 how = (f"在控制台“预挂”一组“每张卡的当日止损线”下面的表里，把{name}那一行改成大于 {usd_short(-pnl)}（这张卡今天已亏的数）的金额或“不停这张卡”"
                        + ("" if mine else f"；也可以把共用的那条线改到大于 {usd_short(-pnl)} 或改成 0（那条线管所有卡）"))
                 told = f"开盘前预挂：{name}今天预挂已结算 {live.money(pnl)}，到了这张卡的当日止损线 {usd_short(line)}——"
                 if half:
-                    self.notify(f"🌗 {told}按你选的“减半继续”，{self.half_words(key)}；别的卡照常。想今天恢复原份数：{how}，保存后马上恢复；"
-                                "想让它今天停：在“到线后减半继续的卡”里点灭它。不改的话北京时间 0 点自动恢复。", key=f"preopen:card:half:{key}:{now}")
+                    was, less = self.half_sizes(key)  # (at the smallest order already: nothing was halved, nothing to bring back)
+                    self.notify(f"🌗 {told}按你选的“减半继续”，{self.half_words(key)}；别的卡照常。"
+                                + (f"想今天恢复原份数：{how}，保存后马上恢复；" if less < was else "")
+                                + "想让它今天停：在“到线后减半继续的卡”里点灭它。" + ("不改的话北京时间 0 点自动恢复。" if less < was else ""),
+                                key=f"preopen:card:half:{key}:{now}")
                     continue
                 self.notify(f"🛑 {told}只停这张卡："
                             "它今天开场的挂单撤掉、今天不再挂（撤单以 Predict 的确认为准；已成交的等结果照常结算），"
                             "明天（北京时间 0 点以后）开场的场次留着不动；别的卡照常。"
                             f"想今天恢复这张卡：{how}，保存后马上恢复；不改的话北京时间 0 点自动恢复。", key=f"preopen:card:stop:{key}:{now}")
             elif rec is not None and bool(rec.get("half")) != bool(half):  # 1.155.54: the card picked, or let go, with its line tripped already
-                stops[key] = {**{k: v for k, v in rec.items() if k != "half"}, **half}
+                stops[key] = {**{k: v for k, v in rec.items() if k not in ("half", "since", "keep")}, **half}
                 since = (f"它今天 {dt.datetime.fromtimestamp(int(rec.get('at') or 0) / 1000, core.BEIJING):%H:%M} 到了当日止损线 "
                          f"{usd_short(float(rec.get('line') or 0))}")
                 self.notify(f"🌗 开盘前预挂：{name}改成“减半继续”——{since}，本来停到明天；现在{self.half_words(key)}。" if half else
@@ -6186,25 +6339,35 @@ class Controller:
         return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day and not rec.get("half")]
 
     def cards_halved(self) -> list[str]:
-        """1.155.54: ...and those that go on today with half their size (PREOPEN_HALVE_MARKETS)."""
+        """1.155.54: ...and those that go on today with half their size (PREOPEN_HALVE_MARKETS) — not one at the smallest order already."""
         day = self.beijing_day()
-        return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day and rec.get("half")]
+        return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day and rec.get("half") and self.halvable(key)]
+
+    def halvable(self, key: str) -> bool:
+        """Whether half of the card's size is less than all of it: not where each level is Predict's smallest order already (half_shares)."""
+        was, now = self.half_sizes(key)
+        return now < was
 
     def card_day(self) -> dict:
         """1.155.25: the control page's table under every card's line (LiveBot.preopen_page) — each card's settled P&L of the Beijing
         day (Ledger.day_pnl_by_card, to the cent; a card with nothing settled today is not in it) and the cards their own loss line
         stopped today: {"pnl": {key: dollars}, "stops": {key: {"at", "pnl", "line"}}} — 1.155.54: "half" there for one that goes on with half
-        its size, true."""
+        its size, true ("least" for one that has no less to go on with: halvable)."""
         day = self.beijing_day()
         return {"pnl": {key: round(pnl, 2) for key, pnl in self.ledger.day_pnl_by_card(day).items() if key},
                 "stops": {key: {"at": int(rec.get("at") or 0), "pnl": round(float(rec.get("pnl") or 0), 2), "line": float(rec.get("line") or 0),
-                                **({"half": True} if rec.get("half") else {})}
+                                **({"half": True if self.halvable(key) else "least"} if rec.get("half") else {})}
                           for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day}}
 
     def keep_card_stops(self) -> None:
         """The cards' trips as they now stand: the ends of their days anew (mark_card_stops), and written to the ledger's settings
         (Ledger.kept) for a restart to find. A write that fails (a full disk) is said; this run holds the stops by the copy in
-        memory all the same, as keep_loss the mode's."""
+        memory all the same, as keep_loss the mode's. 1.155.54: with since when a card is on half its size (``since``), and the whole levels it
+        keeps (``keep``; none: every level at half its shares) — its half stays of that kind, whatever is changed of its ladder today."""
+        for key, rec in self.card_stops.items():
+            if rec.get("half") and "keep" not in rec:
+                half = self.half_levels(key)
+                rec.update(since=self.now(), keep=[[f"{price:f}", f"{shares:f}"] for price, shares in half.values()] if len(half) < len(self.settings.levels_for(key)) else [])
         self.mark_card_stops()
         try:
             self.ledger.put(CARD_STOP_KEY, self.card_stops)
@@ -6232,7 +6395,7 @@ class Controller:
         near = sorted(((pnl + line_of(key), key, pnl) for key, pnl in by_card.items() if key and key not in stops and pnl < 0 and line_of(key)))[:3]
         figures = lambda k, r: f"{hm(r.get('at'))} 亏到 {live.money(float(r.get('pnl') or 0))}，线 {usd_short(float(r.get('line') or 0))}{since(k, r)}"
         halved = {key: stops.pop(key) for key in [k for k, r in stops.items() if r.get("half")]}
-        sizes = lambda k: "每边 {1:,.12g} 份，原来 {0:,.12g} 份".format(*self.half_sizes(k))
+        sizes = lambda k: ("每边 {1:,.12g} 份，原来 {0:,.12g} 份" if self.halvable(k) else "每边 {0:,.12g} 份，已经是最小份数，没减").format(*self.half_sizes(k))
         # (the cards that go on with half their size at their line, of those quoted: by name, or all of them — and those of them with no line)
         quoted = sorted(k for k in self.settings.markets if k in halves)
         lined = [k for k in quoted if line_of(k)]
@@ -7283,10 +7446,11 @@ class Controller:
         ladder = self.settings.levels_for(str(pair.get("key") or ""))  # (1.154.37: BTC 5-minute's own, where set)
         level = ladder[index] if index < len(ladder) else None
         # not what the settings say at this level (a price or size changed, a level dropped): its own price and size then
-        same = level is not None and float(level[0]) == price and float(level[1]) == shares
-        if not same and (keep := (self.half_of(str(pair.get("key") or ""), int(pair["start_ms"])) or {}).get(index)) is not None and (
-                float(keep[0]) == price and float(keep[1]) == shares):
-            level, same = keep, True  # 1.155.54: quoted again at half its shares today: as the settings say
+        same = level is not None and float(level[0]) == price and float(level[1]) == whole_quote(pair)[1]
+        if same and pair.get("half"):
+            # 1.155.54: quoted at half its level's shares, its card on half its size: as the settings say while that is its level's size — the
+            # card on half no longer, it makes room for the whole where there is time to quote that (due: half_over), and rests on where not
+            level = (D(str(pair["price"])), D(str(pair["shares"])))
         if not same and (price <= 0 or shares <= 0):
             return None
         try:
@@ -7311,7 +7475,8 @@ class Controller:
         the ladder says now. Nothing is added to such a window (wanted_levels; unplaced does not count it): its levels are the
         old ladder's, and the new ladder's on top of them would be neither — 43¢ × 320 kept and 43¢ × 160 beside it, or a level
         twice where the ladder moved. It is quoted as the settings say once those pairs are gone (withdrawn and verified); the
-        windows listed from now on are the new ladder's from the first."""
+        windows listed from now on are the new ladder's from the first. 1.155.54: and one of its levels withdrawn by its card's halving
+        does not make it the settings' (own_left): it goes on with half of its own, and what was taken comes back as it was."""
         held = self.frozen.get(slug)
         if not held:
             return False
@@ -7319,6 +7484,8 @@ class Controller:
             pair = self.ledger.rows.get(key)
             if pair is not None and self.kept_how(pair) == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")):
                 return True
+        if self.own_left(slug)[0]:
+            return True
         self.frozen.pop(slug, None)
         return False
 
@@ -7334,8 +7501,12 @@ class Controller:
         # returned, are the same; one saved here twice (an old one given its price, then its cancel time) is written once.
         changed: dict[str, dict] = {}
         self.relevel()  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
+        keeps, now = bool(getattr(self.settings, "keep_placed", False)), self.now()
         try:
             for pair in list(self.ledger.rows.values()):
+                if (pair.get("halved") or pair.get("trip") or pair.get("own")) and int(pair.get("start_ms") or 0) > now:
+                    if self.halved_before(pair, keeps):
+                        changed[pair["slug"]] = pair
                 if not pair.get("price") or not pair.get("shares"):  # a record from before 1.128.0: its size and price, read off its orders, kept on it
                     price, shares = pair_quote(pair)
                     if price and shares:
@@ -7343,7 +7514,7 @@ class Controller:
                         changed[pair["slug"]] = pair
                 # 1.155.4 (PREOPEN_KEEP_PLACED): a pair that differs in what is signed into its orders alone rests on as placed
                 how = self.differs(pair) if pair["phase"] == "active" else None
-                if how == "" or (how and getattr(self.settings, "keep_placed", False)):
+                if how == "" or (how and keeps):
                     # (1.154.54: ...or at its own signed expiry, for a pair signed to leave the book before the cancel time the
                     # settings say now — resumable: nothing rests past its signature, and nothing is asked of it after. A pair
                     # kept as placed is withdrawn at the cancel time the settings say now as well: the cancel time is this
@@ -7373,6 +7544,21 @@ class Controller:
             for at in range(0, len(rows), ADOPT_CHUNK):
                 self.keep(rows[at:at + ADOPT_CHUNK])
 
+    def halved_before(self, pair: dict, keeps: bool) -> bool:
+        """1.155.54: what a start reads off a record of a round still ahead that a card's halving marked (note_halved, enqueue): since when that
+        round is halved, or quoted on half (halved_rounds: it holds for a round as placed under another ladder alone — to_halve), whether one
+        quoted at half its shares may rest (small), and whether the round is still another ladder's (frozen) — with PREOPEN_KEEP_PLACED off
+        (``keeps`` false) none is, and the mark goes. Whether the record changed."""
+        halved, window = pair.get("halved") or {}, window_of(pair)
+        self.small = self.small or bool(pair.get("half"))
+        if keeps:
+            if since := max(int(halved.get("since") or 0), int(pair.get("trip") or 0)):
+                self.halved_rounds[window] = max(self.halved_rounds.get(window, 0), since)
+            if halved.get("own") or pair.get("own"):
+                self.frozen.setdefault(window, set()).add(str(pair["slug"]))
+            return False
+        return bool([halved.pop("own", None), pair.pop("own", None)] != [None, None])
+
     def relevel(self) -> None:
         """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
         a resting deeper level is judged by its place in the ladder (window#<index>: resumable) — a level put in above it, or one
@@ -7393,7 +7579,7 @@ class Controller:
             if not index or pair["phase"] != "active" or pair.get("accounted") or "@" in str(pair.get("slug") or ""):
                 continue
             ladder = self.settings.levels_for(str(pair.get("key") or ""))
-            price, shares = pair_quote(pair)
+            price, shares = whole_quote(pair)  # (1.155.54: its level's, for one quoted at half of them)
             if index < len(ladder) and float(ladder[index][0]) == price and float(ladder[index][1]) == shares:
                 continue  # where it was: adopt judges it as ever
             at = next((i for i, (p, q) in enumerate(ladder) if i and float(p) == price and float(q) == shares), None)
@@ -7636,12 +7822,11 @@ class Controller:
         failures cap, not waiting on a withdrawal's reconciliation (counted as pending), the deeper ones only near the start.
         ``card``: the window's card, whose ladder it is (levels_for — BTC 5-minute's own, 1.154.37)."""
         wanted = []
-        if self.card_stopped(card, start):
-            return wanted  # 1.155.24: its card's own loss line tripped today (check_card_stops) — nothing of the day's windows is quoted until it lifts
-        if self.frozen and self.frozen_window(slug):
-            return wanted  # 1.155.4: a window holding pairs kept as placed under another ladder (PREOPEN_KEEP_PLACED) — as it is until they are gone
         holders = None  # (the window's records not to be quoted over: read once, when a level is about to be wanted)
-        for level, (price, shares) in self.levels_now(card, start).items():  # (1.155.54: half of them for a card on half its size)
+        # (round_levels: nothing for a card its own loss line stopped today (1.155.24: check_card_stops), nor for a window holding pairs kept as
+        # placed under another ladder (1.155.4: PREOPEN_KEEP_PLACED) — as it is until they are gone; 1.155.54: half of them for a card on
+        # half its size, and of a window as placed what that halving took of it)
+        for level, (price, shares) in self.round_levels(slug, card, start).items():
             if level and start - self.now() > self.settings.deep_ahead_minutes * 60_000:
                 break  # the deeper levels wait for the window to come near (PREOPEN_DEEP_AHEAD_MINUTES); the first keeps its queue position
             key = slug if level == 0 else f"{slug}#{level}"  # sorts after the first level's key, before the next's
@@ -7653,7 +7838,9 @@ class Controller:
                 continue
             if holders is None:
                 holders = [p for p in self.ledger.window_rows(slug) if not self.supersedable(p, strikes.get(record_key(p), 0))]
-            if others := [p for p in holders if record_key(p) != key and pair_quote(p) == (float(price), float(shares))]:
+            if others := [p for p in holders if record_key(p) != key
+                          and whole_quote(p) == (float(price), float(self.whole_shares(slug, card, level, price, shares)))]:
+                # (1.155.54: by the level's whole shares — one filled at half of them, or before its card went on half, is that level's as well)
                 # 1.155.10 (outside audits, 12-04: B P1-03(1)): this price and size held in the window under another key — a level
                 # put in or taken out above it moved them to this key, and "有成交的不再报" was asked of this key's record alone: a
                 # level that filled (resting on, being withdrawn, or closed with the result to come) was bid again beside its
@@ -8112,6 +8299,11 @@ class Controller:
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
+        # 1.155.54: ...and what their records are to say of a halving, read before those step aside: its card on half (``trip``: since when), the
+        # level's whole shares for one quoted at half of them (``half``), its round quoted by a ladder of its own (``own``: own_left)
+        card, own = str(c.get("key") or ""), bool(self.frozen) and self.frozen_window(slug)
+        trip = self.card_half[card][2] if self.half_of(card, int(c.get("start_ms") or 0)) is not None else 0
+        whole = {key: self.whole_shares(slug, card, level, D(str(price)), D(str(shares))) for key, level, price, shares in wanted if trip}
         self.move(aside)
         self.requoted += len(aside)
         if aside:
@@ -8120,7 +8312,9 @@ class Controller:
             self.queued.add(key)
             st["found"] += 1
             item = {**c, "slug": key, "window": slug, "level": level, "price": str(price), "shares": str(shares),
-                    "attempt": attempts.get(key, 0), "market": market, "read_ms": self.now(), "fresh": fresh, "miss_ms": miss_ms}
+                    "attempt": attempts.get(key, 0), "market": market, "read_ms": self.now(), "fresh": fresh, "miss_ms": miss_ms,
+                    **({"trip": trip} if trip else {}), **({"half": f"{whole[key]:f}"} if whole.get(key, D(0)) > D(str(shares)) else {}),
+                    **({"own": True} if own else {})}
             if fresh and level:  # 1.154.94: a listing's deeper level on the side a moment — every card's first level goes out alone
                 item["deep_wait"] = True
                 self.parked[key] = (self.now() + FRESH_DEEP_WAIT_MS, item)
@@ -8241,7 +8435,11 @@ class Controller:
         if c["slug"] in self.ledger.rows:
             return ""
         if self.line_holds(c):
-            return ""  # 1.155.24: its card's own loss line tripped while it waited here — dropped unread (found again once the stop lifts: wanted_levels)
+            # 1.155.24: its card's own loss line tripped while it waited here — dropped unread (found again once the stop lifts: wanted_levels;
+            # 1.155.54: or at half its size, and at the whole once that is lifted)
+            return ""
+        if c.get("own") and not self.frozen_window(str(c.get("window") or window_of(c))):
+            return ""  # 1.155.54: its round is the settings' by now (own_left: a pause has withdrawn the rest of it meanwhile)
         if self.hold() or (self.card_holds.get(str(c.get("key") or "")) and int(c.get("start_ms") or 0) - self.now() <= CARD_HOLD_NEAR_MS):
             return "held"
         first = self.settings.levels_for(str(c.get("key") or ""))[0]  # (a candidate with no level's figures: its card's first level — 1.154.37)
@@ -8329,7 +8527,17 @@ class Controller:
                     "phase": "active", "orders": orders, "created_ms": self.now(), "tries": 0, "retry_ms": 0,
                     "open_seen_ms": self.now() if str(market.get("tradingStatus") or "").upper() == "OPEN" else 0,
                     "seen_ms": int(c.get("read_ms") or 0),  # when the discovery read it listed (the 发现→挂上 of the status)
-                    **({"protocol": core.PREDICT_PROTOCOL} if v2 else {})}  # 1.155.38 (pair_v2)
+                    **({"protocol": core.PREDICT_PROTOCOL} if v2 else {}),  # 1.155.38 (pair_v2)
+                    # 1.155.54: its card on half since then; at half its level's shares (whole_quote); by the ladder of its round's own (own_left)
+                    **{mark: c[mark] for mark in ("trip", "half", "own") if c.get(mark)}}
+            self.small = self.small or bool(pair.get("half"))
+            if not pair.get("own"):
+                self.halved_rounds.pop(current["slug"], None)  # (the settings' again, all of it: judged by their half — to_halve)
+            else:
+                ladder, level = self.settings.levels_for(str(pair.get("key") or "")), pair["level"]
+                self.frozen.setdefault(current["slug"], set()).add(str(pair["slug"]))
+                if level >= len(ladder) or whole_quote(pair) != (float(ladder[level][0]), float(ladder[level][1])):
+                    self.kept[str(pair["slug"])] = ("ladder", pair["created_ms"])  # (as a start would find it: adopt)
             missed = int(c.get("miss_ms") or 0)
             if c.get("fresh") and missed and 0 <= int(c.get("read_ms") or 0) - missed <= FRESH_GAP_MS:
                 # 1.154.90: found at its listing (a probe found it not listed yet a moment before) — the moments around it kept, its
@@ -8446,6 +8654,8 @@ class Controller:
                 # and that still counts): withdrawn here only for its cancel time or an operator's stop that came during the
                 # two POSTs, which the cancellation loop withdraws free ("到时撤单或真实交易暂停") — not the window's failure
                 pair["free"] = True
+                if card_stop:
+                    self.note_halved([pair])  # (1.155.54: a stopped card's is not)
             if pair["slug"] in self.cancelling:
                 pair["recancel"] = True  # 1.154.76 (P0-4): another pass is withdrawing it now — once more the moment it ends (cancel_pair)
             await self.cancel_pair(pair, card_stop if card_stop and pair["phase"] == "active" else "单边未确认或已到撤单时间")
@@ -9603,13 +9813,16 @@ class Controller:
         active ones of a card its own loss line stopped — the soonest card_stop_batch of them a pass."""
         blocked = bool(self.withdrawing())  # an operator's stop withdraws the active pairs; not the stop itself (on_stop decides), not an account not verified yet
         stops = self.card_stop_until  # 1.155.24: a card its own loss line stopped — its windows that start before the day's end (card_stopped), the others left resting
-        halves = self.card_half  # 1.155.54: ...or on half its size: what is past that half (over_half)
+        halves = self.card_half  # 1.155.54: ...or on half its size: what is past that half (to_halve)
+        small, self.small = self.small, False  # ...and one quoted at half its shares, its card on half no longer (half_over)
         out, stopped = [], []
         self.portion = set()
         soonest = float("inf")  # 1.155.41: the soonest cancel time still ahead (next_cancel_ms: the loop wakes for it, cancel_nap)
         for p in self.ledger.pending():  # (1.154.20: the records not accounted — this runs twice a second)
             if p.get("accounted"):
                 continue
+            if small and p.get("half"):
+                self.small = True
             if p["slug"] in self.placing:
                 # 1.154.76 (an outside audit, P0-4): its two requests still out — place_pair withdraws it itself as they are answered
                 # (its cancel time, an operator's stop, a side refused). Taken here meanwhile, the withdrawal looked for a side not
@@ -9624,7 +9837,8 @@ class Controller:
             else:
                 if p["cancel_ms"] < soonest:
                     soonest = p["cancel_ms"]
-                if stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0) or halves and self.over_half(p):
+                if (stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0) or halves and self.to_halve(p)
+                        or small and p.get("half") and self.half_over(p)):
                     stopped.append(p)
         self.next_cancel_ms = soonest
         # (1.155.44: the next portion once the last one has been answered, as when the loop waited for it: handed out every turn they
@@ -9636,7 +9850,10 @@ class Controller:
             # card's window reaching its cancel time was looked at, its orders left to their signed expiry. (The stock cards'
             # hold withdraws the next hour's alone: check_cards.) A far window off the book a few seconds later loses nothing
             stopped.sort(key=lambda p: p["cancel_ms"])
-            stopped = stopped[:self.card_stop_batch()]
+            stopped, rest = stopped[:self.card_stop_batch()], stopped[self.card_stop_batch():]
+            if halves and rest:  # 1.155.54: a round is halved whole, in one save (note_halved: it is halved once a trip)
+                begun = {window_of(p) for p in stopped if str(p.get("key") or "") in halves}
+                stopped += [p for p in rest if window_of(p) in begun]
             self.portion = {p["slug"] for p in stopped}
             out += stopped
         return sorted(out, key=lambda p: p["cancel_ms"])
@@ -10618,6 +10835,8 @@ class Controller:
                     jobs = []
                     for part in ([p for p in active if p["slug"] not in self.portion], [p for p in active if p["slug"] in self.portion]):
                         if part:
+                            if part[0]["slug"] in self.portion:
+                                self.note_halved(part)  # 1.155.54 (a stopped card's are not)
                             jobs.append(self.beside(self.cancel_many(part, "到时撤单或真实交易暂停", free=True, patient=False), part))
                             if part[0]["slug"] in self.portion:
                                 self.portion_task = jobs[-1]
@@ -10867,13 +11086,12 @@ class Controller:
             if self.card_stopped(rolling.key, start):
                 continue  # 1.155.24: its card's own loss line stopped it for the day — not waiting to be placed (card_loss_text says the stop)
             slug = window_slug(rolling, start)
-            if self.frozen and self.frozen_window(slug):
-                continue  # 1.155.4: kept as placed under another ladder (PREOPEN_KEEP_PLACED) — nothing more is to be placed in it
             if core.PROTOCOL_SKIPS and not self.settings.predict_protocol and core.protocol_of(slug) == core.PREDICT_PROTOCOL:
                 continue  # 1.155.51: on Predict's new protocol, its switch off — passed over (protocol_line says them), not waiting to be placed
             if self.skipped.get(slug, "").startswith(SKIPPED_MARKET):
                 continue  # ...nor one passed over for what its market says: a fee, a question of another time, not open to orders (skipped_line says it)
-            for level, (price, shares) in self.levels_now(rolling.key, start).items():
+            # (round_levels: 1.155.4, one kept as placed under another ladder (PREOPEN_KEEP_PLACED) has nothing more to be placed in it)
+            for level, (price, shares) in self.round_levels(slug, rolling.key, start).items():
                 if level and start - now > self.settings.deep_ahead_minutes * 60_000:
                     break
                 key = slug if level == 0 else f"{slug}#{level}"

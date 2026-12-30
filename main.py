@@ -1990,13 +1990,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "日卡一天只有一场，这条线基本停不到它；跨北京时间 0 点的盘（美股夜里那段）0 点起重新算。"
      "停了以后这张卡后面的结算赚回来也不会自己恢复。想当天恢复：把线改大（要比原来的线大，也要比这张卡今天已亏的数大）或改成 0，保存后马上恢复；"
      "不改的话北京时间 0 点自动恢复。某张卡要用不一样的线、或不受这条线管：在下面“按市场设置”的表里给它单独选（不停 / 一个金额）或自定义（1.155.25）。"
-     "到线后不想停、想减半接着挂：在下面“到线后减半继续的卡”里点亮它（1.155.54）。"
+     "到线后不想停、想减半接着挂：在下面“到线后减半继续的卡”里点亮它——那张卡过了线还会接着亏，这条线就不再是它一天的上限（1.155.54）。"
      "上面的“预挂当日止损线”管的是所有卡合计，和这条各算各的，哪条先到按哪条（1.155.24）"),
     ("PREOPEN_HALVE_MARKETS", "到线后减半继续的卡", "点亮的卡亏到当日止损线时不停，减半接着挂。没点亮的停到明天（默认都不点亮）。线在上面“每张卡的当日止损线”里设：没有线的卡，点亮了也不会减。"
      "怎么减：有好几档的，隔一档撤一档，它今天剩下的场次每边约剩一半份数，留下的单不动、排队位置还在；只有一档的，或隔档撤凑不出一半的，撤掉后按一半份数重新挂——"
      "要两三分钟、重新排队，快开场的不动。已经有成交的档不动；明天（北京时间 0 点以后）开场的场次照原份数。"
      "减半以后再亏，不会再减、也不会停：“预挂当日止损线”和风控里的当日停机线管的是合计，到了照样全停。"
-     "到线以后再点亮或点灭，马上按新的来。想当天恢复原份数：把它的线改大（要比原来的线大，也要比它今天已亏的数大）或改成不停（1.155.54）"),
+     "到线以后再点亮或点灭，马上按新的来。想当天恢复原份数：把它的线改大（要比原来的线大，也要比它今天已亏的数大）或改成不停——撤掉的档重新挂；"
+     "按一半挂着的撤掉后按原份数重新挂，快开场的不动（1.155.54）"),
     # 1.153.0: 规则吃单 (rules.py) — the gold / oil windows the backtest found mispriced (README「规则吃单」)
     ("RULE_TAKER", "规则吃单", "黄金、原油 15 分钟的几个固定时段，开场前吃：Predict 撮合开启后到开场前 15 秒（最后 130 秒的单见下面“开场前最后 2 分钟也吃”；关掉它就到开场前 130 秒为止），盘口一出现规则价以内的指定方向就立即买"
      "（盘口变化由推送送来，不等下一次读）；黄金休市 4 档、开盘第一档另设了盘中价格时，开场后规则方向领先也接着吃（1.154.14）。off 关；paper 只记录不下单：按当时盘口记下会买到多少、按 Predict 的结果结算，先看几天再开；"
@@ -24063,9 +24064,10 @@ function cardLines(s){
     else ln.append(el("b","","不停"),el("span","badge"+(v==="off"?" saved":""),v==="off"?"这张卡不设线":"没设共用的线"));
     nw.append(ln);
     // (1.155.54: a card of “到线后减半继续的卡” is not stopped at its line — half its size, in amber)
-    if(st){const sb=el("span","badge "+(st.half?"warn":"bad"),(st.half?"已减半 ":"已停 ")+bjHM(st.at)+(st.line?"（线 "+cap(st.line)+"）":""));
+    if(st){const least=st.half==="least",sb=el("span","badge "+(st.half?"warn":"bad"),(least?"到线了 ":st.half?"已减半 ":"已停 ")+bjHM(st.at)+(st.line?"（线 "+cap(st.line)+"）":""));
       const lift="把它的线调大（大过今天已亏的 "+money(-Math.abs(st.pnl||0))+"），或选“不停这张卡”";
-      sb.title=st.half?"今天亏到这张卡的当日止损线，今天剩下的场次按约一半份数挂。要今天恢复原份数："+lift+"；想让它今天停：在下面“到线后减半继续的卡”里点灭它"
+      sb.title=least?"今天亏到这张卡的当日止损线：它每档已经是 Predict 收的最小份数，没法再减，今天照原样挂。想让它今天停：在下面“到线后减半继续的卡”里点灭它"
+        :st.half?"今天亏到这张卡的当日止损线，今天剩下的场次按约一半份数挂。要今天恢复原份数："+lift+"；想让它今天停：在下面“到线后减半继续的卡”里点灭它"
         :"今天亏到这张卡的当日止损线，今天不再挂这张卡。要今天恢复："+lift;
       // (1.155.29, an outside UX audit: a phone shows no hover title — a tap says it)
       sb.append(" ⓘ");sb.classList.add("tip");sb.tabIndex=0;sb.setAttribute("role","button");sb.setAttribute("aria-label",sb.textContent+"：怎么恢复");
@@ -24308,7 +24310,7 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
     +(pre&&(pline||pstop)?"；预挂当日止损线 "+(pline?cap(pline):"不设")+(pstop?"（已触发，预挂今天不再挂：改大这条线或改成 0 就恢复）":""):"")
     +(L.day_note?"；"+L.day_note:"")  // (1.155.50: the pre-open mode off — its gain of today is not in the figure)
     +(pre&&(cline||cstop.length||chalf.length)?"；每张卡各自的当日止损线 "+(cline?cap(cline):"没设共用的")+(cstop.length?"（今天已停 "+cstop.join("、")+"：只停这几张，改大它的线就恢复）":"")
-      +(chalf.length?"（今天减半 "+chalf.join("、")+"：按约一半份数接着挂）":""):""),tonePnl(day.total)));
+      +(chalf.length?"（今天减半 "+chalf.join("、")+"："+(pstop||L.paused||L.killed||L.preopen_paused?"预挂现在停着，恢复以后按约一半份数挂":"按约一半份数接着挂")+"）":""):""),tonePnl(day.total)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   const ph=pre&&pre.health;  // 1.155.27 (B3): the pre-open mode in a line — what holds it, its last error, the reconciliation's last pass
   if(ph&&(ph.alive||ph.winding||ph.error)){const rc=ph.reconcile||{};
@@ -24411,13 +24413,13 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
   return "点“恢复”会同时解除：\n"+lines.join("\n")+"\n\n之后满足条件的建议会重新在 Predict 真实下单"+(L.mode==="on"?"":"（现在是 LIVE="+L.mode+"，不开新仓）")+"。"
     +(pstop?"\n\n开盘前预挂不会因此恢复——"+pstop+"。":"")
     +(cstop.length?"\n\n开盘前预挂的 "+cstop.join("、")+" 也不会因此恢复——各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
-    +(chalf.length?"\n\n开盘前预挂的 "+chalf.join("、")+" 今天到了自己的当日止损线，仍按约一半份数挂：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":"")
+    +(chalf.length?"\n\n开盘前预挂的 "+chalf.join("、")+" 今天到了自己的当日止损线，"+(pstop?"等预挂恢复以后按约一半份数挂":"仍按约一半份数挂")+"：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":"")
     +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
   const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":"")
     +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
-    +(data.preopen&&(data.preopen.card_halves||[]).length?"开盘前预挂的 "+data.preopen.card_halves.join("、")+" 今天到了自己的当日止损线，按约一半份数挂：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
+    +(data.preopen&&(data.preopen.card_halves||[]).length?"开盘前预挂的 "+data.preopen.card_halves.join("、")+" 今天到了自己的当日止损线，"+(data.preopen.loss_stop?"等预挂恢复以后按约一半份数挂":"按约一半份数挂")+"：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
   if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
 // the page is scrolled (the bar's own figures are renderBar's; this button is put after them)

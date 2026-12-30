@@ -10247,7 +10247,8 @@ class LiveBot(core.Bot):
                 lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍不挂（各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复）"
             if (names := list(getattr(getattr(self, "preopen", None), "cards_halved", lambda: [])() or [])) and self.preopen_active():
                 # 1.155.54: nor those on half their size since they came to it (PREOPEN_HALVE_MARKETS)
-                lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍按约一半份数挂（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）"
+                still = "今天仍按约一半份数挂" if not getattr(self.preopen, "withdrawing", lambda: "")() else "等预挂恢复以后，今天按约一半份数挂"
+                lifted += f"；开盘前预挂的 {'、'.join(names)} {still}（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）"
             unsaved = await self.preopen_pause_kept(mode, unsaved)  # (after the last write of this command: nothing is waited for before one)
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
