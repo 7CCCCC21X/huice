@@ -1720,8 +1720,9 @@ def half_ladder(ladder: Mapping[int, tuple]) -> dict[int, tuple[D, D]]:
     its levels, {level: (price, shares)}, once its card goes on with half its size (Controller.card_half). Whole levels are left out — what
     stays was never touched and keeps its place in the queue: from the first level down, one is kept when the shares kept are then as near
     half of all so far as without it (a tie keeps it: the first level always), so of levels alike every second one stays. Where that leaves
-    no half — a single level, one far larger than the rest: under a third or over two thirds of the shares kept — every level at half its
-    shares (half_shares): withdrawn and quoted again, at the end of the queue."""
+    no half — a single level, one far larger than the rest: under a third or over two thirds of the shares kept, give or take a point (levels
+    that double, 10, 20, 40, 80, 160, keep 67.7%) — every level at half its shares (half_shares): withdrawn and quoted again, at the end of
+    the queue."""
     levels = {int(i): (D(str(price)), D(str(shares))) for i, (price, shares) in sorted(ladder.items())}
     total = kept = D(0)
     out: dict[int, tuple[D, D]] = {}
@@ -1730,7 +1731,7 @@ def half_ladder(ladder: Mapping[int, tuple]) -> dict[int, tuple[D, D]]:
         if 2 * kept + shares <= total:
             out[i] = (price, shares)
             kept += shares
-    if total <= 3 * kept <= 2 * total:
+    if 32 * total <= 100 * kept <= 68 * total:
         return out
     return {i: (price, half_shares(price, shares)) for i, (price, shares) in levels.items()}
 
