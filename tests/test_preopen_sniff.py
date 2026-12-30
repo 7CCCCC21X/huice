@@ -105,7 +105,7 @@ async def flow() -> None:
     assert m.Bot.preopen_sniff_cells(pair) == ["2026-11-06 09:00:00.200", "REGISTERED / MATCHING_NOT_ENABLED", 100.0, 130.0]
     assert m.Bot.preopen_listing_cells(pair)[-4:] == m.Bot.preopen_sniff_cells(pair) and m.Bot.preopen_sniff_cells({"slug": "x"}) == [""] * 4
     cols = m.Bot.PREOPEN_RECORD_COLUMNS
-    assert cols[-4:] == ("按编号读到", "按编号读到时状态", "按编号读到时盘口买单份数", "按编号读到时盘口卖单份数") and m.Bot.PREOPEN_LISTING_CELLS == 20
+    assert cols[-5:] == ("按编号读到", "按编号读到时状态", "按编号读到时盘口买单份数", "按编号读到时盘口卖单份数", "急涨急跌撤单") and m.Bot.PREOPEN_LISTING_CELLS == 20
 
     # a catch-up: at most SNIFF_BURST ids a round; an old market's book not read
     old = {**copy.deepcopy(mk), "createdAt": iso(NOW - 3_600_000)}
