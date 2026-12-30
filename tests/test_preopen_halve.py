@@ -315,6 +315,26 @@ async def on_its_way() -> None:
     assert sorted(api.removed) == ids(ctl, [c[3]["slug"]]) and pair["phase"] != "active" and pair.get("free") and not P.counts_against(pair), (api.removed, pair["phase"])
     assert pair["reason"] == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一档不挂", pair["reason"]
     await finish(ctl)
+    # ...real trading paused instead as both are out, or one side not confirmed as the line is reached: the withdrawal says that, not the line
+    for paused in (True, False):
+        ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
+        real, api.fail_side = api.create_order, 0 if paused else 2
+
+        async def create_order(body):
+            try:
+                return await real(body)
+            finally:
+                if len(api.sent) == 2:
+                    if paused:
+                        ctl.owner.live_paused = lambda: "真实交易已暂停"
+                    else:
+                        lose(ctl, clock)
+        api.create_order = create_order
+        c = candidates(ctl, clock, "btc", NIGHT[0])
+        await ctl.place_pair(c[3])
+        pair = ctl.ledger.rows[c[3]["slug"]]
+        assert len(api.sent) == 2 and pair["phase"] != "active" and pair["reason"] == "单边未确认或已到撤单时间" and bool(pair.get("free")) == paused, (paused, pair)
+        await finish(ctl)
 
 
 # --- a level with a fill stays: its other side makes the round whole --------------------------------------------------------------------------
@@ -387,10 +407,13 @@ async def a_single_level() -> None:
         # ...a start with another size, or another price: neither the whole of it nor its half — as after any change of the ladder
         for other in ({"PREOPEN_SHARES": "40"}, {"PREOPEN_PRICE_CENTS": "48"}):
             ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, **other}, **db)
-            assert ctl.half_levels("BTC-15M")[0][1] == int(other.get("PREOPEN_SHARES", 30)) / 2 and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder", other
+            ctl.check_card_stops(clock3.ms)
+            assert ctl.half_of("BTC-15M", NIGHT[1]) == {0: (P.D(other.get("PREOPEN_PRICE_CENTS", "49")) / 100, P.D(other.get("PREOPEN_SHARES", "30")) / 2)}, (other, ctl.card_half)
+            assert ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder", other
             await finish(ctl)
         # ...and the next start, half its size no more: at 15 shares it is not as the settings say
         ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "60"}, **db)
+        ctl.check_card_stops(clock3.ms)
         assert ctl.card_stops == {} and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder"
         await finish(ctl)
     # each level at Predict's smallest order already: nothing to halve — said, and left as it is
