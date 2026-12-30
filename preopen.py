@@ -1111,6 +1111,11 @@ class Ledger:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         self.conn.close()
 
+    def empty(self) -> None:
+        """1.155.55: the records in memory let go of (LiveBot.preopen_let_go): of a ledger closed, whose controller is gone. The file is not touched."""
+        self.rows = {}
+        self.reindex()
+
     def kept(self, name: str, value: Any = None) -> Any:
         """1.154.97: a value kept across starts in the settings table (as pause keeps its own): written when ``value`` is given; the
         one kept, None for none."""
@@ -4875,7 +4880,8 @@ class Controller:
         import live
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
-        opened = getattr(owner, "preopen_opened", None)  # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open)
+        # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open); 1.155.55: ...or handed over by the last controller (preopen_hand_over)
+        opened = getattr(owner, "preopen_opened", None)
         if isinstance(opened, Ledger):
             owner.preopen_opened = None
             if opened.path != self.settings.db:

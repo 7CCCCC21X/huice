@@ -12431,16 +12431,18 @@ class LiveBot(core.Bot):
                     # 1.155.43: known until a new one is made, as after a hand-over — a start that fails now withdraws what its records
                     # say may still rest, says so and tries again (preopen_start_failed); it was one try, its failure in the log alone
                     self.preopen_handed = cur
+                else:
+                    self.preopen_let_go(cur)
                 cur = None
             if cur is not None:
                 if getattr(cur, "winding", ""):
                     if want.enabled:  # switched back on while winding down: the new controller takes the records over
-                        await self.preopen_stop("重新开启", keep=True)
+                        await self.preopen_stop("重新开启", keep=True, hand=True)
                         self.preopen_handed = cur
                 elif not want.enabled:  # 1.141.0: switched off — every order withdrawn in batches until none is left, then it stops itself
                     cur.wind_down("预挂模式已关闭")
                 elif cur.settings != want:
-                    await self.preopen_stop("设置改变", keep=want.enabled)
+                    await self.preopen_stop("设置改变", keep=want.enabled, hand=True)
                     self.preopen_handed = cur  # (want.enabled here: kept for the next controller)
             if self.preopen is None and not self.stopping.is_set():
                 if want.enabled:
@@ -12565,7 +12567,8 @@ class LiveBot(core.Bot):
         # 1.155.46: by what the file itself held when it was opened — a new one in a damaged one's place, with the records handed over in it
         # already, counted as the old one, and the fills only that one has as nobody's
         self.preopen_blind_note(bool(getattr(getattr(preopen, "ledger", None), "held", False)))
-        self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
+        last, self.preopen_handed, self.preopen_start_tries = getattr(self, "preopen_handed", None), None, 0  # (1.155.10: made — it has the records; preopen_start_failed)
+        self.preopen_let_go(last)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
         task = self.preopen_task = asyncio.create_task(preopen.run(), name="preopen")
 
@@ -12653,6 +12656,11 @@ class LiveBot(core.Bot):
             self.preopen_first_failed(text, tries)
             return
         self.preopen_start_why = text
+        # 1.155.55: the ledger handed over open (preopen_hand_over) is closed, whether the constructor that failed had taken it or not: the
+        # removals below are marked in memory alone, and the next try reads the file, as it always did
+        self.preopen_opened = None
+        with contextlib.suppress(Exception):
+            handed.ledger.close()
         LOG.error("开盘前预挂模式重新启动失败（第 %d 次）：%s", tries, text)
         if tries == 1:  # (the page's list of errors keeps ten: not one a try)
             self.live_note_error(f"开盘前预挂模式重新启动失败：{text}")
@@ -12734,9 +12742,10 @@ class LiveBot(core.Bot):
         self.preopen_retry_due = due
         self.preopen_retry_task = asyncio.get_running_loop().create_task(again(), name="preopen-retry")
 
-    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0) -> None:
+    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0, hand: bool = False) -> None:
         """The mode stopped: its own stop set, its task waited for. Its run() withdraws its orders on the way out unless
-        ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over."""
+        ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over.
+        ``hand`` (1.155.55): one is made right after this, on the same records (preopen_hand_over)."""
         preopen, task = self.preopen, self.preopen_task
         if preopen is None:
             return
@@ -12755,14 +12764,45 @@ class LiveBot(core.Bot):
         self.preopen_unsaved = {}
         with contextlib.suppress(Exception):
             self.preopen_unsaved = preopen.ledger.left()  # 1.155.46: ...and its records
-        with contextlib.suppress(Exception):
-            preopen.ledger.close()
+        if not (hand and self.preopen_hand_over(preopen, task)):
+            with contextlib.suppress(Exception):
+                preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
         self.preopen_day_read = None  # its last records are on file now: read afresh at the next loss check (preopen_file_day)
         # (1.155.18, the sixth outside audit, P3-02: the mode's day counted from its file from now — preopen_pnl: the sums kept by the day's
         # count of settlements, the rule taker's, made afresh, not up to PNL_FRESH_MS on the running mode's figure)
         self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
         LOG.info("开盘前预挂模式停止：%s", why)
+
+    def preopen_hand_over(self, preopen: Any, task: asyncio.Task | None) -> bool:
+        """1.155.55 (the walk-through of 12-30): the stopped controller's ledger kept open for the one made next (Controller's constructor
+        takes it: preopen_opened) — whether it was. Every setting saved on the control page read the file again, whole, on the event loop:
+        2.9 s at 70,000 records, the bot standing still for them, and a save seconds before a round's start had its orders withdrawn at the
+        start itself. The records in memory are the file's: only where the controller ended well, of its own accord, with nothing owed to
+        the file — else, or for another file, it is read afresh, as it was."""
+        from preopen import Ledger
+        ledger = getattr(preopen, "ledger", None)
+        if (not isinstance(ledger, Ledger) or ledger.path == ":memory:" or ledger.path != self.config.preopen.db or self.preopen_opened is not None
+                or ledger.owes or self.preopen_unwritten[0] or self.preopen_unsaved
+                or task is None or not task.done() or task.cancelled() or task.exception() is not None):
+            return False
+        ledger.held = bool(ledger.rows or ledger.archived_count)  # (what the file holds now: preopen_blind_note)
+        self.preopen_opened = ledger
+        return True
+
+    def preopen_let_go(self, old: Any) -> None:
+        """1.155.55: what a stopped controller held, dropped once nobody takes over from it any more: its records (unless the one there is
+        now goes on with them), its copy of the account's open orders, the listings it read. It is a ring of objects — its clients call back
+        into it — and set aside from the collector with all else alive when that was last done (GcWatch.settle): nothing freed it before
+        the next day's full walk, and every setting saved left the whole ledger in memory once more, 570 MB at 70,000 records."""
+        if old is None:
+            return
+        ledger = getattr(old, "ledger", None)
+        if ledger is not getattr(self.preopen, "ledger", None) and callable(empty := getattr(ledger, "empty", None)):
+            empty()
+        for name in ("account_rows", "listed_ids", "left_list", "details", "sniffed"):  # (new ones in their place: whoever still has the old goes on with it)
+            if held := getattr(old, name, None):
+                setattr(old, name, type(held)())
 
     def preopen_active(self) -> bool:
         """Whether the pre-open mode is running for real: its orders go out only with LIVE=on (paper trading goes on with
