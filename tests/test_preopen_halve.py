@@ -644,6 +644,8 @@ async def the_line() -> None:
     many = "btc,eth,bnb,btc5,eth5,bnb5,btc1h,eth1h"
     ctl, api, clock, notes = controller(markets(NIGHT), PREOPEN_MARKETS=many + ",xau", PREOPEN_HALVE_MARKETS=many, PREOPEN_CARD_MAX_DAILY_LOSS_USD="50")
     assert "；到线后减半继续的：" in ctl.card_loss_text() and " 等 8 张；今天没有卡停" in ctl.card_loss_text(), ctl.card_loss_text()
+    set_halves(ctl, *sorted(set(ctl.settings.markets) - {"XAU-15M"})[:6])  # (six are named one by one)
+    assert ctl.card_loss_text().rpartition("；到线后减半继续的：")[2].partition("；")[0].count("、") == 5 and " 等 " not in ctl.card_loss_text(), ctl.card_loss_text()
     await finish(ctl)
 
 
