@@ -368,6 +368,7 @@ async def found_since() -> None:
         await quote_all(ctl)
         ctl.ledger.save(settled("lost", "BTC-15M", clock.ms, -60.0))
         ctl.check_card_stops(clock.ms)
+        assert set(ctl.card_stops["BTC-15M"]) == {"day", "line", "pnl", "at", *(("half", "since", "keep") if halved else ())}, "a stop is written as ever"
         api.unlisted = set()
         seen: set[str] = set()
         for turn in (0, 1):
@@ -853,6 +854,7 @@ async def kept_as_placed() -> None:
         assert [p["slug"] for p in ctl.due(clock.ms)] == rounds("btc", NIGHT[:1], GONE) + rounds("btc", NIGHT[1:2], [1]) and ctl.card_half["BTC-15M"][2] == clock.ms > T
         await loop_until(ctl, lambda: len(api.removed) >= 6)
         assert [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、47¢×20、45¢×20", "49¢×10、44¢×40"]
+        assert ["own" in ctl.ledger.rows[s]["halved"] for s in rounds("btc", NIGHT[:1], GONE) + rounds("btc", NIGHT[1:2], [1])] == [True, True, False]
         # a new day: the day's rounds are not kept in memory for good
         assert set(ctl.half_windows) >= {near}
         clock.ms = bj(10, 0, 0, 1)
