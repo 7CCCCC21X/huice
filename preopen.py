@@ -391,6 +391,7 @@ class Ledger:
         self.seq: dict[str, int] = {}  # a record's place in ``rows`` (its order of entry): what the walks' own order was
         self.seq_next = 0
         self.levels_moved = 0  # 1.155.55: the records moved to another place in the ladder since the file was opened (relevel; LiveBot.review_stamp)
+        self.taken_off = 0  # ...and the resting pairs its starts found not as the settings say, and withdrew (adopting; live.ReviewWarm.off_book)
         # 1.154.22 — the model trader's positions check asks, once a minute, which outcomes hold a fill of this mode's not read for
         # certain yet and what this mode's orders filled these thirty days (unverified_outcomes, fills_by_outcome): two walks of
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
@@ -5253,8 +5254,13 @@ class Controller:
         self.wrote(self.ledger.drop(slug, self.asks()))  # (the file not asked: no error, but owed — for wrote no good news)
 
     def move(self, moves: list[tuple[str, str]]) -> None:
-        """Records under new keys (Ledger.move); none to move says nothing about the file (keep)."""
+        """Records under new keys (Ledger.move); none to move says nothing about the file (keep). 1.155.55: with the mark of one being
+        withdrawn (cancel_pair: /live cancel <id> between two portions of a level move) — left on the old key, it had the level that
+        stands there now passed over by every retry and read until the next start."""
         error = self.ledger.move(moves, self.asks())
+        if held := [move for move in moves if move[0] in self.cancelling]:
+            self.cancelling.difference_update(old for old, _ in held)
+            self.cancelling.update(new for _, new in held)
         if moves:
             self.wrote(error)
 
@@ -7604,6 +7610,7 @@ class Controller:
                     if pair.get("key"):  # the listing horizon as the records know it: the status's 发布到, and the discovery's "beyond the listing", from the start
                         self.listed_by_card[pair["key"]] = max(self.listed_by_card.get(pair["key"], 0), int(pair["start_ms"]))
                 elif pair["phase"] != "closed" and not pair.get("accounted"):
+                    self.ledger.taken_off += pair["phase"] == "active"
                     pair.update(phase="closing", retry_ms=0, **({"reason": "设置不同，撤掉后重新报价", "free": True} if pair["phase"] == "active" else {}))
                     changed[pair["slug"]] = pair
             while len(changed) > ADOPT_CHUNK:

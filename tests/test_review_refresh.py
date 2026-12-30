@@ -490,6 +490,14 @@ async def the_memo() -> None:
             while not job.step(1.0):
                 pass
             assert job.fits() and job.kept.get("warmed") is True
+            # 1.155.55: a setting saved under the slices withdrew resting pairs: not theirs to stand for — but in the last go
+            bot.preopen.ledger.taken_off += 2
+            assert not job.fits() and job.fits(last=True)
+            bot.preopen.ledger.taken_off -= 2
+            assert job.fits()
+            bot.preopen.ledger.levels_moved += 1
+            assert not job.fits() and not job.fits(last=True), "a record moved to another key: never"
+            bot.preopen.ledger.levels_moved -= 1
         finally:
             job.close()
         assert job.closed and not job.kept and not job.quotes[1] and not job.fits(), "closed: nothing of it stands"
@@ -711,14 +719,37 @@ async def over_http() -> None:
             status, heads, body = await get(port, target)
             assert status == 200 and int(heads["x-kept-seconds"]) > 0 and len(jobs.made) == made + 2 and len(builds) == n_builds + 1, (len(jobs.made) - made, heads)
             assert web.warms[0] == done + 1 and web.warms[1] == given and all(job.closed for job in jobs.made[made:])
-            # ...and a second time: given up, the body built by the route in one piece as it always was
+            # ...twice too (1.155.55: settings saved a few in a row)
             moves.update(left=2, asked=0)
             expire()
             made, n_builds, done, given = len(jobs.made), len(builds), web.warms[0], web.warms[1]
             status, heads, body = await get(port, target)
-            assert status == 200 and len(jobs.made) == made + 2 and len(builds) == n_builds + 1 and web.warms[0] == done and web.warms[1] == given + 1
+            assert status == 200 and len(jobs.made) == made + 3 and len(builds) == n_builds + 1 and web.warms[0] == done + 1 and web.warms[1] == given
+            assert strip(body) == strip(old) and int(heads["x-kept-seconds"]) > 0
+            # ...and a third time: given up, the body built by the route in one piece as it always was
+            moves.update(left=3, asked=0)
+            expire()
+            made, n_builds, done, given = len(jobs.made), len(builds), web.warms[0], web.warms[1]
+            status, heads, body = await get(port, target)
+            assert status == 200 and len(jobs.made) == made + 3 and len(builds) == n_builds + 1 and web.warms[0] == done and web.warms[1] == given + 1
             assert strip(body) == strip(old) and int(heads["x-kept-seconds"]) > 0
             bot.review_stamp = plain_stamp
+            # 1.155.55: resting pairs withdrawn by a setting saved under every go: begun again, and taken as counted the last time — not one piece
+            plain_off = L.ReviewWarm.off_book
+            off = {"n": 0}
+
+            def off_book(job):
+                off["n"] += 1
+                return off["n"]
+            L.ReviewWarm.off_book = off_book
+            try:
+                expire()
+                made, n_builds, done, given = len(jobs.made), len(builds), web.warms[0], web.warms[1]
+                status, heads, body = await get(port, target)
+            finally:
+                L.ReviewWarm.off_book = plain_off
+            assert status == 200 and len(jobs.made) == made + 3 and len(builds) == n_builds + 1 and web.warms[0] == done + 1 and web.warms[1] == given
+            assert strip(body) == strip(old) and int(heads["x-kept-seconds"]) > 0 and all(job.closed for job in jobs.made[made:])
 
             # --- a warm-up that fails: said in the log, the route builds ------------------------------------------------------------
             def broken(parts):

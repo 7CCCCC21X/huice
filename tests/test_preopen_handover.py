@@ -8,7 +8,10 @@ of the collector's way since the start (GcWatch.settle), stayed in memory till t
 - the controller that stops of its own accord, everything written, leaves its ledger open for the next one, which takes it as it is:
   the same records, the same connection, nothing read (LiveBot.preopen_hand_over);
 - anything else — a crash, a stop cut short, a write owed, another file — is closed and read afresh, as ever;
-- what a stopped controller held is let go of at once, a few records at a time (preopen_let_go, Ledger.empty);
+- what a stopped controller held is let go of — its lists at once, its records two minutes on, a few at a time (preopen_let_go,
+  Ledger.empty): a command that began with it counts by them to its end, and a stop withdraws from the one there is by then;
+- a start looks at the resting pairs in steps, the event loop's turn between any two, and levels that change their place move by whole
+  rounds (Controller.adopting, relevel);
 - /preopen and /live work out what goes through the records a part at a time (Controller.status_ready), and those parts look at the
   records they need: the same text (checked here against the walks they replace);
 - /diag says how much memory the process holds (memory_line).
@@ -121,6 +124,7 @@ class Mode(unittest.IsolatedAsyncioTestCase):
         self.api.unlisted.add(markets[n]["categorySlug"])
         self.fourth = markets[n]
         bot = self.bot = LW.bot_with(fake, self.factory)
+        bot.PREOPEN_LET_GO_S = 0.0  # (two minutes: StopTests)
         bot.config = self.configured(**env)
         bot.live, bot.errors = fake.owner.live, []
         for name in ("live_paused", "live_killed", "live_exposure", "sim_trades", "live_daily_pnl"):
@@ -192,7 +196,10 @@ class GoesOnTests(Mode):
         stamp = self.bot.review_stamp()
         await self.save(PREOPEN_CANCEL_SECONDS="15")
         self.assertIsNot(self.bot.preopen, first)
-        self.assertEqual(self.bot.review_stamp(), stamp)
+        self.assertEqual((self.bot.review_stamp(), first.ledger.taken_off), (stamp, 0))
+        await self.save(PREOPEN_PRICE_CENTS="48")
+        await until(lambda: self.bot.preopen.ledger.taken_off)
+        self.assertEqual((self.bot.review_stamp(), first.ledger.taken_off), (stamp, 3), "three pairs withdrawn as it began: counted by themselves (live.ReviewWarm.fits)")
         self.bot.preopen.ledger.levels_moved += 3
         self.assertNotEqual(self.bot.review_stamp(), stamp, "levels moved to another place as it began: made again")
         with mock.patch.object(L.LiveBot, "preopen_hand_over", return_value=False):
@@ -597,6 +604,70 @@ class AdoptTests(Mode):
         rest.adopt()
         self.assertEqual((rest.relevelled, rest.resumed, on_file(self.path)), (6, 15, want))
 
+    async def test_a_level_put_in_moves_the_others_round_by_round(self):
+        """...and one put into the ladder: those below it move to the place after, the deepest first, as many rounds a transaction."""
+        ctl = await self.left(PREOPEN_LEVELS="48x10,47x10,45x10")
+        rounds, seen = sorted(slug for slug in ctl.ledger.rows if "#" not in slug), []
+        with mock.patch.object(P, "RELEVEL_CHUNK", 4):  # (a round writes two)
+            for _ in ctl.relevel({}):
+                file = on_file(self.path)
+                self.assertEqual(file, json.loads(json.dumps(ctl.ledger.rows)), "on file as in memory, at each turn of the loop")
+                seen.append(sum(f"{slug}#3" in file for slug in rounds))
+        self.assertEqual((seen, ctl.relevelled), ([2, 4], 10))
+        self.assertEqual({key: (row["price"], row["level"]) for key, row in on_file(self.path).items()},
+                         {f"{slug}{tail}": at for slug in rounds for tail, at in (("", ("0.49", 0)), ("#2", ("0.47", 2)), ("#3", ("0.45", 3)))})
+
+    async def test_what_stands_on_the_place_steps_aside(self):
+        """A record on the key a level moves to — withdrawn, its final reads still to come — steps aside, in its own round alone; under the
+        next attempt's name where that of its own is taken. Nothing is written over."""
+        ctl = await self.left(4, PREOPEN_LEVELS="48x10,47x10,45x10")
+        first, second, third, last = sorted(slug for slug in ctl.ledger.rows if "#" not in slug)
+        at = {key: row["orders"]["up"]["id"] for key, row in ctl.ledger.rows.items()}
+        for slug, name in ((first, f"{first}#3"), (second, f"{second}#3"), (second, f"{second}#3@0"), (second, f"{second}#3@4")):
+            row = copy.deepcopy(ctl.ledger.rows[f"{slug}#2"])
+            row.update(slug=name, level=3, attempt=int(name.partition("@")[2] or 0), phase="closing")
+            for side, order in row["orders"].items():
+                order.update(id=f"{name}-{side}", hash=f"0x{name}-{side}")
+            ctl.ledger.save(row)
+            at[name] = row["orders"]["up"]["id"]
+        ctl.adopt()
+        self.assertEqual({key: (row["orders"]["up"]["id"], row["phase"]) for key, row in ctl.ledger.rows.items() if "#3" in key},
+                         {f"{first}#3@0": (at[f"{first}#3"], "closing"), f"{first}#3": (at[f"{first}#2"], "active"),
+                          f"{second}#3@0": (at[f"{second}#3@0"], "closing"), f"{second}#3@4": (at[f"{second}#3@4"], "closing"),
+                          f"{second}#3@5": (at[f"{second}#3"], "closing"), f"{second}#3": (at[f"{second}#2"], "active"),
+                          f"{third}#3": (at[f"{third}#2"], "active"), f"{last}#3": (at[f"{last}#2"], "active")})
+        self.assertEqual((ctl.ledger.rows[f"{second}#3@5"]["attempt"], len(ctl.ledger.rows), ctl.ledger.in_step()), (5, 16, True))
+        self.assertEqual(ctl.ledger.taken_off, 0, "none withdrawn by this start: those four were before it")
+        self.assertEqual(on_file(self.path), json.loads(json.dumps(ctl.ledger.rows)))
+
+    async def test_one_being_withdrawn_as_it_moves(self):
+        """/live cancel <id> between two portions of a move: what says the pair is being withdrawn goes with its record. Left on the old key,
+        the level that stands there now was passed over by every retry and read until the next start."""
+        ctl = await self.left(below=("0.47", "0.45", "0.43"), PREOPEN_LEVELS="45x10,43x10")
+        rounds = sorted(slug for slug in ctl.ledger.rows if "#" not in slug)
+        rows = {key: ctl.ledger.rows[f"{rounds[-1]}#{key}"] for key in (1, 2, 3)}
+        gate, asked = asyncio.Event(), []
+
+        async def refused(ids):
+            asked.append(ids)
+            await gate.wait()
+            raise m.RemoteError("HTTP 502: Bad Gateway")
+        self.api.remove_orders = refused
+        ctl.api = ctl.cancel_api = self.api
+        with mock.patch.object(P, "RELEVEL_CHUNK", 1):
+            steps = ctl.relevel({})
+            next(steps)
+            passes = [asyncio.ensure_future(ctl.cancel_pair(rows[key], "管理员撤单")) for key in (1, 2)]
+            await until(lambda: len(asked) == 2)
+            self.assertEqual(ctl.cancelling, {f"{rounds[-1]}#1", f"{rounds[-1]}#2"})
+            for _ in steps:
+                pass
+        self.assertEqual([rows[key]["slug"] for key in (1, 2, 3)], [f"{rounds[-1]}#1@0", f"{rounds[-1]}#1", f"{rounds[-1]}#2"])
+        self.assertEqual(ctl.cancelling, {f"{rounds[-1]}#1@0", f"{rounds[-1]}#1"}, "each under its key now, the one between them not")
+        gate.set()
+        self.assertEqual([str(e) for e in await asyncio.gather(*passes, return_exceptions=True)], ["HTTP 502: Bad Gateway"] * 2)
+        self.assertEqual(ctl.cancelling, set())
+
     async def test_the_levels_moved_and_moved_back(self):
         """The count the review page's sliced figures go by (LiveBot.review_stamp) is the ledger's, over every start: as many moved back are no
         less moved."""
@@ -641,6 +712,93 @@ class AdoptTests(Mode):
             self.assertEqual([(row["start_ms"] - row["cancel_ms"]) // 1000 for row in on_file(self.path).values()], [17, 17, 16] if how == "cancel" else [cancel_s] * 3,
                              "what it had changed by then is on file as it ends")
             ctl.ledger.close()
+
+
+class StopTests(Mode):
+    """An operator's withdrawal that began with a controller no longer there as it is made, or as it is answered (LiveBot.live_cancel_both,
+    preopen_let_go): what still rests is said, the stop no success over it."""
+
+    async def crashed(self) -> P.Controller:
+        """Three rounds resting, the mode ended by an error, every removal refused by Predict."""
+        first = await self.begin()
+
+        async def refused(ids):
+            await self.answers.wait()
+            raise m.RemoteError("HTTP 503: service unavailable")
+        self.answers = asyncio.Event()
+        self.answers.set()
+        self.api.remove_orders = refused
+        first.check_loss_stop = None  # (the cancellation loop's next turn ends the mode)
+        await until(lambda: not first.alive)
+        self.bot.live_cancel_lines, self.bot.preopen_share_line = {}, lambda: ""
+        self.assertEqual(resting(self.api), 6)
+        return first
+
+    async def test_the_controller_there_is_by_now(self):
+        """The stop waits for the model trader's part; meanwhile the crash's own retry, or a setting saved, makes the next controller."""
+        for how, whose in (("alone", "预挂模式已停止：还有 6 张没撤成（HTTP 503"), ("retry", "预挂单还有 6 张没撤成（HTTP 503"), ("save", "预挂单还有 6 张没撤成（HTTP 503")):
+            with self.subTest(how=how):
+                first = await self.crashed()
+                gate = asyncio.Event()
+
+                async def own(words, now_ms):
+                    await gate.wait()
+                    return "没有真实挂单可撤。"
+                self.bot.live_cancel_own = own
+                asked = asyncio.ensure_future(self.bot.live_cancel_both(["all"], self.bot.market.now_ms()))
+                await asyncio.sleep(0)
+                if how == "retry":
+                    await self.bot.preopen_apply()
+                if how == "save":
+                    await self.save(PREOPEN_CANCEL_SECONDS="15")
+                if how != "alone":
+                    self.assertIsNot(self.bot.preopen, first)
+                    await until(lambda: self.bot.preopen_emptying.done())
+                gate.set()
+                text = await asked
+                self.assertIn(whose, text)
+                self.assertTrue(text.endswith("\n原策略没有真实挂单可撤。"), text)
+                self.assertTrue(self.bot.live_cancel_failed(text), "no success: they rest on")
+                self.assertEqual((resting(self.api), self.bot.preopen.manual_pause), (6, True))
+                await self.asyncTearDown()
+                self.made.clear()
+                self.path += ".next"
+                del self.env
+
+    async def test_its_records_stand_two_minutes_on(self):
+        """Whoever began with the crashed controller counts by its records to the end: they are dropped a while after the next one is made
+        (at once, a withdrawal asked of it found nothing left: a success over six orders on the book)."""
+        self.assertEqual(L.LiveBot.PREOPEN_LET_GO_S, 120.0)
+        for wait_s, said in ((0.0, ""), (0.5, "预挂模式已停止：还有 6 张没撤成（HTTP 503: service unavailable；各自到期前仍挂着；重新打开预挂会接着撤，或再发一次）")):
+            with self.subTest(wait_s=wait_s):
+                first = await self.crashed()
+                self.bot.PREOPEN_LET_GO_S = wait_s
+                await self.bot.preopen_apply()
+                self.assertIsNot(self.bot.preopen, first)
+                self.assertEqual((first.account_rows, first.details), ([], {}), "the rest at once")
+                await asyncio.sleep(0.05)
+                self.assertEqual((len(first.ledger.rows), self.bot.preopen_emptying.done()), (3, False) if said else (0, True))
+                self.assertEqual(await first.withdraw_all("管理员撤单"), said)
+                await until(lambda: self.bot.preopen_emptying.done())
+                self.assertEqual((first.ledger.rows, len(self.bot.preopen.ledger.rows)), ({}, 3))
+                await self.asyncTearDown()
+                self.made.clear()
+                self.path += ".next"
+                del self.env
+
+    async def test_the_pause_shows_the_controller_there_is(self):
+        first = await self.crashed()
+        self.answers.clear()
+        asked = asyncio.ensure_future(self.bot.cmd_preopen(m.Request("/preopen", ["pause"], 1, 0, 1)))
+        await asyncio.sleep(0)
+        await self.bot.preopen_apply()
+        await until(lambda: self.bot.preopen_emptying.done())
+        self.answers.set()
+        text = await asked
+        self.assertTrue(text.startswith("预挂模式已停止：还有 6 张没撤成（HTTP 503"), text)
+        self.assertTrue(self.bot.preopen is not first and self.bot.preopen.manual_pause)
+        self.assertIn("已记录 3 场", text)
+        self.assertNotIn("预挂模式已停止", text.partition("\n")[2], "the status of the one that runs")
 
 
 class StatusTests(Mode):

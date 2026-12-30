@@ -24818,7 +24818,8 @@ class WebServer:
         """The body ``name`` made with its heavy figures in slices (Bot.review_warm), the event loop's turn between any two,
         and kept (cached). The rule taker's stretch and a pre-open cancel go first — the slices, and the build after them,
         wait (WARM_WAIT_S in all, then the warm-up is given up). A second go when something moved under the first (the
-        archive's pass, midnight: ReviewWarm.fits). Nothing to make ahead — no pre-open mode, no records — and nothing is
+        archive's pass, midnight: ReviewWarm.fits) — 1.155.55: and a third, settings are often saved a few in a row (each go is
+        made in slices; given up, the build is one piece). Nothing to make ahead — no pre-open mode, no records — and nothing is
         done: the build is the route's. One at a time (warm_gate): another body's warm-up first, this one waits its turn."""
         try:
             async with self.warm_gate():
@@ -24834,7 +24835,7 @@ class WebServer:
         if not self.due(name):  # (made meanwhile — while this one waited its turn)
             return
         make, waited = getattr(self.bot, "review_warm", None), 0.0
-        for _ in range(2):
+        for last in (False, False, True):
             job = make(parts) if callable(make) else None
             if job is None:
                 return
@@ -24853,7 +24854,7 @@ class WebServer:
                     if not done:
                         await asyncio.sleep(0)  # (the loop's turn: whatever is ready runs before the next slice)
                 self.warms[2] = max(self.warms[2], job.longest)
-                if job.fits():
+                if job.fits(last):
                     if self.due(name):  # (not built meanwhile by another road)
                         self.cached(name, build, job)
                         self.warms[0], self.warms[3] = self.warms[0] + 1, job.spent

@@ -3182,7 +3182,7 @@ class ReviewWarm:
         try:
             with bot.review_scope(self):  # (what the thunks' making reads is kept for the build: the records, the marks)
                 rows, share = bot.preopen_range("复盘")
-                self.stamp = bot.review_stamp()
+                self.stamp, self.taken_off = bot.review_stamp(), self.off_book()
                 thunks = [t for part in parts if (t := bot.review_thunk(part, self.kept, rows, share)) is not None] if rows else []
 
             def make() -> None:
@@ -3210,12 +3210,18 @@ class ReviewWarm:
         with self.bot.review_scope(self):
             return self.steps.step(seconds)
 
-    def fits(self) -> bool:
+    def off_book(self) -> int:
+        """1.155.55: how many resting pairs the mode's starts have withdrawn (preopen.Ledger.taken_off): a setting saved under the slices."""
+        return int(getattr(getattr(self.bot.preopen, "ledger", None), "taken_off", 0) or 0)
+
+    def fits(self, last: bool = False) -> bool:
         """Whether what the slices made can stand for the build: every one ended, none raised, nothing moved under them — the
-        build is then told it was warmed (``warmed``: what it still has to make itself is a miss, LiveBot.preopen_part)."""
+        build is then told it was warmed (``warmed``: what it still has to make itself is a miss, LiveBot.preopen_part).
+        1.155.55: nor resting pairs withdrawn by a setting saved meanwhile (off_book), the page would show them as resting — but
+        for the ``last`` go: a count a minute old is better than the whole build in one piece, seconds of the event loop."""
         if self.closed or self.steps is None or not self.steps.done or self.steps.error is not None:
             return False
-        if self.bot.review_stamp() != self.stamp:
+        if self.bot.review_stamp() != self.stamp or (not last and self.off_book() != self.taken_off):
             return False
         self.kept["warmed"] = True
         return True
@@ -11353,6 +11359,7 @@ class LiveBot(core.Bot):
                 own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
                 try:
                     await asyncio.wait({own}, timeout=self.LIVE_CANCEL_OWN_S)
+                    preopen = getattr(self, "preopen", None) or preopen  # 1.155.55: the one there is by now (a crashed one started again, a setting saved meanwhile)
                     try:
                         line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
                     except Exception as error:  # 1.155.44 (P2-007): said beside what was done, not in its place
@@ -12803,16 +12810,25 @@ class LiveBot(core.Bot):
         self.preopen_opened = ledger
         return True
 
+    PREOPEN_LET_GO_S = 120.0  # 1.155.55: a stopped controller's records are dropped this long after nobody takes over from it any more (preopen_let_go)
+
     def preopen_let_go(self, old: Any) -> None:
         """1.155.55: what a stopped controller held, dropped once nobody takes over from it any more: its records (unless the one there is
         now goes on with them), its copy of the account's open orders, the listings it read. It is a ring of objects — its clients call back
         into it — and set aside from the collector with all else alive when that was last done (GcWatch.settle): nothing freed it before
-        the next day's full walk, and every setting saved left the whole ledger in memory once more, 570 MB at 70,000 records."""
+        the next day's full walk, and every setting saved left the whole ledger in memory once more, 570 MB at 70,000 records.
+
+        The records PREOPEN_LET_GO_S on: a command that began with that controller counts by them to its end. An emergency stop waits five
+        seconds for the model trader's part, a crashed mode's withdrawal goes on for up to half a minute and names the orders of unknown
+        outcome last — emptied under it, it found nothing left, and answered ✅ with orders still on the book."""
         if old is None:
             return
         ledger = getattr(old, "ledger", None)
         if ledger is not getattr(self.preopen, "ledger", None) and callable(empty := getattr(ledger, "empty", None)):
-            self.preopen_emptying = asyncio.get_running_loop().create_task(empty(), name="preopen-let-go")  # (held: the loop keeps no task alive by itself)
+            async def later() -> None:
+                await asyncio.sleep(self.PREOPEN_LET_GO_S)
+                await empty()
+            self.preopen_emptying = asyncio.get_running_loop().create_task(later(), name="preopen-let-go")  # (held: the loop keeps no task alive by itself)
         for name in ("account_rows", "listed_ids", "left_list", "details", "sniffed"):  # (new ones in their place: whoever still has the old goes on with it)
             if held := getattr(old, name, None):
                 setattr(old, name, type(held)())
@@ -13437,9 +13453,8 @@ class LiveBot(core.Bot):
             unsaved = self.preopen_pause_now(mode, action == "pause")  # (1.154.76: a write that fails holds back no withdrawal)
             line = await mode.withdraw_all("管理员暂停开盘前模式") if action == "pause" else ""
             unsaved = await self.preopen_pause_kept(mode, unsaved)
-            if unsaved or line:
-                await self.preopen_ready(mode)
-                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
+            if unsaved or line:  # (1.155.55: with the status of the controller there is by now)
+                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), await self.preopen_said()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
         elif action and action not in {"status", "状态"}:
