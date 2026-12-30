@@ -6138,16 +6138,17 @@ class Controller:
 
     def half_window(self, window: str) -> dict[float, D]:
         """The half of such a round's own levels, {price: shares}: of those resting, filled, on their way off the book, or taken by the
-        halving, at their whole shares. One quoted from the first while its card was on half (``trip``, on every one of them), whole levels of a
-        ladder nobody knows any more, is that half already: all it has."""
+        halving, at their whole shares. One with levels quoted while its card was on half (``trip``), whole ones, and none on its card's whole
+        size since, is at its half already — whatever else its ladder had, nobody knows any more: all it has but what the halving took."""
         if window not in self.half_windows:
+            rows = [p for p in self.ledger.window_rows(window) if p["phase"] == "active" or not p.get("accounted") or p.get("halved") or has_fill(p)]
+            on = max((int(p.get("trip") or 0) for p in rows), default=0)
+            whole = any(p.get("half") or not p.get("trip") and int(p.get("created_ms") or 0) > on for p in rows)
             own: dict[float, float] = {}
-            whole = False
-            for p in self.ledger.window_rows(window):
-                if p["phase"] == "active" or not p.get("accounted") or p.get("halved") or has_fill(p):
+            for p in rows:
+                if whole or not p.get("halved"):
                     price, shares = whole_quote(p)
                     own[price] = max(own.get(price, 0.0), shares)
-                    whole = whole or not p.get("trip") or bool(p.get("half"))
             levels = {i: (D(f"{price:.12g}"), D(f"{shares:.12g}")) for i, (price, shares) in enumerate(sorted(own.items(), reverse=True))}
             self.half_windows[window] = {float(price): shares for price, shares in (half_ladder(levels) if whole else levels).values()}
         return self.half_windows[window]

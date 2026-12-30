@@ -1010,13 +1010,15 @@ async def record_by_record() -> None:
     assert ctl.half_window(window) == {0.49: 10, 0.46: 10, 0.44: 10}, ctl.half_window(window)
     window = put((0, {**rests_, "shares": "15", "half": "30"}), (1, {**rests_, "shares": "30"}), (2, {**rests_, "shares": "30"}))
     assert ctl.half_window(window) == {0.49: 30, 0.47: 30} and ctl.half_window(window) is ctl.half_window(window), "worked out once"
-    # (a round quoted from the first while its card was on half: all it has is the half — not with one of them quoted on the card's whole size, nor at
-    # half its level's shares: whole again once the card was let back, or to be)
-    on = {**rests_, "trip": T}
-    for others, half in (([(2, on), (4, on)], {0.49: 10, 0.47: 20, 0.45: 20}), ([(2, on), (4, rests_)], {0.49: 10, 0.45: 20}), ([(2, rests_), (4, on)], {0.49: 10, 0.45: 20}),
-                         ([(2, {**on, "half": "40"})], {0.49: 5, 0.47: 20})):
-        window = put((0, on), *others)
-        assert ctl.half_window(window) == half, (others, ctl.half_window(window))
+    # (a round with levels quoted while its card was on half: all it has is the half, but what the halving took — not with one quoted on the card's whole
+    # size since, nor at half its level's shares)
+    on, since, already, once_more = {**rests_, "trip": T}, {**rests_, "created_ms": T + 5000}, {0.49: 10, 0.47: 20, 0.45: 20}, {0.49: 10, 0.45: 20}
+    for levels, half in (([(0, on), (2, on), (4, on)], already), ([(0, rests_), (2, on), (4, on)], already), ([(0, {**rests_, "created_ms": T}), (2, on), (4, on)], already),
+                         ([(0, rests_), (1, taken(own=False)), (2, on), (4, on)], already), ([(0, rests_), (1, taken(own=False)), (2, rests_), (4, rests_)], {0.49: 10, 0.47: 20}),
+                         ([(0, since), (2, on), (4, on)], once_more), ([(0, on), (2, on), (4, since)], once_more), ([(0, on), (2, {**on, "half": "40"})], {0.49: 5, 0.47: 20})):
+        window = put(*levels)
+        assert ctl.half_window(window) == half, (levels, ctl.half_window(window))
+    assert ctl.half_window("btc-updown-15m-90000") == {}, "nothing of it"
     # (one at half its shares among what a start reads is not forgotten for a whole one read after it)
     ctl.small = False
     for row in ({"slug": "a", "window": "a", "trip": T, "half": "30"}, {"slug": "b", "window": "b", "trip": T}):
@@ -1063,6 +1065,23 @@ async def quoted_on_half_and_kept() -> None:
                 assert await quote_all(ctl) == ([], []) and [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、47¢×20、45¢×20"] * 2
                 assert ids(ctl, rounds("btc", NIGHT[1:2], KEPT)) == first, "the very orders it was first quoted with"
             await finish(ctl)
+    # ...and one whose first level was there before the card came to its line, its deeper ones (quoted near the start alone) since
+    with tempfile.TemporaryDirectory() as folder:
+        db, deep = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_DEEP_AHEAD_MINUTES": "30"}
+        ctl, api, clock, notes = controller(markets(EVENING), now=E, **HALF, **deep, **db)
+        await quote_all(ctl)
+        lose(ctl, clock)
+        assert rests(ctl, api, EVENING[2]) == "49¢×10"
+        await minutes(ctl, clock, 13)
+        assert rests(ctl, api, EVENING[2]) == "49¢×10、47¢×20、45¢×20" and rests(ctl, api, EVENING[3]) == "49¢×10"
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, rows=markets(EVENING), PREOPEN_LEVELS="48x30,44x40", **KEEP, **deep)
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        assert ctl.frozen_window(slug("btc", EVENING[2])) and ctl.due(clock.ms) == []
+        lose(ctl, clock, -10.0, "s2")
+        assert ctl.cards_halved() == ["BTC 15 分钟"] and ctl.due(clock.ms) == [], [p["slug"] for p in ctl.due(clock.ms)]
+        await finish(ctl)
 
 
 # --- ...some of what a halved round kept taken off by another hand: the round stays its own ladder's while anything of it stands ------------------------
