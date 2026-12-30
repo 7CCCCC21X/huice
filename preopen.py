@@ -7728,7 +7728,9 @@ class Controller:
         if not of_round:
             return
         batch: list[tuple[str, str]] = []
+        room = 0  # (1.155.56: the pairs on one leg that step aside, resting on)
         for window, part in of_round.items():
+            had = room
             for key in [*(key for _, key, _ in part), *aside.get(window, ())]:
                 held = self.ledger.rows.get(key)
                 if held is not None and key not in moving:
@@ -7737,20 +7739,21 @@ class Controller:
                         held["attempt"] = self.ledger.attempt_after(key)
                         name = f"{key}@{held['attempt']}"
                     batch.append((key, name))
+                    room += held["phase"] == "active" and one_sided(held)
             ups = sorted((m for m in part if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
             downs = sorted((m for m in part if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
             for pair, key, at in [*ups, *downs]:
                 batch.append((str(pair["slug"]), key))
                 pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
             self.relevelled += len(part)
-            self.ledger.levels_moved += len(part) + len(aside.get(window, ()))
+            self.ledger.levels_moved += len(part) + room - had
             if len(batch) >= RELEVEL_CHUNK:
                 self.move(batch)
                 batch = []
                 yield
         self.move(batch)
         LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着%s", len(moves),
-                 f"；另有 {n} 档已有成交，让出位置、照挂" if (n := sum(map(len, aside.values()))) else "")
+                 f"；另有 {room} 档一边已成交，让出位置、另一边照挂" if room else "")
 
     def out_of_place(self, pair: dict, price: float) -> bool:
         """1.155.56: whether a record with a fill stands on a place of the ladder that belongs to another level now, one at ``price``: its own
