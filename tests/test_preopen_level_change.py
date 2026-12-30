@@ -331,19 +331,20 @@ async def edited_while_paused() -> None:
 # --- a level withdrawn on a place it had moved to, the ladder put back: quoted again, by an order never signed before ----------------------------
 async def never_the_same_order() -> None:
     async with desk(LADDER, rounds=1) as d:
-        at = d.rounds[0]
-        first = {o["hash"] for p in d.of(at) for o in p["orders"].values()}
-        await d.start(PREOPEN_LEVELS="48x20,46x40,45x50")
-        await d.minutes(3)
-        assert d.places(at) == {49: "", 48: "#1", 46: "#2", 45: "#3"}
-        await d.ctl.cancel_many([p for p in d.ctl.ledger.rows.values() if p["phase"] == "active"], "暂停", free=True)
-        await d.start(PREOPEN_LEVELS=LADDER)
-        assert len(await d.minutes(4)) == 5, "(45¢ was signed as the order withdrawn before: “没有发出：市场已进入撤单阶段”, at every pass)"
-        assert d.places(at) == {49: "", 48: "#1", 47: "#2", 46: "#3", 45: "#4"}
-        now = [d.ctl.ledger.rows[slug("btc", at) + place] for place in d.places(at).values()]
-        assert not first & {o["hash"] for p in now for o in p["orders"].values()}, "every one a new order"
-        name = slug("btc", at) + "#4"
-        assert d.ctl.ledger.rows[name]["attempt"] == 1 and d.ctl.ledger.attempt_after(name) == 2, "the attempt it was signed as, on its record"
+        at, name = d.rounds[0], slug("btc", d.rounds[0]) + "#4"
+        hashes = lambda: {o["hash"] for p in d.of(at) for o in p["orders"].values()}
+        for again in range(1, 4):
+            signed = hashes()
+            await d.start(PREOPEN_LEVELS="48x20,46x40,45x50")
+            await d.minutes(3)
+            assert d.places(at) == {49: "", 48: "#1", 46: "#2", 45: "#3"}
+            await d.ctl.cancel_many([p for p in d.ctl.ledger.rows.values() if p["phase"] == "active"], "暂停", free=True)
+            await d.start(PREOPEN_LEVELS=LADDER)
+            assert len(await d.minutes(4)) == 5, "(45¢ was signed as the order withdrawn before: “没有发出：市场已进入撤单阶段”, at every pass)"
+            assert d.places(at) == {49: "", 48: "#1", 47: "#2", 46: "#3", 45: "#4"}
+            now = [d.ctl.ledger.rows[slug("btc", at) + place] for place in d.places(at).values()]
+            assert not signed & {o["hash"] for p in now for o in p["orders"].values()}, "every one a new order"
+            assert d.ctl.ledger.rows[name]["attempt"] == again and d.ctl.ledger.attempt_after(name) == again + 1, "the attempt it was signed as, on its record"
 
 
 # --- PREOPEN_KEEP_PLACED: nothing withdrawn, nothing bid twice; and let go of it ----------------------------------------------------------------------
