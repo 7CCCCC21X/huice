@@ -775,6 +775,20 @@ class RecordTests(unittest.TestCase):
         self.assertLess(len(asked), 140, "of 900")
 
 
+    def test_how_soon_the_newest_twenty_rested(self):
+        """发现→挂上 speaks of the last twenty first levels quoted — of no older one, and of no deeper level (those wait on purpose)."""
+        ctl, _, clock = TP.controller(PREOPEN_MARKETS="btc5")
+        self.addCleanup(ctl.ledger.close)
+        for k in range(30):
+            start = NOW + 300_000 * (k + 1)
+            for level, took in ((0, 90_000 if k < 10 else 1_500), (1, 4_600)):
+                slug = f"btc-updown-5m-{start // 1000}" + ("#1" if level else "")
+                ctl.ledger.rows[slug] = {"slug": slug, "level": level, "phase": "active", "orders": {}, "start_ms": start, "cancel_ms": start - 3000,
+                                         "seen_ms": NOW, "created_ms": NOW + 100, "placed_ms": NOW + took}
+        ctl.ledger.reindex()
+        self.assertIn("发现→挂上中位 1.5 秒（最长 1.5；20 场）", ctl.timing_line())
+
+
 class MemoryLineTests(unittest.TestCase):
     def test_the_words(self):
         with tempfile.TemporaryDirectory() as folder:
