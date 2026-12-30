@@ -13114,13 +13114,15 @@ class LiveBot(core.Bot):
         return self.preopen_rows()
 
     def review_stamp(self) -> tuple:
-        """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode, its archive's count, the archive's
-        share as it was counted, the Beijing day."""
+        """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode's records, its archive's count, the archive's
+        share as it was counted, the Beijing day. 1.155.55: the records, not the controller — a setting saved makes a new one that goes
+        on with them (preopen_hand_over); each save under a build had it given up and made in one piece, 5 s of the event loop at 67,000
+        records. Levels moved to another place at that start (relevel) are another matter: the build begins again."""
         ledger = getattr(self.preopen, "ledger", None)
         share = getattr(self, "preopen_share", None)
         today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
-        return (id(self.preopen), int(getattr(ledger, "archived_count", 0) or 0), getattr(share, "count", None), getattr(share, "top", None),
-                getattr(share, "plain", None), today)
+        return (ledger, int(getattr(self.preopen, "relevelled", 0) or 0), int(getattr(ledger, "archived_count", 0) or 0),
+                getattr(share, "count", None), getattr(share, "top", None), getattr(share, "plain", None), today)
 
     def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
         """What a stepped build's worker runs for one ``part`` of its plan (WebServer.journal_json): the accessor the build

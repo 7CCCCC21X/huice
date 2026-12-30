@@ -340,7 +340,7 @@ async def started_with_the_mode() -> None:
             return None
         for name in ("account_loop", "discovery_loop", "refresh_loop", "cancellation_loop", "sniff_loop", "reconcile_loop"):
             setattr(ctl, name, idle)
-        ctl.adopt, ctl.place_workers, ctl.on_stop = (lambda: None), (lambda: 0), quiet
+        ctl.adopting, ctl.place_workers, ctl.on_stop = (lambda: (None for _ in ())), (lambda: 0), quiet
         names, real = [], asyncio.create_task
 
         def counting(coro, **kw):

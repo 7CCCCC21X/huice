@@ -159,12 +159,14 @@ class GoesOnTests(Mode):
         first = await self.begin()
         ledger, rows, at = first.ledger, dict(first.ledger.rows), first.ledger.archived_at
         opened = self.counted()
+        self.assertFalse(ledger.held, "begun on an empty file")
         with mock.patch.object(P.Ledger, "archive_old", side_effect=AssertionError("the pass a start makes: made already, the next one due by the clock")):
             for n, env in enumerate(({"PREOPEN_CANCEL_SECONDS": "15"}, {"PREOPEN_AHEAD_MINUTES": "1200"}, {"PREOPEN_MARKETS": "btc,eth"}), 2):
                 await self.save(**env)
                 now = self.bot.preopen
                 self.assertEqual((len(self.made), now, now.ledger, opened, self.bot.preopen_opened), (n, self.made[-1], ledger, [], None))
         self.assertTrue(now.archived_ms == at > 0)
+        self.assertTrue(ledger.held, "...which holds records now, as one opened now would say")
         self.assertEqual({k: id(row) for k, row in now.ledger.rows.items()}, {k: id(row) for k, row in rows.items()}, "the very same records")
         self.assertEqual((resting(self.api), self.api.removed), (6, []), "the orders rest on")
         self.assertEqual({row["cancel_ms"] - row["start_ms"] for row in rows.values()}, {-15_000}, "...and leave when the settings say now")
@@ -182,6 +184,24 @@ class GoesOnTests(Mode):
         self.assertEqual(indexes(fresh), indexes(now.ledger), "as a start reads it")
         await self.bot.preopen_stop("进程停止", keep=True)
         self.assertEqual((closed(ledger), self.bot.preopen_opened), (True, None), "the process's end closes it, as ever")
+
+    async def test_a_page_being_made_meanwhile_stands(self):
+        """The review page's figures are made in slices (live.ReviewWarm); each save under them had them given up, twice, and then made in
+        one piece on the event loop."""
+        first = await self.begin()
+        stamp = self.bot.review_stamp()
+        await self.save(PREOPEN_CANCEL_SECONDS="15")
+        self.assertIsNot(self.bot.preopen, first)
+        self.assertEqual(self.bot.review_stamp(), stamp)
+        self.bot.preopen.relevelled = 3
+        self.assertNotEqual(self.bot.review_stamp(), stamp, "levels moved to another place as it began: made again")
+        self.bot.preopen.relevelled = 0
+        with mock.patch.object(L.LiveBot, "preopen_hand_over", return_value=False):
+            await self.save(PREOPEN_CANCEL_SECONDS="16")
+        self.assertNotEqual(self.bot.review_stamp(), stamp, "read afresh: other records")
+        stamp = self.bot.review_stamp()
+        await self.bot.preopen_stop("off", keep=True)
+        self.assertNotEqual(self.bot.review_stamp(), stamp)
 
     async def test_pause_and_loss_line_go_with_it(self):
         """What the controller reads off the ledger's settings: as after a start."""
@@ -454,6 +474,106 @@ class EndTests(Mode):
         self.assertGreaterEqual(len(set(left)), 4, "the event loop has its turns in between")
 
 
+class AdoptTests(Mode):
+    """A start's look at the records it finds (Controller.adopting): a round's rules once a round, the event loop's turn in between."""
+
+    async def left(self, n: int = 5, **env) -> P.Controller:
+        """A controller on what the one before left: ``n`` rounds resting, 49¢ and two deeper levels each, its settings changed by ``env``."""
+        ctl = await self.begin(n)
+        await self.bot.preopen_stop("test", keep=True)
+        for slug, row in list(on_file(self.path).items()):
+            for level, price in ((1, "0.47"), (2, "0.45")):
+                deep = copy.deepcopy(row)
+                deep.update(slug=f"{slug}#{level}", level=level, price=price)
+                for side, order in deep["orders"].items():
+                    amounts = L.limit_amounts(True, L.to_wei(price), L.to_wei(10))
+                    P.signed_of(order["body"]).update(makerAmount=str(amounts["maker"]), takerAmount=str(amounts["taker"]))
+                    order.update(id=f"{order['id']}-{level}", hash=f"{order['hash']}{level}")
+                with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+                    conn.execute("INSERT INTO pairs VALUES (?,?)", (deep["slug"], json.dumps(deep)))
+        self.bot.config = self.configured(**{"PREOPEN_PRICE_CENTS": "49", "PREOPEN_LEVELS": "47x10,45x10", **env})
+        ctl = P.Controller(types.SimpleNamespace(**{**vars(ctl.owner), "config": self.bot.config}) if not isinstance(ctl.owner, L.LiveBot) else self.bot)
+        self.addCleanup(ctl.ledger.close)
+        self.assertEqual(len(ctl.ledger.rows), 3 * n)
+        return ctl
+
+    async def test_a_round_judged_once(self):
+        ctl = await self.left()
+        asked, real = [], ctl.round_rules
+        ctl.round_rules = lambda *at: asked.append(at) or real(*at)
+        ctl.adopt()
+        self.assertEqual((ctl.resumed, len(asked), len(set(asked))), (15, 5, 5), asked)
+        # asked for alone it looks them up itself
+        row = next(iter(ctl.ledger.rows.values()))
+        self.assertEqual((ctl.differs(row), len(asked)), ("", 6))
+        rounds: dict = {}
+        self.assertEqual((ctl.differs(row, rounds), ctl.resumable(row, rounds), len(asked)), ("", True, 7))
+        rounds[(row["key"], row["start_ms"])] = None
+        self.assertIsNone(ctl.differs(row, rounds), "a round the rules keep out, whatever its orders say")
+
+    async def test_the_loops_turn_in_between(self):
+        whole = await self.left(PREOPEN_CANCEL_SECONDS="20", PREOPEN_KEEP_PLACED="on", PREOPEN_LEVELS="47x10,44x10")
+        whole.adopt()
+        want, file = json.dumps(whole.ledger.rows), on_file(self.path)
+        self.assertEqual((whole.resumed, len(whole.kept)), (15, 5))
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:  # as it was before
+            for slug, row in file.items():
+                conn.execute("UPDATE pairs SET body=? WHERE slug=?", (json.dumps({**row, "cancel_ms": row["start_ms"] - 10_000}), slug))
+        ctl, turns = P.Controller(whole.owner), []
+        self.addCleanup(ctl.ledger.close)
+        with mock.patch.object(P, "ADOPT_SLICE_S", 0), mock.patch.object(P, "ADOPT_CHUNK", 4):
+            steps = ctl.adopting()
+            for _ in steps:
+                turns.append(ctl.resumed)
+        self.assertGreaterEqual(len(turns), 15 + 3, "one after each record, one after each lot saved")
+        self.assertEqual((json.dumps(ctl.ledger.rows), on_file(self.path), ctl.resumed, ctl.kept, ctl.frozen, ctl.listed_by_card),
+                         (want, file, 15, whole.kept, whole.frozen, whole.listed_by_card))
+
+    async def test_stopped_in_the_middle(self):
+        """What was changed so far is saved — the run is cut short at a turn of the loop — and nothing else."""
+        ctl = await self.left(PREOPEN_CANCEL_SECONDS="15")
+        with mock.patch.object(P, "ADOPT_SLICE_S", 0), mock.patch.object(P, "ADOPT_CHUNK", 2):
+            with contextlib.closing(ctl.adopting()) as steps:
+                for _ in steps:
+                    if ctl.resumed == 7:
+                        break
+        file = on_file(self.path)
+        self.assertEqual([row["cancel_ms"] - row["start_ms"] for row in file.values()], [-15_000] * 7 + [-20_000] * 8)
+        self.assertEqual(file, json.loads(json.dumps(ctl.ledger.rows)))
+
+    async def test_the_modes_own_run(self):
+        """run gives the loop its turn between two steps — and stopped there, by its stop or cut off, ends as at any other time."""
+        ctl = await self.begin()
+        await self.bot.preopen_stop("test", keep=True)
+        for how, cancel_s in (("on", 15), ("stop", 16), ("cancel", 17)):
+            self.bot.config = self.configured(PREOPEN_CANCEL_SECONDS=str(cancel_s))
+            ctl = P.Controller(self.bot)
+            ctl.api = ctl.cancel_api = self.api
+            self.api.ctl, ctl.keep_on_stop = ctl, True
+            seen, judged, real = [], [], ctl.differs
+            ctl.differs = lambda pair, rounds=None, real=real, judged=judged: judged.append(pair["slug"]) or real(pair, rounds)
+            with mock.patch.object(P, "ADOPT_SLICE_S", 0):
+                task = asyncio.ensure_future(ctl.run())
+                while len(judged) < 3 and not task.done():
+                    await asyncio.sleep(0)
+                    seen.append(len(judged))
+                    if len(judged) == 2 and how == "stop":
+                        ctl.stop.set()
+                    if len(judged) == 2 and how == "cancel":
+                        task.cancel()
+                self.assertTrue({1, 2} <= set(seen), (how, seen))
+                if how == "on":
+                    await until(lambda: ctl.account_at)
+                    ctl.stop.set()
+                await asyncio.wait([task], timeout=5)
+            self.assertEqual((task.cancelled(), ctl.resumed, ctl.alive), (how == "cancel", 2 if how == "cancel" else 3, False), how)
+            self.assertEqual({row["phase"] for row in ctl.ledger.rows.values()}, {"active"}, how)
+            self.assertEqual(self.api.removed, [], "left resting for the next one")
+            self.assertEqual([(row["start_ms"] - row["cancel_ms"]) // 1000 for row in on_file(self.path).values()], [17, 17, 16] if how == "cancel" else [cancel_s] * 3,
+                             "what it had changed by then is on file as it ends")
+            ctl.ledger.close()
+
+
 class StatusTests(Mode):
     async def test_the_parts_ahead_of_it(self):
         ctl = await self.begin()
@@ -495,6 +615,26 @@ class StatusTests(Mode):
         ctl.status = lambda: order.append("status") or real()
         said = await self.bot.preopen_said()
         self.assertEqual((said, order), (real(), ["ready", "status"]))
+        # every answer of /preopen with the status in it
+        bot, took = self.bot, []
+
+        async def kept(result):
+            return result
+
+        async def applied():
+            took.append("applied")
+
+        async def withdrawn(why):
+            return "撤了 6 张"
+        bot.control_set = lambda values: took.append(values) or {"ok": True, "message": "存好了"}
+        bot.control_kept, bot.preopen_apply, ctl.withdraw_all = kept, applied, withdrawn
+        for words, first in (([], real()), (["status"], real()), (["on"], "存好了"), (["weekend", "off"], "存好了"), (["weekend", "cards", "btc"], "存好了"),
+                             (["resume"], real()), (["pause"], "撤了 6 张")):
+            order.clear()
+            answer = await bot.cmd_preopen(m.Request("/preopen", words, 1, 0, 1))
+            self.assertEqual(order, ["ready", "status"], words)
+            self.assertTrue(answer.startswith(first.split("\n")[0]) and real().split("\n")[0] in answer, (words, answer[:300]))
+        self.assertEqual(took, [{"PREOPEN_15M": "on"}, "applied", {"PREOPEN_WEEKEND": "off"}, "applied", {"PREOPEN_WEEKEND_MARKETS": "btc"}, "applied"])
         # switched off while its parts were worked out
         async def off():
             self.bot.preopen = None
