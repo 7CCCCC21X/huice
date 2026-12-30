@@ -3534,7 +3534,8 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
             "daily": {"days": {date: summary_shape(summary(date, dates[date], "date", date)) for date in dates if date <= today},
                       "total": summary_shape(summary("全部", [q for q in paced(qs) if q["date"] <= today], "all", ""))},  # the daily summary's share (core.merge_preopen_summary)
             "resting_usd": round(sum(q["price"] * q["shares"] * sum(q["sent"].values()) for q in paced(qs) if q["active"]), 4),
-            "days": [summary(day, days[day], "day", day) for day in sorted(days, key=latest, reverse=True)],
+            # 1.155.55: each with its whole date (the page's table sorts by it: MM-DD alone puts 01-01 before 12-31 of the year before)
+            "days": [{**summary(day, days[day], "day", day), "date": core.beijing_day(latest(day) / 1000)} for day in sorted(days, key=latest, reverse=True)],
             "cards": [summary(card, cards[card], "card", card) for card in sorted(cards, key=lambda c: (-size(c), c))],
             "levels": [level(k) for k in sorted(levels, reverse=True)],  # the highest bid first
             "hours": [summary(f"{card} {hour:02d} 时开始".strip(), hours[(card, hour)], "hour", (card if many else only, hour)) for card, hour in sorted(hours)],

@@ -10215,6 +10215,7 @@ class LiveBot(core.Bot):
             # an error for an answer — and the model trader's pause, lifted the line before, gone all the same; today's loss stop
             # not lifted, nothing of that said
             mode = getattr(self, "preopen", None)
+            was_paused = bool(getattr(mode, "manual_pause", False))
             unsaved = self.preopen_pause_now(mode, False) if mode is not None or self.preopen_word() is not None else ""
             lifted = ""
             record = self.live_kill_record()
@@ -10241,6 +10242,13 @@ class LiveBot(core.Bot):
                 # 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) — not lifted by this command either; said, with
                 # how it is lifted (the page's 恢复 is this command: the owner pressing it would else read nothing of the mode staying off)
                 lifted = f"；开盘前预挂模式仍不挂单：{why}"
+            if was_paused:
+                # 1.155.55 (the fifth walk): the mode's own pause goes with this command (1.154.85), and the answer did not say so: the
+                # page's question names it — sent as a command, the pairs were back on the book with no word of it. With what still holds
+                # the mode back, where the lines above have not said it. (A mode not running: preopen_pause_now's own words, in ``unsaved``)
+                why = str(getattr(mode, "withdrawing", lambda: "")() or "")
+                then = f"，但仍不挂单：{why}" if why else "，会重新挂单" if self.preopen_active() else ""
+                lifted = "；开盘前预挂的手动暂停也一起解除了" + ("" if why and why in lifted else then) + lifted
             if (names := list(getattr(getattr(self, "preopen", None), "cards_stopped", lambda: [])() or [])) and self.preopen_active():
                 # 1.155.24: nor the cards their own loss line holds today (PREOPEN_CARD_MAX_DAILY_LOSS_USD, a card's own) — said, as the mode's
                 # (the cards first, as the mode's line above: preopen_active reads the configuration, and is asked only with a card stopped)

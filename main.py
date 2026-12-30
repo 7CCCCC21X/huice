@@ -611,12 +611,14 @@ def krx_first_day(year: int, holidays: frozenset) -> dt.date:
 #     (A50_HALF_DAY_END) and there is no T+1 session that evening.
 #   CME Globex holiday schedules (1.151.0; gold and oil, the pre-open mode's CME cards — override with CME_EARLY_DAYS /
 #     CME_CLOSED_DAYS): an early halt of metals and energy (the US holidays CME trades through, the day after Thanksgiving,
-#     the eves of Christmas and New Year — 12:15 to 14:45 New York time by product and year, CME fixes them about two weeks
-#     ahead: taken as shut from noon), and the days with no session (Christmas, New Year's Day, Good Friday). Listed wide on
-#     purpose: a day too many costs an afternoon of gold and oil quotes, a day missing leaves them on a standing index.
+#     Christmas Eve — 12:15 to 14:45 New York time by product and year, CME fixes them about two weeks ahead: taken as shut
+#     from noon), and the days with no session (Christmas, New Year's Day, Good Friday). Listed wide on purpose: a day too
+#     many costs an afternoon of gold and oil quotes, a day missing leaves them on a standing index.
+#     1.155.55: not New Year's Eve — CME's own schedule for 2026-12-31 is the regular close (17:00 New York time) for metals
+#     and energy, then shut to Sunday 01-03 18:00; it was listed, and gold's and oil's windows from noon on were left out.
 DEFAULT_SPECIAL_DAYS = {"HK_HALF": "2026-12-24,2026-12-31,2027-02-05,2027-12-24,2027-12-31", "KR_LATE": "2026-11-19",
                         "SG_HALF": "2026-02-16,2026-12-24,2026-12-31,2027-02-05,2027-12-24,2027-12-31",
-                        "CME_EARLY": "2026-11-26,2026-11-27,2026-12-24,2026-12-31,2027-01-18,2027-02-15,2027-05-31,2027-06-18,2027-07-05,"
+                        "CME_EARLY": "2026-11-26,2026-11-27,2026-12-24,2027-01-18,2027-02-15,2027-05-31,2027-06-18,2027-07-05,"
                                      "2027-09-06,2027-11-25,2027-11-26",
                         "CME_CLOSED": "2026-12-25,2027-01-01,2027-03-26,2027-12-24"}
 HOLIDAY_WARN_DAYS = 30  # warn this many days before the configured calendar runs out
@@ -1420,7 +1422,11 @@ class PreopenSettings:
                 mine = []  # (as every card's: nothing of its own)
             own_ladders[key] = (mine, o_cents, o_shares, o_deep, whole)
         deep = int_of("PREOPEN_DEEP_AHEAD_MINUTES", "0", True) or ahead
-        limit_gap = float(e.get("PREOPEN_LIMIT_GAP_PCT", "2") or 0)
+        gap_text = e.get("PREOPEN_LIMIT_GAP_PCT", "2")
+        try:
+            limit_gap = float(gap_text or 0)
+        except ValueError:  # 1.155.55: as int_of's — letters were answered "could not convert string to float: 'abc'" on the control page
+            raise ValueError(f"PREOPEN_LIMIT_GAP_PCT 要填数字（0～20，不带单位），现在是“{str(gap_text).strip()[:24]}”") from None
         if not 0 <= limit_gap <= 20:
             raise ValueError("PREOPEN_LIMIT_GAP_PCT 0～20（0 = 不管涨跌停和临停）")
         open_quiet = int_of("PREOPEN_OPEN_QUIET_MINUTES", "15", True)
@@ -22464,7 +22470,8 @@ function versions(a){  // 按设置版本: one table per setting that changed, a
     b.addEventListener("click",()=>{verAll=!verAll;versions(a)});vb.append(b)}}
 const poPn=x=>{const b=$("b","",money(x));b.className=tone(x);return b},poWl=r=>r.settled?r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）":"—";
 function poTable(rows,key){  // the pre-open mode's summary table: a row per day / card / start hour (1.155.10: key — each its own sort, sortable)
-  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","返佣预估","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.settled?sk(money(r.rebate||0),r.rebate||0):"—",r.withdrawn||"—"]),{first:["盈亏","返佣预估","已结算","待结算"],key})}
+  // (1.155.55: a day by its whole date — 01-01 was sorted before 12-31 of the year before)
+  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","返佣预估","没成交撤掉"],rows.map(r=>[r.date?sk(r.name,r.date):r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.settled?sk(money(r.rebate||0),r.rebate||0):"—",r.withdrawn||"—"]),{first:["盈亏","返佣预估","已结算","待结算"],key})}
 function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledger — the totals, by day / card / start hour / side, the windows that filled
   const el=document.getElementById("a-preopen");el.replaceChildren();
   const t=po.total,d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};

@@ -736,6 +736,37 @@ class SettingsWords(Case):
         self.assertTrue(two.endswith(f"（SIM_SHARES 就是“{name}”，SIM_GROUP_USD 就是“{m.CONTROL_NAMES['SIM_GROUP_USD']}”）"), two)
         self.assertEqual(set(m.CONTROL_NAMES), set(m.CONTROL_KEY_SET))
 
+    async def test_letters_where_a_number_belongs(self):
+        """1.155.55 (the fifth walk): one box — 股票卡距涨跌停不足几 % 时不挂 — answered letters "could not convert string to float: 'abc'"."""
+        bot = await sw.ready()
+        key = "PREOPEN_LIMIT_GAP_PCT"
+        named = f"（就是“{m.CONTROL_NAMES[key]}”这一项）"
+        for typed in ("abc", "2%", "1.5.5", "二", "$2", "x" * 60):
+            self.assertEqual(bot.control_set({key: typed}), {"ok": False, "message": m.control_named(f"{key} 要填数字（0～20，不带单位），现在是“{typed[:24]}”")}, typed)
+            self.assertIn(named, bot.control_set({key: typed})["message"])
+        for typed in ("30", "-1", "nan", "inf"):
+            self.assertEqual(bot.control_set({key: typed})["message"], m.control_named(f"{key} 0～20（0 = 不管涨跌停和临停）"), typed)
+        for typed, held in (("3", 3.0), ("1.5", 1.5), (" 2.5 ", 2.5), ("0", 0.0), ("20", 20.0)):
+            self.assertTrue(bot.control_set({key: typed})["ok"], typed)
+            self.assertEqual(bot.config.preopen.limit_gap_pct, held)
+        env = {"TELEGRAM_BOT_TOKEN": "1:x"}
+        self.assertEqual((m.Config.from_env(env).preopen.limit_gap_pct, m.Config.from_env({**env, key: ""}).preopen.limit_gap_pct), (2.0, 0.0), "unset, and set to nothing: as before")
+
+    def test_no_setting_answers_in_a_programs_words(self):
+        """Every setting of the control page, given what is no number: taken, or refused in words that name it."""
+        env = {"TELEGRAM_BOT_TOKEN": "1:x", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64, "PREDICT_API_KEY": "k", "PREOPEN_15M": "on", "PREOPEN_OWN_MARKETS": "all"}
+        refused = 0
+        for key, _, _ in m.CONTROL_KEYS:
+            for typed in ("abc", "1.5.5", "5%", "二", "--5", "1,5"):
+                try:
+                    m.Config.from_env({**env, key: typed})
+                except ValueError as error:
+                    refused += 1
+                    said = str(error)
+                    self.assertRegex(said, "[\u4e00-\u9fff]", (key, typed))
+                    self.assertNotRegex(said, "(?i)could not convert|invalid literal|unpack|NoneType|ConversionSyntax|InvalidOperation", (key, typed))
+        self.assertGreater(refused, len(m.CONTROL_KEYS) * 3)
+
     async def test_a_market_nobody_knows(self):
         bot = await sw.ready()
         said = bot.control_set({"SIM_SKIP": "abc,HSI"})
