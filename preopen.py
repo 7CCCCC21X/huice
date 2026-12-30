@@ -6205,10 +6205,8 @@ class Controller:
             if half is not None:
                 since, back = self.card_half[key][2], self.half_here(pair, half)
             pair["halved"] = {"since": since, "ms": now, "back": f"{back:f}", **({"own": True} if own else {})}
-            if own:
-                self.frozen[window].add(str(pair["slug"]))
-                if since:
-                    self.halved_rounds[window] = since
+            if own and since:
+                self.halved_rounds[window] = since
 
     def half_sizes(self, key: str) -> tuple[float, float]:
         """The shares a side of a card's rounds: as ever, and on half its size."""
