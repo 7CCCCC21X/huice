@@ -374,12 +374,34 @@ async def left_by_the_versions_before() -> None:
 
 
 # --- what is said: the count of what waits to be placed, and what became of an order withdrawn on the website ----------------------------------------------
+LEVELS_LOG = "开盘前预挂：{} 档换到档位表里的新位置（价格份数没变），挂单留着"
+
+
+@contextlib.contextmanager
+def logged():
+    """What the mode logs meanwhile, at INFO and above."""
+    heard: list[str] = []
+    ear, level, off = logging.Handler(logging.INFO), P.LOG.level, logging.root.manager.disable
+    ear.emit = lambda record: heard.append(record.getMessage())
+    P.LOG.addHandler(ear)
+    P.LOG.setLevel(logging.INFO)
+    logging.disable(logging.NOTSET)
+    try:
+        yield heard
+    finally:
+        logging.disable(off)
+        P.LOG.removeHandler(ear)
+        P.LOG.setLevel(level)
+
+
 async def what_is_said() -> None:
     async with desk(WIDE) as d:
         at, _, plain = d.rounds
         d.take(at, 45, "down")
         await d.minutes(1)
-        ctl = await d.start(PREOPEN_LEVELS="48x5,47x20,43x40,41x50")  # 45¢ taken out, 48¢ put in above
+        with logged() as heard:
+            ctl = await d.start(PREOPEN_LEVELS="48x5,47x20,43x40,41x50")  # 45¢ taken out, 48¢ put in above: of five rounds 47¢ alone moves
+        assert [x for x in heard if "换到档位表里的新位置" in x] == [LEVELS_LOG.format(5) + "；另有 1 档一边已成交，让出位置、另一边照挂"], heard
         windows, pairs, usd = ctl.unplaced()
         assert (windows, pairs, round(usd, 2)) == (5, 5, round(5 * 2 * 0.48 * 5, 2)), (windows, pairs, usd)
         await d.minutes(4)
