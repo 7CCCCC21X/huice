@@ -647,6 +647,12 @@ async def a_single_level() -> None:
         await minutes(ctl, clock, 3)
         assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15", "49¢×30", "49¢×30"]
         await finish(ctl)
+    # (the time it takes is counted by the card's own entry cut-off)
+    ctl, api, clock, notes = controller(markets(NIGHT), **{"PREOPEN_MARKETS": "btc,btc5", "PREOPEN_BTC5_ENTRY_SECONDS": "300"})
+    again = lambda key, seconds: ctl.time_again({"key": key, "start_ms": clock.ms + seconds * 1000})
+    assert [again("BTC-5M", 480), again("BTC-5M", 479), again("BTC-15M", 360), again("BTC-15M", 359)] == [True, False, True, False]
+    assert ctl.again_words("BTC-5M").startswith("要两三分钟，重新排队；8 分钟内开场的") and "；6 分钟内开场的" in ctl.again_words("BTC-15M")
+    await finish(ctl)
     # each level at Predict's smallest order already: nothing to halve — said so, left as it is, and named on half nowhere
     ctl, api, clock, notes = controller(markets(NIGHT), **{**env, "PREOPEN_SHARES": "3"})
     await quote_all(ctl)
@@ -960,6 +966,8 @@ async def record_by_record() -> None:
         ("...or in the very instant of the halving", [(0, {**rests_, "created_ms": T}), (2, {}), *two], (True, {}), (True, back)),
         ("a place held by a record moved aside", [*three, (1, {"price": "0.50", "aside": "@7", **filled}), *two], (True, {}), (True, back)),
         ("...by one with a fill", [*three, (1, {"price": "0.50", **filled}), (1, {**taken(), "aside": "@7"}), (3, taken())], (True, {}), (True, {3: back[1], 5: back[3]})),
+        ("...and the first level's gone: the next free one under it", [(0, {}), (2, {**rests_, "price": "0.44"}), (3, rests_), (2, {**taken(), "aside": "@7"})], (True, {}),
+         (True, {1: (D("0.47"), D(20))})),
         ("...by one gone by another hand", [*three, (1, {"price": "0.50"}), (1, {**taken(), "aside": "@7"}), (3, taken())], (True, {}), (True, back)),
         ("a place held by another level", [(0, rests_), (1, {**rests_, "price": "0.44"}), (3, taken()), (2, {**taken(), "price": "0.48", "aside": "@7"})], (True, {}),
          (True, {2: (D("0.48"), D(20)), 3: (D("0.46"), D(20))})),
