@@ -10245,6 +10245,9 @@ class LiveBot(core.Bot):
                 # 1.155.24: nor the cards their own loss line holds today (PREOPEN_CARD_MAX_DAILY_LOSS_USD, a card's own) — said, as the mode's
                 # (the cards first, as the mode's line above: preopen_active reads the configuration, and is asked only with a card stopped)
                 lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍不挂（各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复）"
+            if (names := list(getattr(getattr(self, "preopen", None), "cards_halved", lambda: [])() or [])) and self.preopen_active():
+                # 1.155.54: nor those on half their size since they came to it (PREOPEN_HALVE_MARKETS)
+                lifted += f"；开盘前预挂的 {'、'.join(names)} 今天仍按约一半份数挂（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）"
             unsaved = await self.preopen_pause_kept(mode, unsaved)  # (after the last write of this command: nothing is waited for before one)
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
@@ -10417,6 +10420,8 @@ class LiveBot(core.Bot):
                 block["loss_stop"] = why  # 1.155.12: why its own loss line holds it (left out while it does not)
             if names := list(getattr(self.preopen, "cards_stopped", lambda: [])() or []):
                 block["card_stops"] = names  # 1.155.24: the cards their own loss line holds today (left out with none)
+            if names := list(getattr(self.preopen, "cards_halved", lambda: [])() or []):
+                block["card_halves"] = names  # 1.155.54: ...and those on half their size since (the same)
             if callable(day := getattr(self.preopen, "card_day", None)):
                 block["card_day"] = day()  # 1.155.25: each card's settled P&L today and its stop, for the table under every card's line
             held = self.__dict__["preopen_page_held"] = (self.preopen, now, block)
