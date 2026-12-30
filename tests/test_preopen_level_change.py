@@ -670,7 +670,7 @@ class Dice(Desk):
             c = dice.choice(away)
             deep.append([c, self.home[c] if dice.random() < 0.8 else dice.choice(self.SIZES)])
             said = f"put back: {deep[-1]}"
-        elif how == "in" and len(deep) < 8 or how == "end" and len(deep) < 8 and deep[-1][0] > 36:
+        elif how == "in" and len(deep) < 8 and free or how == "end" and len(deep) < 8 and deep[-1][0] > 36:
             deep.append([dice.choice(free) if how == "in" else dice.randint(30, deep[-1][0] - 1), dice.choice(self.SIZES)])
             self.home.setdefault(*deep[-1])
             said = f"put in: {deep[-1]}"
@@ -678,7 +678,7 @@ class Dice(Desk):
             x = dice.choice(deep)
             x[1] = dice.choice([q for q in self.SIZES if q != x[1]])
             said = f"its shares: {x}"
-        elif how == "price":
+        elif how == "price" and free:
             x = dice.choice(deep)
             said = f"its price: {x} → {(x.__setitem__(0, dice.choice(free)), x[0])[1]}"
         elif how == "first" and len(deep) > 1 and dice.random() < 0.5:
