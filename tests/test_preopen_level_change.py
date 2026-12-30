@@ -11,7 +11,8 @@ price. Now a fill holds its own price in its round, whatever name its record goe
 - the level that belongs on a filled one's place is quoted there. But one: a level given a price the round never had, in the place of one
   that has filled, is not quoted in that round, as ever;
 - a level withdrawn on a place it had moved to is quoted again once the ladder is put back: it was signed as the very order withdrawn
-  before, taken for it and never sent (a slip as old as relevel).
+  before, taken for it and never sent (a slip as old as relevel);
+- with PREOPEN_KEEP_PLACED on, a round where one side rests of a level the ladder has no more stays as placed like the others.
 
 Nothing here is about a ladder left as it is. The last part draws edits, fills, withdrawals, pauses and restarts at random and checks the
 rules after each step; more of them: python tests/test_preopen_level_change.py FIRSTSEED COUNT STEPS
@@ -476,6 +477,9 @@ async def what_is_said() -> None:
         assert fate(rec, **aside) == "back", "43¢ rests: on #3"
         rec["phase"] = "closed"
         assert fate(rec, **aside) == "soon", "47¢ on that place is not 43¢ back"
+        rec["orders"]["up"]["filled"] = 40.0
+        assert fate({**rec, "orders": {}}, **aside) == "back", "43¢ was quoted again, and has filled since"
+        rec["orders"]["up"]["filled"] = 0.0
         rec["phase"] = "active"
     async with desk(LADDER) as d:  # 47¢ rests on under another name (#2@0): no hold on its old place, where 46¢ is waited for
         at = d.rounds[0]
@@ -488,6 +492,18 @@ async def what_is_said() -> None:
         windows, pairs, usd = ctl.unplaced()
         assert (windows, pairs, round(usd, 2)) == (1, 1, 36.8), "46¢ of that round is waited for"
         assert await d.minutes(3) == [slug("btc", at) + "#2"] and ctl.unplaced() == (0, 0, 0.0) and d.places(at)[46] == "#2"
+        said = {round(P.pair_quote(p)[0] * 100): P.level_said(p) for p in d.of(at) if p["phase"] == "active"}
+        assert said == {49: "", 48: " 第 2 档", 46: " 第 3 档", 45: " 第 4 档", 47: " 47¢ 那一档"}, "two of them are not both the third"
+    async with desk("48x20,47x30,46x40") as d:  # 46¢ withdrawn everywhere: nothing to move, 47¢ alone makes room
+        d.take(d.rounds[0], 47, "down")
+        for p in d.ctl.ledger.rows.values():
+            if p["price"] == "0.46":
+                d.api.rows[p["orders"]["up"]["hash"]]["status"] = d.api.rows[p["orders"]["down"]["hash"]]["status"] = "CANCELLED"
+        await d.minutes(1)
+        with logged() as heard:
+            await d.start(PREOPEN_LEVELS="48x20,46x40")
+        assert [x for x in heard if "让出位置" in x] == ["开盘前预挂：1 档一边已成交，让出位置、另一边照挂"], heard
+        assert set(await d.minutes(4)) == {slug("btc", x) + "#2" for x in d.rounds} and d.places(d.rounds[0]) == {49: "", 48: "#1", 47: "#2@0", 46: "#2"}
 
 
 # --- a file cut short in the middle of the moves: the next start does the rest ------------------------------------------------------------------------------------

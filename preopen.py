@@ -1796,6 +1796,14 @@ def whole_quote(pair: dict) -> tuple[float, float]:
     return price, float(pair.get("half") or shares)
 
 
+def level_said(pair: dict) -> str:
+    """Which of its round's levels a pair is, after the round's name: " 第 3 档", nothing for the first. 1.155.56: by its price once it has
+    stepped aside (relevel) — its place is another level's."""
+    if "@" in str(pair.get("slug") or ""):
+        return f" {pair_quote(pair)[0] * 100:g}¢ 那一档"
+    return f" 第 {int(pair['level']) + 1} 档" if pair.get("level") else ""
+
+
 def ladder_words(ladder: Mapping[int, tuple]) -> str:
     """1.155.54: levels as a notice says them — 49¢×30、47¢×120."""
     return "、".join(f"{float(price) * 100:g}¢×{float(shares):g}" for _, (price, shares) in sorted(ladder.items()))
@@ -5793,7 +5801,7 @@ class Controller:
         self.stuck_told &= {p["slug"] for p in stuck}
         if not stuck or ({p["slug"] for p in stuck} <= self.stuck_told and now_ms - self.stuck_said_ms < STUCK_AGAIN_MS):
             return
-        one = lambda p: (str(p.get("name") or window_of(p)) + (f" 第 {int(p['level']) + 1} 档" if p.get("level") else "")
+        one = lambda p: (str(p.get("name") or window_of(p)) + level_said(p)
                          + f" 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清："
                          + "；".join(f"{SIDE_WORDS.get(s, s)}：{ORDER_WORDS.get(o['state'], o['state'])}" for s, o in p["orders"].items())
                          + (f"（{p['reason']}）" if p.get("reason") else ""))
@@ -5881,8 +5889,8 @@ class Controller:
         if has_fill(pair):
             return "filled"
         price = whole_quote(pair)[0]  # (1.155.56: by its level's price — another level may stand on that key since the ladder changed)
-        if any(p is not pair and p["phase"] == "active" and whole_quote(p)[0] == price for p in self.ledger.window_rows(window_of(pair))):
-            return "back"
+        if any(p is not pair and (p["phase"] == "active" or has_fill(p)) and whole_quote(p)[0] == price for p in self.ledger.window_rows(window_of(pair))):
+            return "back"  # (one filled by now as well: a price with a fill is not quoted again, so it came after)
         if core.protocol_refusal(window_of(pair)) and not self.settings.predict_protocol:
             return "protocol"
         if self.card_stopped(card, start):
@@ -7765,8 +7773,8 @@ class Controller:
                 batch = []
                 yield
         self.move(batch)
-        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着%s", len(moves),
-                 f"；另有 {room} 档一边已成交，让出位置、另一边照挂" if room else "")
+        LOG.info("开盘前预挂：%s", "；另有 ".join(x for x in (f"{len(moves)} 档换到档位表里的新位置（价格份数没变），挂单留着" if moves else "",
+                                                       f"{room} 档一边已成交，让出位置、另一边照挂" if room else "") if x))
 
     def out_of_place(self, pair: dict, price: float) -> bool:
         """1.155.56: whether a record with a fill stands on a place of the ladder that belongs to another level now, one at ``price``: its own
@@ -11362,7 +11370,7 @@ class Controller:
         def beside(p: dict) -> str:  # 1.154.81: a refused level's market bids and the balance when it was refused (refusal_context)
             ctx = next((o["refused_ctx"] for o in p["orders"].values() if o.get("refused_ctx")), None)
             return f"（这场两边挂单合计 ${ctx['usd']:,.0f}，余额 ${ctx['balance']:,.0f}）" if ctx else ""
-        named = lambda ps: "、".join(str(p.get("name") or window_of(p)) + (f" 第 {int(p['level']) + 1} 档" if p.get("level") else "") + beside(p)
+        named = lambda ps: "、".join(str(p.get("name") or window_of(p)) + level_said(p) + beside(p)
                                     for p in ps[:3]) + ("…" if len(ps) > 3 else "")
         # (1.154.65: why Predict refused them, by kind, the most first — it said "post-only 会吃单等" whatever the answers were)
         reasons = lambda ps: "按原因：" + "、".join(f"{why} {n} 档" for why, n in collections.Counter(refusal_words(p) or "没说原因" for p in ps).most_common(4))
