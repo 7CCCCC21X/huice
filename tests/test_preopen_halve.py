@@ -478,6 +478,22 @@ async def lifted_on_its_way() -> None:
     ctl.check_card_stops(clock.ms)
     sent = len(api.sent)
     assert await ctl.place_pair(c) == "" and len(api.sent) == sent and name not in ctl.ledger.rows
+    # ...lifted as its first order waits its turn: neither is sent, for that reason
+    ctl.queued.discard(name)
+    lose(ctl, clock, -5.0, "s1b")
+    ctl.full_scan_ms = 0
+    await ctl.discover()
+    _, name, c = ctl.queue.get_nowait()
+
+    async def lift():
+        set_lines(ctl, 65)
+        ctl.check_card_stops(clock.ms)
+    set_lines(ctl, 60)
+    assert c["half"] == "30" and ctl.cards_halved() == ["BTC 15 分钟"]
+    api.before = lift
+    assert await ctl.place_pair(c) == "" and len(api.sent) == sent and name not in ctl.ledger.rows and ctl.cards_halved() == []
+    assert ctl.error.endswith("BTC 15 分钟今天的减半已解除：这一档按原来的份数重新挂"), ctl.error
+    api.before = None
     # ...lifted between its two orders: withdrawn as soon as both are out, for the reason it is — and told whole on its record
     ctl.queued.discard(name)
     real = api.create_order
