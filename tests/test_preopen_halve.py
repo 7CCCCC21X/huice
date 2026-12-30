@@ -600,13 +600,19 @@ async def the_line() -> None:
     ctl, api, clock, notes = controller(markets(NIGHT), PREOPEN_HALVE_MARKETS="btc")
     assert ctl.card_loss_text() == "\n单张卡止损：选了到线后减半继续的卡，但一条当日止损线也没设——线设了才会减半", ctl.card_loss_text()
     # /preopen check: any one of them is a thing to see
-    ctl.hold, first = (lambda: ""), (lambda: ctl.check().splitlines()[0].rpartition("：")[2])
+    ctl.hold, first = (lambda: ""), (lambda: ctl.check().splitlines()[0].partition("：")[2].partition("；")[0])
     assert first() == "正常", ctl.check()
-    for name, said in (("hold", lambda: "账户快照过期"), ("cooldown", lambda: "冷却"), ("card_holds", {"ETH-15M": "x"}), ("cards_halved", lambda: ["BTC 15 分钟"]), ("cards_stopped", lambda: ["BTC 15 分钟"])):
+    ctl.ledger.save(doubt := settled("d", "BTC-15M", clock.ms, 0.0))
+    doubtful = {**doubt, "accounted": False, "orders": {s: {**o, "state": "unknown"} for s, o in doubt["orders"].items()}}
+    for name, said in (("hold", lambda: "账户快照过期"), ("cooldown", lambda: "冷却"), ("card_holds", {"ETH-15M": "x"}), ("cards_halved", lambda: ["BTC 15 分钟"]),
+                       ("cards_stopped", lambda: ["BTC 15 分钟"]), ("stuck_pairs", lambda now: [doubt]), ("errors", [(clock.ms, "x")]), ("alive", False)):
         was = getattr(ctl, name)
         setattr(ctl, name, said)
         assert first() == "有问题", name
         setattr(ctl, name, was)
+    ctl.ledger.rows["d"], was = doubtful, ctl.ledger.rows["d"]
+    assert first() == "有问题", "an order whose state is not known"
+    ctl.ledger.rows["d"] = was
     assert first() == "正常"
     set_halves(ctl)
     assert ctl.card_loss_text() == ""
@@ -763,7 +769,13 @@ async def browser_check() -> None:
             ctl.check_card_stops(now)
             picked = (r.config.preopen_card_halves, r.preopen is ctl, ctl.cards_halved(), ctl.cards_stopped())
             assert "已恢复" in await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1))
+            set_lines(ctl, 0, own={"BTC-15M": 50.0, "BNB-15M": 50.0})  # (no line for every card: the two on half their size by their own)
+            ctl.check_card_stops(now)
             going = await look(1280, "going")
+            ctl.ledger.save(settled("ETH-15M", "ETH-15M", now, -60.0))  # ...and one stopped beside them
+            set_lines(ctl, 0, own={"BTC-15M": 50.0, "BNB-15M": 50.0, "ETH-15M": 50.0})
+            ctl.check_card_stops(now)
+            beside = await look(1280, "going")
     finally:
         await web.stop()
         ctl.ledger.close()
@@ -787,6 +799,9 @@ async def browser_check() -> None:
     assert picked == ({"BTC-15M", "BNB-15M", "BTC-5M", "ETH-5M"}, True, ["BNB 15 分钟", "BTC 15 分钟"], []), picked
     assert going["ask"].removesuffix("×") == ("现在没有暂停，也没有停机：不需要恢复。开盘前预挂的 BNB 15 分钟、BTC 15 分钟 今天到了自己的当日止损线，按约一半份数挂："
                                              "把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。"), going["ask"]
+    assert dict(going["rows"])["今日"].endswith("；每张卡各自的当日止损线 没设共用的（今天减半 BNB 15 分钟、BTC 15 分钟：按约一半份数接着挂）"), going["rows"]
+    assert beside["ask"].removesuffix("×") == going["ask"].removesuffix("×").replace(
+        "不需要恢复。", "不需要恢复。开盘前预挂的 ETH 15 分钟 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。"), beside["ask"]
     print("browser ok")
 
 
