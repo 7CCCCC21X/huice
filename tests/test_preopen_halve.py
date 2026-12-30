@@ -601,6 +601,149 @@ async def the_line() -> None:
     await finish(ctl)
 
 
+# --- the bot: saved on the page with no controller restarted, the page's block, the resume's reply ---------------------------------------------------------
+async def the_bot() -> None:
+    r = make_bot(PREOPEN_15M="on", PREOPEN_DB=":memory:", LIVE_MAX_DAILY_LOSS_USD="1000", PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_MARKETS="btc,eth5,bnb",
+                 PREOPEN_LEVELS=LADDER)
+    await r.live_prepare()
+    ctl = r.preopen = P.Controller(r)
+    now = r.market.now_ms()
+    assert r.control_value("PREOPEN_HALVE_MARKETS") == "none"
+    got = r.control_set({"PREOPEN_HALVE_MARKETS": "eth5,btc"})
+    assert got["ok"] and r.preopen is ctl and r.config.preopen_card_halves == {"BTC-15M", "ETH-5M"} == ctl.halved_cards(), got
+    assert r.control_value("PREOPEN_HALVE_MARKETS") == "btc,eth5", r.control_value("PREOPEN_HALVE_MARKETS")  # (in the order of the page's chips)
+    assert not r.control_set({"PREOPEN_HALVE_MARKETS": "xyz"})["ok"] and ctl.halved_cards() == {"BTC-15M", "ETH-5M"}
+    for card, pnl in (("BTC-15M", -55.0), ("ETH-5M", -70.0), ("BNB-15M", -51.0)):
+        ctl.ledger.save(settled(card, card, now, pnl))
+    ctl.check_card_stops(now)
+    r.__dict__.pop("preopen_page_held", None)  # (the page's copy, past its PREOPEN_PAGE_SECONDS)
+    block = r.preopen_page()
+    assert block["card_halves"] == ["BTC 15 分钟", "ETH 5 分钟"] and block["card_stops"] == ["BNB 15 分钟"], block
+    assert {k: x.get("half") for k, x in block["card_day"]["stops"].items()} == {"BTC-15M": True, "ETH-5M": True, "BNB-15M": None}
+    assert {x["card"] for x in r.control_payload()["card_lines"] if x["half"]} == {"BTC-15M", "ETH-5M"}
+    reply = await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1))
+    assert reply == ("▶️ 真实交易已恢复：满足条件的建议会重新下单；开盘前预挂的 BNB 15 分钟 今天仍不挂（各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复）；"
+                     "开盘前预挂的 BTC 15 分钟、ETH 5 分钟 今天仍按约一半份数挂（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）。"), reply
+    ctl.alive = False
+    assert await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1)) == "▶️ 真实交易已恢复：满足条件的建议会重新下单。"
+    ctl.alive = True
+    # every card at once and none: the page's own words, the same controller on; a card let go stops at the next look
+    everyone = {key for key, *_ in m.preopen_own_table()}
+    assert r.control_set({"PREOPEN_HALVE_MARKETS": "all"})["ok"] and r.control_value("PREOPEN_HALVE_MARKETS") == "all" and r.config.preopen_card_halves == everyone
+    ctl.check_card_stops(now)
+    assert ctl.cards_stopped() == [] and len(ctl.cards_halved()) == 3
+    assert r.control_set({"PREOPEN_HALVE_MARKETS": "none"})["ok"] and r.preopen is ctl
+    ctl.check_card_stops(now)
+    assert ctl.cards_halved() == [] and len(ctl.cards_stopped()) == 3
+    r.__dict__.pop("preopen_page_held", None)
+    assert "card_halves" not in r.preopen_page()
+    ctl.ledger.close()
+    r.store.close()
+
+
+# --- in a browser: the table's rows and badges, the day's row, the question before a resume, the chips -------------------------------------------------------
+CHECK = r"""
+const { chromium } = require('playwright');
+(async () => {
+  const [url, key, wide] = process.argv.slice(2);
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: Number(wide), height: 900 } });
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+  await page.addInitScript(k => sessionStorage.setItem('ctlkey', k), key);
+  await page.goto(url);
+  await page.waitForSelector('#gtabs .gtab', { timeout: 15000 });
+  await page.waitForSelector('#livelines .k', { timeout: 15000 });
+  const r = { errors };
+  r.rows = await page.$$eval('#livelines .k', ks => ks.map(k => [k.textContent, k.nextElementSibling.textContent]));
+  await page.click('[data-act="resume"]');
+  await page.waitForSelector('#dlgtext', { timeout: 8000 });
+  r.ask = await page.$eval('#dlgtext', e => e.textContent);
+  await page.click('.dbtns button:has-text("取消")');
+  await page.click('#gtabs .gtab[data-tab="预挂"]');
+  r.head = await page.$eval('#cardlines .cl-head', e => e.textContent);
+  r.table = {};
+  for (const stem of ['BTC15', 'ETH5', 'BNB15', 'BTC5', 'ETH15'])
+    r.table[stem] = await page.$eval('#cardlines .cl-row[data-key="PREOPEN_' + stem + '_MAX_DAILY_LOSS_USD"]', e => [e.className, e.querySelector('.cl-now').textContent, getComputedStyle(e).backgroundColor]);
+  await page.click('#cardlines .cl-row[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"] .badge.tip');
+  r.tip = await page.$eval('#toast', e => e.textContent);
+  const card = '#cards .set[data-key="PREOPEN_HALVE_MARKETS"]';
+  const lit = () => page.$$eval(card + ' button.opt.sel', bs => bs.map(b => b.textContent));
+  r.chips = await lit();
+  r.title = await page.$eval(card + ' .ttl', e => e.textContent);
+  r.below = await page.evaluate(sel => document.querySelector(sel).getBoundingClientRect().top - document.querySelector('#cardlines').getBoundingClientRect().bottom, card);
+  r.over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  if (wide === '1280') {  // a chip pressed: saved at once (the card stopped today goes on with half from the server's next look)
+    await page.click(card + ' button.opt[data-v="bnb"]');
+    await page.waitForFunction(sel => document.querySelectorAll(sel).length === 4, card + ' button.opt.sel', { timeout: 15000 });
+    r.after = await lit();
+  }
+  console.log(JSON.stringify(r));
+  await browser.close();
+})().catch(e => { console.log(JSON.stringify({ failed: e.message })); process.exit(2); });
+"""
+
+
+async def browser_check() -> None:
+    node = shutil.which("node")
+    probe = subprocess.run([node, "-e", "require('playwright')"], capture_output=True) if node else None
+    if probe is None or probe.returncode != 0:
+        print("browser check skipped (no Node Playwright)")
+        return
+    key, token = "secret-key-12345", "t" * 20
+    r = make_bot(PREOPEN_15M="on", PREOPEN_DB=":memory:", LIVE_MAX_DAILY_LOSS_USD="1000", PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_MARKETS="btc,eth,bnb,btc5,eth5",
+                 PREOPEN_LEVELS=LADDER, PREOPEN_HALVE_MARKETS="btc,eth5,btc5", WEB_CONTROL_KEY=key)
+    await r.live_prepare()
+    ctl = r.preopen = P.Controller(r)
+    now = r.market.now_ms()
+    for card, pnl in (("BTC-15M", -55.0), ("ETH-5M", -30.0), ("BNB-15M", -51.0)):
+        ctl.ledger.save(settled(card, card, now, pnl))
+    ctl.check_card_stops(now)
+    assert "已暂停" in await r.cmd_live(m.Request("/live", ["pause"], 1, 0, 1))
+    web = m.WebServer(r, 0, token)
+    web.CACHE_SECONDS = {}
+    port = await web.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = pathlib.Path(tmp, "check.js")
+            script.write_text(CHECK, encoding="utf-8")
+
+            async def look(wide: int) -> dict:
+                r.__dict__.pop("preopen_page_held", None)
+                proc = await asyncio.create_subprocess_exec(node, str(script), f"http://127.0.0.1:{port}/p/{token}/control", key, str(wide),
+                                                            stdout=asyncio.subprocess.PIPE, env={**os.environ})
+                out, _ = await asyncio.wait_for(proc.communicate(), 150)
+                seen = json.loads(out.decode().strip().splitlines()[-1])
+                assert "failed" not in seen and not seen["errors"], (wide, seen)
+                return seen
+            phone = await look(390)
+            seen = await look(1280)
+            ctl.check_card_stops(now)
+            picked = (r.config.preopen_card_halves, r.preopen is ctl, ctl.cards_halved(), ctl.cards_stopped())
+    finally:
+        await web.stop()
+        ctl.ledger.close()
+        r.store.close()
+    for page in (seen, phone):
+        today = dict(page["rows"])["今日"]
+        assert today.endswith("；每张卡各自的当日止损线 $50（今天已停 BNB 15 分钟：只停这几张，改大它的线就恢复）（今天减半 BTC 15 分钟：按约一半份数接着挂）"), today
+        assert ("\n\n开盘前预挂的 BNB 15 分钟 也不会因此恢复——" in page["ask"]
+                and "\n\n开盘前预挂的 BTC 15 分钟 今天到了自己的当日止损线，仍按约一半份数挂：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。" in page["ask"]), page["ask"]
+        assert page["head"] == "按市场设置5 张在挂 · 今天已停 1 张 · 今天减半 1 张", page["head"]
+        assert {stem: (kind, now) for stem, (kind, now, _) in page["table"].items()} == {
+            "BTC15": ("cl-row half tick", "线 $50跟所有卡已减半 10:00（线 $50） ⓘ"), "BNB15": ("cl-row stop tick", "线 $50跟所有卡已停 10:00（线 $50） ⓘ"),
+            "ETH5": ("cl-row tick", "线 $50跟所有卡再亏 $20 减半"), "BTC5": ("cl-row tick", "线 $50跟所有卡到线减半"), "ETH15": ("cl-row tick", "线 $50跟所有卡")}, page["table"]
+        colours = {stem: colour for stem, (_, _, colour) in page["table"].items()}
+        assert len({colours["BTC15"], colours["BNB15"], colours["ETH5"]}) == 3 and colours["ETH5"] == colours["ETH15"], colours
+        assert page["tip"].removesuffix("×") == ("今天亏到这张卡的当日止损线，今天剩下的场次按约一半份数挂。要今天恢复原份数：把它的线调大（大过今天已亏的 −$55.00），"
+                                                 "或选“不停这张卡”；想让它今天停：在下面“到线后减半继续的卡”里点灭它"), page["tip"]
+        assert page["chips"] == ["BTC", "BTC 5分", "ETH 5分"] and page["title"].startswith("到线后减半继续的卡当前 btc,btc5,eth5"), (page["chips"], page["title"])
+        assert page["below"] >= 0 and page["over"] <= 0, (page["below"], page["over"])
+    assert seen["after"] == ["BTC", "BNB", "BTC 5分", "ETH 5分"], seen["after"]
+    assert picked == ({"BTC-15M", "BNB-15M", "BTC-5M", "ETH-5M"}, True, ["BNB 15 分钟", "BTC 15 分钟"], []), picked
+    print("browser ok")
+
+
 async def main() -> None:
     the_settings()
     the_ladder()
@@ -616,6 +759,8 @@ async def main() -> None:
     await kept_as_placed()
     await taken_off_meanwhile()
     await the_line()
+    await the_bot()
+    await browser_check()
 
 
 asyncio.run(main())
