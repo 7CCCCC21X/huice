@@ -144,7 +144,8 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(kept["phase"], "closing", name)  # (as before: withdrawn to be quoted again as the settings say)
                     await finish(again)
                     continue
-                self.assertEqual((kept["phase"], kept.get("reason"), again.resumed, dict(again.kept)), ("active", None, 1, {}), name)
+                placed = {c["slug"]: ("side", kept["created_ms"])} if "PREOPEN_KEEP_PLACED" in after else {}  # (1.155.56: its round as placed, while it rests)
+                self.assertEqual((kept["phase"], kept.get("reason"), again.resumed, dict(again.kept)), ("active", None, 1, placed), name)
                 self.assertEqual(again.due(clock.ms), [], name)
                 self.assertEqual(api.removed, [], name)
                 self.assertEqual(api.rows[kept["orders"]["down"]["hash"]]["status"], "OPEN", name)

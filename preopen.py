@@ -5044,7 +5044,7 @@ class Controller:
         self.resumed_windows: set[str] = set()  # 1.155.50: ...of which rounds
         self.requoted_windows: set[str] = set()  # ...and which rounds those were
         # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
-        # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
+        # key -> (how: differs' "ladder" / "expiry", or "side": kept_how; the record's creation); and the windows holding one of another
         # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
         self.kept: dict[str, tuple[str, int]] = {}
         self.frozen: dict[str, set[str]] = {}
@@ -7488,7 +7488,7 @@ class Controller:
             # it rests on until it fills too or its cancel time (monitor_pair, 11-17), as it would have without this start. A
             # restart, a deploy or any setting saved withdrew it ("设置不同，撤掉后重新报价"), and a level with a fill is never
             # quoted again (supersedable): the hedge was gone for good. Taken over as it is, whatever its price, size or expiry
-            # say against the settings now (nothing kept or frozen for it: what it holds is a position, not a quote)
+            # say against the settings now (what it holds is a position, not a quote: adopt has a word of its own for one kept as placed, "side")
             return ""
         late = expires > rules[0]  # signed to stay on the book longer than the card's expiry says now; 1.154.54: an earlier one rests on
         price, shares = pair_quote(pair)
@@ -7540,8 +7540,9 @@ class Controller:
                 start_ms - self.settings.timing(key, start_ms).cancel_seconds * 1000)
 
     def kept_how(self, pair: dict) -> str:
-        """Why a pair rests as placed since this start (adopt, PREOPEN_KEEP_PLACED): "ladder" / "expiry" (differs); "" for a pair as
-        the settings say — and for another record that has taken a kept one's key since (a level quoted again)."""
+        """Why a pair rests as placed since this start (adopt, PREOPEN_KEEP_PLACED): "ladder" / "expiry" (differs), 1.155.56: "side" (on one
+        leg, of a level the ladder has no more); "" for a pair as the settings say — and for another record that has taken a kept one's key
+        since (a level quoted again)."""
         entry = self.kept.get(str(pair.get("slug") or ""))
         return entry[0] if entry is not None and entry[1] == int(pair.get("created_ms") or 0) else ""
 
@@ -7551,13 +7552,16 @@ class Controller:
         old ladder's, and the new ladder's on top of them would be neither — 43¢ × 320 kept and 43¢ × 160 beside it, or a level
         twice where the ladder moved. It is quoted as the settings say once those pairs are gone (withdrawn and verified); the
         windows listed from now on are the new ladder's from the first. 1.155.54: and one of its levels withdrawn by its card's halving
-        does not make it the settings' (own_left): it goes on with half of its own, and what was taken comes back as it was."""
+        does not make it the settings' (own_left): it goes on with half of its own, and what was taken comes back as it was. 1.155.56: so
+        does one on one leg whose level the ladder has no more ("side"), until it is withdrawn or the next start finds it filled up: the levels
+        below have moved past it (relevel), and nothing else in the round says that it was placed under another ladder."""
         held = self.frozen.get(slug)
         if not held:
             return False
         for key in held:
             pair = self.ledger.rows.get(key)
-            if pair is not None and self.kept_how(pair) == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")):
+            how = "" if pair is None else self.kept_how(pair)
+            if how == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")) or how == "side" and pair["phase"] == "active":
                 return True
         if self.own_left(slug)[0]:
             return True
@@ -7615,9 +7619,11 @@ class Controller:
                         changed[pair["slug"]] = pair
                     self.resumed += 1
                     self.resumed_windows.add(window_of(pair))
+                    if keeps and one_sided(pair) and not self.in_ladder(pair):
+                        how = "side"  # 1.155.56: on one leg, of a level the ladder has no more: its round stays as placed (frozen_window)
                     if how:
                         self.kept[str(pair["slug"])] = (how, int(pair.get("created_ms") or 0))
-                        if how == "ladder":
+                        if how != "expiry":
                             self.frozen.setdefault(window_of(pair), set()).add(str(pair["slug"]))
                     if pair.get("key"):  # the listing horizon as the records know it: the status's 发布到, and the discovery's "beyond the listing", from the start
                         self.listed_by_card[pair["key"]] = max(self.listed_by_card.get(pair["key"], 0), int(pair["start_ms"]))
@@ -7631,6 +7637,13 @@ class Controller:
         finally:  # (a record that cannot be judged stops the start, as before: what was changed before it is saved all the same)
             while changed:
                 self.keep([changed.pop(slug) for slug in list(itertools.islice(changed, ADOPT_CHUNK))])
+
+    def in_ladder(self, pair: dict) -> bool:
+        """1.155.56: whether its card's ladder has a pair's level now, at its price and whole shares: the first as the first (differs), a deeper
+        one at any deeper place (relevel)."""
+        price, shares = whole_quote(pair)
+        ladder = self.settings.levels_for(str(pair.get("key") or ""))
+        return any(float(p) == price and float(q) == shares for p, q in (ladder[1:] if int(pair.get("level") or 0) else ladder[:1]))
 
     def halved_before(self, pair: dict, keeps: bool) -> bool:
         """1.155.54: what a start reads off a record of a round still ahead that a card's halving marked (note_halved, enqueue): since when that
@@ -11336,7 +11349,7 @@ class Controller:
                     early += 1
                 if self.kept and (how := self.kept_how(p)):
                     kept_until = max(kept_until, int(p.get("start_ms") or 0))
-                    if how == "ladder":
+                    if how != "expiry":
                         kept_ladder += 1
                         kept_windows.add(window_of(p))
                     else:

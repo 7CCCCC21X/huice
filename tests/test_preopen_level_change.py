@@ -359,10 +359,54 @@ async def kept_as_placed() -> None:
             assert await d.minutes(3) == [], levels
             assert {x: {c: i for c, (_, i) in d.rests(x).items()} for x in d.rounds} == ids, levels
             assert ctl.unplaced() == (0, 0, 0.0)
+        # a level put in with the same edit is for the rounds to come: a round resting as placed gets none, the one with a fill at 47¢ neither —
+        # its other levels all have their places in the new ladder, and it is 47¢'s other side that is of another
+        for levels in ("48x20,46x40,45x50,44x60", "48x20,47x35,46x40,45x50,44x60", "46x40,45x50,44x60"):
+            ctl = await d.start(PREOPEN_LEVELS=levels)
+            assert [ctl.frozen_window(slug("btc", x)) for x in d.rounds] == [True] * 3, levels
+            assert await d.minutes(3) == [] and ctl.unplaced() == (0, 0, 0.0), levels
+            assert {x: {c: i for c, (_, i) in d.rests(x).items()} for x in d.rounds} == ids, levels
+        await d.start(PREOPEN_LEVELS=LADDER + ",44x60")  # 47¢ is in it again: nothing rests of another ladder, 44¢ comes everywhere
+        assert sorted(await d.minutes(3)) == sorted(slug("btc", x) + "#5" for x in d.rounds)
+        assert all({c: i for c, (_, i) in d.rests(x).items() if c != 44} == ids[x] for x in d.rounds)
         await d.start(PREOPEN_LEVELS="48x20,46x40,45x50", PREOPEN_KEEP_PLACED="off")
         await d.minutes(4)
         assert d.places(plain) == {49: "", 48: "#1", 46: "#2", 45: "#3"}
         assert {c: i for c, (_, i) in d.rests(at).items()} == ids[at], "47¢'s other side with them: it has a fill"
+        half = next(p for p in d.of(at) if p["price"] == "0.45") | {"shares": "25"}  # (quoted on half its size: its level's shares are what counts)
+        assert not d.ctl.in_ladder(half) and d.ctl.in_ladder(half | {"half": "50"})
+    for ladder, taken, edited in (
+            ("48x20,47x30,46x40,45x30", 47, {"PREOPEN_LEVELS": "48x20,46x40,45x30,44x60"}),  # a level of as many shares stays in it
+            (LADDER, 49, {"PREOPEN_PRICE_CENTS": "50", "PREOPEN_LEVELS": "49x10," + LADDER + ",44x60"})):  # the first, which is a deeper one now
+        async with desk(ladder, PREOPEN_KEEP_PLACED="on") as d:
+            d.take(d.rounds[0], taken, "down")
+            await d.minutes(1)
+            ids = {x: {c: i for c, (_, i) in d.rests(x).items()} for x in d.rounds}
+            ctl = await d.start(**edited)
+            assert [ctl.frozen_window(slug("btc", x)) for x in d.rounds] == [True] * 3 and await d.minutes(3) == [], taken
+            assert {x: {c: i for c, (_, i) in d.rests(x).items()} for x in d.rounds} == ids, taken
+    for how in ("filled", "withdrawn", "the website"):  # ...until 47¢'s other side is off the book: found filled by the next start, or withdrawn
+        async with desk(LADDER, rounds=1, PREOPEN_KEEP_PLACED="on") as d:
+            at, window = d.rounds[0], slug("btc", d.rounds[0])
+            d.take(at, 47, "down")
+            await d.minutes(1)
+            ctl = await d.start(PREOPEN_LEVELS="48x20,46x40,45x50,44x60")
+            assert await d.minutes(2) == [] and ctl.frozen_window(window)
+            others = sum(p["phase"] == "active" and P.window_of(p) != window for p in ctl.ledger.rows.values() if ctl.kept_how(p))
+            assert f"{others + 1} 条是价格、份数或档位不同（它们所在的 {len(d.starts)} 场保持原样、不补新档）" in ctl.status(), "47¢'s one side among them, and its round"
+            if how == "filled":
+                d.take(at, 47, "up")
+                assert await d.minutes(3) == [] and ctl.frozen_window(window)
+                ctl = await d.start()
+                assert await d.minutes(3) == [window + "#4"], "nothing rests of another ladder now"
+            elif how == "the website":
+                d.api.rows[next(p for p in d.of(at) if p["price"] == "0.47")["orders"]["up"]["hash"]]["status"] = "CANCELLED"
+                assert await d.minutes(3) == [window + "#4"]
+            else:
+                await ctl.cancel_many([p for p in ctl.ledger.rows.values() if p["phase"] == "active"], "暂停", free=True)
+                assert sorted(await d.minutes(4)) == [window, *(f"{window}#{n}" for n in range(1, 5))], "quoted again as the settings say, 47¢ alone not"
+            assert d.places(at) == {49: "", 48: "#1", 46: "#2", 45: "#3", 44: "#4"}, how
+            assert not ctl.frozen_window(window) and ctl.unplaced() == (0, 0, 0.0)
 
 
 # --- what the versions before left behind: two records of a price, both with orders -------------------------------------------------------------------------
@@ -485,6 +529,7 @@ class Dice(Desk):
     place   a deeper level an edit leaves as it was (its price, its shares, deeper still) keeps the very same orders
     all     every level of the ladder rests in every round ahead — but one that has a fill there, or a price new to it in a filled one's place
     book    what rests on the exchange is what the records say rests
+    kept    “改设置只对新挂的生效” on: a round where an order rests of a level the ladder has no more gets nothing new
     words   nothing is said to wait for its placement once everything is placed
     still   a start with nothing changed touches nothing"""
     SIZES = (20, 30, 40, 50, 60, 120)
@@ -559,6 +604,13 @@ class Dice(Desk):
             stays = bool(was and new and was[0] and new[0] and was[1] == new[1] == shares) or self.keep == "on" and not self.ctl.card_stops
             if at in ahead and stays and any(book[i] != "OPEN" for i in left):
                 self.broken.append(("place", f"{at} {price:g}×{shares:g} withdrawn, {was} → {new}"))
+
+    def of_another_ladder(self) -> set[str]:
+        """The rounds ahead where an order rests of a level the ladder has no more (none marked by the card's halving: that one has rules of its own)."""
+        first, deep = tuple(map(float, self.first)), {(float(c), float(q)) for c, q in self.deep}
+        has = lambda p: (round(P.whole_quote(p)[0] * 100, 2), P.whole_quote(p)[1]) in (deep if int(p.get("level") or 0) else {first})
+        return {slug("btc", at) for at in self.ahead() if any(p["phase"] == "active" and self.open_ids(p) and not has(p) for p in self.of(at))
+                and not any(p.get("halved") or p.get("half") or p.get("trip") for p in self.of(at))}
 
     def just_gone(self, pair: dict) -> bool:
         """Withdrawn in the last two minutes and its last reads not in: quoted again after them."""
@@ -663,7 +715,11 @@ class Dice(Desk):
             await self.saved()
             if act == "same" and (rests() != was or len(self.api.sent) != sent):
                 self.broken.append(("still", f"{len(was)} → {len(rests())}"))
-            await self.minutes(4)
+            other = self.of_another_ladder() if self.keep == "on" and not self.ctl.card_stops else set()
+            new = {name.partition("#")[0] for name in await self.minutes(4)}
+            self.done["a round as placed"] += len(other)
+            if other & new:
+                self.broken.append(("kept", f"{sorted(other & new)}"))
             if act != "keep":
                 self.after_an_edit(*marks, before)
         elif act == "fill":
@@ -725,7 +781,7 @@ async def main() -> None:
                  edited_while_paused, never_the_same_order, kept_as_placed, left_by_the_versions_before, what_is_said, cut_short):
         await part()
     done = await anything(14, 12, 12)
-    assert all(done[act] for act in ("edit", "fill", "website", "pause", "keep", "same", "half", "stopped", "lifted", "cut short")), done
+    assert all(done[act] for act in ("edit", "fill", "website", "pause", "keep", "same", "half", "stopped", "lifted", "cut short", "a round as placed")), done
 
 
 asyncio.run(main())
