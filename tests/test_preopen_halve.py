@@ -352,6 +352,13 @@ async def found_since() -> None:
     assert ctl.levels_now("BTC-15M", NIGHT[1]) == ctl.half_of("BTC-15M", NIGHT[1]) and list(ctl.levels_now("BTC-15M", NIGHT[1])) == list(KEPT)
     assert ctl.half_of("BTC-15M", NIGHT[2]) is None and ctl.half_of("ETH-15M", NIGHT[1]) is None and list(ctl.levels_now("BTC-15M", NIGHT[2])) == list(range(5))
     assert await quote_all(ctl) == (sorted(rounds("btc", NIGHT[1:2], KEPT) + rounds("btc", NIGHT[2:])), [])
+    # (said on their records: quoted since then on half, at their whole shares — tomorrow's say nothing of it)
+    marks = lambda *names: [{mark: ctl.ledger.rows[s][mark] for mark in ("trip", "half", "halved", "own") if mark in ctl.ledger.rows[s]} for s in names]
+    assert marks(*rounds("btc", NIGHT[1:2], KEPT)) == [{"trip": T}] * 3 and marks(*rounds("btc", NIGHT[2:])) == [{}] * 10
+    # (a card that stops: today's is not sent, tomorrow's is)
+    set_halves(ctl)
+    ctl.check_card_stops(clock.ms)
+    assert [ctl.line_holds({"key": "BTC-15M", "start_ms": at, "price": "0.49", "shares": "10", "orders": {}}) != "" for at in NIGHT] == [True, True, False, False]
     await finish(ctl)
     # a listing between two full scans: the card is probed for its next one as any card is — a stopped card is not asked for
     for halved in (True, False):
@@ -956,6 +963,8 @@ async def record_by_record() -> None:
         ("...by one gone by another hand", [*three, (1, {"price": "0.50"}), (1, {**taken(), "aside": "@7"}), (3, taken())], (True, {}), (True, back)),
         ("a place held by another level", [(0, rests_), (1, {**rests_, "price": "0.44"}), (3, taken()), (2, {**taken(), "price": "0.48", "aside": "@7"})], (True, {}),
          (True, {2: (D("0.48"), D(20)), 3: (D("0.46"), D(20))})),
+        ("...at the price of the one taken", [(0, rests_), (1, {**rests_, "price": "0.47", "created_ms": T + 5000, "own": True}), (2, taken()), (4, taken())], (True, {}),
+         (True, {4: (D("0.45"), D(20))})),
         ("one of the two quoted again since", [*three, (1, {**taken(), "aside": "@0"}), (1, {**rests_, "created_ms": T + 5000, "own": True}), (3, taken())],
          (True, {}), (True, {3: back[3]})),
     ]
