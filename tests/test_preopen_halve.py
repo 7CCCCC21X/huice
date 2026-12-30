@@ -11,6 +11,7 @@
 Run: python tests/test_preopen_halve.py
 """
 import asyncio
+import copy
 import dataclasses
 import json
 import os
@@ -39,6 +40,7 @@ T, NIGHT, E, EVENING, TODAY, MIDNIGHT = (CS[k] for k in ("T", "NIGHT", "E", "EVE
 LADDER = "48x10,47x20,46x20,45x20"  # under the first level's 49¢ × 10: five levels, 80 shares a side
 KEPT, GONE = (0, 2, 4), (1, 3)      # ...and its half: 49¢×10, 47¢×20, 45¢×20 — 50 of the 80
 HALF = {"PREOPEN_CARD_MAX_DAILY_LOSS_USD": "50", "PREOPEN_LEVELS": LADDER, "PREOPEN_HALVE_MARKETS": "btc"}
+KEEPS = [["0.49", "10"], ["0.47", "20"], ["0.45", "20"]]  # ...as the trip's record names it
 WORDS = ("它今天剩下的场次，每边从 80 份减到 50 份：留 49¢×10、47¢×20、45¢×20，另外 2 档撤掉（留下的单不动，排队位置还在；已有成交的档不动）。"
          "明天（北京时间 0 点以后）开场的场次照原份数")
 
@@ -67,6 +69,52 @@ def ids(ctl, names: list[str]) -> list[str]:
 
 def active(ctl) -> list[str]:
     return sorted(s for s, x in ctl.ledger.rows.items() if x["phase"] == "active")
+
+
+def rests(ctl, api, at: int, stem: str = "btc") -> str:
+    """What rests of a round, as a ladder is said (49¢×10、47¢×20) — by the records; and the exchange's book holds just that, on each side."""
+    pairs = [p for p in ctl.ledger.rows.values() if p["phase"] == "active" and P.window_of(p) == slug(stem, at)]
+    book = {r["id"]: r["status"] for r in api.rows.values()}
+    assert all(book[o["id"]] == "OPEN" for p in pairs for o in p["orders"].values()), (at, pairs)
+    mine = {o["id"] for p in ctl.ledger.rows.values() if P.window_of(p) == slug(stem, at) for o in p["orders"].values() if o.get("id")}
+    assert sum(book[i] == "OPEN" for i in mine) == 2 * len(pairs), (at, [i for i in mine if book[i] == "OPEN"])
+    return "、".join(f"{price * 100:g}¢×{shares:g}" for price, shares in sorted((P.pair_quote(p) for p in pairs), reverse=True))
+
+
+def next_start(api, clock, db: dict, rows=None, **env):
+    """A start with other settings an instant later: the records the file's, the orders the same exchange's."""
+    ctl, new, at, notes = controller(markets(NIGHT) if rows is None else rows, now=clock.ms, **{**HALF, **env}, **db)
+    new.rows, new.sent = api.rows, list(api.sent)
+    ctl.adopt()
+    return ctl, new, at, notes
+
+
+async def minutes(ctl, clock, n: int = 1) -> list[str]:
+    """The mode as it runs, a minute a step: what is due withdrawn, its final records read, the rounds looked for and quoted. What was quoted."""
+    out: list[str] = []
+    for _ in range(n):
+        if ctl.due(clock.ms):
+            await loop_until(ctl, lambda: not ctl.due(clock.ms) and not ctl.settling)
+        ctl.account_at = clock.ms
+        placed, held = await quote_all(ctl)
+        assert held == [], held
+        out += placed
+        clock.ms += 60_000
+    return out
+
+
+def lose(ctl, clock, pnl: float = -55.0, name: str = "lost", card: str = "BTC-15M") -> None:
+    ctl.ledger.save(settled(name, card, clock.ms, pnl))
+    ctl.check_card_stops(clock.ms)
+
+
+def fill(ctl, api, name: str, side: str, shares: float) -> None:
+    """A fill of one side of a level, on Predict's record and the ledger's."""
+    pair = ctl.ledger.rows[name]
+    order = pair["orders"][side]
+    order["filled"] = shares
+    api.rows[order["hash"]]["amountFilled"] = str(CS["L"].to_wei(str(shares)))
+    ctl.ledger.save(pair)
 
 
 # --- the setting: none by default; its cards; its place, its words and its value on the control page -------------------------------------
@@ -98,7 +146,7 @@ def the_settings() -> None:
     label, hint = next((label, hint) for k, label, hint in m.CONTROL_KEYS if k == "PREOPEN_HALVE_MARKETS")
     assert label == "到线后减半继续的卡" and hint.startswith("点亮的卡亏到当日止损线时不停，减半接着挂。") and "默认都不点亮" in hint, hint
     for part in ("没有线的卡，点亮了也不会减", "隔一档撤一档", "留下的单不动、排队位置还在", "撤掉后按一半份数重新挂", "已经有成交的档不动", "开场的场次照原份数",
-                 "减半以后再亏，不会再减、也不会停", "到了照样全停"):
+                 "减半以后再亏，不会再减、也不会停", "到了照样全停", "撤掉的档重新挂；按一半挂着的撤掉后按原份数重新挂，快开场的不动"):
         assert part in hint, part
     form = m.CONTROL_FORMS["PREOPEN_HALVE_MARKETS"]
     assert form["kind"] == "multi" and form["group"] == "预挂" and form["none"] == "none" and form["options"] is m.CONTROL_FORMS["PREOPEN_MARKETS"]["options"], form
@@ -106,7 +154,7 @@ def the_settings() -> None:
     own = next(hint for k, _, hint in m.CONTROL_KEYS if k == "PREOPEN_BTC5_MAX_DAILY_LOSS_USD")
     assert "在“到线后减半继续的卡”里点亮了它的话，到线不停、减半接着挂（1.155.54）" in own, own
     line = next(hint for k, _, hint in m.CONTROL_KEYS if k == "PREOPEN_CARD_MAX_DAILY_LOSS_USD")
-    assert "在下面“到线后减半继续的卡”里点亮它（1.155.54）" in line, line
+    assert "在下面“到线后减半继续的卡”里点亮它——那张卡过了线还会接着亏，这条线就不再是它一天的上限（1.155.54）。" in line, line
     rows = {x["card"]: x for x in m.preopen_card_line_rows(m.Config.from_env({**base, "PREOPEN_HALVE_MARKETS": "btc5"}))}
     assert len(rows) == 29 and [k for k, x in rows.items() if x["half"]] == ["BTC-5M"], [k for k, x in rows.items() if x["half"]]
 
@@ -134,6 +182,28 @@ def the_ladder() -> None:
     assert say(P.half_ladder(lad((49, 300), (48, 3)))) == "49¢×150、48¢×3" and say(P.half_ladder(lad((49, 10), (47, 200)))) == "49¢×5、47¢×100"
     assert say(P.half_ladder(lad((49, 3)))) == "49¢×3" and say(P.half_ladder(lad((49, 5)))) == "49¢×3" and say(P.half_ladder(lad((1, 150)))) == "1¢×100"
     assert P.half_ladder({}) == {} and P.half_shares("0.49", "30") == 15 and P.half_shares(0.0, 30) == 30
+    # ...and with what was kept as the card went on half (stay), its ladder changed since: those levels, as long as they make a half — a level put
+    # in above, below or between, taken out or changed moves none of the others
+    five = lad((49, 10), (48, 10), (47, 20), (46, 20), (45, 20))
+    stay = list(P.half_ladder(five).values())
+    kind = lambda ladder, kept=stay: say(P.half_ladder(ladder, kept))
+    assert kind(five) == say(P.half_ladder(five)) == "49¢×10、47¢×20、45¢×20"
+    for ladder in (lad((49, 10), (48, 10), (47, 20), (46, 20), (45, 20), (44, 20)), lad((49, 10), (48, 10), (48.5, 5), (47, 20), (46, 20), (45, 20)),
+                   lad((49, 10), (47, 20), (46, 25), (45, 20)), lad((49, 10), (48, 12), (47, 20), (46, 25), (45, 20)), lad((49, 10), (48, 14), (47, 20), (46, 20), (45, 20), (44, 72))):
+        assert kind(ladder) == "49¢×10、47¢×20、45¢×20", (say(ladder), kind(ladder))
+    assert list(P.half_ladder(lad((49, 10), (48, 10), (48.5, 5), (47, 20), (46, 20), (45, 20)), stay)) == [0, 3, 5]  # (by the level, wherever it stands now)
+    # ...a level is its price with its size: one changed is another level (what is left makes a half still: 30 of 85)
+    assert kind(lad((49, 10), (48, 10), (47, 25), (46, 20), (45, 20))) == "49¢×10、45¢×20"
+    # ...where they make none any longer (30 of 100), others join them from the first down, while that brings it nearer
+    assert kind(lad((49, 10), (48, 10), (47, 40), (46, 20), (45, 20))) == "49¢×10、48¢×10、45¢×20"
+    assert kind(five, [(D("0.49"), D(10))]) == "49¢×10、48¢×10、47¢×20" and kind(five, [(D("0.45"), D(20))]) == "49¢×10、48¢×10、45¢×20"
+    # ...and where that makes none either, or they are too many by now, the half is worked out anew: every second one, or each at half its shares
+    assert kind(lad((49, 10), (47, 20), (46, 20), (45, 20))) == "49¢×10、46¢×20"  # (50 of the 70 left)
+    assert kind(lad((49, 10), (48, 30), (47, 30), (46, 30), (45, 400)), [(D("0.49"), D(10))]) == "49¢×5、48¢×15、47¢×15、46¢×15、45¢×200"
+    assert kind(five, list(five.values())) == kind(five, [(D("0.30"), D(10))]) == "49¢×10、47¢×20、45¢×20"  # (all of them, or none: no half to go by)
+    # ...and each at half its shares stays that, whatever levels are put in (stay: nothing kept whole)
+    assert kind(lad((49, 30), (48, 120), (47, 150)), []) == "49¢×15、48¢×60、47¢×75" and kind(five, []) == "49¢×5、48¢×5、47¢×10、46¢×10、45¢×10"
+    assert say(P.half_ladder(lad((49, 30), (48, 120), (47, 150)))) == "49¢×30、47¢×150", "...where the walk alone would keep two of them whole"
     # any ladder: the first level always stays, what is kept is as it was — and so near half at every depth (what fills, fills from the top)
     dice = random.Random(54)
     whole = 0
@@ -177,7 +247,7 @@ async def goes_on_with_half() -> None:
     assert active(ctl) == sorted(rounds("btc", today, KEPT) + rounds("btc", NIGHT[2:]) + rounds("eth", NIGHT)), active(ctl)
     assert all(first[s] == ids(ctl, [s]) for s in active(ctl)), "what stays was never touched: the same orders, their places in the queue"
     assert all(rows[s].get("free") and not P.counts_against(rows[s]) for s in rounds("btc", today, GONE)), "free: none of the window's attempts used up"
-    trip = {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True}}
+    trip = {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True, "since": T, "keep": KEEPS}}
     assert ctl.card_stops == trip and ctl.ledger.kept(P.CARD_STOP_KEY) == trip and ctl.card_stop_until == {} and ctl.card_half["BTC-15M"][0] == MIDNIGHT
     assert notes == [half_note("BTC 15 分钟", "−$55.00", "$50", WORDS, how_all("BTC 15 分钟", "$55"))], notes
     assert ctl.owner.note_keys == [f"preopen:card:half:BTC-15M:{T}"], ctl.owner.note_keys
@@ -317,7 +387,7 @@ async def on_its_way() -> None:
     api.before = trip
     c = candidates(ctl, clock, "btc", NIGHT[0])
     assert await ctl.place_pair(c[1]) == "" and api.sent == [] and c[1]["slug"] not in ctl.ledger.rows
-    assert ctl.error.endswith("BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一档不挂"), ctl.error
+    assert ctl.error.endswith("BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一单超出一半的份数"), ctl.error
     await finish(ctl)
     # ...a level of the half is sent whatever is reached meanwhile
     ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
@@ -339,7 +409,7 @@ async def on_its_way() -> None:
     assert await ctl.place_pair(c[3]) == "" and len(api.sent) == 2
     pair = ctl.ledger.rows[c[3]["slug"]]
     assert sorted(api.removed) == ids(ctl, [c[3]["slug"]]) and pair["phase"] != "active" and pair.get("free") and not P.counts_against(pair), (api.removed, pair["phase"])
-    assert pair["reason"] == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一档不挂", pair["reason"]
+    assert pair["reason"] == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一单超出一半的份数", pair["reason"]
     await finish(ctl)
     # ...real trading paused instead as both are out, or one side not confirmed as the line is reached: the withdrawal says that, not the line
     for paused in (True, False):
@@ -363,6 +433,67 @@ async def on_its_way() -> None:
         await finish(ctl)
 
 
+# --- ...the line raised with one at half its shares on its way: not sent, quoted whole instead; and a round's levels are withdrawn together -------------
+async def lifted_on_its_way() -> None:
+    env = {**HALF, "PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
+    ctl, api, clock, notes = controller(markets(EVENING), now=E, **env)
+    api.unlisted = {slug("btc", EVENING[3])}
+    await quote_all(ctl)
+    lose(ctl, clock)
+    await minutes(ctl, clock, 3)
+    assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15", "49¢×15", ""]
+    api.unlisted, ctl.account_at = set(), clock.ms
+    ctl.full_scan_ms = 0
+    await ctl.discover()
+    _, name, c = ctl.queue.get_nowait()
+    assert name == slug("btc", EVENING[3]) and (c["shares"], c["half"]) == ("15", "30") and c["trip"] == ctl.card_half["BTC-15M"][2] and "own" not in c
+    set_lines(ctl, 60)
+    ctl.check_card_stops(clock.ms)
+    sent = len(api.sent)
+    assert await ctl.place_pair(c) == "" and len(api.sent) == sent and name not in ctl.ledger.rows
+    # ...lifted between its two orders: withdrawn as soon as both are out, for the reason it is — and told whole on its record
+    ctl.queued.discard(name)
+    real = api.create_order
+
+    async def create_order(body):
+        answer = await real(body)
+        if len(api.sent) == sent + 2:
+            set_lines(ctl, 70)
+            ctl.check_card_stops(clock.ms)
+        return answer
+    lose(ctl, clock, -5.0, "s2")
+    assert ctl.cards_halved() == ["BTC 15 分钟"]
+    ctl.full_scan_ms = 0
+    await ctl.discover()
+    _, name, c = ctl.queue.get_nowait()
+    api.create_order = create_order
+    assert await ctl.place_pair(c) == "" and len(api.sent) == sent + 2 and ctl.cards_halved() == []
+    pair = ctl.ledger.rows[name]
+    assert pair["phase"] != "active" and pair.get("free") and pair["reason"] == "BTC 15 分钟今天的减半已解除：这一档按原来的份数重新挂" and pair["halved"]["since"] == 0, pair
+    api.create_order = real
+    ctl.queued.discard(name)
+    clock.ms += 60_000
+    await minutes(ctl, clock, 3)
+    assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×30"] * 3
+    await finish(ctl)
+
+
+async def a_round_at_once() -> None:
+    evening = markets(EVENING)
+    for batch, first in ((1, 2), (2, 2), (3, 4), (4, 4), (99, 8)):
+        ctl, api, clock, notes = controller(evening, now=E, **HALF)
+        await quote_all(ctl)
+        lose(ctl, clock)
+        ctl.card_stop_batch = lambda: batch
+        due = [p["slug"] for p in ctl.due(clock.ms)]
+        assert sorted(due) == rounds("btc", EVENING[:first // 2], GONE) and ctl.portion == set(due), (batch, due)
+        # (a card that stops is taken a portion at a time as ever)
+        set_halves(ctl)
+        ctl.check_card_stops(clock.ms)
+        assert len(ctl.due(clock.ms)) == min(batch, 20), batch
+        await finish(ctl)
+
+
 # --- a level with a fill stays: its other side makes the round whole --------------------------------------------------------------------------
 async def a_fill_stays() -> None:
     ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
@@ -383,7 +514,7 @@ async def a_fill_stays() -> None:
 # --- a single level: withdrawn and quoted again at half its shares, where there is the time ------------------------------------------------------
 async def a_single_level() -> None:
     env = {"PREOPEN_CARD_MAX_DAILY_LOSS_USD": "50", "PREOPEN_SHARES": "30", "PREOPEN_HALVE_MARKETS": "btc"}
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as aside:
         db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
         ctl, api, clock, notes = controller(markets(NIGHT), **env, **db)
         cut = ctl.settings.timing("BTC-15M").entry_cutoff * 1000
@@ -402,7 +533,7 @@ async def a_single_level() -> None:
         clock.ms += 1
         assert [p["slug"] for p in ctl.due(clock.ms)] == [slug("btc", NIGHT[1])]
         old = ctl.ledger.rows[slug("btc", NIGHT[0])]
-        assert ctl.line_holds(old, resting=True) == "" and ctl.line_holds(old) == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一档不挂", "none at 30 shares is sent now"
+        assert ctl.line_holds(old, resting=True) == "" and ctl.line_holds(old) == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一单超出一半的份数", "none at 30 shares is sent now"
         await loop_until(ctl, lambda: len(api.removed) >= 2)
         assert sorted(api.removed) == ids(ctl, [slug("btc", NIGHT[1])]) and ctl.ledger.rows[slug("btc", NIGHT[0])]["phase"] == "active"
         assert ctl.unplaced()[:2] == (1, 1), "waiting to be quoted again, said so"
@@ -413,42 +544,70 @@ async def a_single_level() -> None:
         assert P.pair_quote(pair) == (0.49, 15.0) and pair["phase"] == "active" and [b["data"]["order"]["takerAmount"] for b in api.sent[-2:]] == [str(CS["L"].to_wei(15))] * 2
         assert ctl.due(clock.ms) == [] and ctl.unplaced() == (0, 0, 0.0) and "每边 15 份，原来 30 份" in ctl.card_loss_text(), ctl.card_loss_text()
         # the way out (a deploy): on half still, the pairs taken over as they rest — at 15 shares, at 30, tomorrow's at 30: nothing withdrawn
-        resting = {s: ids(ctl, [s]) for s in active(ctl)}
-        assert len(resting) == 8
+        resting, book, sent = {s: ids(ctl, [s]) for s in active(ctl)}, copy.deepcopy(api.rows), list(api.sent)
+        assert len(resting) == 8 and pair["half"] == "30" and pair["trip"] == T and not pair.get("own"), pair
         await finish(ctl)
+        half = {"STATE_DB": str(pathlib.Path(shutil.copytree(folder, pathlib.Path(aside) / "half")) / "state.sqlite3")}  # (the records now, for the starts further down)
         ctl, api, clock2, notes = controller(markets(NIGHT), now=clock.ms, **env, **db)
         assert ctl.cards_halved() == ["BTC 15 分钟"] and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "" == ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[0])])
         ctl.adopt()
         assert {s: ids(ctl, [s]) for s in active(ctl)} == resting and ctl.kept == {} and ctl.frozen == {}
         ctl.check_card_stops(clock2.ms)
         assert notes == [] and ctl.due(clock2.ms) == [] and ctl.wanted_levels(slug("btc", NIGHT[1]), NIGHT[1], {}, {"pending": 0}, "BTC-15M") == []
-        # ...its line raised past the loss: full size again — for what is quoted from now on; the pair at 15 rests as it is
+        # ...its line raised past the loss: the whole size again — of what is quoted from now on, and of the pair at 15: it makes room for 30
         set_lines(ctl, 60)
         ctl.check_card_stops(clock2.ms)
-        assert ctl.card_stops == {} and ctl.card_half == {} and ctl.due(clock2.ms) == [] and list(ctl.levels_now("BTC-15M", NIGHT[1]).values())[0][1] == 30
-        assert notes == ["▶️ 开盘前预挂：BTC 15 分钟的止损已解除——这张卡的当日止损线现在是 $60，它今天预挂已结算 −$55.00；恢复原来的份数（今天已经按一半重新挂上的"
-                         "场次不动），撤掉还没重新挂的，场次还没到“距开场不足几秒不再新挂”的会重新挂。这张卡今天再亏到 −$60.00 会再减半"], notes
-        assert await quote_all(ctl) == ([], []) and P.pair_quote(ctl.ledger.rows[slug("btc", NIGHT[1])]) == (0.49, 15.0)
+        assert ctl.card_stops == {} and ctl.card_half == {} and list(ctl.levels_now("BTC-15M", NIGHT[1]).values())[0][1] == 30
+        lifted = ("▶️ 开盘前预挂：BTC 15 分钟的止损已解除——这张卡的当日止损线现在是 $60，它今天预挂已结算 −$55.00；恢复原来的份数：今天按一半挂着的，撤掉后按原来的"
+                  f"份数重新挂（要两三分钟，重新排队；{again} 分钟内开场的、已有成交的不动）。这张卡今天再亏到 −$60.00 会再减半")
+        assert notes == [lifted], notes
+        ahead = lambda: [p["slug"] for p in ctl.due(clock2.ms) if int(p["start_ms"]) >= NIGHT[1]]  # (23:30's have come to their cancel time by then)
+        clock2.ms = NIGHT[1] - near + 1  # (no time to quote it again: it rests on at 15)
+        assert ahead() == [] and ctl.line_holds(ctl.ledger.rows[slug("btc", NIGHT[1])]) == ""
+        clock2.ms = NIGHT[1] - near
+        assert ahead() == [slug("btc", NIGHT[1])], "the pair at 15 alone: tomorrow's are whole"
+        assert ctl.line_holds(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "BTC 15 分钟今天的减半已解除：这一档按原来的份数重新挂"
+        api.rows, api.sent = copy.deepcopy(book), list(sent)
+        await loop_until(ctl, lambda: set(resting[slug("btc", NIGHT[1])]) <= set(api.removed))
+        assert ctl.ledger.rows[slug("btc", NIGHT[1])]["halved"] == {"since": 0, "ms": clock2.ms, "back": "15"} and "halved" not in ctl.ledger.rows[slug("btc", NIGHT[0])]
+        clock2.ms += 1
+        await read_back(ctl, clock2)
+        assert await quote_all(ctl) == ([slug("btc", NIGHT[1])], []) and rests(ctl, api, NIGHT[1]) == "49¢×30" and ahead() == []
+        pair = ctl.ledger.rows[slug("btc", NIGHT[1])]
+        assert not any(mark in pair for mark in ("half", "halved", "trip", "own")) and not ctl.half_over(pair) and ctl.unplaced() == (0, 0, 0.0), pair
+        # ...and at the new line on half again: no time for it by now, 23:45 rests on whole
+        lose(ctl, clock2, -5.0, "s2")
+        assert ctl.cards_halved() == ["BTC 15 分钟"] and clock2.ms > NIGHT[1] - near and ahead() == [] and rests(ctl, api, NIGHT[1]) == "49¢×30"
         await finish(ctl)
         # ...a start with another size, or another price: neither the whole of it nor its half — as after any change of the ladder
         for other in ({"PREOPEN_SHARES": "40"}, {"PREOPEN_PRICE_CENTS": "48"}):
-            ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, **other}, **db)
+            ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, **other}, **half)
             ctl.check_card_stops(clock3.ms)
             assert ctl.half_of("BTC-15M", NIGHT[1]) == {0: (P.D(other.get("PREOPEN_PRICE_CENTS", "49")) / 100, P.D(other.get("PREOPEN_SHARES", "30")) / 2)}, (other, ctl.card_half)
             assert ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder", other
             await finish(ctl)
-        # ...and the next start, half its size no more: at 15 shares it is not as the settings say
-        ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "60"}, **db)
+        # ...and a start with its line raised meanwhile (saved while the bot was down): taken over at 15 as it rests, and withdrawn for the whole
+        # from the first look on
+        ctl, new, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "60"}, **half)
+        new.rows, new.sent = book, list(sent)
+        ctl.adopt()
+        assert ctl.cards_halved() == ["BTC 15 分钟"] and ctl.due(clock3.ms) == [], "on half till the lines are judged"
         ctl.check_card_stops(clock3.ms)
-        assert ctl.card_stops == {} and ctl.differs(ctl.ledger.rows[slug("btc", NIGHT[1])]) == "ladder"
+        assert ctl.card_stops == {} and notes == [lifted] and [p["slug"] for p in ctl.due(clock3.ms)] == [slug("btc", NIGHT[1])]
+        assert set(await minutes(ctl, clock3, 3)) == {slug("btc", NIGHT[1])} and rests(ctl, new, NIGHT[1]) == rests(ctl, new, NIGHT[2]) == "49¢×30"
         await finish(ctl)
-    # each level at Predict's smallest order already: nothing to halve — said, and left as it is
+    # each level at Predict's smallest order already: nothing to halve — said so, left as it is, and named on half nowhere
     ctl, api, clock, notes = controller(markets(NIGHT), **{**env, "PREOPEN_SHARES": "3"})
     await quote_all(ctl)
-    ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -55.0))
+    lose(ctl, clock)
+    assert notes == ["🌗 开盘前预挂：BTC 15 分钟今天预挂已结算 −$55.00，到了这张卡的当日止损线 $50——按你选的“减半继续”，它每档已经是 Predict 收的最小份数（每边 3 份），"
+                     "没法再减，今天照原样挂；别的卡照常。想让它今天停：在“到线后减半继续的卡”里点灭它。"], notes
+    assert ctl.due(clock.ms) == [] and ctl.cards_halved() == [] == ctl.cards_stopped() and not ctl.halvable("BTC-15M") and ctl.halvable("ETH-15M") is False
+    assert ctl.card_day()["stops"]["BTC-15M"]["half"] == "least" and "；每边 3 份，已经是最小份数，没减）" in ctl.card_loss_text(), ctl.card_loss_text()
+    set_lines(ctl, 60)
     ctl.check_card_stops(clock.ms)
-    assert notes == [half_note("BTC 15 分钟", "−$55.00", "$50", "它每档已经是 Predict 收的最小份数（每边 3 份），没法再减，今天照原样挂", how_all("BTC 15 分钟", "$55"))], notes
-    assert ctl.due(clock.ms) == [] and ctl.cards_halved() == ["BTC 15 分钟"]
+    assert notes[1:] == ["▶️ 开盘前预挂：BTC 15 分钟的止损已解除——这张卡的当日止损线现在是 $60，它今天预挂已结算 −$55.00；它本来就没减（每档已经是最小份数），照原样挂。"
+                         "这张卡今天再亏到 −$60.00 会再减半"] and ctl.due(clock.ms) == [], notes[1:]
     await finish(ctl)
 
 
@@ -465,7 +624,8 @@ async def across_a_restart() -> None:
         assert len(resting) == 40 - 4
         await finish(ctl)
         again, api, clock2, notes = controller(markets(NIGHT), now=clock.ms, **HALF, **db)
-        assert again.card_stops == {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True}} and list(again.card_half["BTC-15M"][1]) == list(KEPT)
+        assert again.card_stops == {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True, "since": T, "keep": KEEPS}}
+        assert again.card_half["BTC-15M"] == (MIDNIGHT, P.half_ladder(dict(enumerate(again.settings.levels_for("BTC-15M")))), T) and list(again.card_half["BTC-15M"][1]) == list(KEPT)
         again.adopt()
         again.check_card_stops(clock2.ms)
         assert {s: ids(again, [s]) for s in active(again)} == resting and notes == [] and again.due(clock2.ms) == []
@@ -493,7 +653,8 @@ async def picked_and_let_go() -> None:
     clock.ms += 60_000
     set_halves(ctl, "BTC-15M")
     ctl.check_card_stops(clock.ms)
-    assert ctl.card_stops == {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True}} and ctl.ledger.kept(P.CARD_STOP_KEY) == ctl.card_stops
+    assert ctl.card_stops == {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True, "since": clock.ms, "keep": KEEPS}}, ctl.card_stops
+    assert ctl.ledger.kept(P.CARD_STOP_KEY) == ctl.card_stops
     assert notes[1:] == [f"🌗 开盘前预挂：BTC 15 分钟改成“减半继续”——它今天 23:20 到了当日止损线 $50，本来停到明天；现在{WORDS}。"], notes[1:]
     assert ctl.owner.note_keys[-1] == f"preopen:card:half:BTC-15M:{clock.ms}" and sorted(p["slug"] for p in ctl.due(clock.ms)) == rounds("btc", today, GONE)
     ctl.check_card_stops(clock.ms + 500)
@@ -527,7 +688,7 @@ async def lifted() -> None:
     # raised, not past the loss: on half still, at the new line — said again
     set_lines(ctl, 52)
     ctl.check_card_stops(clock.ms)
-    assert ctl.card_stops["BTC-15M"] == {"day": TODAY, "line": 52.0, "pnl": -55.0, "at": clock.ms, "half": True} and notes[1:] == [
+    assert ctl.card_stops["BTC-15M"] == {"day": TODAY, "line": 52.0, "pnl": -55.0, "at": clock.ms, "half": True, "since": T, "keep": KEEPS} and notes[1:] == [
         half_note("BTC 15 分钟", "−$55.00", "$52", WORDS, how_all("BTC 15 分钟", "$55"))], notes[1:]
     assert await quote_all(ctl) == ([], [])
     # past it: the levels withdrawn are quoted again
@@ -570,66 +731,234 @@ async def the_next_day() -> None:
     await finish(ctl)
 
 
-# --- rounds kept as placed under another ladder (PREOPEN_KEEP_PLACED): the half of their own levels ----------------------------------------------------
-async def kept_as_placed() -> None:
-    def next_start(api, clock, db, **env):
-        """A start with other settings: the resting orders the same exchange's (the rows and ids of the one before)."""
-        ctl, new, at, notes = controller(markets(NIGHT), now=clock.ms, **{**HALF, "PREOPEN_KEEP_PLACED": "on", **env}, **db)
-        new.rows, new.sent = api.rows, list(api.sent)
-        ctl.adopt()
-        return ctl, new, at, notes
+# --- rounds kept as placed under another ladder (PREOPEN_KEEP_PLACED): halved by their own levels, once, and their own come back -------------------------
+KEEP = {"PREOPEN_KEEP_PLACED": "on"}
 
+
+async def kept_as_placed() -> None:
     with tempfile.TemporaryDirectory() as folder:
         db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
         ctl, api, clock, notes = controller(markets(NIGHT), **HALF, **db)
         api.unlisted = {slug("btc", NIGHT[1])}  # (23:45 is listed after the ladder has changed)
         await quote_all(ctl)
         await finish(ctl)
-        ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40")
-        old = rounds("btc", NIGHT[:1])
+        ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+        old, near, far = rounds("btc", NIGHT[:1]), slug("btc", NIGHT[0]), slug("btc", NIGHT[2])
         assert [ctl.kept_how(ctl.ledger.rows[s]) for s in old] == ["", *["ladder"] * 4], old  # (the first level is the settings' still)
-        assert ctl.frozen_window(slug("btc", NIGHT[0])) and len(active(ctl)) == 35
-        ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -55.0))
-        # the settings' half is 49¢×10 and 44¢×40; the round placed as it was keeps the half of what it has
-        assert P.ladder_words(ctl.half_levels("BTC-15M")) == "49¢×10、44¢×40", P.ladder_words(ctl.half_levels("BTC-15M"))
-        await loop_until(ctl, lambda: len(api.removed) >= 4 and len(notes) == 1)
+        assert ctl.frozen_window(near) and ctl.frozen_window(far) and len(active(ctl)) == 35
+        first = {s: ids(ctl, [s]) for s in active(ctl)}
+        # the settings' half is 49¢×10 and 44¢×40; a round placed as it was keeps the half of what it has — 00:00's, tomorrow's, all of it
+        lose(ctl, clock)
+        assert P.ladder_words(ctl.half_levels("BTC-15M")) == "49¢×10、44¢×40" and ctl.own_rounds("BTC-15M") == [near]
+        assert notes == [half_note("BTC 15 分钟", "−$55.00", "$50", "它今天剩下的场次，每边从 80 份减到 50 份：留 49¢×10、44¢×40，另外 1 档撤掉（留下的单不动，排队位置还在；"
+                                   "已有成交的档不动）。其中 1 场是按旧设置挂的，照它们自己的档位减半。明天（北京时间 0 点以后）开场的场次照原份数", how_all("BTC 15 分钟", "$55"))], notes
+        await loop_until(ctl, lambda: len(api.removed) >= 4)
         assert sorted(api.removed) == ids(ctl, rounds("btc", NIGHT[:1], GONE)), (api.removed, ids(ctl, rounds("btc", NIGHT[:1], GONE)))
-        assert ctl.half_window(slug("btc", NIGHT[0])) == P.half_ladder({0: ("0.49", 10), 1: ("0.48", 10), 2: ("0.47", 20), 3: ("0.46", 20), 4: ("0.45", 20)})
-        assert set(rounds("btc", NIGHT[:1], KEPT)) <= set(active(ctl)) and ctl.due(clock.ms) == []
+        assert ctl.half_window(near) == {0.49: 10, 0.47: 20, 0.45: 20} and rests(ctl, api, NIGHT[0]) == "49¢×10、47¢×20、45¢×20"
+        assert rests(ctl, api, NIGHT[2]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20" and ctl.due(clock.ms) == []
+        assert [ctl.ledger.rows[s]["halved"] for s in rounds("btc", NIGHT[:1], GONE)] == [{"since": T, "ms": T, "back": "0", "own": True}] * 2
         # 23:45, listed since: the settings' half
-        assert await quote_all(ctl) == (rounds("btc", NIGHT[1:2], (0, 2)), [])
-        assert [P.pair_quote(ctl.ledger.rows[s]) for s in rounds("btc", NIGHT[1:2], (0, 2))] == [(0.49, 10.0), (0.44, 40.0)]
+        assert await quote_all(ctl) == (rounds("btc", NIGHT[1:2], (0, 2)), []) and rests(ctl, api, NIGHT[1]) == "49¢×10、44¢×40"
+        assert [ctl.ledger.rows[s].get("trip") for s in rounds("btc", NIGHT[1:2], (0, 2))] == [T, T]
         await read_back(ctl, clock)
-        resting = {s: ids(ctl, [s]) for s in active(ctl)}
+        assert ctl.frozen_window(near) and ctl.round_levels(near, "BTC-15M", NIGHT[0]) == {} and ctl.unplaced() == (0, 0, 0.0) and await quote_all(ctl) == ([], [])
         await finish(ctl)
-        # another start: the levels withdrawn are among the round's records — no half of the half
-        ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40")
+        # another start, and one with another ladder still: the round rests as it was halved — no half of the half, nothing put on top of it
+        for ladder in ("48x30,44x40", "48x30,47x5,43x60"):
+            ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS=ladder, **KEEP)
+            ctl.check_card_stops(clock.ms)
+            assert ctl.halved_rounds == {near: T, slug("btc", NIGHT[1]): T} and ctl.due(clock.ms) == [] and notes == [], (ladder, ctl.halved_rounds)
+            assert await quote_all(ctl) == ([], []) and rests(ctl, api, NIGHT[0]) == "49¢×10、47¢×20、45¢×20" and rests(ctl, api, NIGHT[1]) == "49¢×10、44¢×40"
+            assert all(first[s] == ids(ctl, [s]) for s in rounds("btc", NIGHT[:1], KEPT)), "the very orders of the first start"
+            if ladder == "48x30,44x40":
+                await finish(ctl)
+        # its line raised: the two levels the halving took come back, at the prices and sizes of their own ladder; 23:45's, never quoted, do not (nothing
+        # says what they were) — each of them the old ladder's still (own), the next start's too
+        set_lines(ctl, 60)
         ctl.check_card_stops(clock.ms)
-        assert {s: ids(ctl, [s]) for s in active(ctl)} == resting and ctl.due(clock.ms) == [] and notes == []
-        assert await quote_all(ctl) == ([], [])
-        assert set(ctl.half_windows) == {slug("btc", NIGHT[0])}  # (looked at twice a second: worked out once)
+        assert ctl.unplaced() == (1, 2, 2 * (0.48 * 10 + 0.46 * 20)), ctl.unplaced()
+        assert await quote_all(ctl) == (rounds("btc", NIGHT[:1], GONE), []) and rests(ctl, api, NIGHT[0]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"
+        assert rests(ctl, api, NIGHT[1]) == "49¢×10、44¢×40" and ctl.unplaced() == (0, 0, 0.0) and ctl.due(clock.ms) == []
+        back = [ctl.ledger.rows[s] for s in rounds("btc", NIGHT[:1], GONE)]
+        assert all(x["own"] is True and "half" not in x and "trip" not in x and ctl.kept_how(x) == "ladder" for x in back), back
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, PREOPEN_LEVELS="48x30,44x40", **KEEP, PREOPEN_CARD_MAX_DAILY_LOSS_USD="60")
+        ctl.check_card_stops(clock.ms)
+        assert ctl.frozen_window(near) and ctl.due(clock.ms) == []
+        # (23:45's is the ladder it was quoted by again: the settings', the level it never had quoted now)
+        assert await quote_all(ctl) == (rounds("btc", NIGHT[1:2], [1]), []) and rests(ctl, api, NIGHT[1]) == "49¢×10、48¢×30、44¢×40"
+        assert rests(ctl, api, NIGHT[0]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"
+        # ...and at the new line: half of its own again, the same three; the other start's mark says no other trip's
+        lose(ctl, clock, -10.0, "s2")
+        assert [p["slug"] for p in ctl.due(clock.ms)] == rounds("btc", NIGHT[:1], GONE) + rounds("btc", NIGHT[1:2], [1]) and ctl.card_half["BTC-15M"][2] == clock.ms > T
+        await loop_until(ctl, lambda: len(api.removed) >= 6)
+        assert [rests(ctl, api, at) for at in NIGHT[:2]] == ["49¢×10、47¢×20、45¢×20", "49¢×10、44¢×40"]
+        # a new day: the day's rounds are not kept in memory for good
+        assert set(ctl.half_windows) >= {near}
         clock.ms = bj(10, 0, 0, 1)
         ctl.check_card_stops(clock.ms)
-        assert ctl.half_windows == {}, "the day's rounds are not kept in memory for good"
+        assert ctl.half_windows == {} == ctl.card_half
         await finish(ctl)
-    # a round of one level, kept as placed at 30 shares where the settings say 20 now: whole levels make no half of it — withdrawn whole, and
-    # (nothing of the old ladder left in it) quoted again as the settings' half says; one with no time for that rests as it is
+
+
+# --- ...one whose ladder is changed once it is on half; one of a level alone; one with a fill -----------------------------------------------------------
+async def kept_and_changed_since() -> None:
+    evening = markets(EVENING)
     with tempfile.TemporaryDirectory() as folder:
         db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
-        one = {"PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
-        ctl, api, clock, notes = controller(markets(NIGHT), **{**HALF, **one}, **db)
+        ctl, api, clock, notes = controller(evening, now=E, **HALF, **KEEP, **db)
+        await quote_all(ctl)
+        lose(ctl, clock)
+        assert await minutes(ctl, clock, 3) == [] and all(rests(ctl, api, at) == "49¢×10、47¢×20、45¢×20" for at in EVENING[1:])
+        kept = {s: ids(ctl, [s]) for s in active(ctl) if s.startswith("btc")}
+        await finish(ctl)
+        # one level alone from now on, three times the size: what rests goes on as it was halved, never larger — through that start and another
+        for _ in range(2):
+            ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="", PREOPEN_SHARES="150", **KEEP)
+            ctl.check_card_stops(clock.ms)
+            assert notes == [] and P.ladder_words(ctl.half_levels("BTC-15M")) == "49¢×75"  # (no half of whole levels in it)
+            assert await minutes(ctl, clock, 3) == [] and all(rests(ctl, api, at) == "49¢×10、47¢×20、45¢×20" for at in EVENING[1:])
+            assert all(ids(ctl, [s]) == kept[s] for s in active(ctl) if s.startswith("btc"))
+            await finish(ctl)
+    # a level alone, 30 shares, kept as placed where the settings say 20 now: withdrawn, and quoted again at 15 — half of its own, not of theirs
+    with tempfile.TemporaryDirectory() as folder:
+        db, one = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
+        ctl, api, clock, notes = controller(evening, now=E, **{**HALF, **one}, **db)
         await quote_all(ctl)
         await finish(ctl)
-        clock.ms = NIGHT[0] - ctl.settings.timing("BTC-15M").entry_cutoff * 1000 - P.HALF_AGAIN_MS + 1000
-        ctl, api, clock, notes = next_start(api, clock, db, **{**one, "PREOPEN_SHARES": "20"})
-        ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -55.0))
+        one["PREOPEN_SHARES"] = "20"
+        ctl, api, clock, notes = next_start(api, clock, db, evening, **one, **KEEP)
+        clock.ms = EVENING[0] - ctl.settings.timing("BTC-15M").entry_cutoff * 1000 - P.HALF_AGAIN_MS + 1000  # (22:30's has no time left for it)
+        lose(ctl, clock)
+        assert notes[0].count("其中 4 场是按旧设置挂的，照它们自己的档位减半。") == 1, notes
+        assert [p["slug"] for p in ctl.due(clock.ms)] == rounds("btc", EVENING[1:], [0]) and ctl.half_window(slug("btc", EVENING[1])) == {0.49: 15}
+        assert set(await minutes(ctl, clock, 3)) == set(rounds("btc", EVENING[1:], [0]))
+        assert [rests(ctl, api, at) for at in EVENING] == ["49¢×30", *["49¢×15"] * 3] and ctl.due(clock.ms) == []
+        again = [ctl.ledger.rows[s] for s in rounds("btc", EVENING[1:], [0])]
+        assert all((x["half"], x["own"], x["trip"]) == ("30", True, ctl.card_half["BTC-15M"][2]) for x in again) and all(ctl.frozen_window(P.window_of(x)) for x in again)
+        await finish(ctl)
+        # another start: taken over at 15 as they rest; the line raised: 30 again, as they were placed
+        ctl, api, clock, notes = next_start(api, clock, db, evening, **one, **KEEP)
         ctl.check_card_stops(clock.ms)
-        assert [p["slug"] for p in ctl.due(clock.ms)] == [slug("btc", NIGHT[1])] and ctl.half_window(slug("btc", NIGHT[1])) == {0: (D("0.49"), D(0))}
-        await loop_until(ctl, lambda: len(api.removed) >= 2)
-        await read_back(ctl, clock)
-        assert not ctl.frozen_window(slug("btc", NIGHT[1])) and await quote_all(ctl) == ([slug("btc", NIGHT[1])], [])
-        assert P.pair_quote(ctl.ledger.rows[slug("btc", NIGHT[1])]) == (0.49, 10.0) and P.pair_quote(ctl.ledger.rows[slug("btc", NIGHT[0])]) == (0.49, 30.0)
-        assert ctl.due(clock.ms) == []
+        assert await minutes(ctl, clock) == [] and rests(ctl, api, EVENING[2]) == "49¢×15"
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×30"] * 2 and [x.get("half") for x in ctl.ledger.rows.values() if x["phase"] == "active"] == [None] * len(active(ctl))
+        await finish(ctl)
+        # ...and the switch off: the settings' own, from the next start on
+        ctl, api, clock, notes = next_start(api, clock, db, evening, **one, PREOPEN_CARD_MAX_DAILY_LOSS_USD="60")
+        assert not any("own" in x for x in ctl.ledger.rows.values()) and ctl.frozen == {}
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×20"] * 2
+        await finish(ctl)
+    # a level with a fill stays, the other one comes back at half beside it (it was never quoted again)
+    with tempfile.TemporaryDirectory() as folder:
+        db, two = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_SHARES": "30", "PREOPEN_LEVELS": "48x120"}
+        ctl, api, clock, notes = controller(evening, now=E, **{**HALF, **two}, **db)
+        await quote_all(ctl)
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_SHARES="30", PREOPEN_LEVELS="48x100", **KEEP)
+        fill(ctl, api, key_of(slug("btc", EVENING[1]), 1), "up", 10.0)
+        fill(ctl, api, slug("btc", EVENING[2]), "down", 10.0)
+        lose(ctl, clock)
+        assert ctl.half_window(slug("btc", EVENING[1])) == {0.49: 15, 0.48: 60}
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、48¢×120", "49¢×30、48¢×60", "49¢×15、48¢×60"]
+        assert ctl.due(clock.ms) == [] and ctl.unplaced() == (0, 0, 0.0)
+        await finish(ctl)
+
+
+# --- ...a round as placed goes back to the settings once something else has emptied it: a pause, a stop --------------------------------------------------
+async def kept_no_longer() -> None:
+    evening = markets(EVENING)
+    for how in ("pause", "stopped"):
+        with tempfile.TemporaryDirectory() as folder:
+            db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+            ctl, api, clock, notes = controller(evening, now=E, **HALF, **db)
+            await quote_all(ctl)
+            await finish(ctl)
+            ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+            lose(ctl, clock)
+            await minutes(ctl, clock, 3)
+            assert rests(ctl, api, EVENING[2]) == "49¢×10、47¢×20、45¢×20" and ctl.frozen_window(slug("btc", EVENING[2]))
+            if how == "pause":
+                ctl.manual_pause = "test"
+            else:
+                set_halves(ctl)
+                ctl.check_card_stops(clock.ms)
+            assert {p["slug"] for p in ctl.due(clock.ms) if p["slug"].startswith("btc")} >= set(rounds("btc", EVENING[2:], KEPT))
+            await loop_until(ctl, lambda: not ctl.due(clock.ms) and not ctl.settling)
+            assert not any("halved" in ctl.ledger.rows[s] for s in rounds("btc", EVENING[2:], KEPT)), "no mark of the halving on what a pause or a stop withdraws"
+            clock.ms += 60_000
+            await loop_until(ctl, lambda: not ctl.due(clock.ms) and not ctl.settling)
+            assert not ctl.frozen_window(slug("btc", EVENING[2])) and rests(ctl, api, EVENING[2]) == ""
+            if how == "pause":
+                ctl.manual_pause = ""
+                assert ctl.card_half and set(await minutes(ctl, clock)) >= set(rounds("btc", EVENING[2:], (0, 2)))
+            else:
+                set_halves(ctl, "BTC-15M")
+                ctl.check_card_stops(clock.ms)
+                assert set(await minutes(ctl, clock)) >= set(rounds("btc", EVENING[2:], (0, 2)))
+            assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×10、44¢×40"] * 2, how  # (the settings' half)
+            await finish(ctl)
+
+
+# --- the ladder changed the same day, nothing kept as placed: what stays of the half are the very orders; none is bid beside its own fill ---------------
+async def changed_the_same_day() -> None:
+    evening, half = markets(EVENING), "49¢×10、47¢×20、45¢×20"
+    btc = lambda names: sorted(s for s in names if s.startswith("btc"))  # (the other card, not on half, is quoted at the new ladder whole)
+    for ladder in ("48x10,47x20,46x20,45x20,44x20", "48x12,47x20,46x20,45x20", "48x10,47x20,46x20,45x20,44x20,43x30"):
+        with tempfile.TemporaryDirectory() as folder:
+            db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+            ctl, api, clock, notes = controller(evening, now=E, **HALF, **db)
+            await quote_all(ctl)
+            lose(ctl, clock)
+            await minutes(ctl, clock, 3)
+            kept = {p["orders"]["up"]["id"] for s, p in ctl.ledger.rows.items() if s.startswith("btc") and p["phase"] == "active"}
+            await finish(ctl)
+            ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS=ladder)
+            ctl.check_card_stops(clock.ms)
+            assert btc(await minutes(ctl, clock, 3)) == [] and all(rests(ctl, api, at) == half for at in EVENING[1:]), (ladder, rests(ctl, api, EVENING[2]))
+            assert rests(ctl, api, EVENING[2], "eth") == "49¢×10、" + ladder.replace("x", "¢×").replace(",", "、"), rests(ctl, api, EVENING[2], "eth")
+            assert {p["orders"]["up"]["id"] for s, p in ctl.ledger.rows.items() if s.startswith("btc") and p["phase"] == "active"} <= kept, ladder
+            await finish(ctl)
+    # a level put in above them: they move down the ladder with their orders, and none that was withdrawn comes back in their stead
+    with tempfile.TemporaryDirectory() as folder:
+        db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+        ctl, api, clock, notes = controller(evening, now=E, **{**HALF, "PREOPEN_LEVELS": "47x10,46x20,45x20,44x20"}, **db)
+        await quote_all(ctl)
+        lose(ctl, clock)
+        await minutes(ctl, clock, 3)
+        assert rests(ctl, api, EVENING[2]) == "49¢×10、46¢×20、44¢×20"
+        kept = ids(ctl, btc(active(ctl)))
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x10,47x10,46x20,45x20,44x20")
+        ctl.check_card_stops(clock.ms)
+        assert list(ctl.half_levels("BTC-15M")) == [0, 3, 5] == sorted({int(ctl.ledger.rows[s]["level"]) for s in btc(active(ctl))})
+        assert btc(await minutes(ctl, clock, 2)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10、46¢×20、44¢×20"
+        assert set(ids(ctl, btc(active(ctl)))) <= set(kept)
+        await finish(ctl)
+    # every level at half its shares, and one put in: the others rest on, the new one is quoted at half as well — and none beside its own fill,
+    # filled at half of its level's shares or before its card went on half
+    with tempfile.TemporaryDirectory() as folder:
+        db, two = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_SHARES": "30", "PREOPEN_LEVELS": "47x200"}
+        ctl, api, clock, notes = controller(evening, now=E, **{**HALF, **two}, **db)
+        await quote_all(ctl)
+        fill(ctl, api, key_of(slug("btc", EVENING[3]), 1), "up", 20.0)  # (before: at 200)
+        lose(ctl, clock)
+        assert ctl.card_stops["BTC-15M"]["keep"] == []
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、47¢×100", "49¢×15、47¢×100", "49¢×15、47¢×200"]
+        fill(ctl, api, key_of(slug("btc", EVENING[2]), 1), "down", 7.0)  # (since: at 100)
+        kept = ids(ctl, btc(active(ctl)))
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_SHARES="30", PREOPEN_LEVELS="48x40,47x200")
+        ctl.check_card_stops(clock.ms)
+        assert P.ladder_words(ctl.half_levels("BTC-15M")) == "49¢×15、48¢×20、47¢×100"
+        await minutes(ctl, clock, 4)
+        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、48¢×20、47¢×100"] * 2 + ["49¢×15、48¢×20、47¢×200"], [rests(ctl, api, at) for at in EVENING[1:]]
+        assert set(ids(ctl, [s for s in btc(active(ctl)) if P.pair_quote(ctl.ledger.rows[s])[0] != 0.48])) <= set(kept), "each 47¢ the order it was: moved down, not bid again"
         await finish(ctl)
 
 
@@ -646,6 +975,53 @@ async def taken_off_meanwhile() -> None:
     assert [fate(NIGHT[1], level) for level in range(5)] == ["soon"] * 5
     ctl.check_card_stops(clock.ms)
     assert [fate(NIGHT[1], level) for level in range(5)] == ["soon", "stopped", "soon", "stopped", "soon"] and [fate(NIGHT[2], level) for level in range(5)] == ["soon"] * 5
+    # (its round as placed under another ladder: neither, on half or not — the owner's own withdrawal there is not made good)
+    ctl.frozen_window = lambda window: ctl.frozen.get(window) is not None
+    ctl.frozen[slug("btc", NIGHT[1])] = {"x"}
+    assert [fate(NIGHT[1], level) for level in range(5)] == ["kept"] * 5 and fate(NIGHT[2], 1) == "soon"
+    await finish(ctl)
+
+
+# --- the whole mode stopped as a card comes to its line, or is let back: nothing is quoted now, and it is not said to be -------------------------------
+async def the_whole_stopped() -> None:
+    each = {**HALF, "PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
+    tail = "。明天（北京时间 0 点以后）开场的场次照原份数"
+    for env, words, back in ((HALF, "它今天剩下的场次，每边从 80 份减到 50 份：按 49¢×10、47¢×20、45¢×20 挂", "恢复原来的份数，撤掉的档，场次还没到“距开场不足几秒不再新挂”的会重新挂"),
+                             (each, "它今天剩下的场次，每边从 30 份减到 15 份：按 49¢×15 挂", None)):
+        ctl, api, clock, notes = controller(markets(NIGHT), **env, PREOPEN_MAX_DAILY_LOSS_USD="50")
+        await quote_all(ctl)
+        lose(ctl, clock)  # (the mode's own line with the card's)
+        ctl.check_loss_stop(clock.ms)
+        assert ctl.withdrawing() and notes[0] == half_note("BTC 15 分钟", "−$55.00", "$50", "不单独停它；不过预挂现在整个停着，什么都不挂，恢复以后，" + words + tail,
+                                                           how_all("BTC 15 分钟", "$55")), notes[0]
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        near = -(-(ctl.settings.timing("BTC-15M").entry_cutoff * 1000 + P.HALF_AGAIN_MS) // 60_000)
+        assert notes[-1] == ("▶️ 开盘前预挂：BTC 15 分钟的止损已解除——这张卡的当日止损线现在是 $60，它今天预挂已结算 −$55.00；"
+                             + (back or f"恢复原来的份数：今天按一半挂着的，撤掉后按原来的份数重新挂（要两三分钟，重新排队；{near} 分钟内开场的、已有成交的不动）")
+                             + "——不过预挂现在整个停着，恢复以后才挂。这张卡今天再亏到 −$60.00 会再减半"), notes[-1]
+        # picked with it stopped: the same words, for the card that was to stop till tomorrow
+        set_halves(ctl)
+        lose(ctl, clock, -10.0, "s2")
+        set_halves(ctl, "BTC-15M")
+        ctl.check_card_stops(clock.ms)
+        assert notes[-1].endswith("本来停到明天；现在不单独停它；不过预挂现在整个停着，什么都不挂，恢复以后，" + words + tail + "。"), notes[-1]
+        await finish(ctl)
+    # at the smallest order, and the whole stopped
+    ctl, api, clock, notes = controller(markets(NIGHT), **{**each, "PREOPEN_SHARES": "3"}, PREOPEN_MAX_DAILY_LOSS_USD="50")
+    lose(ctl, clock)
+    assert "没法再减，今天照原样挂——不过预挂现在整个停着，恢复以后才挂；别的卡照常。" in notes[0], notes[0]
+    set_lines(ctl, 60)
+    ctl.check_card_stops(clock.ms)
+    assert "；它本来就没减（每档已经是最小份数），照原样挂——不过预挂现在整个停着，恢复以后才挂。这张卡今天" in notes[-1], notes[-1]
+    await finish(ctl)
+    # (a card that stops says what it always did, the mode stopped or not)
+    ctl, api, clock, notes = controller(markets(NIGHT), **{**HALF, "PREOPEN_HALVE_MARKETS": "none"}, PREOPEN_MAX_DAILY_LOSS_USD="50")
+    lose(ctl, clock)
+    assert notes == [stop_note("BTC 15 分钟", "−$55.00", "$50", how_all("BTC 15 分钟", "$55"))], notes
+    set_lines(ctl, 60)
+    ctl.check_card_stops(clock.ms)
+    assert notes[1:] == [lift_note("BTC 15 分钟", "$60", "−$55.00", again="−$60.00")], notes[1:]
     await finish(ctl)
 
 
@@ -726,6 +1102,15 @@ async def the_bot() -> None:
     ctl.alive = False
     assert await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1)) == "▶️ 真实交易已恢复：满足条件的建议会重新下单。"
     ctl.alive = True
+    # ...the mode's own line reached as well: nothing of them is quoted till that is lifted, and it is said so
+    was, r.config = r.config, dataclasses.replace(r.config, preopen_max_daily_loss_usd=100.0)
+    ctl.check_loss_stop(now)
+    assert ctl.withdrawing()
+    reply = await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1))
+    assert "；开盘前预挂的 BTC 15 分钟、ETH 5 分钟 等预挂恢复以后，今天按约一半份数挂（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）。" in reply, reply
+    r.config = was
+    ctl.check_loss_stop(now)
+    assert ctl.withdrawing() == ""
     # every card at once and none: the page's own words, the same controller on; a card let go stops at the next look
     everyone = {key for key, *_ in m.preopen_own_table()}
     assert r.control_set({"PREOPEN_HALVE_MARKETS": "all"})["ok"] and r.control_value("PREOPEN_HALVE_MARKETS") == "all" and r.config.preopen_card_halves == everyone
@@ -769,10 +1154,12 @@ const { chromium } = require('playwright');
   await page.click('#gtabs .gtab[data-tab="预挂"]');
   r.head = await page.$eval('#cardlines .cl-head', e => e.textContent);
   r.table = {};
-  for (const stem of ['BTC15', 'ETH5', 'BNB15', 'BTC5', 'ETH15'])
+  for (const stem of ['BTC15', 'ETH5', 'BNB15', 'BTC5', 'ETH15', 'BNB5'])
     r.table[stem] = await page.$eval('#cardlines .cl-row[data-key="PREOPEN_' + stem + '_MAX_DAILY_LOSS_USD"]', e => [e.className, e.querySelector('.cl-now').textContent, getComputedStyle(e).backgroundColor]);
   await page.click('#cardlines .cl-row[data-key="PREOPEN_BTC15_MAX_DAILY_LOSS_USD"] .badge.tip');
   r.tip = await page.$eval('#toast', e => e.textContent);
+  await page.click('#cardlines .cl-row[data-key="PREOPEN_BNB5_MAX_DAILY_LOSS_USD"] .badge.tip');
+  r.least = await page.$eval('#toast', e => e.textContent);
   const card = '#cards .set[data-key="PREOPEN_HALVE_MARKETS"]';
   const lit = () => page.$$eval(card + ' button.opt.sel', bs => bs.map(b => b.textContent));
   r.chips = await lit();
@@ -781,7 +1168,7 @@ const { chromium } = require('playwright');
   r.over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   if (wide === '1280') {  // a chip pressed: saved at once (the card stopped today goes on with half from the server's next look)
     await page.click(card + ' button.opt[data-v="bnb"]');
-    await page.waitForFunction(sel => document.querySelectorAll(sel).length === 4, card + ' button.opt.sel', { timeout: 15000 });
+    await page.waitForFunction(sel => document.querySelectorAll(sel).length === 5, card + ' button.opt.sel', { timeout: 15000 });
     r.after = await lit();
   }
   console.log(JSON.stringify(r));
@@ -797,12 +1184,13 @@ async def browser_check() -> None:
         print("browser check skipped (no Node Playwright)")
         return
     key, token = "secret-key-12345", "t" * 20
-    r = make_bot(PREOPEN_15M="on", PREOPEN_DB=":memory:", LIVE_MAX_DAILY_LOSS_USD="1000", PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_MARKETS="btc,eth,bnb,btc5,eth5",
-                 PREOPEN_LEVELS=LADDER, PREOPEN_HALVE_MARKETS="btc,eth5,btc5", WEB_CONTROL_KEY=key)
+    r = make_bot(PREOPEN_15M="on", PREOPEN_DB=":memory:", LIVE_MAX_DAILY_LOSS_USD="1000", PREOPEN_CARD_MAX_DAILY_LOSS_USD="50", PREOPEN_MARKETS="btc,eth,bnb,btc5,eth5,bnb5",
+                 PREOPEN_LEVELS=LADDER, PREOPEN_HALVE_MARKETS="btc,eth5,btc5,bnb5", WEB_CONTROL_KEY=key,
+                 PREOPEN_OWN_MARKETS="bnb5", PREOPEN_BNB5_SHARES="3", PREOPEN_BNB5_DEEP_LEVELS="none")  # (BNB 5 分钟: Predict's smallest order, nothing to halve)
     await r.live_prepare()
     ctl = r.preopen = P.Controller(r)
     now = r.market.now_ms()
-    for card, pnl in (("BTC-15M", -55.0), ("ETH-5M", -30.0), ("BNB-15M", -51.0)):
+    for card, pnl in (("BTC-15M", -55.0), ("ETH-5M", -30.0), ("BNB-15M", -51.0), ("BNB-5M", -52.0)):
         ctl.ledger.save(settled(card, card, now, pnl))
     ctl.check_card_stops(now)
     assert "已暂停" in await r.cmd_live(m.Request("/live", ["pause"], 1, 0, 1))
@@ -840,21 +1228,23 @@ async def browser_check() -> None:
         r.store.close()
     for page in (seen, phone):
         today = dict(page["rows"])["今日"]
-        assert today.endswith("；每张卡各自的当日止损线 $50（今天已停 BNB 15 分钟：只停这几张，改大它的线就恢复）（今天减半 BTC 15 分钟：按约一半份数接着挂）"), today
+        assert today.endswith("；每张卡各自的当日止损线 $50（今天已停 BNB 15 分钟：只停这几张，改大它的线就恢复）（今天减半 BTC 15 分钟：预挂现在停着，恢复以后按约一半份数挂）"), today
         assert ("\n\n开盘前预挂的 BNB 15 分钟 也不会因此恢复——" in page["ask"]
                 and "\n\n开盘前预挂的 BTC 15 分钟 今天到了自己的当日止损线，仍按约一半份数挂：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。" in page["ask"]), page["ask"]
-        assert page["head"] == "按市场设置5 张在挂 · 今天已停 1 张 · 今天减半 1 张", page["head"]
+        assert page["head"] == "按市场设置6 张在挂 · 今天已停 1 张 · 今天减半 1 张", page["head"]
         assert {stem: (kind, now) for stem, (kind, now, _) in page["table"].items()} == {
             "BTC15": ("cl-row half tick", "线 $50跟所有卡已减半 10:00（线 $50） ⓘ"), "BNB15": ("cl-row stop tick", "线 $50跟所有卡已停 10:00（线 $50） ⓘ"),
-            "ETH5": ("cl-row tick", "线 $50跟所有卡再亏 $20 减半"), "BTC5": ("cl-row tick", "线 $50跟所有卡到线减半"), "ETH15": ("cl-row tick", "线 $50跟所有卡")}, page["table"]
+            "ETH5": ("cl-row tick", "线 $50跟所有卡再亏 $20 减半"), "BTC5": ("cl-row tick", "线 $50跟所有卡到线减半"), "ETH15": ("cl-row tick", "线 $50跟所有卡"),
+            "BNB5": ("cl-row half tick", "线 $50跟所有卡到线了 10:00（线 $50） ⓘ")}, page["table"]
         colours = {stem: colour for stem, (_, _, colour) in page["table"].items()}
         assert len({colours["BTC15"], colours["BNB15"], colours["ETH5"]}) == 3 and colours["ETH5"] == colours["ETH15"], colours
         assert page["tip"].removesuffix("×") == ("今天亏到这张卡的当日止损线，今天剩下的场次按约一半份数挂。要今天恢复原份数：把它的线调大（大过今天已亏的 −$55.00），"
                                                  "或选“不停这张卡”；想让它今天停：在下面“到线后减半继续的卡”里点灭它"), page["tip"]
-        assert page["chips"] == ["BTC", "BTC 5分", "ETH 5分"] and page["title"].startswith("到线后减半继续的卡当前 btc,btc5,eth5"), (page["chips"], page["title"])
+        assert page["least"].removesuffix("×") == ("今天亏到这张卡的当日止损线：它每档已经是 Predict 收的最小份数，没法再减，今天照原样挂。想让它今天停：在下面“到线后减半继续的卡”里点灭它"), page["least"]
+        assert page["chips"] == ["BTC", "BTC 5分", "ETH 5分", "BNB 5分"] and page["title"].startswith("到线后减半继续的卡当前 btc,btc5,eth5,bnb5"), (page["chips"], page["title"])
         assert page["below"] >= 0 and page["over"] <= 0, (page["below"], page["over"])
-    assert seen["after"] == ["BTC", "BNB", "BTC 5分", "ETH 5分"], seen["after"]
-    assert picked == ({"BTC-15M", "BNB-15M", "BTC-5M", "ETH-5M"}, True, ["BNB 15 分钟", "BTC 15 分钟"], []), picked
+    assert seen["after"] == ["BTC", "BNB", "BTC 5分", "ETH 5分", "BNB 5分"], seen["after"]
+    assert picked == ({"BTC-15M", "BNB-15M", "BTC-5M", "ETH-5M", "BNB-5M"}, True, ["BNB 15 分钟", "BTC 15 分钟"], []), picked
     assert going["ask"].removesuffix("×") == ("现在没有暂停，也没有停机：不需要恢复。开盘前预挂的 BNB 15 分钟、BTC 15 分钟 今天到了自己的当日止损线，按约一半份数挂："
                                              "把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。"), going["ask"]
     assert dict(going["rows"])["今日"].endswith("；每张卡各自的当日止损线 没设共用的（今天减半 BNB 15 分钟、BTC 15 分钟：按约一半份数接着挂）"), going["rows"]
@@ -871,6 +1261,8 @@ async def main() -> None:
     await the_totals_stop_all()
     await found_since()
     await on_its_way()
+    await lifted_on_its_way()
+    await a_round_at_once()
     await a_fill_stays()
     await a_single_level()
     await across_a_restart()
@@ -878,7 +1270,11 @@ async def main() -> None:
     await lifted()
     await the_next_day()
     await kept_as_placed()
+    await kept_and_changed_since()
+    await kept_no_longer()
+    await changed_the_same_day()
     await taken_off_meanwhile()
+    await the_whole_stopped()
     await the_line()
     await the_bot()
     await browser_check()

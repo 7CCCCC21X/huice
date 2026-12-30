@@ -23996,7 +23996,7 @@ function cardLines(s){
   const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on);
   const box=el("div","cl");box.id="cardlines";
   const head=el("div","cl-head");head.append(el("b","","按市场设置"));
-  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half).length;
+  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
   head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张，":"")+on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
   box.append(head);
   box.append(el("div","cl-note","没单独设的卡用上面这条共用的线（"+(gen?cap(gen):"现在不设")+"）。"+(data.enabled?"每张卡可以选：跟所有卡、不停这张卡、一个金额，或“自定义…”自己填——选了马上生效；勾几张卡可以一起设。"
