@@ -944,6 +944,11 @@ async def kept_in_part() -> None:
             else:
                 await read_back(ctl, clock)
                 assert btc_quoted(await minutes(ctl, clock, 2)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10", how
+                for _ in range(2):  # (two starts on, too: the records say whose round it is)
+                    await finish(ctl)
+                    ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+                    ctl.check_card_stops(clock.ms)
+                    assert ctl.frozen_window(window) and btc_quoted(await minutes(ctl, clock)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10", how
                 set_lines(ctl, 60)
                 ctl.check_card_stops(clock.ms)
             # what the halving took comes back, what the other hand took does not
@@ -951,6 +956,40 @@ async def kept_in_part() -> None:
             await minutes(ctl, clock, 2)
             assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×10、48¢×10、46¢×20", "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"], how
             await finish(ctl)
+    # two of its levels taken off by the owner before its card comes to its line: half of the three it has — each at half its shares, no half of them being whole
+    with tempfile.TemporaryDirectory() as folder:
+        db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+        ctl, api, clock, notes = controller(evening, now=E, **HALF, **db)
+        await quote_all(ctl)
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+        await minutes(ctl, clock)
+        await taken_elsewhere(ctl, api, clock, *(key_of(slug("btc", EVENING[2]), level) for level in (2, 4)))
+        assert btc_quoted(await minutes(ctl, clock, 2)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10、48¢×10、46¢×20"
+        lose(ctl, clock)
+        assert ctl.half_window(slug("btc", EVENING[2])) == {0.49: 5, 0.48: 5, 0.46: 10} and ctl.half_window(slug("btc", EVENING[3])) == {0.49: 10, 0.47: 20, 0.45: 20}
+        await finish(ctl)
+    # a level's place taken since by another of the round, moved up the ladder with a change of it: what comes back takes the next free ones, each its own
+    with tempfile.TemporaryDirectory() as folder:
+        db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+        ctl, api, clock, notes = controller(evening, now=E, **HALF, **db)
+        await quote_all(ctl)
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x30,44x40", **KEEP)
+        lose(ctl, clock)
+        await minutes(ctl, clock, 3)
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="47x20,45x20,43x60", **KEEP)
+        ctl.check_card_stops(clock.ms)
+        window = slug("btc", EVENING[2])
+        assert {p["level"]: P.pair_quote(p)[0] for p in ctl.ledger.window_rows(window) if p["phase"] == "active"} == {0: 0.49, 1: 0.47, 2: 0.45}
+        assert ctl.frozen_window(window) and btc_quoted(await minutes(ctl, clock)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10、47¢×20、45¢×20"
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        assert ctl.own_left(window) == (True, {3: (P.D("0.48"), P.D(10)), 4: (P.D("0.46"), P.D(20))}), ctl.own_left(window)
+        await minutes(ctl, clock, 2)
+        assert rests(ctl, api, EVENING[2]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"
+        await finish(ctl)
     # one emptied by a pause, the settings' again, beside one that is not: half of the settings' size, and the whole of it later — not the size it had
     with tempfile.TemporaryDirectory() as folder:
         db, one = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
