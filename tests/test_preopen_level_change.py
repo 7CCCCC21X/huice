@@ -432,6 +432,17 @@ async def what_is_said() -> None:
         rec["phase"] = "closed"
         assert fate(rec, **aside) == "soon", "47¢ on that place is not 43¢ back"
         rec["phase"] = "active"
+    async with desk(LADDER) as d:  # 47¢ rests on under another name (#2@0): no hold on its old place, where 46¢ is waited for
+        at = d.rounds[0]
+        d.take(at, 47, "down")
+        await d.minutes(1)
+        for o in d.ctl.ledger.rows[slug("btc", at) + "#3"]["orders"].values():
+            d.api.rows[o["hash"]]["status"] = "CANCELLED"  # (46¢ withdrawn on the website)
+        ctl = await d.start(PREOPEN_LEVELS="48x20,46x40,45x50")
+        assert await d.minutes(1) == [] and d.places(at) == {49: "", 48: "#1", 47: "#2@0", 45: "#3"}, d.places(at)
+        windows, pairs, usd = ctl.unplaced()
+        assert (windows, pairs, round(usd, 2)) == (1, 1, 36.8), "46¢ of that round is waited for"
+        assert await d.minutes(3) == [slug("btc", at) + "#2"] and ctl.unplaced() == (0, 0, 0.0) and d.places(at)[46] == "#2"
 
 
 # --- a file cut short in the middle of the moves: the next start does the rest ------------------------------------------------------------------------------------
