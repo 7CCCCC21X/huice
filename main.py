@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.53"
+VERSION = "1.155.54"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1635,7 +1635,8 @@ def preopen_own_loss_key(stem: str, name: str) -> tuple[str, str, str]:
     return (f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD", f"{name}：当日止损线（$）",
             f"只管 {name}卡（1.155.24）：在“预挂”一组“每张卡的当日止损线”下面的表里，{name}那一行（1.155.25）。0 = 跟所有卡一样；off = 这张卡不停"
             f"（共用的线也不管它）；1～100000000 = 这张卡自己的线：北京时间当天预挂已结算亏到这个数，就只停它——今天开场的挂单撤掉、今天不再挂，"
-            f"别的卡照常，明天开场的场次留着。想当天恢复：改大（比原来的线和这张卡今天已亏的数都大）或选“不停”，保存后马上恢复；不改的话北京时间 0 点自动恢复"
+            f"别的卡照常，明天开场的场次留着。想当天恢复：改大（比原来的线和这张卡今天已亏的数都大）或选“不停”，保存后马上恢复；不改的话北京时间 0 点自动恢复。"
+            f"在“到线后减半继续的卡”里点亮了它的话，到线不停、减半接着挂（1.155.54）"
             + ("。日卡一天只有一场：这条线基本停不到它" if stem.endswith("1D") else ""))
 
 
@@ -1741,7 +1742,8 @@ def preopen_card_line_rows(config: "Config") -> list[dict]:
     the pre-open mode can quote, a row each of the control page's table under every card's daily loss line (cardLines) — ``key``,
     the setting of its own line (PREOPEN_<stem>_MAX_DAILY_LOSS_USD: in the page's settings, value and all); ``card``; ``name``
     (preopen_own_name: BTC 5 分钟, 黄金 15 分钟 — as /preopen names them); ``group``, the page's quick picks: crypto (the round-the-clock
-    coins), us (the US stock cards), other; ``on``, whether the mode quotes it now (PREOPEN_MARKETS) — in the order of the page's chips."""
+    coins), us (the US stock cards), other; ``on``, whether the mode quotes it now (PREOPEN_MARKETS); 1.155.54: ``half``, whether it goes on
+    with half its size at its line (PREOPEN_HALVE_MARKETS) — in the order of the page's chips."""
     from preopen import crypto_card, round_clock_coins
     coins = round_clock_coins()
     order = {short: i for i, (short, _) in enumerate(CONTROL_FORMS["PREOPEN_MARKETS"]["options"])}
@@ -1751,7 +1753,7 @@ def preopen_card_line_rows(config: "Config") -> list[dict]:
         name = preopen_own_name(card)
         group = "us" if getattr(card, "hours", "") == "us" else "crypto" if crypto_card(name, coins) else "other"
         rows.append({"key": f"PREOPEN_{preopen_own_stem(card.key)}_MAX_DAILY_LOSS_USD", "card": card.key, "name": name, "group": group,
-                     "on": card.key in quoted})
+                     "on": card.key in quoted, "half": card.key in config.preopen_card_halves})
     return rows
 
 
@@ -1988,7 +1990,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "日卡一天只有一场，这条线基本停不到它；跨北京时间 0 点的盘（美股夜里那段）0 点起重新算。"
      "停了以后这张卡后面的结算赚回来也不会自己恢复。想当天恢复：把线改大（要比原来的线大，也要比这张卡今天已亏的数大）或改成 0，保存后马上恢复；"
      "不改的话北京时间 0 点自动恢复。某张卡要用不一样的线、或不受这条线管：在下面“按市场设置”的表里给它单独选（不停 / 一个金额）或自定义（1.155.25）。"
+     "到线后不想停、想减半接着挂：在下面“到线后减半继续的卡”里点亮它——那张卡过了线还会接着亏，这条线就不再是它一天的上限（1.155.54）。"
      "上面的“预挂当日止损线”管的是所有卡合计，和这条各算各的，哪条先到按哪条（1.155.24）"),
+    ("PREOPEN_HALVE_MARKETS", "到线后减半继续的卡", "点亮的卡亏到当日止损线时不停，减半接着挂。没点亮的停到明天（默认都不点亮）。线在上面“每张卡的当日止损线”里设：没有线的卡，点亮了也不会减。"
+     "怎么减：有好几档的，隔一档撤一档，它今天剩下的场次每边约剩一半份数，留下的单不动、排队位置还在；只有一档的，或隔档撤凑不出一半的，撤掉后按一半份数重新挂——"
+     "要两三分钟、重新排队，快开场的不动。已经有成交的档不动；明天（北京时间 0 点以后）开场的场次照原份数。"
+     "减半以后再亏，不会再减、也不会停：“预挂当日止损线”和风控里的当日停机线管的是合计，到了照样全停。"
+     "到线以后再点亮或点灭，马上按新的来。想当天恢复原份数：把它的线改大（要比原来的线大，也要比它今天已亏的数大）或改成不停——撤掉的档重新挂；"
+     "按一半挂着的撤掉后按原份数重新挂，快开场的不动（1.155.54）"),
     # 1.153.0: 规则吃单 (rules.py) — the gold / oil windows the backtest found mispriced (README「规则吃单」)
     ("RULE_TAKER", "规则吃单", "黄金、原油 15 分钟的几个固定时段，开场前吃：Predict 撮合开启后到开场前 15 秒（最后 130 秒的单见下面“开场前最后 2 分钟也吃”；关掉它就到开场前 130 秒为止），盘口一出现规则价以内的指定方向就立即买"
      "（盘口变化由推送送来，不等下一次读）；黄金休市 4 档、开盘第一档另设了盘中价格时，开场后规则方向领先也接着吃（1.154.14）。off 关；paper 只记录不下单：按当时盘口记下会买到多少、按 Predict 的结果结算，先看几天再开；"
@@ -2272,6 +2281,9 @@ class Config:
     # 0 = every card's: not in it; 1.155.25: any card, picked or not, and off = 0.0, that card stopped by no line). Top-level and read at use, as the mode's own line is
     preopen_card_max_daily_loss_usd: float = 0.0
     preopen_card_loss_lines: tuple = ()
+    # 1.155.54 (the owner, 12-30: "我宁愿把每次的仓位降低一半，长期持续运行，也不愿意每天因为亏损达到某个金额就停止交易"): PREOPEN_HALVE_MARKETS, the
+    # cards that go on with half their size at their own line instead of stopping (preopen.Controller.half_of); none unless picked. Read at use as well
+    preopen_card_halves: frozenset = frozenset()
     live_auto_redeem: bool = True      # LIVE_AUTO_REDEEM: redeem resolved positions for USDT on-chain
     live_redeem_min_usd: float = 0.0   # LIVE_REDEEM_MIN_USD: a resolved winner worth less than this is left unredeemed (its gas saved),
     #                                    unmarked — redeemed once the setting is lowered or cleared; 0 = every winner (1.150.0)
@@ -2555,6 +2567,7 @@ class Config:
             preopen_max_daily_loss_usd=parse_bounded(e, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             preopen_card_max_daily_loss_usd=parse_bounded(e, "PREOPEN_CARD_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000),
             preopen_card_loss_lines=preopen_card_lines(e),
+            preopen_card_halves=preopen_card_pick(e, "PREOPEN_HALVE_MARKETS", "到线后减半继续的卡", frozenset()),
             live_auto_redeem=not off(e.get("LIVE_AUTO_REDEEM", "on")) and not safe,  # (1.155.44: nothing on-chain in the safe mode — live.Chain.send)
             live_redeem_min_usd=parse_bounded(e, "LIVE_REDEEM_MIN_USD", "0", 0, 1000),
             live_redeem_max_gwei=parse_bounded(e, "LIVE_REDEEM_MAX_GWEI", "10", 0, 10_000),
@@ -13665,15 +13678,22 @@ def preopen_own_pick(e: Mapping) -> frozenset:
     """1.155.17: the cards PREOPEN_OWN_MARKETS picks to have pre-open settings of their own, named as PREOPEN_MARKETS's — all = every
     card that may (preopen_own_table), none = none, empty = the six of PREOPEN_OWN (as every version before read them); a name that is
     no card raises ValueError. Read by itself: a save that picks a card weighs the values it brings back (Bot.control_woken)."""
-    named = [w.strip() for w in str(e.get("PREOPEN_OWN_MARKETS", "")).replace("，", ",").split(",") if w.strip()]
+    return preopen_card_pick(e, "PREOPEN_OWN_MARKETS", "单独设置哪几张卡", PREOPEN_OWN_DEFAULT)
+
+
+def preopen_card_pick(e: Mapping, setting: str, label: str, default: frozenset) -> frozenset:
+    """The cards a setting picks out of all that may have settings of their own (preopen_own_table), named as PREOPEN_MARKETS's — all,
+    none, ``default`` for an empty one; a name that is no card raises ValueError with the setting's ``label`` (1.155.54: preopen_own_pick's
+    reading, PREOPEN_HALVE_MARKETS's as well)."""
+    named = [w.strip() for w in str(e.get(setting, "")).replace("，", ",").split(",") if w.strip()]
     if not named:
-        return PREOPEN_OWN_DEFAULT
+        return default
     cards = frozenset(key for key, *_ in preopen_own_table())
     stems = {r.short.lower(): r.key for r in preopen_cards()}
     picked = (cards if any(w.lower() == "all" for w in named) else frozenset() if any(w.lower() == "none" for w in named)
               else frozenset(stems.get(w.lower(), w.upper()) for w in named))
     if not picked <= cards:
-        raise ValueError(f"PREOPEN_OWN_MARKETS（单独设置哪几张卡）只能是 {'、'.join(sorted(stems))}（逗号分隔）、all 或 none")
+        raise ValueError(f"{setting}（{label}）只能是 {'、'.join(sorted(stems))}（逗号分隔）、all 或 none")
     return picked
 
 
@@ -17352,6 +17372,10 @@ CONTROL_FORMS["PREOPEN_OFF_HOURS"] = {"kind": "text", "group": "预挂", "preset
 CONTROL_FORMS["PREOPEN_OWN_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
                                        "nonecap": "无（所有卡都跟所有卡的设置一样）",
                                        "offask": "一键全关：所有卡都不再单独设置，全部按所有卡的设置挂（各卡已存的单独设置留着、不起作用，再点亮那张卡就恢复）。继续？"}
+# 1.155.54: the cards that go on with half their size at their own daily loss line (the same chips)
+CONTROL_FORMS["PREOPEN_HALVE_MARKETS"] = {"kind": "multi", "group": "预挂", "none": "none", "options": CONTROL_FORMS["PREOPEN_MARKETS"]["options"],
+                                         "nonecap": "无（到线都停到明天）",
+                                         "offask": "一键全关：所有卡到了自己的当日止损线都停到明天；今天已经减半的卡马上停，今天开场的挂单撤掉。继续？"}
 for _key, _stem, _name, _group in preopen_own_table()[len(PREOPEN_OWN):]:
     CONTROL_KEYS += preopen_own_control_keys(_stem, _name, "1.155.17")
     CONTROL_FORMS.update(preopen_own_forms(_stem, _group))
@@ -23458,7 +23482,7 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 .cl input[type=text]{width:96px;padding:5px 9px;font-size:14px}
 .cl-list{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
 .cl-row{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.85fr) minmax(0,1.45fr) auto;gap:4px 12px;align-items:center;padding:7px 12px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
-.cl-row:first-child{border-top:0}.cl-row.stop{background:var(--up-bg)}.cl-row.own .cl-name span{font-weight:600}
+.cl-row:first-child{border-top:0}.cl-row.stop{background:var(--up-bg)}.cl-row.half{background:color-mix(in srgb,var(--warn) 9%,var(--card))}.cl-row.own .cl-name span{font-weight:600}
 .cl-name{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;overflow-wrap:anywhere;cursor:pointer}.cl-name input{width:17px;height:17px;margin:0;flex:none;accent-color:var(--best)}
 .cl-day{font-size:13px;white-space:nowrap}.cl-day .k{color:var(--muted);font-size:12px}
 .cl-day.pos{color:color-mix(in srgb,var(--best) 80%,var(--text))}  /* (1.155.29: as the review page shows a gain — it was green here) */.cl-day.neg{color:color-mix(in srgb,var(--up) 70%,var(--text))}
@@ -23972,8 +23996,8 @@ function cardLines(s){
   const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on);
   const box=el("div","cl");box.id="cardlines";
   const head=el("div","cl-head");head.append(el("b","","按市场设置"));
-  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]).length;
-  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张，":"")+on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":""].filter(Boolean).join(" · ")));
+  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
+  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张，":"")+on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
   box.append(head);
   box.append(el("div","cl-note","没单独设的卡用上面这条共用的线（"+(gen?cap(gen):"现在不设")+"）。"+(data.enabled?"每张卡可以选：跟所有卡、不停这张卡、一个金额，或“自定义…”自己填——选了马上生效；勾几张卡可以一起设。"
     :"输入控制口令后才能改。")));
@@ -24026,7 +24050,7 @@ function cardLines(s){
   return box;
   function row(r){
     const v=own(r),line=lineOf(r),p=pnl[r.card],st=stops[r.card],mine=mineOf(v),typing=clCustom.has(r.key);
-    const it=el("div","cl-row"+(st?" stop":"")+(mine||v==="off"?" own":"")+(typing?" typing":"")+(data.enabled?" tick":""));it.dataset.key=r.key;
+    const it=el("div","cl-row"+(st?(st.half?" half":" stop"):"")+(mine||v==="off"?" own":"")+(typing?" typing":"")+(data.enabled?" tick":""));it.dataset.key=r.key;
     const nm=el("label","cl-name");
     if(data.enabled){const cb=el("input");cb.type="checkbox";cb.dataset.part="pick";cb.checked=clPick.has(r.key);cb.setAttribute("aria-label","勾选 "+r.name);
       cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);renderSettings(true);clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
@@ -24039,13 +24063,18 @@ function cardLines(s){
     if(line)ln.append("线 ",el("b","",cap(line)),el("span","badge"+(mine?" saved":""),mine?"自己的":"跟所有卡"));
     else ln.append(el("b","","不停"),el("span","badge"+(v==="off"?" saved":""),v==="off"?"这张卡不设线":"没设共用的线"));
     nw.append(ln);
-    if(st){const sb=el("span","badge bad","已停 "+bjHM(st.at)+(st.line?"（线 "+cap(st.line)+"）":""));
-      sb.title="今天亏到这张卡的当日止损线，今天不再挂这张卡。要今天恢复：把它的线调大（大过今天已亏的 "+money(-Math.abs(st.pnl||0))+"），或选“不停这张卡”";
+    // (1.155.54: a card of “到线后减半继续的卡” is not stopped at its line — half its size, in amber)
+    if(st){const least=st.half==="least",sb=el("span","badge "+(st.half?"warn":"bad"),(least?"到线了 ":st.half?"已减半 ":"已停 ")+bjHM(st.at)+(st.line?"（线 "+cap(st.line)+"）":""));
+      const lift="把它的线调大（大过今天已亏的 "+money(-Math.abs(st.pnl||0))+"），或选“不停这张卡”";
+      sb.title=least?"今天亏到这张卡的当日止损线：它每档已经是 Predict 收的最小份数，没法再减，今天照原样挂。想让它今天停：在下面“到线后减半继续的卡”里点灭它"
+        :st.half?"今天亏到这张卡的当日止损线，今天剩下的场次按约一半份数挂。要今天恢复原份数："+lift+"；想让它今天停：在下面“到线后减半继续的卡”里点灭它"
+        :"今天亏到这张卡的当日止损线，今天不再挂这张卡。要今天恢复："+lift;
       // (1.155.29, an outside UX audit: a phone shows no hover title — a tap says it)
       sb.append(" ⓘ");sb.classList.add("tip");sb.tabIndex=0;sb.setAttribute("role","button");sb.setAttribute("aria-label",sb.textContent+"：怎么恢复");
       const say=()=>toast(sb.title,"info");sb.addEventListener("click",say);sb.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();say()}});nw.append(sb)}
     else if(line&&p<0){const left=Math.round((line+p)*100)/100;
-      nw.append(el("span","badge"+(left<=line*0.3?" warn":""),left>0?"再亏 "+(left<10?usd(left):cap(Math.round(left)))+" 停":"到线了，马上停"))}
+      nw.append(el("span","badge"+(left<=line*0.3?" warn":""),left>0?"再亏 "+(left<10?usd(left):cap(Math.round(left)))+(r.half?" 减半":" 停"):r.half?"到线了，马上减半":"到线了，马上停"))}
+    else if(line&&r.half)nw.append(el("span","badge","到线减半"));
     it.append(nw);
     const set=el("span","cl-set"),sel=el("select");sel.dataset.part="sel";sel.disabled=!data.enabled;sel.setAttribute("aria-label",r.name+" 的当日止损线");
     fill(sel,typing?"custom":v,mine&&!presets.includes(v)?v:"");
@@ -24276,11 +24305,12 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
   // 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) after the day's stop of all three, and whether it holds the mode now
   const pline=Number((data.settings.find(x=>x.key==="PREOPEN_MAX_DAILY_LOSS_USD")||{}).value)||0,pstop=(pre&&pre.loss_stop)||"";
   // 1.155.24: each card's own loss line (PREOPEN_CARD_MAX_DAILY_LOSS_USD; a card's own in its tab) and the cards it holds today
-  const cline=Number((data.settings.find(x=>x.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD")||{}).value)||0,cstop=(pre&&pre.card_stops)||[];
+  const cline=Number((data.settings.find(x=>x.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD")||{}).value)||0,cstop=(pre&&pre.card_stops)||[],chalf=(pre&&pre.card_halves)||[];
   box.append(...kvRow("今日","已结算盈亏 "+money(day.total)+(day.parts.length?"（"+day.parts.map(([k,v])=>k+" "+money(v)).join(" + ")+"）":"")+(L.caps.daily_loss?"，亏损上限 "+cap(L.caps.daily_loss)+(L.loss_floor!=null?"（今天手动恢复过，停机线 "+money(L.loss_floor)+"）":""):"，亏损不设上限")
     +(pre&&(pline||pstop)?"；预挂当日止损线 "+(pline?cap(pline):"不设")+(pstop?"（已触发，预挂今天不再挂：改大这条线或改成 0 就恢复）":""):"")
     +(L.day_note?"；"+L.day_note:"")  // (1.155.50: the pre-open mode off — its gain of today is not in the figure)
-    +(pre&&(cline||cstop.length)?"；每张卡各自的当日止损线 "+(cline?cap(cline):"没设共用的")+(cstop.length?"（今天已停 "+cstop.join("、")+"：只停这几张，改大它的线就恢复）":""):""),tonePnl(day.total)));
+    +(pre&&(cline||cstop.length||chalf.length)?"；每张卡各自的当日止损线 "+(cline?cap(cline):"没设共用的")+(cstop.length?"（今天已停 "+cstop.join("、")+"：只停这几张，改大它的线就恢复）":"")
+      +(chalf.length?"（今天减半 "+chalf.join("、")+"："+(pstop||L.paused||L.killed||L.preopen_paused?"预挂现在停着，恢复以后按约一半份数挂":"按约一半份数接着挂")+"）":""):""),tonePnl(day.total)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   const ph=pre&&pre.health;  // 1.155.27 (B3): the pre-open mode in a line — what holds it, its last error, the reconciliation's last pass
   if(ph&&(ph.alive||ph.winding||ph.error)){const rc=ph.reconcile||{};
@@ -24379,14 +24409,17 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
   if(!lines.length)return "";
   const pstop=data.preopen&&data.preopen.loss_stop;  // 1.155.12: not lifted by this — said before the owner presses it
   const cstop=(data.preopen&&data.preopen.card_stops)||[];  // 1.155.24: nor the cards their own loss line holds today
+  const chalf=(data.preopen&&data.preopen.card_halves)||[];  // 1.155.54: nor those on half their size since
   return "点“恢复”会同时解除：\n"+lines.join("\n")+"\n\n之后满足条件的建议会重新在 Predict 真实下单"+(L.mode==="on"?"":"（现在是 LIVE="+L.mode+"，不开新仓）")+"。"
     +(pstop?"\n\n开盘前预挂不会因此恢复——"+pstop+"。":"")
     +(cstop.length?"\n\n开盘前预挂的 "+cstop.join("、")+" 也不会因此恢复——各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
+    +(chalf.length?"\n\n开盘前预挂的 "+chalf.join("、")+" 今天到了自己的当日止损线，"+(pstop?"等预挂恢复以后按约一半份数挂":"仍按约一半份数挂")+"：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":"")
     +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
   const q=resumeText(L,fresh);if(!q){toast("现在没有暂停，也没有停机：不需要恢复。"+(data.preopen&&data.preopen.loss_stop?"开盘前预挂停着是因为"+data.preopen.loss_stop+"。":"")
-    +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
+    +(data.preopen&&(data.preopen.card_stops||[]).length?"开盘前预挂的 "+data.preopen.card_stops.join("、")+" 今天各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
+    +(data.preopen&&(data.preopen.card_halves||[]).length?"开盘前预挂的 "+data.preopen.card_halves.join("、")+" 今天到了自己的当日止损线，"+(data.preopen.loss_stop?"等预挂恢复以后按约一半份数挂":"按约一半份数挂")+"：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":""),true);return}$("toast").hidden=true;
   if(await ask(q,{ok:"▶️ 恢复",danger:true,title:"恢复真实下单"}))act({action:"resume",pause_id:L.pause_id||"",kill_id:L.kill_id||"",preopen_paused:!!L.preopen_paused})}
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the emergency stop in the sticky bar while real trading is on or paused — at hand wherever
 // the page is scrolled (the bar's own figures are renderBar's; this button is put after them)
@@ -37672,6 +37705,8 @@ class Bot:
                   "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),
                   # 1.155.24: every card's daily loss line, and each card's own (0 = every card's; 1.155.25: any card's, off = no line for it)
                   "PREOPEN_CARD_MAX_DAILY_LOSS_USD": plain(c.preopen_card_max_daily_loss_usd),
+                  "PREOPEN_HALVE_MARKETS": ("all" if c.preopen_card_halves >= {key for key, *_ in preopen_own_table()} else "none" if not c.preopen_card_halves
+                                            else ",".join(r.short for r in preopen_cards() if r.key in c.preopen_card_halves)),  # 1.155.54
                   **{f"PREOPEN_{stem}_MAX_DAILY_LOSS_USD": ("off" if key in (own := dict(c.preopen_card_loss_lines)) and not own[key] else plain(own.get(key, 0.0)))
                      for key, stem, _, _ in preopen_own_table()},
                   "PREOPEN_APP_TRADING_PER_MIN": str(c.preopen.app_trading), "PREOPEN_APP_GENERAL_PER_MIN": str(c.preopen.app_general),
