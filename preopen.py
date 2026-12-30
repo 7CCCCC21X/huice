@@ -6217,9 +6217,10 @@ class Controller:
         whole, half = self.settings.levels_for(key), self.half_levels(key).values()
         return tuple(float(sum((D(str(shares)) for _, shares in ladder), D(0))) for ladder in (whole, half))
 
-    def half_words(self, key: str) -> str:
-        """What a card on half its size goes on with, as its notice says it: the shares a side before and after, which levels stay — with the
-        whole mode held (withdrawing: its own loss line, the day's stop, a pause), what it goes on with once that is over."""
+    def half_words(self, key: str, stopped: bool = False) -> str:
+        """What a card on half its size goes on with, as its notice says it: the shares a side before and after, which levels stay — or, of a
+        card ``stopped`` until now, are quoted again — with the whole mode held (withdrawing: its own loss line, the day's stop, a pause), what
+        it goes on with once that is over."""
         (was, now), whole, half, held = self.half_sizes(key), self.settings.levels_for(key), self.half_levels(key), bool(self.withdrawing())
         if now >= was:
             return (f"它每档已经是 Predict 收的最小份数（每边 {was:,.12g} 份），没法再减，今天照原样挂"
@@ -6227,6 +6228,8 @@ class Controller:
         words = f"它今天剩下的场次，每边从 {was:,.12g} 份减到 {now:,.12g} 份："
         if held:
             words = f"不单独停它；不过预挂现在整个停着，什么都不挂，恢复以后，{words}按 {ladder_words(half)} 挂"
+        elif len(half) < len(whole) and stopped:
+            words += f"只挂 {ladder_words(half)}（已经撤掉的重新挂、重新排队，还没撤的不动；已有成交的档不动）"
         elif len(half) < len(whole):
             words += f"留 {ladder_words(half)}，另外 {len(whole) - len(half)} 档撤掉（留下的单不动，排队位置还在；已有成交的档不动）"
         else:
@@ -6328,7 +6331,7 @@ class Controller:
                 stops[key] = {**{k: v for k, v in rec.items() if k not in ("half", "since", "keep")}, **half}
                 since = (f"它今天 {dt.datetime.fromtimestamp(int(rec.get('at') or 0) / 1000, core.BEIJING):%H:%M} 到了当日止损线 "
                          f"{usd_short(float(rec.get('line') or 0))}")
-                self.notify(f"🌗 开盘前预挂：{name}改成“减半继续”——{since}，本来停到明天；现在{self.half_words(key)}。" if half else
+                self.notify(f"🌗 开盘前预挂：{name}改成“减半继续”——{since}，本来停到明天；现在{self.half_words(key, True)}。" if half else
                             f"🛑 开盘前预挂：{name}改成“停到明天”——{since}，本来减半继续；现在它今天开场的挂单撤掉、今天不再挂，"
                             "明天（北京时间 0 点以后）开场的场次留着不动。", key=f"preopen:card:{'half' if half else 'stop'}:{key}:{now}")
         if stops != before:

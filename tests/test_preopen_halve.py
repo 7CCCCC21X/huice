@@ -729,7 +729,8 @@ async def picked_and_let_go() -> None:
     ctl.check_card_stops(clock.ms)
     assert ctl.card_stops == {"BTC-15M": {"day": TODAY, "line": 50.0, "pnl": -55.0, "at": T, "half": True, "since": clock.ms, "keep": KEEPS}}, ctl.card_stops
     assert ctl.ledger.kept(P.CARD_STOP_KEY) == ctl.card_stops
-    assert notes[1:] == [f"🌗 开盘前预挂：BTC 15 分钟改成“减半继续”——它今天 23:20 到了当日止损线 $50，本来停到明天；现在{WORDS}。"], notes[1:]
+    assert notes[1:] == [f"🌗 开盘前预挂：BTC 15 分钟改成“减半继续”——它今天 23:20 到了当日止损线 $50，本来停到明天；现在它今天剩下的场次，每边从 80 份减到 50 份："
+                         "只挂 49¢×10、47¢×20、45¢×20（已经撤掉的重新挂、重新排队，还没撤的不动；已有成交的档不动）。明天（北京时间 0 点以后）开场的场次照原份数。"], notes[1:]
     assert ctl.owner.note_keys[-1] == f"preopen:card:half:BTC-15M:{clock.ms}" and sorted(p["slug"] for p in ctl.due(clock.ms)) == rounds("btc", today, GONE)
     ctl.check_card_stops(clock.ms + 500)
     assert len(notes) == 2, "said once"
