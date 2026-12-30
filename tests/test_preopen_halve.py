@@ -599,6 +599,15 @@ async def taken_off_meanwhile() -> None:
 async def the_line() -> None:
     ctl, api, clock, notes = controller(markets(NIGHT), PREOPEN_HALVE_MARKETS="btc")
     assert ctl.card_loss_text() == "\n单张卡止损：选了到线后减半继续的卡，但一条当日止损线也没设——线设了才会减半", ctl.card_loss_text()
+    # /preopen check: any one of them is a thing to see
+    ctl.hold, first = (lambda: ""), (lambda: ctl.check().splitlines()[0].rpartition("：")[2])
+    assert first() == "正常", ctl.check()
+    for name, said in (("hold", lambda: "账户快照过期"), ("cooldown", lambda: "冷却"), ("card_holds", {"ETH-15M": "x"}), ("cards_halved", lambda: ["BTC 15 分钟"]), ("cards_stopped", lambda: ["BTC 15 分钟"])):
+        was = getattr(ctl, name)
+        setattr(ctl, name, said)
+        assert first() == "有问题", name
+        setattr(ctl, name, was)
+    assert first() == "正常"
     set_halves(ctl)
     assert ctl.card_loss_text() == ""
     # every card quoted picked, every card's line set; a card quoted not at all among the picked is not spoken of
