@@ -508,8 +508,13 @@ class Dice(Desk):
             if at in ahead and stays and any(book[i] != "OPEN" for i in left):
                 self.broken.append(("place", f"{at} {price:g}×{shares:g} withdrawn, {was} → {new}"))
 
+    def just_gone(self, pair: dict) -> bool:
+        """Withdrawn in the last two minutes and its last reads not in: quoted again after them."""
+        gone = max((int(o.get("gone_ms") or 0) for o in pair["orders"].values()), default=0)
+        return pair["phase"] != "active" and not pair.get("accounted") and not P.has_fill(pair) and self.clock.ms - gone < 120_000
+
     def check(self) -> None:
-        ctl, strikes = self.ctl, self.ctl.ledger.strikes()
+        ctl, strikes, going = self.ctl, self.ctl.ledger.strikes(), 0
         for at in self.ahead():
             pairs, window = self.of(at), slug("btc", at)
             self.broken += [("one", f"{at} {side} {cents:g}¢ ×{n}") for (side, cents), n in self.bids(at).items() if n > 1]
@@ -525,12 +530,14 @@ class Dice(Desk):
                     continue
                 key = window + (f"#{i}" if i else "")
                 held, ladder = ctl.ledger.rows.get(key), {float(p) for p, _ in ctl.settings.levels_for("BTC-15M")}
-                if held is not None and P.has_fill(held) and P.whole_quote(held)[0] not in ladder and not any(P.whole_quote(p)[0] == price for p in pairs):
+                if held is not None and self.just_gone(held):
+                    going += 1
+                elif held is not None and P.has_fill(held) and P.whole_quote(held)[0] not in ladder and not any(P.whole_quote(p)[0] == price for p in pairs):
                     self.done["a new price in a filled one's place"] += 1
                 elif strikes.get(key, 0) < P.MAX_ATTEMPTS:
                     self.broken.append(("all", f"{at} {price:g}×{shares} at #{i}: {held and (held['price'], held['phase'], P.has_fill(held))}"))
-        if ctl.unplaced()[1]:
-            self.broken.append(("words", f"{ctl.unplaced()}"))
+        if ctl.unplaced()[1] != going:
+            self.broken.append(("words", f"{ctl.unplaced()}, {going} just withdrawn"))
 
     def edit(self) -> str:
         dice, deep = self.dice, self.deep
