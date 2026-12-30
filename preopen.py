@@ -6146,7 +6146,9 @@ class Controller:
             name, mine, half = card_name(key), bool(own.get(key)), {"half": True} if key in halves else {}
             if rec is not None and (not line or (line > float(rec.get("line") or 0) and pnl > -line)):
                 del stops[key]
-                again = "恢复原来的份数，撤掉的档，场次" if rec.get("half") else "恢复挂这张卡，撤掉的场次"
+                # (levels at half their shares: those rounds quoted again already rest as they are — withdrawn, they would queue a second time)
+                again = ("恢复挂这张卡，撤掉的场次" if not rec.get("half") else "恢复原来的份数，撤掉的档，场次"
+                         if len(self.half_levels(key)) < len(self.settings.levels_for(key)) else "恢复原来的份数（今天已经按一半重新挂上的场次不动），撤掉还没重新挂的，场次")
                 rec = None
                 self.notify(f"▶️ 开盘前预挂：{name}的止损已解除——这张卡的当日止损线现在是 "
                             f"{usd_short(line) if line else '不停（这张卡选了不设线）' if key in own else '0（不设）'}，"

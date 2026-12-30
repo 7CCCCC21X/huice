@@ -211,6 +211,20 @@ async def goes_on_with_half() -> None:
     await finish(ctl)
 
 
+# --- a round about to start as the line is reached: the levels that go, go all the same (only one to be quoted again needs time for that) -----
+async def about_to_start() -> None:
+    ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
+    await quote_all(ctl)
+    clock.ms = NIGHT[0] - 60_000
+    assert ctl.settings.timing("BTC-15M").entry_cutoff * 1000 > 60_000 and ctl.due(clock.ms) == []  # (nothing new goes into it any more)
+    ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -55.0))
+    ctl.check_card_stops(clock.ms)
+    assert [p["slug"] for p in ctl.due(clock.ms)] == [s for at in NIGHT[:2] for s in rounds("btc", [at], GONE)], "the nearest round first"
+    await loop_until(ctl, lambda: len(api.removed) >= 8)
+    assert sorted(api.removed) == ids(ctl, rounds("btc", NIGHT[:2], GONE)) and set(rounds("btc", NIGHT[:2], KEPT)) <= set(active(ctl))
+    await finish(ctl)
+
+
 # --- what is quoted from then on: the half for a round of today, the whole ladder for one of tomorrow ---------------------------------------
 async def found_since() -> None:
     ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
@@ -341,6 +355,8 @@ async def a_single_level() -> None:
         assert [p["slug"] for p in ctl.due(clock.ms)] == [slug("btc", at) for at in NIGHT[:2]]
         clock.ms += 1
         assert [p["slug"] for p in ctl.due(clock.ms)] == [slug("btc", NIGHT[1])]
+        old = ctl.ledger.rows[slug("btc", NIGHT[0])]
+        assert ctl.line_holds(old, resting=True) == "" and ctl.line_holds(old) == "BTC 15 分钟今天亏到了这张卡的当日止损线 $50，今天减半挂：这一档不挂", "none at 30 shares is sent now"
         await loop_until(ctl, lambda: len(api.removed) >= 2)
         assert sorted(api.removed) == ids(ctl, [slug("btc", NIGHT[1])]) and ctl.ledger.rows[slug("btc", NIGHT[0])]["phase"] == "active"
         assert ctl.unplaced()[:2] == (1, 1), "waiting to be quoted again, said so"
@@ -364,6 +380,9 @@ async def a_single_level() -> None:
         set_lines(ctl, 60)
         ctl.check_card_stops(clock2.ms)
         assert ctl.card_stops == {} and ctl.card_half == {} and ctl.due(clock2.ms) == [] and list(ctl.levels_now("BTC-15M", NIGHT[1]).values())[0][1] == 30
+        assert notes == ["▶️ 开盘前预挂：BTC 15 分钟的止损已解除——这张卡的当日止损线现在是 $60，它今天预挂已结算 −$55.00；恢复原来的份数（今天已经按一半重新挂上的"
+                         "场次不动），撤掉还没重新挂的，场次还没到“距开场不足几秒不再新挂”的会重新挂。这张卡今天再亏到 −$60.00 会再减半"], notes
+        assert await quote_all(ctl) == ([], []) and P.pair_quote(ctl.ledger.rows[slug("btc", NIGHT[1])]) == (0.49, 15.0)
         await finish(ctl)
         # ...and the next start, half its size no more: at 15 shares it is not as the settings say
         ctl, api, clock3, notes = controller(markets(NIGHT), now=clock.ms, **{**env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD": "60"}, **db)
@@ -766,6 +785,7 @@ async def main() -> None:
     the_settings()
     the_ladder()
     await goes_on_with_half()
+    await about_to_start()
     await found_since()
     await on_its_way()
     await a_fill_stays()
