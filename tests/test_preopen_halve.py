@@ -225,6 +225,32 @@ async def about_to_start() -> None:
     await finish(ctl)
 
 
+# --- the totals' own lines stop everything, as ever: what a card on half still has as well ---------------------------------------------------
+async def the_totals_stop_all() -> None:
+    for total in ("PREOPEN_MAX_DAILY_LOSS_USD", "LIVE_MAX_DAILY_LOSS_USD"):
+        ctl, api, clock, notes = controller(markets(NIGHT), **{**HALF, total: "100"})
+        await quote_all(ctl)
+        ctl.ledger.save(settled("s1", "BTC-15M", clock.ms, -60.0))
+        await loop_until(ctl, lambda: len(api.removed) >= 8)
+        left = active(ctl)
+        assert ctl.cards_halved() == ["BTC 15 分钟"] and ctl.withdrawing() == "" and left == sorted(rounds("btc", NIGHT[:2], KEPT) + rounds("btc", NIGHT[2:]) + rounds("eth", NIGHT))
+        ctl.ledger.save(settled("s2", "BTC-15M", clock.ms, -45.0))  # (no second halving: the total is what is left to stop it)
+        assert ctl.withdrawing() and sorted(p["slug"] for p in ctl.due(clock.ms)) == left, (total, ctl.withdrawing())
+        gone = len(api.removed) + 2 * len(left)
+        await loop_until(ctl, lambda: len(api.removed) >= gone)
+        assert active(ctl) == [] and len(api.removed) == gone and ctl.cards_halved() == ["BTC 15 分钟"], (total, active(ctl))
+        await read_back(ctl, clock)
+        sent = len(api.sent)
+        assert ctl.blocked() and (await quote_all(ctl))[0] == [] and active(ctl) == [] and len(api.sent) == sent
+        # the total's line raised: quoting goes on — the card's rounds of today at half still
+        ctl.owner.config = dataclasses.replace(ctl.owner.config, **{total.lower(): 500.0})
+        ctl.check_loss_stop(clock.ms)
+        assert ctl.withdrawing() == "" and ctl.blocked() == "", (total, ctl.blocked())
+        placed, held = await quote_all(ctl)
+        assert held == [] and active(ctl) == left, (total, [s for s in left if s not in active(ctl)], [s for s in active(ctl) if s not in left])
+        await finish(ctl)
+
+
 # --- what is quoted from then on: the half for a round of today, the whole ladder for one of tomorrow ---------------------------------------
 async def found_since() -> None:
     ctl, api, clock, notes = controller(markets(NIGHT), **HALF)
@@ -842,6 +868,7 @@ async def main() -> None:
     the_ladder()
     await goes_on_with_half()
     await about_to_start()
+    await the_totals_stop_all()
     await found_since()
     await on_its_way()
     await a_fill_stays()
