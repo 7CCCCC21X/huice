@@ -504,6 +504,14 @@ class StatusTests(Mode):
         # a stand-in without parts
         await L.LiveBot.preopen_ready(types.SimpleNamespace())
         await L.LiveBot.preopen_ready(None)
+        # /live alone: its text has the status in it, the parts are worked out first
+        order.clear()
+
+        async def ahead(mode):
+            order.append(mode)
+        owner = types.SimpleNamespace(preopen=ctl, preopen_ready=ahead, LIVE_WORDS=L.LiveBot.LIVE_WORDS, live_text=lambda now: order.append("text") or "…")
+        reply = await L.LiveBot.live_action(owner, "", [], NOW)
+        self.assertEqual((reply.text, order), ("…", [ctl, "text"]))
 
 
 CARDS = {"BTC-5M": ("btc-updown-5m-", 300), "BTC-15M": ("btc-updown-15m-", 900), "ETH-15M": ("eth-updown-15m-", 900)}
