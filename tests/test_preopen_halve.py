@@ -89,6 +89,9 @@ def next_start(api, clock, db: dict, rows=None, **env):
     return ctl, new, at, notes
 
 
+P.CANCEL_TURN_S = 0.02  # (the cancellation loop's pause between two looks, half a second: nothing here is about its length)
+
+
 async def minutes(ctl, clock, n: int = 1) -> list[str]:
     """The mode as it runs, a minute a step: what is due withdrawn, its final records read, the rounds looked for and quoted. What was quoted."""
     out: list[str] = []
