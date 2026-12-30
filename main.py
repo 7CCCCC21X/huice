@@ -9078,6 +9078,16 @@ class GcWatch:
 GC_WATCH = GcWatch()
 
 
+def memory_line(path: str = "/proc/self/status") -> str:
+    """1.155.55, /diag's line: how much of the machine's memory the process holds, and the most it has held since it started; "" where the
+    system does not say. (Each setting of the pre-open mode's saved left a second copy of its records behind, 570 MB, and nothing told of it.)"""
+    try:
+        read = {name: int(rest.split()[0]) for name, _, rest in (line.partition(":") for line in Path(path).read_text().splitlines()) if name in {"VmRSS", "VmHWM"}}
+        return f"占用 {read['VmRSS'] / 1024:,.0f} MB（本次启动后最高 {read['VmHWM'] / 1024:,.0f} MB）"
+    except (OSError, ValueError, KeyError, IndexError):
+        return ""
+
+
 @contextlib.contextmanager
 def gc_held(aside: bool = False) -> Any:
     """No automatic collection while a start reads its records (1.154.43; GcWatch.hold). Reading tens of thousands of them
@@ -38811,6 +38821,8 @@ class Bot:
                 lines.append(f"🚀 启动：{began}")
         if (disk := self.disk_line()):  # 1.155.10 (outside audits, 12-04: B P2-07): how full the database's volume is
             lines.append(f"💽 数据盘：{disk}")
+        if held := memory_line():  # 1.155.55
+            lines.append(f"🧠 内存：{held}")
         if (watch := getattr(self, "loop_watch", None)) is not None:
             lines.append(f"⏱️ 主循环：{watch.line()}")
         if GC_WATCH.watching:

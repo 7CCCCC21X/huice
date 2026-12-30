@@ -10321,6 +10321,7 @@ class LiveBot(core.Bot):
             return self.positions_text(rows, now_ms)
         if action not in {"", "status", "状态"}:
             return no_such_word("/live", action, self.LIVE_WORDS)
+        await self.preopen_ready(getattr(self, "preopen", None))  # (1.155.55: its status is in the text)
         return core.Reply(self.live_text(now_ms), html=True)
 
     # --- the control page --------------------------------------------------------------------------------------------------
@@ -13317,6 +13318,17 @@ class LiveBot(core.Bot):
                 else f"周末只挂 {'、'.join(names)}：{span}只挂这几张卡（周末挂哪几张卡），其他卡已挂的撤掉；{back}" if names
                 else f"周末一张都不挂：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮，{span}不挂")
 
+    @staticmethod
+    async def preopen_ready(mode: Any) -> None:
+        """1.155.55: what of ``mode``'s status goes through its records, worked out before it is asked for (Controller.status_ready)."""
+        if callable(ready := getattr(mode, "status_ready", None)):
+            await ready()
+
+    async def preopen_said(self) -> str:
+        """The pre-open mode's status, for a command's answer."""
+        await self.preopen_ready(self.preopen)
+        return self.preopen.status() if self.preopen is not None else "开盘前预挂模式已关闭"  # (switched off meanwhile)
+
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
         if action == "resume" and self.config.safe:
@@ -13333,13 +13345,13 @@ class LiveBot(core.Bot):
             if not result["ok"] and "已在运行中生效" not in result["message"]:
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + await self.preopen_said() if self.preopen is not None else "")
         if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off", "btc"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram (btc: 1.154.86)
             result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND": req.args[1].lower()}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:  # (in force, not yet in the database: said in the answer below)
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + await self.preopen_said() if self.preopen is not None else "")
         if action == "weekend":  # 1.155.50: alone, what is in force and how to change it; another word is none it knows
             word = "" if len(req.args) < 2 or req.args[1].lower() in {"cards", "card", "卡"} else " ".join(req.args[1:])
             return no_such_word("/preopen weekend", word, self.PREOPEN_WEEKEND_HOW) if word else f"现在：{self.preopen_weekend_said()}\n{self.PREOPEN_WEEKEND_HOW}"
@@ -13348,7 +13360,7 @@ class LiveBot(core.Bot):
             if not result["ok"] and "已在运行中生效" not in result["message"]:
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + (self.preopen.status() if self.preopen is not None else "开盘前预挂模式已关闭")
+            return result["message"] + "\n" + await self.preopen_said()
         if action == "probe":  # the listing's fields and the windows it would place now, read-only: run before PREOPEN_15M=on
             from preopen import Settings, probe, safe_api
             try:
@@ -13412,13 +13424,14 @@ class LiveBot(core.Bot):
             line = await mode.withdraw_all("管理员暂停开盘前模式") if action == "pause" else ""
             unsaved = await self.preopen_pause_kept(mode, unsaved)
             if unsaved or line:
+                await self.preopen_ready(mode)
                 return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
         elif action and action not in {"status", "状态"}:
             return no_such_word("/preopen", action, "停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n开关：/preopen on｜/preopen off\n看状态：/preopen\n"
                                                     "其他：/preopen check｜probe｜weekend｜测速｜排队")
-        return self.preopen.status() + self.preopen_share_line()
+        return await self.preopen_said() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
     telegram_doubted = ""   # ...and why nothing is placed while a refused one is asked about again (telegram_doubt); "" otherwise

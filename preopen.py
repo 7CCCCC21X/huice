@@ -47,9 +47,11 @@ import copy
 import dataclasses
 import datetime as dt
 import hashlib
+import itertools
 import json
 import logging
 import math
+import operator
 import re
 import sqlite3
 import threading
@@ -640,6 +642,25 @@ class Ledger:
             self.reindex()
         return [self.rows[name] for level in range(core.PREOPEN_MAX_LEVELS)
                 for name in self.tries.get(slug if level == 0 else f"{slug}#{level}", ()) if name in self.rows]
+
+    def last_rounds(self, rows: list[dict], n: int, wanted: Any) -> tuple[list[dict], int]:
+        """The records ``wanted`` of the last ``n`` rounds that have one — every level of theirs, in no order — and how many rounds those
+        are; ``rows``: this ledger's, the last round's at the end. (Controller.timing_line: "最近 20 场" once took the last 20 records, three
+        rounds of seven levels.) 1.155.55: the walk ends at the n-th round, whose records the attempts' index names (window_rows): it went
+        on through every record there is, three times over — 0.2 s of the event loop at each /preopen with 70,000 of them."""
+        rounds: set[str] = set()
+        for p in reversed(rows):
+            if wanted(p):
+                rounds.add(window_of(p))
+                if len(rounds) == n:
+                    break
+        return [p for name in rounds for p in self.window_rows(name) if wanted(p)], len(rounds)
+
+    def latest(self, key: str) -> tuple[dict, int]:
+        """1.155.55: a level's (record_key) latest record — its highest attempt, of equal ones the first in ``rows`` — and the place there of
+        its first one: what a walk of every record that keeps each level's latest finds, and where it comes to the level (Controller.unquotable)."""
+        held = self.tries[key]
+        return self.rows[min(held, key=lambda name: (-held[name], self.seq[name]))], min(self.seq[name] for name in held)
 
     def strikes(self) -> dict[str, int]:
         """window_strikes of every record, from the few that counted against their window when last saved (a record is
@@ -2874,19 +2895,6 @@ def one_a_round(pairs: Iterable[dict]) -> list[dict]:
     for p in pairs:
         first.setdefault(window_of(p), p)
     return list(first.values())
-
-
-def last_rounds(pairs: list[dict], n: int) -> tuple[list[dict], int]:
-    """The records of the last ``n`` rounds in ``pairs`` (every level of theirs there, the order kept), and how many rounds those are:
-    timing_line's "最近 20 场" took the last 20 records — three rounds of seven levels."""
-    rounds: set[str] = set()
-    out = []
-    for p in reversed(pairs):
-        name = window_of(p)
-        if name in rounds or len(rounds) < n:
-            rounds.add(name)
-            out.append(p)
-    return out[::-1], len(rounds)
 
 
 RESULT_PAY = {"up": 1.0, "down": 0.0, "split": 0.5}  # a settled pair's result -> what its 涨 side pays a share (settle_pair's ``up``)
@@ -10988,9 +10996,9 @@ class Controller:
     def timing_line(self) -> str:
         """What the last windows measured: the cancel's round trip and how long before the start it was confirmed, and how
         long before the start the listing first showed them OPEN — the evidence PREOPEN_CANCEL_SECONDS is set against."""
-        rows = sorted(self.ledger.rows.values(), key=lambda p: p["cancel_ms"])
+        rows = sorted(self.ledger.rows.values(), key=operator.itemgetter("cancel_ms"))
         # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
-        sent, sent_n = last_rounds([p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000], 20)
+        sent, sent_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000)
         parts = []
         if sent:
             trips = sorted((p["cancel_done_ms"] - p["cancel_sent_ms"]) / 1000 for p in sent)
@@ -10999,21 +11007,21 @@ class Controller:
                          f"（最短 {leads[0]:.0f}；最近 {sent_n} 场）")
         else:
             parts.append("撤单确认用时：还没有撤过")
-        opened, opened_n = last_rounds([p for p in rows if p.get("open_seen_ms")], 20)
+        opened, opened_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("open_seen_ms"))
         if opened:
             leads = sorted((p["start_ms"] - p["open_seen_ms"]) / 1000 for p in opened)
             parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{opened_n} 场）")
         else:
             unseen = len({window_of(p) for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"]})
             parts.append(f"撮合开启：{unseen} 场到撤单时还没见到 OPEN" if unseen else "撮合开启：还没有观察")
-        placed, placed_n = last_rounds([p for p in rows if p.get("created_ms")], 20)
+        placed, placed_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("created_ms"))
         if placed:  # how long before the start a window was found listed and placed: the evidence PREOPEN_AHEAD_MINUTES is set against
             leads = sorted((p["start_ms"] - p["created_ms"]) / 60_000 for p in placed)
             parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{placed_n} 场）"
                          + ("，贴着提前范围：Predict 可能发布得更早，可调大 PREOPEN_AHEAD_MINUTES"
                             if self.settings.ahead_minutes < 1440 and leads[-1] >= self.settings.ahead_minutes - 15 else ""))
         # (1.154.94: the first levels — a listing's deeper ones wait FRESH_DEEP_WAIT_MS on purpose: not the queue position's)
-        quick = [p for p in rows if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms") and not int(p.get("level") or 0)][-20:]
+        quick = list(itertools.islice((p for p in reversed(rows) if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms") and not int(p.get("level") or 0)), 20))
         # 1.154.63: a listing found while this start's first account snapshot was still being read waited for it (hold) — 11-26
         # 16:25:54, the settings saved twice and the bot deployed within minutes, each a start and a first read of 188 pages
         # (52 s): 发现→挂上 read 27.1 s for the listing that fell in one, the first after 2.5 s ones. Said apart, not in the median
@@ -11059,16 +11067,13 @@ class Controller:
         REFUSED_RETRY_MS after the refusal while its window starts REFUSED_RETRY_AHEAD_MS or more on and its failures are
         under the cap (refused_retry_due); the rest are refused for good."""
         strikes = self.ledger.strikes()
-        latest: dict[str, dict] = {}
         now = self.now()
-        for p in self.ledger.rows.values():
-            if int(p.get("start_ms") or 0) <= now:
-                continue  # 1.154.20: a window that has begun is listed by nothing below (its start is under every cutoff): its level's records — one start a level — need no look
-            k = record_key(p)
-            if k not in latest or int(p.get("attempt") or 0) > int(latest[k].get("attempt") or 0):
-                latest[k] = p
+        # 1.154.20: a window that has begun is listed by nothing below (its start is under every cutoff): its level's records — one start a
+        # level — need no look. 1.155.55: nor does a level with no record accounted and off the book: its latest rests, or is not read to its end
+        over = {record_key(p) for p in self.ledger.rows.values() if p.get("accounted") and p["phase"] != "active" and int(p.get("start_ms") or 0) > now}
+        latest = sorted(((k, *self.ledger.latest(k)) for k in over), key=operator.itemgetter(2))  # (in the order the records are kept in)
         spent, refused, again = [], [], []
-        for k, p in latest.items():
+        for k, p, _ in latest:
             cutoff = self.now() + self.settings.timing(str(p.get("key") or "")).entry_cutoff * 1000  # (1.152.0: BTC 5-minute's own)
             if p["phase"] == "active" or not p.get("accounted") or int(p.get("start_ms") or 0) <= cutoff:
                 continue
@@ -11087,7 +11092,7 @@ class Controller:
         withdrawn with a fill: its position is that level's, it is not quoted again (supersedable) — after PREOPEN_OFF_HOURS was set and lifted
         it was counted as 补挂中 to its window's start. ``starts``: window_starts as the caller has just read it (the status)."""
         now = self.now()
-        active = {record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"}
+        active = {record_key(p) for p in self.ledger.pending() if p["phase"] == "active"}  # (1.155.55: one that rests is never accounted — bookkeep, settle_pair)
         strikes = self.ledger.strikes()
         windows: set[str] = set()
         pairs, usd = 0, 0.0
@@ -11146,13 +11151,27 @@ class Controller:
             said.append(("、".join(none) + " " if len(none) <= 3 else f"其余 {len(none)} 张") + idle)
         return "各卡：" + "；".join(said)
 
+    STATUS_PARTS = ("timing_line", "unquotable", "unplaced", "surge_line", "loss_text", "risk")  # what of the status goes through the records
+
+    async def status_ready(self) -> None:
+        """1.155.55: the parts of the status that go through the records, worked out ahead of it, a turn of the event loop each: in one
+        piece the text held it 0.15 s at 70,000 records (0.4 before), and a round's withdrawal due just then waited. For the status()
+        called right after this, with nothing run in between: it takes them (``status_made``)."""
+        made = {}
+        for name in self.STATUS_PARTS:
+            made[name] = getattr(self, name)()
+            await asyncio.sleep(0)
+        self.status_made = made
+
     def status(self) -> str:
         # 1.154.20: the counts in one pass and from the ledger's own (Ledger.pending, windows, strikes) — the status walked every
         # record a dozen times (39,000: 0.2 s on the event loop), and the control page asked for it every five seconds
+        made = self.__dict__.pop("status_made", None) or {}
+        part = lambda name, *args: made[name] if name in made else getattr(self, name)(*args)
         total, resting = len(self.ledger.rows), 0
         cleared = total - sum(1 for p in self.ledger.pending() if not p.get("accounted"))
-        reserved = self.risk()
-        spent, refused, again = self.unquotable()
+        reserved = part("risk")
+        spent, refused, again = part("unquotable")
         quoted_to: dict[str, int] = {}  # card -> the latest window with a quote resting (the first level's, the deeper ones wait for the start)
         early = 0  # ...and those signed, before a setting changed, to leave the book earlier than the settings say now (resumable, 1.154.54)
         expiry_of = {key: self.settings.timing(key).expiry_seconds for key, _ in self.settings.own}  # (1.154.75: every card with its own; 1.155.17: any card)
@@ -11160,7 +11179,7 @@ class Controller:
         # price, size or level than the ladder's (and the windows they hold as they are), or signed to expire later; the last of their starts
         kept_ladder = kept_expiry = kept_until = 0
         kept_windows: set[str] = set()
-        for p in self.ledger.rows.values():  # (one pass for the resting ones: their count, and each card's latest)
+        for p in self.ledger.pending():  # (one pass for the resting ones: their count, and each card's latest)
             if p["phase"] == "active":
                 resting += 1
                 if p.get("key"):
@@ -11175,7 +11194,7 @@ class Controller:
                     else:
                         kept_expiry += 1
         starts = window_starts(self.now(), self.owner.config, self.settings, self.windows_kept)  # the rounds looked for now, once for both below
-        windows_left, pairs_left, usd_left = self.unplaced(starts)
+        windows_left, pairs_left, usd_left = part("unplaced", starts)
         shut_cards = {h: "、".join(r.coin for r in core.preopen_cards() if getattr(r, "hours", "") == h and r.key in self.settings.markets) for h in SHUT_TEXT}  # 1.150.1: the cards a shut keeps back
         quiet = open_quiet_ms(self.settings) // 60_000  # 1.151.1: the minutes in force (the first window after an open always)
         cme_next = next(iter(core.cme_shuts(self.now(), self.now() + 5 * core.DAY_MS)), None) if shut_cards["cme"] else None  # CME's shut now in force, or the next
@@ -11213,7 +11232,7 @@ class Controller:
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}{us_hours_words(self.settings, quiet)}" if shut_cards["us"] else "")  # the end's date only when not the start's
                 + self.weekend_line() + self.off_hours_line() + "\n"
-                + own_lines(self.settings) + self.surge_line() +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
+                + own_lines(self.settings) + part("surge_line") +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
                 + (f"；挂着的里面 {kept_ladder + kept_expiry} 条跟现在的设置不一样、按挂出去时的样子留着（“改设置只对新挂的生效”开着）："
@@ -11230,7 +11249,7 @@ class Controller:
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
                 + (f"；重新报价 {count_text(len(self.requoted_windows), self.requoted)}" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
-                + self.loss_text()
+                + part("loss_text")
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else soon) if pairs_left else "")
@@ -11269,4 +11288,4 @@ class Controller:
                 + (f"\n被拒后等重挂：{len(again)} 档——{reasons(again)}；被拒 {REFUSED_RETRY_MS // 60_000} 分钟后再挂一次（每档最多 {MAX_ATTEMPTS} 次），如 {named(again)}"
                    if again else "")
                 + (f"\n{refusal}" if (refusal := self.refusal_line()) else "") + "\n"
-                f"实测：{self.timing_line()}" + ("" if busy else "\n" + bulk))
+                f"实测：{part('timing_line')}" + ("" if busy else "\n" + bulk))

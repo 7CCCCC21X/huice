@@ -1364,6 +1364,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             clock.ms = pairs[0]["cancel_ms"] + 1
             self.assertNotIn(pairs[7], ctl.due(clock.ms))
             self.assertEqual(sorted(x["slug"] for x in ctl.due(clock.ms)), sorted(x["slug"] for x in pairs if not x.get("accounted")))
+            pairs[7]["phase"] = "closed"  # (as bookkeep and settle_pair leave it: nothing accounted rests — Controller.unplaced and status count on it)
             ctl.ledger.save(pairs[7])
             same(ctl, "saved accounted: out of the working records")
             # the day's loss cap, asked by every gate: over the day's records with a P&L

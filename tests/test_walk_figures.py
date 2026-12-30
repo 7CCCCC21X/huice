@@ -909,9 +909,14 @@ async def rule_taker_edges() -> None:
 def rounds_and_levels() -> None:
     assert [P.count_text(*x) for x in ((0, 0), (3, 3), (3, 12), (1, 7))] == ["0 场", "3 场", "3 场 12 档", "1 场 7 档"]
     assert P.rounds_text([]) == "0 场" and P.rounds_text(["a", "a#1", "a#2@3", "b", "b@1"]) == "2 场 5 档" and P.rounds_text(iter(["a", "b"])) == "2 场"
-    rows = [{"slug": s} for s in ("a", "b", "a#1", "c", "c#1", "b#1", "d@2", "d#1")]
-    got = lambda n: ([r["slug"] for r in P.last_rounds(rows, n)[0]], P.last_rounds(rows, n)[1])
-    assert got(1) == (["d@2", "d#1"], 1) and got(2) == (["b", "b#1", "d@2", "d#1"], 2) and got(9) == ([r["slug"] for r in rows], 4) and P.last_rounds([], 5) == ([], 0)
+    book = P.Ledger(":memory:")
+    for s in ("a", "b", "a#1", "c", "c#1", "b#1", "d@2", "d#1"):
+        book.save({"slug": s, "phase": "closed", "orders": {}})
+    rows = list(book.rows.values())
+    got = lambda n, wanted=lambda p: True: (sorted(r["slug"] for r in book.last_rounds(rows, n, wanted)[0]), book.last_rounds(rows, n, wanted)[1])
+    assert got(1) == (["d#1", "d@2"], 1) and got(2) == (["b", "b#1", "d#1", "d@2"], 2) and got(9) == (sorted(book.rows), 4) and book.last_rounds([], 5, bool) == ([], 0)
+    assert got(2, lambda p: "#" not in p["slug"]) == (["c", "d@2"], 2), "a record not wanted neither names a round nor is one of its"
+    book.close()
     # the status's line on the last twenty rounds, whole: two levels each, an order whose removal is not confirmed yet, one withdrawn early (a restart)
     ctl, _, clock = tp.controller(PREOPEN_AHEAD_MINUTES="1440")
     assert ctl.timing_line() == "撤单确认用时：还没有撤过；撮合开启：还没有观察"
