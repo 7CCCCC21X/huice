@@ -1054,6 +1054,26 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
             await until(lambda: run.bot.preopen is not None)
             self.assertEqual((len(run.bot.preopen.ledger.rows), len(self.open(api)), api.sent), (2, 4, []))
 
+    async def test_settings_saved_on_the_control_page(self):
+        """1.155.55: each starts the mode's controller afresh, on the records as they are: the file is read once, by the start; the orders
+        rest on, and the process's end closes it."""
+        api = await self.resting()
+        async with self.running(api, held=False) as run:
+            await until(lambda: not run.bot.starting, 20)
+            first = run.bot.preopen
+            rows = {slug: id(row) for slug, row in first.ledger.rows.items()}
+            with mock.patch.object(P.Ledger, "__init__", side_effect=AssertionError("the file read again")):
+                for seconds in ("15", "18"):
+                    last = run.bot.preopen
+                    ok, said = await self.press(run, "set", values={"PREOPEN_CANCEL_SECONDS": seconds})
+                    self.assertTrue(ok, said)
+                    await until(lambda: run.bot.preopen not in (None, last), 20)
+            ctl = run.bot.preopen
+            self.assertEqual((ctl.settings.cancel_seconds, ctl.ledger is first.ledger, {slug: id(row) for slug, row in ctl.ledger.rows.items()}), (18, True, rows))
+            self.assertEqual((len(self.open(api)), api.sent, api.removed), (4, [], []))
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            first.ledger.conn.execute("SELECT 1")
+
     async def test_a_file_that_does_not_open(self):
         """Damaged: the read in the thread fails, the mode's own start says so and tries again, as ever; the bot runs."""
         pathlib.Path(self.ledger).write_bytes(b"not a database " * 1000)

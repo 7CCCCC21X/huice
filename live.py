@@ -12781,12 +12781,16 @@ class LiveBot(core.Bot):
         2.9 s at 70,000 records, the bot standing still for them, and a save seconds before a round's start had its orders withdrawn at the
         start itself. The records in memory are the file's: only where the controller ended well, of its own accord, with nothing owed to
         the file — else, or for another file, it is read afresh, as it was."""
-        from preopen import Ledger
+        from preopen import Ledger, unsigned
         ledger = getattr(preopen, "ledger", None)
         if (not isinstance(ledger, Ledger) or ledger.path == ":memory:" or ledger.path != self.config.preopen.db or self.preopen_opened is not None
                 or ledger.owes or self.preopen_unwritten[0] or self.preopen_unsaved
                 or task is None or not task.done() or task.cancelled() or task.exception() is not None):
             return False
+        for row in ledger.pending():  # (a placement the stop cut short: the signature is its request's alone, never the file's — preopen.stored)
+            for order in (row.get("orders") or {}).values():
+                if (clean := unsigned(order)) is not order:
+                    order["body"] = clean["body"]
         ledger.held = bool(ledger.rows or ledger.archived_count)  # (what the file holds now: preopen_blind_note)
         self.preopen_opened = ledger
         return True
@@ -12800,7 +12804,7 @@ class LiveBot(core.Bot):
             return
         ledger = getattr(old, "ledger", None)
         if ledger is not getattr(self.preopen, "ledger", None) and callable(empty := getattr(ledger, "empty", None)):
-            empty()
+            self.preopen_emptying = asyncio.get_running_loop().create_task(empty(), name="preopen-let-go")  # (held: the loop keeps no task alive by itself)
         for name in ("account_rows", "listed_ids", "left_list", "details", "sniffed"):  # (new ones in their place: whoever still has the old goes on with it)
             if held := getattr(old, name, None):
                 setattr(old, name, type(held)())

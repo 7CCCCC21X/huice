@@ -1132,10 +1132,15 @@ class Ledger:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         self.conn.close()
 
-    def empty(self) -> None:
-        """1.155.55: the records in memory let go of (LiveBot.preopen_let_go): of a ledger closed, whose controller is gone. The file is not touched."""
-        self.rows = {}
+    async def empty(self) -> None:
+        """1.155.55: the records in memory let go of — a ledger's that is closed, its controller gone (LiveBot.preopen_let_go) — a few at a
+        time: at once they took a quarter of a second of the event loop, 70,000 of them. The file is not touched, nor the table as whoever
+        is going through it has it."""
+        rows, self.rows = list(self.rows.values()), {}
         self.reindex()
+        while rows:
+            del rows[-200:]
+            await asyncio.sleep(0)
 
     def kept(self, name: str, value: Any = None) -> Any:
         """1.154.97: a value kept across starts in the settings table (as pause keeps its own): written when ``value`` is given; the
