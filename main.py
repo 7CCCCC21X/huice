@@ -23723,7 +23723,7 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px;box-sha
 .rb{display:flex;flex-wrap:wrap;gap:8px;flex:1;min-width:0}.row>.lbl{align-self:flex-start;padding-top:7px}
 #keyedit{display:none;justify-self:start}#keycard.keyok:not(.edit) #keyedit{display:inline-flex}#keycard.keyok:not(.edit) #key{display:none}  /* 1.155.29: the field behind 更换口令 */
 #keyout,#keyoutall{display:none;justify-self:start}#keycard.keyok.device:not(.edit) #keyout,#keycard.keyok.many:not(.edit) #keyoutall{display:inline-flex}#keycard.keyok.device:not(.edit) #keyedit{display:none}  /* 1.155.58 */
-#keycard .lnk{font-size:13px;margin-left:-8px}#keycard.keyok:not(.edit) .f label{margin:0;padding:0;line-height:20px}
+#keycard .lnk{font-size:13px;margin-left:-8px;align-items:center}#keycard.keyok:not(.edit) .f label{margin:0;padding:0;line-height:20px}
 #keycard.keyok:not(.edit) .f{display:flex;align-items:center;flex-wrap:wrap;gap:2px 12px;margin:2px 0}  /* (…on the line of 控制口令 ✓, a phone's too) */
 #keycard.keyok{padding:8px 16px}#keycard.keyok small,#keycard.keyok #authnote{display:none}#keycard .ok{display:none;color:var(--down);font-size:13px;margin-left:6px}#keycard.keyok .ok{display:inline}
 .setnav{position:sticky;top:var(--barh,44px);z-index:4;background:var(--card);margin:6px -16px 0;padding:8px 16px 4px;border-bottom:1px solid var(--line)}
