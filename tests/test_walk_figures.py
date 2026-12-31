@@ -899,17 +899,19 @@ async def rule_taker() -> None:
             o = rec["orders"][0]
             assert o["fee_taken"] == (fee if fee != 100 else None) and abs(R.kept_shares(o) - kept) < 1e-9 and abs(rec["pnl"] - (kept - 45)) < 1e-6, (fee, o, rec["pnl"])
             assert abs(R.kept_shares({**o, "filled": 150.0}) - (kept + 49)) < 1e-9
-        # ...the windows of 1.155.50–56, their orders costed at the very price they were signed at (a maker's fill is): read once more
+        # ...the windows of 1.155.50–56, their orders costed before the fee was kept: read once more — one filled as a maker's, one as a taker's
+        # at its limit, one 40 of which were taken a cent below it and the rest filled as a maker's, one taken whole below it
         def told(slug: str, avg: float, **more) -> dict:
             return window(t, slug, rule_order(t, "0x" + slug, limit=0.457, avg=avg, avg_stated=True, fills_read=100.0, **more), result="up", pnl=98 - avg * 100)
-        olds = {"q0": told("q0", 0.45), "q1": told("q1", 0.45), "q2": told("q2", 0.44), "q3": told("q3", 0.45, paper=True)}
-        events[:] = [event(leg("0xseller", 100, 0.55, 1.0, quote="Ask", unit="COLLATERAL"), leg("0xq0", 100, 0.45, 0.0)), event(leg("0xq1", 100, 0.45, 2.0))]
+        olds = {"q0": told("q0", 0.45), "q1": told("q1", 0.45), "q2": told("q2", 0.446), "q3": told("q3", 0.45, paper=True), "q4": told("q4", 0.44)}
+        events[:] = [event(leg("0xseller", 100, 0.55, 1.0, quote="Ask", unit="COLLATERAL"), leg("0xq0", 100, 0.45, 0.0)), event(leg("0xq1", 100, 0.45, 2.0)),
+                     event(leg("0xq2", 40, 0.44, 0.8)), event(leg("0xother", 60, 0.55, 0.5), leg("0xq2", 60, 0.45, 0.0)), event(leg("0xq4", 100, 0.44, 2.0))]
         asked.clear()
         for _ in range(3):
             clock.ms += 60_000
             await t.true_costs()
-        assert len(asked) == 1 and sorted(asked[0]) == ["0xq0", "0xq1"], asked
-        assert {k: round(r["pnl"], 6) for k, r in olds.items()} == {"q0": 55.0, "q1": 53.0, "q2": 54.0, "q3": 53.0}, olds
+        assert len(asked) == 1 and sorted(asked[0]) == ["0xq0", "0xq1", "0xq2", "0xq4"], asked
+        assert {k: round(r["pnl"], 6) for k, r in olds.items()} == {"q0": 55.0, "q1": 53.0, "q2": 54.6, "q3": 53.0, "q4": 54.0}, olds
         assert not any(map(t.cost_open, olds["q0"]["orders"])) and t.owner.store.get("rule:q0")["pnl"] == 55.0
         # dearer than the limit allows, a sale: nothing booked
         for n, bad in enumerate((leg("0xb0", 100, 0.47, 2.0), leg("0xb1", 100, 0.40, 2.0, quote="Ask"))):

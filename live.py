@@ -1260,7 +1260,8 @@ class PredictApi:
     AUTH_RENEW_S = 60.0    # a renewal beside the requests is not tried again before this long after the last one
     AUTH_HOLD_S = 2.0      # no token to use and the sign-in failed: what can wait (ensure_auth: patient) asks for no other this long, doubling...
     AUTH_HOLD_MAX_S = 30.0  # ...up to this
-    AUTH_KEEP_S = 4.0      # a keeper's sign-in (sign_ahead) while there is no token to use: given up after this — a request that needs one now waits for it
+    AUTH_KEEP_S = 4.0      # a keeper's sign-in (sign_ahead) while there is no token to use: another asked for beside it after this — a request that needs one now waits for it
+    AUTH_KEPT = 3          # ...so many at the most, given up as long after the last (1.155.57)
     AUTH_LOOK_S = 0.25     # ...and how often one on its way looks whether there still is one (1.155.57)
     RENEWALS: ClassVar[set] = set()  # every client's renewal under way (renew_beside): ended with the process's other loose tasks (LiveBot.loose_tasks)
 
@@ -1484,31 +1485,38 @@ class PredictApi:
     async def sign_ahead(self, ahead: float) -> None:
         """For whoever keeps this client's sign-in (signed_ahead, renew_beside): a token with ``ahead`` seconds to go — asked for now,
         and waited for, unless the one in hand has them. Raises when that fails; the one in hand is used until it runs out
-        (usable). 1.155.47. With none to use a request that comes meanwhile waits behind this (auth_lock): one that hangs is given up
-        after AUTH_KEEP_S, and the request signs in itself — a withdrawal at its cancel time stood behind it for the client's twelve.
-        1.155.57 (an outside audit, 12-30: P2-08): counted from when there is none, not only for one begun without: the token in hand ran out,
-        or was refused (a 401), while its renewal hung — and the withdrawal stood behind it as before, up to 24 s."""
+        (usable). 1.155.47. With none to use a request that comes meanwhile waits behind this (auth_lock): a withdrawal at its cancel time
+        stood behind one that hung for the client's twelve seconds, and for its POST's twelve more. AUTH_KEEP_S after there is none —
+        1.155.57 (an outside audit, 12-30: P2-08): the token in hand ran out or was refused (a 401) with its renewal on its way, not only one
+        begun without — another is asked for beside it, up to AUTH_KEPT, and the first answered serves: the one that hangs may be
+        lost, or no more than slow (given up for a new one, six seconds were ten). All given up after the last's AUTH_KEEP_S: the request
+        that waits signs in itself then."""
         if self.lasts(ahead):
             return
         async with self.auth_lock:
             if self.lasts(ahead):
                 return  # (signed in meanwhile, by the one ahead in the queue)
-            asking, since = asyncio.create_task(self._sign_in(), name="predict-sign-in"), None
+            asking, since = [asyncio.create_task(self._sign_in(), name="predict-sign-in")], None
             try:
-                while not asking.done():
+                while out := {t for t in asking if not t.done()}:
                     if since is None and not self.usable():
                         since = time.monotonic()
-                    left = self.AUTH_LOOK_S if since is None else since + self.AUTH_KEEP_S - time.monotonic()
-                    if left <= 0:
+                    left = self.AUTH_LOOK_S if since is None else since + self.AUTH_KEEP_S * len(asking) - time.monotonic()
+                    if left > 0:
+                        await asyncio.wait(out, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                    elif len(asking) < self.AUTH_KEPT:
+                        asking.append(asyncio.create_task(self._sign_in(), name="predict-sign-in"))
+                    else:
                         break
-                    await asyncio.wait({asking}, timeout=left)
+                    if any(t.done() and not t.cancelled() and t.exception() is None for t in asking):
+                        return
             finally:
-                asking.cancel()  # (nothing, once it is done)
-                await asyncio.gather(asking, return_exceptions=True)
-            if not asking.cancelled():
-                asking.result()  # (what it raised, raised here)
-                return
-            error = core.RemoteError(f"登录 {self.AUTH_KEEP_S:g} 秒没有应答")
+                for t in asking:
+                    t.cancel()  # (nothing, once it is done)
+                await asyncio.gather(*asking, return_exceptions=True)
+            if not out:
+                asking[-1].result()  # (none left: what the last one raised, raised here)
+            error = core.RemoteError(f"登录 {self.AUTH_KEEP_S * self.AUTH_KEPT:g} 秒没有应答")
             self.sign_in_failed(error)
             raise error
 
@@ -6385,17 +6393,21 @@ class LiveBot(core.Bot):
         snapshot of the account — nothing else lists them to this strategy: its own read is of /v1. They were noted (told of; on this bot's
         markets withdrawn after the grace) only while that read was cut short and the snapshot stood for it: with few enough legacy
         orders resting it is whole, and one was never heard of. No snapshot to be had just now — its read failed, the mode begins
-        afresh — leaves them as last seen, as a cut read leaves the others. The rows looked through once a snapshot."""
+        afresh — leaves them as last seen, as a cut read leaves the others — less those withdrawn since the last one began (live_v2_gone):
+        with none read for an hour one was told of, and asked to be withdrawn, every two minutes. The rows looked through once a snapshot."""
         preopen, new = getattr(self, "preopen", None), core.PREDICT_PROTOCOL
+        gone, at = self.__dict__.get("live_v2_gone") or {}, int(getattr(preopen, "account_at", 0) or 0)
+        for i in [i for i, ms in gone.items() if ms < at]:
+            del gone[i]  # (a snapshot begun since: it says)
         if preopen is not None and not self.live_snapshot_fresh(now_ms):
-            return [r for r in self.live_unrecorded_rows.values() if r.get("protocol") == new]
+            return [r for i, r in self.live_unrecorded_rows.items() if r.get("protocol") == new and i not in gone]
         if preopen is None or not getattr(preopen, "account_v2", False):
             self.__dict__.pop("live_v2_held", None)
             return []
         rows, held = preopen.account_rows, self.__dict__.get("live_v2_held")
         if held is None or held[0] is not rows:
             held = self.__dict__["live_v2_held"] = rows, preopen.unmanaged_rows([r for r in rows if r.get("protocol") == new])
-        return held[1]
+        return [r for r in held[1] if str(r.get("id")) not in gone] if gone else held[1]
 
     def live_snapshot_fresh(self, now_ms: int) -> bool:
         """Whether the pre-open mode's last complete account snapshot is young enough to stand for the whole account."""
@@ -6539,6 +6551,7 @@ class LiveBot(core.Bot):
         noop = [i for i in ids if i not in gone]
         for i in ids:  # answered either way: not asked for again now (a noop is gone, or seen again on the next list and timed afresh)
             self.live_unknown_first.pop(i, None)
+        self.__dict__.setdefault("live_v2_gone", {}).update(dict.fromkeys(v2.intersection(ids), now_ms))  # (live_v2_strays)
         self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in asked]
         briefs = {i: order_brief(self.live_unrecorded_rows.get(i) or {"id": i}) + (f" {due[i]}" if due[i] not in order_brief(self.live_unrecorded_rows.get(i) or {"id": i}) else "")
                   for i in removed}
@@ -11852,6 +11865,7 @@ class LiveBot(core.Bot):
         # 1.155.46 (the tenth outside review, OPT-001): the set made once — made again for every order looked at, three thousand of them held the loop 0.1–0.3 s
         withdrawn = set(result["removed"])
         self.live_unknown_open = [u for u in self.live_unknown_open if u["id"] not in withdrawn]
+        self.__dict__.setdefault("live_v2_gone", {}).update(dict.fromkeys(withdrawn & extra_v2, clock_ms + int(time.monotonic() * 1000)))  # (live_v2_strays)
         # 1.154.26 (the audit of 11-18, 2): an id Predict left out of every answer — neither removed nor "nothing to remove",
         # three tries — was counted with those it said needed no removal ("称无需撤") under a ✅: it may well still rest.
         # Counted with what was not withdrawn, the reply a ❌ asking for the command again

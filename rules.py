@@ -3246,12 +3246,9 @@ class RuleTaker:
         return True
 
     def fee_open(self, order: dict) -> bool:
-        """1.155.57 (P1-08): one costed by its matches before their fee was kept (book_avg) — at the price it was signed at, as a maker's
-        fill is: read once more (true_costs)."""
-        import live
-        if "fee_taken" in order or not order.get("avg_stated") or order.get("fills_read") is None or order.get("avg") is None:
-            return False
-        return (float(order["avg"]) >= live.tick_price(live.to_wei(float(order.get("limit") or 1))) / live.WEI - 1e-6
+        """1.155.57 (P1-08): one costed by its matches before their fee was kept (book_avg): read once more (true_costs). Whatever its
+        average: a part taken below the limit and the rest filled at it as a maker's is one between the two."""
+        return ("fee_taken" not in order and bool(order.get("avg_stated")) and order.get("fills_read") is not None
                 and self.cost_open({**order, "avg_stated": False}))
 
     async def window_costs(self, orders: list[dict]) -> None:

@@ -141,6 +141,34 @@ class ReviewLive(unittest.IsolatedAsyncioTestCase):
         await bot.live_sync_orders({}, NOW + 135_000)
         self.assertEqual((bot.live_unknown_open, bot.__dict__.get("live_v2_held")), ([], None))
 
+    async def test_one_withdrawn_is_gone_while_no_snapshot_is_read(self):
+        """The pre-open mode's snapshot not to be had for an hour (its balance read down: account_at 0): what was seen last stands, but for the order
+        the sweep has withdrawn since — it was told of, and asked to be withdrawn, again every two minutes."""
+        for how in ("sweep", "account"):
+            bot, fake, log = await stray_bot(legacy=False)
+            notices = []
+            bot.live_notify = lambda text, notices=notices, **k: notices.append(text)
+            fake.orders_complete = True
+            await bot.live_sync_orders({}, NOW)
+            self.assertEqual(([u["id"] for u in bot.live_unknown_open], len(notices)), ([V2_ID], 1))
+            if how == "account":
+                self.assertTrue((await bot._live_cancel_command(["account"], NOW + 1_000)).startswith("✅"))
+            bot.preopen.account_at = 0
+            for k in range(1, 56):
+                await bot.live_sync_orders({}, NOW + k * 65_000)
+                self.assertEqual([u["id"] for u in bot.live_unknown_open], [V2_ID] if how == "sweep" and k < 2 else [], k)
+            self.assertEqual(removals(log), [("/v2/orders/remove", [V2_ID])])
+            self.assertEqual(sum("没有记录的挂单" in text and text.startswith("⚠️") for text in notices), 1, notices)
+            # a snapshot begun before it was withdrawn still names it: nothing seen; one begun since says for itself
+            at = NOW + 60 * 65_000
+            bot.live_v2_gone[V2_ID] = at - 100_000
+            bot.preopen.account_at = at - 200_000
+            await bot.live_sync_orders({}, at)
+            self.assertEqual((bot.live_unknown_open, list(bot.live_v2_gone)), ([], [V2_ID]))
+            bot.preopen.account_at = at - 50_000
+            await bot.live_sync_orders({}, at + 1_000)
+            self.assertEqual(([u["id"] for u in bot.live_unknown_open], bot.live_v2_gone), ([V2_ID], {}), "it rests after all")
+
     async def test_its_market_by_what_it_names(self):
         """...a row with no market id is known by the outcome it bids on: the records keep a new-protocol order's positionId as they keep a legacy one's token."""
         bot, fake, log = await stray_bot(legacy=False)

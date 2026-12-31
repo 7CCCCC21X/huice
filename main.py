@@ -1179,12 +1179,19 @@ def state_file(e: Mapping) -> str:
     """STATE_DB: the file the bot keeps its records in. 1.155.57 (an outside audit, 12-30: P2-05): a value no file can be kept at — nothing,
     a folder (the volume's own, /data), a place under a file — is refused by its name, so that the bot starts in its safe mode and says
     so (start_config). It went down with "unable to open database file" at every start, its quotes left on the book, nobody told. The
-    blanks round a pasted value are none of it (one alone was a file of that name beside the program, gone with every deploy). What
-    the value itself tells, and no more: a disk that does not answer is no wrong variable — that start fails, and the next is tried."""
-    path = str(e.get("STATE_DB", "./data/bot.sqlite3")).strip()
+    blanks round a pasted value are none of it (one alone was a file of that name beside the program, gone with every deploy) — unless
+    the records stand under that very name: a value with a line's end pasted along named the file so in every version before, and without it
+    the bot would begin again with an empty one beside it. What the value itself tells, and no more: a disk that does not answer
+    (OSError) is no wrong variable — that start fails, and the next is tried."""
+    given = str(e.get("STATE_DB", "./data/bot.sqlite3"))
+    path = given.strip()
     if not path:
         raise ValueError(f"STATE_DB 是空的：{STATE_EXAMPLE}")
-    if path != ":memory:":
+    if path == ":memory:":
+        return path
+    with contextlib.suppress(OSError):
+        if given != path and Path(given).is_file():
+            return given
         if path.endswith("/") or Path(path).is_dir():
             raise ValueError(f"STATE_DB 填的是一个文件夹：{STATE_EXAMPLE}")
         if (over := next((p for p in Path(path).parents if p.exists()), None)) is not None and not over.is_dir():

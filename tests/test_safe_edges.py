@@ -19,6 +19,7 @@ starts the safe mode, which says so. It ended every start with "unable to open d
 Run: python tests/test_safe_edges.py
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -850,6 +851,41 @@ class StateFileTests(unittest.TestCase):
                 beside = ":memory:" if path == ":memory:" else str(pathlib.Path(path).with_suffix(".preopen.sqlite3"))
                 self.assertEqual((config.safe, config.db_path, config.preopen.db), ("", path, beside), typed)
         self.assertEqual(m.Config.from_env(self.env).db_path, "./data/bot.sqlite3", "not set")
+
+    def test_records_kept_under_a_name_with_blanks(self):
+        """A value with a line's end pasted along: the versions before opened a file of that very name, and it is the one with the records.
+        It is read on — the plain name beside it was a new, empty one, every setting saved and every order's record gone from view."""
+        plain, typed = f"{self.folder}/bot.sqlite3", f"{self.folder}/bot.sqlite3\n"
+        self.assertEqual(self.start(typed).db_path, plain, "none of either: the name that was meant")
+        store = m.Store(typed)
+        store.put("control:env", {"LIVE": "pause"})
+        store.close()
+        for beside in (False, True):
+            if beside:
+                m.Store(plain).close()
+            config = self.start(typed)
+            self.assertEqual((config.safe, config.db_path, config.preopen.db), ("", typed, f"{self.folder}/bot.preopen.sqlite3"), beside)
+            self.assertEqual(m.Config.from_env({**self.env, "STATE_DB": typed}).db_path, typed, "read again with every setting saved: the same")
+            store = m.Store(config.db_path)
+            self.assertEqual(store.get("control:env"), {"LIVE": "pause"})
+            store.close()
+        self.assertEqual((self.start(plain).db_path, self.start(f" {plain}").db_path), (plain, plain))
+        (self.folder / "bot.sqlite3 ").mkdir()
+        self.assertEqual(self.start(f"{plain} ").db_path, plain, "a folder of that name holds no records")
+
+    def test_a_disk_that_does_not_answer(self):
+        """...is no wrong variable: no safe mode till somebody deploys again. That start fails where the file is opened, and the next is tried."""
+        path, real = f"{self.folder}/vol/bot.sqlite3", os.stat
+        for code in (errno.EIO, errno.EACCES, errno.ESTALE):
+            def stat(at, *a, **k):
+                if str(at).startswith(f"{self.folder}/vol"):
+                    raise OSError(code, os.strerror(code), str(at))
+                return real(at, *a, **k)
+            with mock.patch.object(os, "stat", stat):
+                for typed in (path, f"{path}\n"):
+                    config = self.start(typed)
+                    self.assertEqual((config.safe, config.db_path), ("", path), (errno.errorcode[code], typed))
+                    self.assertEqual(m.Config.from_env({**self.env, "STATE_DB": typed}).db_path, path)
 
     def test_a_file_that_is_no_database(self):
         good, other = str(self.folder / "bot.sqlite3"), str(self.folder / "notes.txt")
