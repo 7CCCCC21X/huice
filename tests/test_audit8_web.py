@@ -237,7 +237,7 @@ class KeptKeys(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"X-Control-Trust", await ask("x" * 16), "a wrong key's answer: none")
         # the pages keep it and send it with the key (each page's fetches with the key, the console's POST too)
         for page in (m.WEB_PAGE, m.JOURNAL_PAGE, m.CONTROL_PAGE):
-            self.assertIn('function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}', page)
+            self.assertRegex(page, r'function keyHeads\(k\)\{[^\n]*return k\?\{"X-Control-Key":k,[^\n]*\.\.\.trustHead\(\)\}:\{\}\}')  # (1.155.58: a header more, tests/test_device.py)
             self.assertNotIn('"X-Control-Key":k}:{}', page)
             self.assertNotIn('"X-Control-Key":key}:{}', page)
         self.assertEqual(m.CONTROL_PAGE.count(";keepTrust(r);"), 2)  # (1.155.48: the read's fetch has its words for no network before it)

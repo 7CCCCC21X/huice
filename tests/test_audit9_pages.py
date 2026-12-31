@@ -41,7 +41,7 @@ def page_texts() -> None:
     w, j, c = m.WEB_PAGE, m.JOURNAL_PAGE, m.CONTROL_PAGE
     assert "const sig=shownSig(d.items)" in w and "JSON.stringify(shown(k,li[k]))===JSON.stringify(shown(k,it[k]))" in w
     assert '.filter(g=>g!=="fav"&&g!=="flat")' in w and "@keyframes pulse" not in w and "@keyframes ring" in w
-    assert "render(repeat)" in j and "load.asked=true" in j and "if(light){summary();analysis();return}" in j
+    assert "await drawBody(repeat)" in j and "load.asked=true" in j and "if(light){summary();analysis();return}" in j
     assert "queueMicrotask(()=>{if(SORTS[id()])apply()})" in j and 'keepFold(d,"t:"+title)' in j
     assert "if(setSigNow()!==setSig)renderSettings()" in c and "if(recSigNow()!==recSig)renderRecords()" in c
     assert '<div class="col span">\n<section class="card acct" id="quick">' in c and '<div class="col span">\n<section class="card acct" id="settings">' in c
@@ -111,11 +111,12 @@ async def review(browser, url: str, jbot, now: int) -> None:
     await page.goto(url)
     await page.wait_for_function("data && okAt && document.querySelectorAll('#list .tr').length > 0")
     await page.wait_for_function("!load.busy")
-    await page.evaluate("""() => { window.__c = {}; for (const k of ['tiles', 'renderList', 'summary', 'analysis', 'filters', 'stats']) { const f = window[k]; __c[k] = 0;
+    await page.evaluate("""() => { window.__c = {}; for (const k of ['tiles', 'renderList', 'daily', 'market', 'curve', 'tables', 'filters', 'stats']) { const f = window[k]; __c[k] = 0;
         window[k] = (...a) => { __c[k]++; return f(...a) } }; window.__z = () => { for (const k in __c) __c[k] = 0 } }""")
-    # the same body again at a read of the page's own: the list and the tiles stand; the summary and the analysis drawn (answers of their own)
-    c = await page.evaluate("async () => { __z(); const t = document.querySelector('#list .tr'); await load(); return {...__c, row: document.querySelector('#list .tr') === t} }")
-    assert c["renderList"] == 0 and c["tiles"] == 0 and c["stats"] == 0 and c["filters"] == 0 and c["summary"] == 1 and c["analysis"] == 1 and c["row"], c
+    # the same body again at a read of the page's own: the list and the tiles stand; what has answers of its own looked at (1.155.58: a part
+    # at a time — and, saying the same, left as drawn: the very same tables)
+    c = await page.evaluate("async () => { __z(); const at = s => document.querySelector(s), was = ['#list .tr', '#summary table', '#s-cards table'].map(at); await load(); return {...__c, stand: ['#list .tr', '#summary table', '#s-cards table'].every((s, i) => was[i] && at(s) === was[i])} }")
+    assert c["renderList"] == 0 and c["tiles"] == 0 and c["stats"] == 0 and c["filters"] == 0 and c["daily"] == c["curve"] == c["tables"] == 1 and c["market"] == 2 and c["stand"], c
     # ...a 刷新: everything
     await page.evaluate("__z()")
     await page.click("#scref")
@@ -131,7 +132,7 @@ async def review(browser, url: str, jbot, now: int) -> None:
     await page.evaluate("__z()")
     await page.click('#filters button.chip[data-f="done"]')
     c = await page.evaluate("({...__c})")
-    assert c["renderList"] == 1 and c["filters"] == 1 and c["tiles"] == 0 and c["summary"] == 0 and c["analysis"] == 0, c
+    assert c["renderList"] == 1 and c["filters"] == 1 and c["tiles"] == c["daily"] == c["market"] == c["curve"] == c["tables"] == 0, c
     await page.click('#filters button.chip[data-f="all"]')
     # the analysis: folded (as it starts) its tables are not made; opened, they are — at once
     r = await page.evaluate("[anaOpen, analysis.later, document.getElementById('a-items').childElementCount]")

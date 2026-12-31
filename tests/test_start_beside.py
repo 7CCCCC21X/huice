@@ -10,6 +10,9 @@ data disk, one page after another).
 - the archive's counts brought up to date in a thread, on a copy; nothing asked of the file while they are current;
 - the ledger's log folded into the file a little at a time; the positions' records found in one pass; the collector held from any thread.
 
+1.155.57 (the outside audit of 12-30): a stop asked for while the start is under way (P2-04: SIGTERM, at the next deploy) ends it at once, as a
+stop; snapshots that do not read are said in the log (P2-09).
+
 Offline. Run: python tests/test_start_beside.py
 """
 import asyncio
@@ -24,6 +27,7 @@ import logging
 import os
 import pathlib
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -521,6 +525,15 @@ class FactorTests(Folder, unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(m.Store, "reader", side_effect=sqlite3.OperationalError("unable to open database file")):
             await bot.start_snapshots()
         self.assertEqual((bot.unmeasured, bot.clocks, bot.vols.calib, len(self.warned)), (False, plain.clocks, plain.vols.calib, 1))
+        # a record that does not read: the estimates alone, and the log says so
+        bot = CG.bot_at(now, store)
+        self.warned.clear()
+        with mock.patch.object(m.StoreReader, "items", side_effect=sqlite3.OperationalError("disk I/O error")):
+            await bot.start_snapshots()
+        self.assertEqual((bot.unmeasured, bot.clocks, bot.vols.calib), (False, {}, {}))
+        self.assertEqual(self.warned, ["校准快照没读成，涨跌卡先只用估算的 σ，下次有收盘结果时再量：disk I/O error"])
+        bot.measure_snapshots()  # (the next outcome's)
+        self.assertEqual((bot.clocks, bot.vols.calib, len(self.warned)), (plain.clocks, plain.vols.calib, 1))
         # SIGMA_CALIB off: none, and nothing left to the start
         bot = CG.bot_at(now, store, SIGMA_CALIB="off")
         self.assertEqual((bot.unmeasured, bot.clocks, bot.vols.calib), (False, {}, {}))
@@ -759,9 +772,9 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
         return [r["id"] for r in api.rows.values() if r["status"] == "OPEN"]
 
     @contextlib.asynccontextmanager
-    async def running(self, api, held=True, store=None, **env):
+    async def running(self, api, held=True, store=None, by=None, **env):
         """A start whose read of the ledger stands still until the gate opens: (bot, port, the gate, its task, the threads that read a ledger).
-        ``store``: the bot's own database, on file (else one in memory)."""
+        ``store``: the bot's own database, on file (else one in memory). ``by``: what runs it (the program's run_out), its own run else."""
         port, t0 = SP.free(), time.monotonic()
         bot = SP.live_bot(port, **{"PREOPEN_15M": "on", "PREOPEN_DB": self.ledger, **CARDS, **env})
         if store is not None:
@@ -782,7 +795,7 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
         if not held:
             gate.set()
         with mock.patch.object(P.Controller, "__init__", made), mock.patch.object(P, "opened_ledger", slow):
-            task = asyncio.ensure_future(bot.run())
+            task = asyncio.ensure_future(by(bot) if by else bot.run())
             try:
                 await until(lambda: (bot.web is not None and (came.is_set() or not held)) or task.done(), 20)
                 yield types.SimpleNamespace(bot=bot, port=port, gate=gate, task=task, opened=opened)
@@ -1042,6 +1055,59 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
         self.assertEqual((ended, len(self.open(api)), api.sent, api.removed), ([], 4, [], []))
 
+    async def test_a_deploy_while_it_starts(self):
+        """SIGTERM, as Railway sends it once at a deploy: the run is over in a moment with exit 0, its pages closed, what rests left on the book for
+        the next process — while the ledger is read, while the account is signed in to with the pre-open mode at work already, and in the loops
+        (the ordinary stop). It was heard in the loops alone: a container's first process ignores one it has no handler for."""
+        prepare = L.LiveBot.live_prepare
+        for where in ("reading", "signing in", "running"):
+            api, said, came = await self.resting(), [], []
+
+            async def slow(bot, *a, **kw):
+                came.append(bot.starting)
+                try:
+                    await (asyncio.Event().wait() if where == "signing in" else asyncio.sleep(0))
+                except asyncio.CancelledError:
+                    came.append(bot.stopping.is_set())
+                    raise
+                return await prepare(bot, *a, **kw)
+            with mock.patch.object(m.LOG, "info", lambda text, *a: said.append(text % a if a else text)), mock.patch.object(L.LiveBot, "live_prepare", slow):
+                async with self.running(api, held=where == "reading", by=lambda bot: m.run_out(bot, None)) as run:
+                    bot = run.bot
+                    if where == "signing in":
+                        await until(lambda: came, 20)
+                        ctl = bot.preopen
+                        self.assertTrue(ctl.alive)
+                    elif where == "running":
+                        await until(lambda: not bot.starting, 20)
+                    self.assertFalse(run.task.done())
+                    began, sent = time.monotonic(), len(api.sent)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    await asyncio.wait({run.task}, timeout=20)
+                    self.assertEqual((run.task.done() and run.task.result(), bot.stopping.is_set()), (0, True), where)
+                    self.assertLess(time.monotonic() - began, 8, where)
+                    self.assertEqual(((await SP.ask(run.port, "/health", page=False))[0], len(self.open(api)), len(api.sent), api.removed), (0, 4 + sent, sent, []), where)
+                    if where == "signing in":
+                        self.assertFalse(ctl.alive)
+                        self.assertEqual(came[1:], [True], "the bot is stopping before anything of the start is undone: nothing new goes out meanwhile")
+                    row = bot.store.get(m.Bot.START_LOG)[-1]
+                    self.assertEqual((row["code"], row["end"] > 0), (0, True), where)
+                    self.assertEqual([x.split(" (")[0] for x in said if x.startswith("Stopped safely")],
+                                     ["Stopped safely" if where == "running" else "Stopped safely while starting"], where)
+            await until(lambda: not [t for t in threading.enumerate() if t.name == "beside"], 20)
+            for file in self.folder.glob("p.sqlite3*"):
+                file.unlink()
+
+    async def test_a_run_cancelled_by_nobodys_signal(self):
+        """...is no stop: as before."""
+        api = await self.resting()
+        async with self.running(api, by=lambda bot: m.run_out(bot, None)) as run:
+            run.task.cancel()
+            await asyncio.wait({run.task}, timeout=20)
+            self.assertTrue(run.task.cancelled())
+            self.assertIsNone(run.bot.store.get(m.Bot.START_LOG)[-1].get("end"))
+        await until(lambda: not [t for t in threading.enumerate() if t.name == "beside"], 20)
+
     async def test_one_no_controller_took(self):
         """A start that failed after the read: closed, the next try opens its own."""
         api = await self.resting()
@@ -1253,6 +1319,35 @@ class MainTests(Folder):
                 self.assertLess(time.monotonic() - began, 8, "nothing waits for it")
             self.assertEqual(seen, [("ahead", self.path, ledger), "database", ("bot", False, ["载入程序", "打开数据库"], True, True), "ahead stopped", "database closed"])
             gate.clear()
+
+    def test_a_deploy_before_there_is_a_run_to_hear_it(self):
+        """SIGTERM while the database is opened: what is open is closed, exit 0, no bot made. (It was ignored, and never sent again.)"""
+        self.store().put("a:1", 1)
+        seen, said, before = [], [], signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        opened, closed = m.Store.__init__, m.Store.close
+
+        def store(self, *a, **kw):
+            opened(self, *a, **kw)
+            seen.append("database")
+            m.Store.last = self
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            seen.append("went on")
+        port = SP.free()
+        env = {**SP.ENV, **SP.QUIET, "WEB_PORT": str(port), "STATE_DB": self.path, "PREOPEN_DB": self.ledger}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(m.Store, "__init__", store), mock.patch.object(L.LiveBot, "__init__", side_effect=AssertionError("a bot")), \
+                mock.patch.object(sys, "argv", ["main.py"]), mock.patch.object(os, "umask"), \
+                mock.patch.object(m.LOG, "info", lambda text, *a: said.append(text % a if a else text)):
+            try:
+                self.assertEqual(m.main(), 0)
+            finally:
+                closed(m.Store.last)
+                del m.Store.last
+        self.assertEqual(seen, ["database"])
+        self.assertEqual([l for l in said if "Stopped" in l], ["Stopped safely while starting (exit 0)"], said)
+        self.assertIsNotNone(sock := m.early_port(port), "and the port is free again")
+        sock.close()
 
 
 class ShareTests(Folder, unittest.IsolatedAsyncioTestCase):

@@ -170,7 +170,7 @@ async def run():
     # 1.77.0: the stop is never held back by another request — 1.154.89 (an outside audit, 11-29: C02): counted on its own (stopping), and
     # an ordinary action that cannot go now is said before any question (canAct), never dropped without a word
     page = body.decode()
-    assert 'act({action:"stop"},true)' in page and "async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!canAct(name,urgent))return false" in page
+    assert 'act({action:"stop"},true)' in page and "async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);\n  if(!canAct(name,urgent," in page
     assert 'if(urgent){if(stopping){' in page and page.index('if(urgent){if(stopping){') < page.index('if(busy){toast("正在执行“"+busy+"”'), "the stop is never held back by another request"
     assert s["SIM_SKIP"]["kind"] == "detail" and s["SIM_SKIP"]["value"] == ",".join(sorted(m.DEFAULT_SIM_SKIP)) and s["SIM_SKIP"]["group"] == "策略"
     assert isinstance(data["catalog"], list) and all({"kind", "key", "name", "skipped"} <= set(r) for r in data["catalog"]) and "展开详细选项" in body.decode()
@@ -195,7 +195,8 @@ async def run():
     st, _, _ = await request(port, f"GET /p/{'u' * 20}/control.json HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 404
     st, _, _ = await request(port, f"POST /p/{TOKEN}/journal HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405
     st, _, _ = await request(port, f"POST /p/{'u' * 20}/control HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405
-    st, j = await post(port, {"action": "set", "values": {"SIM_EDGE_CENTS": "12"}}); assert (st, j) == (403, {"ok": False, "message": "口令错误"})
+    st, j = await post(port, {"action": "set", "values": {"SIM_EDGE_CENTS": "12"}})  # (1.155.58: none sent is no wrong one — tests/test_device.py)
+    assert (st, j) == (403, {"ok": False, "message": "需要控制口令：这台设备没有记住口令，或者已经退出、过期"})
     st, j = await post(port, {"key": "wrong-key-123456", "action": "set"}); assert st == 403 and j["message"] == "口令错误"
     st, j = await post(port, b"not json"); assert st == 400 and "JSON" in j["message"]
     st, j = await post(port, b"[1,2]"); assert st == 400

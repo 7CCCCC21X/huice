@@ -450,7 +450,17 @@ class PredictV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('请求体（不含签名）：{"order": {', text)
         self.assertNotIn('"signature"', text)
         self.assertTrue(bot.live_test_failed)
-        api.refuse, api.lose = "", True
+        # 1.155.57 (the outside audit of 12-30, P3-07): held back by the bot's own gate — not sent, not 结果未知, nothing to look for
+        api.refuse, create = "", api.create_predict_order
+
+        async def shut(body):
+            raise L.SendRefused("Telegram 不接受 TELEGRAM_BOT_TOKEN，正在再问，问清楚之前不下单")
+        api.create_predict_order, before = shut, len(api.v2_calls)
+        text = await bot.live_action("ptest", [SLUG], bot.market.now_ms())
+        self.assertIn("1/4 下单失败：Telegram 不接受 TELEGRAM_BOT_TOKEN", text)
+        self.assertNotIn("未知", text)
+        self.assertEqual((bot.live_test_failed, [c[0] for c in api.v2_calls[before:] if c[0] == "read"], bot.store.get(bot.LIVE_TEST_OPEN) or {}), (True, [], {}))
+        api.create_predict_order, api.lose = create, True
         text = await bot.live_action("ptest", [SLUG], bot.market.now_ms())
         self.assertIn("但按哈希找到了订单 #56787576552609415（OPEN）", text)
         self.assertIn("4/4 最终状态：CANCELLED", text)

@@ -291,35 +291,33 @@ async def in_the_background() -> None:
 def preopen_rows_for_export() -> list[dict]:
     """A pre-open ledger: BTC 5分 windows of 11-07 and 11-08 — settled wins and losses, a hedged one, one waiting for its result,
     one withdrawn unfilled, one resting, one whose orders never went out."""
-    def pair(n, day_start, k, price, up, down, result="", accounted=False, phase="done", states=("filled", "cancelled"), attempt=1, **more):
+    def pair(day_start, k, price, up, down, result="", accounted=False, phase="done", states=("filled", "cancelled"), attempt=1, **more):
         start = day_start + k * 300_000
         orders = {"up": {"state": states[0] if up else states[1], "filled": up}, "down": {"state": states[0] if down else states[1], "filled": down}}
         pnl = None
         if accounted and (up or down) and result:
             payout = {"up": 1.0, "down": 0.0, "split": 0.5}[result]
             pnl = round((payout - price) * up + ((1 - payout) - price) * down, 6)
-        return {"key": f"BTC-5M-{n}", "name": "BTC 5分涨跌 11-0x", "slug": f"btc-updown-5m-{start // 1000}" + ("" if price == 0.47 else "#1") + f"@{attempt}",
+        return {"key": "BTC-5M", "name": "BTC 5分涨跌 11-0x", "slug": f"btc-updown-5m-{start // 1000}" + ("" if price == 0.47 else "#1") + f"@{attempt}",
                 "price": price, "shares": 100.0, "start_ms": start, "phase": phase, "accounted": accounted, "result": result, "attempt": attempt,
                 "orders": orders, **({"pnl": pnl} if pnl is not None else {}), **more}
     eve = DAY0 - m.DAY_MS
-    return [pair(0, eve, 10, 0.47, 100.0, 0.0, "up", True, created_ms=eve + 10 * 300_000 - 86_000_000, cancel_sent_ms=eve + 10 * 300_000 - 15_000,
+    return [pair(eve, 10, 0.47, 100.0, 0.0, "up", True, created_ms=eve + 10 * 300_000 - 86_000_000, cancel_sent_ms=eve + 10 * 300_000 - 15_000,
                  cancel_done_ms=eve + 10 * 300_000 - 14_400),
-            pair(1, eve, 11, 0.47, 30.0, 0.0, "down", True),
-            pair(2, DAY0, 2, 0.47, 100.0, 100.0, "up", True),
-            pair(3, DAY0, 2, 0.43, 0.0, 60.0, "up", True),
-            pair(4, DAY0, 3, 0.47, 0.0, 100.0, "split", True),
-            pair(5, DAY0, 4, 0.47, 50.0, 0.0),                                    # filled, the result not booked yet
-            pair(6, DAY0, 5, 0.47, 0.0, 0.0, "", True, states=("filled", "cancelled")),  # withdrawn, nothing filled
-            pair(7, DAY0, 200, 0.47, 0.0, 0.0, phase="active", states=("open", "open")),  # resting
-            pair(8, DAY0, 6, 0.47, 0.0, 0.0, "", True, states=("filled", "not_sent"))]     # never placed: no quote at all
+            pair(eve, 11, 0.47, 30.0, 0.0, "down", True),
+            pair(DAY0, 2, 0.47, 100.0, 100.0, "up", True),
+            pair(DAY0, 2, 0.43, 0.0, 60.0, "up", True),
+            pair(DAY0, 3, 0.47, 0.0, 100.0, "split", True),
+            pair(DAY0, 4, 0.47, 50.0, 0.0),                                    # filled, the result not booked yet
+            pair(DAY0, 5, 0.47, 0.0, 0.0, "", True, states=("filled", "cancelled")),  # withdrawn, nothing filled
+            pair(DAY0, 200, 0.47, 0.0, 0.0, phase="active", states=("open", "open")),  # resting
+            pair(DAY0, 6, 0.47, 0.0, 0.0, "", True, states=("filled", "not_sent"))]     # never placed: no quote at all
 
 
 async def the_preopen_files() -> None:
     bot = tally_bot()
     rows = preopen_rows_for_export()
-    for p in rows:
-        if p["key"] == "BTC-5M-0":
-            p["orders"]["up"]["fill_ms"] = p["start_ms"] - 600_000  # first seen filled ten minutes before the start
+    rows[0]["orders"]["up"]["fill_ms"] = rows[0]["start_ms"] - 600_000  # first seen filled ten minutes before the start
     bot.preopen_rows = lambda: rows
     bot.preopen_review = lambda: preopen.review(rows, bot.market.now_ms())
     docs = await bot.cmd_export(req("/export", "预挂"))
@@ -427,8 +425,8 @@ async def the_real_trader() -> None:
     book = preopen.Ledger(":memory:")
     rows = preopen_rows_for_export()
     old_start = DAY0 - 6 * m.DAY_MS
-    # (the card's key as another record's: a card's latest window stays in the working records whatever its age)
-    rows.append({"key": "BTC-5M-7", "name": "BTC 5分涨跌 旧", "slug": f"btc-updown-5m-{old_start // 1000}@1", "price": 0.47, "shares": 100.0, "start_ms": old_start,
+    # (the card's key as the others': a card's latest window stays in the working records whatever its age)
+    rows.append({"key": "BTC-5M", "name": "BTC 5分涨跌 旧", "slug": f"btc-updown-5m-{old_start // 1000}@1", "price": 0.47, "shares": 100.0, "start_ms": old_start,
                  "end_ms": old_start + 300_000, "phase": "closed", "accounted": True, "result": "", "attempt": 1,
                  "orders": {"up": {"state": "final", "filled": 0.0}, "down": {"state": "final", "filled": 0.0}}})
     for row in rows:

@@ -210,10 +210,10 @@ async def key_dialog(page, label):
         b.focus(); window.__opener = b; window.__kd = undefined; keyDialog('口令？').then(v => { window.__kd = v }); return b.textContent }""")
     await page.wait_for_function("document.activeElement && document.activeElement.classList.contains('kin')")
     seen = []
-    for _ in range(4):
+    for _ in range(5):
         await page.keyboard.press("Tab")
         seen.append(await page.evaluate("document.activeElement.closest('.kbox') ? (document.activeElement.textContent || document.activeElement.type) : 'outside'"))
-    assert seen == ["checkbox", "取消", "确定", "password"], (label, seen)
+    assert seen == ["checkbox", "checkbox", "取消", "确定", "password"], (label, seen)  # (1.155.58: 在这台设备上记住, 显示)
     await page.keyboard.press("Shift+Tab")
     assert await page.evaluate("document.activeElement.textContent") == "确定", label
     assert await page.evaluate("document.querySelector('.wrap').inert === true"), label
@@ -435,7 +435,7 @@ async def journal_checks(browser, base_url, bot, X, Y):
     await page.wait_for_selector("#list .tr")
     await page.evaluate("cardsPick('yesterday')")
     await wait_until(lambda: len(stuck) == 1)
-    await page.wait_for_function("document.getElementById('a-ev').textContent.includes('读取中')")
+    await page.wait_for_function("document.getElementById('evrng').textContent.includes('读取中')")
     await page.clock.run_for(21_000)
     await page.wait_for_function("document.getElementById('a-ev').textContent.includes('20 秒没有回应')", timeout=5000)
     await page.click("#a-ev button.lnk")
@@ -674,7 +674,7 @@ def page_texts():
     """What the pages say, as text (the browser part checks them at work)."""
     j, c, w = m.JOURNAL_PAGE, m.CONTROL_PAGE, m.WEB_PAGE
     for name in ("loadCards", "loadEv", "loadAna", "loadDetail", "loadRows", "wkLoad", "tallyLoad"):
-        assert "fetchTimed(" in js_fn(j, name), name  # every read of the review page under a deadline
+        assert "fetchTimed(" in js_fn(j, name) or "await askJ(" in js_fn(j, name), name  # every read of the review page under a deadline (askJ, 1.155.58: fetchTimed, asked again)
     assert not re.search(r"\balert\([^)]", j) and not re.search(r"\balert\([^)]", c), "a note in the page, not alert()"
     assert c.count("toTimeString") == 0 and "getHours()" not in w, "the device's clock"
     assert "已有挂单保留。" not in c and "原策略已有的挂单保留（要撤点“撤掉本策略挂单”）；开盘前预挂会撤掉挂着的单，恢复后重新挂；规则吃单不再下单。" in c

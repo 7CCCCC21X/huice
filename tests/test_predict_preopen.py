@@ -262,6 +262,56 @@ class PredictPreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ctl2.account_v2, True)
         ctl2.ledger.close()
 
+    async def test_the_snapshots_pace_counts_both_lists(self):
+        """1.155.57 (the outside audit of 12-30, P1-03): how often the account is read, and how old it may be, go by the pages of both lists. The legacy
+        one's alone were counted: with the orders on the new protocol, 200 pages were read again a second after they had been, and the snapshot — dated
+        from its read's start — was past its time for more than half of it: nothing new was placed (账户快照过期)."""
+        ctl, api, clock = controller([v2_market()], PREOPEN_PREDICT_PROTOCOL="on")
+        said, first = [], [True]
+
+        async def pages(path, n):
+            for k in range(n):
+                clock.ms += 250
+                api.paging = {**getattr(api, "paging", {}), path: k + 1}
+                said.append(ctl.hold())
+            api.paged_stats = {**getattr(api, "paged_stats", {}), path: (n, 100)}
+            return []
+        most = {"/orders": 3, "/v2/orders": 200}
+
+        async def orders(status="OPEN", *a, **k):
+            return await pages("/orders", most["/orders"])
+
+        async def predict_orders(status="OPEN", max_pages=None):
+            return await pages("/v2/orders", most["/v2/orders"])
+        api.orders, api.predict_orders = orders, predict_orders
+        ctl.account_at = 0
+        began = clock.ms
+        await ctl.account()
+        self.assertTrue(any("读了 2 页挂单" in x for x in said) and any("读了 203 页挂单" in x for x in said), said[-1])  # (the first: how far both have come)
+        self.assertEqual((ctl.account_pages, ctl.account_pages_v2, ctl.lent_pages()), (203, 200, 3))
+        self.assertAlmostEqual(ctl.account_interval_s(), 203 * ctl.account_page_s())
+        said.clear()
+        for _ in range(4):
+            wait = ctl.account_wait((clock.ms - began) / 1000, False)
+            self.assertGreater(wait, 100.0)
+            for _ in range(int(wait)):
+                clock.ms += 1000
+                said.append(ctl.hold())
+            began = clock.ms
+            await ctl.account()
+        self.assertEqual([x for x in said if "过期" in x], [])
+        self.assertIn("（203 页挂单", ctl.status())
+        # ...the borrowed key's part of it: the legacy list, the new protocol's is read on the mode's own
+        asked, whole = [], ctl.borrow_why
+        ctl.borrow_why = lambda ms: asked.append(ms) or whole(ms)
+        ctl.snapshot_lane()
+        self.assertEqual(asked, [int(3 * p.LEND_PAGE_S * 1000) + 60_000])
+        # ...and the new list gone empty again: as ever
+        most.update({"/orders": 1, "/v2/orders": 0})
+        await ctl.account()
+        self.assertEqual((ctl.account_pages, ctl.account_pages_v2, ctl.account_interval_s()), (1, 0, float(ctl.settings.poll)))
+        ctl.ledger.close()
+
     async def test_withdrawals_by_protocol(self):
         """A pair of the new protocol withdrawn alone (cancel_pair): each order by its id under /v2 — removed, off the book. A removal only
         accepted (pending: the book's word to come, it may still match): not taken for removed — read by hash under /v2, still open,

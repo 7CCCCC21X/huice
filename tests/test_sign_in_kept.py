@@ -10,6 +10,9 @@ Here: a token is used until it runs out, its successor asked for beside the requ
 are kept signed in a quarter of an hour ahead, each for itself; after a sign-in that failed, what can wait is not sent to ask for
 another for a few seconds, an order or a cancel is; /live says when the renewal fails. Entirely offline.
 
+1.155.57 (the outside audit of 12-30, P2-08): beside a renewal that hangs another is asked for four seconds after there is no token left — run out,
+or refused, while it hung — and not only beside one begun without a token; the first answered serves, one no more than slow among them.
+
 Run: python tests/test_sign_in_kept.py
 """
 import asyncio
@@ -48,6 +51,7 @@ class Predict:
         self.sent: list[tuple[str, str, str]] = []  # (key, path, token) of every request but a sign-in's
         self.asked: list[str] = []                  # the key of every sign-in begun, in order
         self.made = 0
+        self.dead: set[str] = set()                 # the tokens Predict takes no more (401)
 
     async def send(self, api, method, path, payload, timeout):
         key = api.headers().get("x-api-key", "")
@@ -65,6 +69,8 @@ class Predict:
             return json.dumps({"data": {} if self.signing == "empty" else {"token": made}}).encode()
         self.sent.append((key, path, api.headers().get("Authorization", "").removeprefix("Bearer ")))
         await asyncio.sleep(0)
+        if self.sent[-1][2] in self.dead:
+            raise m.RemoteError("HTTP 401: Unauthorized")
         if path == "/orders/remove":
             return b'{"success": true, "removed": ["1"], "noop": []}'
         return b'{"success": true, "data": []}'
@@ -413,23 +419,94 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
 
     # --- whoever keeps a client's sign-in ----------------------------------------------------------------------------------------
     async def test_nobody_stands_behind_a_keepers_that_hangs(self):
-        """No token in hand: a withdrawal that comes while a keeper asks for one waits for it (one sign-in at a time) — AUTH_KEEP_S and no
-        longer, then it asks for itself. What can wait takes it for the failure it is."""
+        """No token in hand: a withdrawal that comes while a keeper asks for one waits for it (one sign-in at a time) — AUTH_KEEP_S, and
+        another asked for beside it serves both. Three at the most, all given up as long after the last: the withdrawal then asks for
+        itself. What can wait takes it for the failure it is."""
         api = self.client()
         api.AUTH_KEEP_S, self.predict.signing = 0.1, "hangs"
         keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
         await asyncio.sleep(0.02)
-        self.predict.signing = "ok"  # (the keeper's hangs on)
+        self.predict.signing, began = "ok", time.monotonic()  # (the keeper's hangs on)
         self.assertEqual(await asyncio.wait_for(self.cancel(api), 1.0), "ok")
-        with self.assertRaises(m.RemoteError) as caught:
+        self.assertGreater(time.monotonic() - began, 0.05)
+        await keeper
+        self.assertEqual((len(self.predict.asked), api.usable(), api.auth_error), (2, True, ""))
+        for urgent in (True, False):
+            api, asked, began = self.client(key=f"k{urgent}"), len(self.predict.asked), time.monotonic()
+            api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
+            keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+            await asyncio.sleep(0.01)
+            waiting = asyncio.create_task(self.cancel(api) if urgent else self.reads(api))
+            while len(self.predict.asked) - asked < 3:
+                await asyncio.sleep(0.002)
+            self.assertFalse(keeper.done() or waiting.done())
+            self.predict.signing = "ok"  # (the three hang on)
+            with self.assertRaises(m.RemoteError) as caught:
+                await keeper
+            self.assertEqual((str(caught.exception), time.monotonic() - began > 0.14), ("登录 0.15 秒没有应答", True))
+            self.assertEqual(await asyncio.wait_for(waiting, 1.0), "ok" if urgent else ["登录 0.15 秒没有应答"])
+            self.assertEqual((api.auth_error, api.auth_fails, len(self.predict.asked) - asked), ("", 0, 4) if urgent else ("登录 0.15 秒没有应答", 1, 3))
+
+    async def test_a_keepers_that_is_only_slow_is_not_begun_again(self):
+        """The first asked answers six seconds on, as every one does just then: it is waited for — given up for a new one, six were ten —
+        whatever became of those asked for beside it meanwhile."""
+        for others in ("as slow", "down"):
+            api, asked, slow = self.client(key=others), len(self.predict.asked), asyncio.Event()
+            api.AUTH_KEEP_S, self.predict.signing, self.predict.let = 0.4, "hangs", slow  # (0.4 s: a build machine busy with every suite at once)
+            keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+            await asyncio.sleep(0.01)
+            self.predict.signing, self.predict.let = "down" if others == "down" else "hangs", asyncio.Event() if others == "down" else slow
+            waiting, began = asyncio.create_task(self.cancel(api)), time.monotonic()
+            await asyncio.sleep(0.5)
+            self.assertEqual((len(self.predict.asked) - asked, waiting.done()), (2, False), others)
+            self.predict.signing = "ok"
+            slow.set()
+            self.assertEqual(await asyncio.wait_for(waiting, 1.0), "ok", others)
+            self.assertLess(time.monotonic() - began, 0.75, others)  # (before a third would be asked for)
             await keeper
-        self.assertEqual((str(caught.exception), len(self.predict.asked), api.usable()), ("登录 0.1 秒没有应答", 2, True))
-        api = self.client(key="k2")
-        api.AUTH_KEEP_S, self.predict.signing = 0.05, "hangs"
-        with self.assertRaises(m.RemoteError):
+            self.assertEqual((len(self.predict.asked) - asked, api.auth_error, api.usable()), (2, "", True), others)
+            self.assertNotIn("predict-sign-in", {t.get_name() for t in asyncio.all_tasks()}, "the others are ended")
+
+    async def test_a_keepers_that_fails_is_told_at_once(self):
+        """No other is asked for after one that was answered with an error; with one still out beside it, that one is waited for."""
+        api = self.client()
+        api.AUTH_KEEP_S, self.predict.signing = 1.0, "down"
+        began = time.monotonic()
+        with self.assertRaises(m.RemoteError) as caught:
             await L.signed_ahead(api, api.AUTH_AHEAD_S)
-        self.assertEqual((await asyncio.wait_for(self.reads(api), 1.0), api.auth_error, api.auth_fails, len(self.predict.asked)),
-                         (["登录 0.05 秒没有应答"], "登录 0.05 秒没有应答", 1, 3))
+        self.assertEqual((str(caught.exception), len(self.predict.asked), time.monotonic() - began < 0.9), (DOWN, 1, True))
+
+    async def test_a_keepers_that_hangs_until_there_is_no_token_left(self):
+        """Begun with one in hand, that one gone meanwhile: from there on nobody stands behind it for longer than behind any other."""
+        for how in ("run out", "refused"):
+            self.predict.let, self.predict.signing, self.predict.dead = asyncio.Event(), "hangs", set()
+            api, asked = self.client(600, key=how), len(self.predict.asked)
+            api.AUTH_KEEP_S, api.AUTH_LOOK_S = 0.15, 0.02
+            keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+            await asyncio.sleep(0.25)
+            self.assertFalse(keeper.done(), "as long as the client gives it, while there is one")
+            if how == "run out":
+                self.clock.ahead += 601
+            else:
+                self.predict.dead.add(api.jwt)
+            self.predict.signing, began = "ok", time.monotonic()  # (the keeper's hangs on)
+            self.assertEqual(await asyncio.wait_for(self.cancel(api), 2.0), "ok", how)
+            took = time.monotonic() - began
+            self.assertTrue(0.1 < took < 1.0, (how, took))
+            await keeper
+            self.assertEqual((len(self.predict.asked) - asked, api.usable(), api.auth_error), (2, True, ""), how)
+
+    async def test_a_keeper_that_is_ended_leaves_no_sign_in_behind(self):
+        api = self.client(600)
+        self.predict.signing = "hangs"
+        keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
+        await asyncio.sleep(0.05)
+        self.assertIn("predict-sign-in", {t.get_name() for t in asyncio.all_tasks()})
+        keeper.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await keeper
+        self.assertNotIn("predict-sign-in", {t.get_name() for t in asyncio.all_tasks()})
+        self.assertEqual((api.auth_lock.locked(), await self.cancel(api), api.auth_error), (False, "ok", ""), "and says nothing of a failure")
 
     async def test_a_keepers_has_its_time_while_the_token_lasts(self):
         """One in hand: nobody waits for the next one, which has as long as the client gives it."""

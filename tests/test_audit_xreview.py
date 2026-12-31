@@ -713,7 +713,7 @@ async def why_no_key():
     jr_js = journal[journal.index("function ctlKey()"):journal.index('["csv","scsv","json"')]  # (1.154.78: 模型样本 joined that list)
     harness = r"""
 const prompts=[],asks=[];let store={};
-globalThis.sessionStorage={getItem:k=>store[k]||null,setItem:(k,v)=>{store[k]=v}};
+globalThis.sessionStorage={getItem:k=>store[k]||null,setItem:(k,v)=>{store[k]=v},removeItem:k=>{delete store[k]}};
 globalThis.prompt=m=>{prompts.push(m);return prompts.length<=3?"guess-"+prompts.length:null};
 globalThis.location={pathname:"/p/T/"};
 const BODY=JSON.parse(process.env.BODY);
@@ -725,11 +725,12 @@ console.log(JSON.stringify({prompts:prompts.length,fetches:asks.length,err:whyEr
     jr_run = harness + """
 let dead=false,okAt=0,allLoaded=false,openId="",data=null,details={},base="/p/T";
 function filterKey(){return ""}function loadAna(){}function render(){}function loadDetail(){}function clock(){return ""}function showForce(){}
+const DRAWN=new Map();let keptAt=0;function lastDrop(){}function locked(on){locked.on=on}
 function $(tag,cls,text){return {tag,cls,text}}
 let meta=[];globalThis.document={getElementById:()=>({replaceChildren:(...a)=>{meta=a}}),querySelector:()=>null};
 """ + m.PAGE_FAILS + "\n" + jr_js + """
 (async()=>{await load();await load();
-console.log(JSON.stringify({prompts:prompts.length,fetches:asks.length,meta:meta.map(x=>x.text).join("")}))})();"""
+console.log(JSON.stringify({prompts:prompts.length,fetches:asks.length,locked:!!locked.on,meta:meta.map(x=>x.text).join("")}))})();"""
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         for label, code, body in (("odds", odds_run, bodies["why.json"]), ("journal", jr_run, bodies["journal.json"])):
@@ -741,7 +742,7 @@ console.log(JSON.stringify({prompts:prompts.length,fetches:asks.length,meta:meta
     o, jr = results["odds"], results["journal"]
     assert o["prompts"] == 0 and o["fetches"] == 1, o  # one read, no prompt, no 5 s re-polls while the row is open
     assert "未设置 WEB_CONTROL_KEY" in o["err"] and "重新输入口令" not in o["err"], o
-    assert jr["prompts"] == 0 and jr["fetches"] == 1 and "未设置 WEB_CONTROL_KEY" in jr["meta"], jr
+    assert jr["prompts"] == 0 and jr["fetches"] == 1 and jr["locked"] and "未设置 WEB_CONTROL_KEY" in jr["meta"], jr  # (1.155.58: refused, its figures hidden)
 
 
 asyncio.run(why_no_key())

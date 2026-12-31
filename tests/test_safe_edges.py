@@ -13,9 +13,13 @@
 - the mode buttons that cannot do anything are off, and ask nothing;
 - PORT beside a WEB_PORT that is filled in is not read.
 
+1.155.57 (the outside audit of 12-30, P2-05): STATE_DB where no database can be kept — empty, a folder, a place under a file, some other file —
+starts the safe mode, which says so. It ended every start with "unable to open database file", nobody told and nothing withdrawn.
+
 Run: python tests/test_safe_edges.py
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -807,6 +811,113 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         after = bot_of(m.Config.from_env({**ENV, **TRADER, **QUIET}), store=bot.store)
         self.assertTrue(after.live_paused(), "that one holds")
         self.assertIn("已经是 on", await after.live_set_mode("on"))
+
+
+class StateFileTests(unittest.TestCase):
+    """STATE_DB, as it is typed in Railway."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        self.env = {k: v for k, v in {**ENV, **QUIET}.items() if k not in ("STATE_DB", "PREOPEN_DB")}
+
+    def start(self, path: str, **env) -> m.Config:
+        return m.start_config({**self.env, "STATE_DB": path, **env})
+
+    def test_where_no_file_can_be_kept(self):
+        (self.folder / "bot.sqlite3").write_text("x")
+        example = "要写到文件，例如 /data/bot.sqlite3"
+        for path, why in (("", f"是空的：{example}"), ("  ", f"是空的：{example}"), (str(self.folder), f"填的是一个文件夹：{example}"), (f"{self.folder}/", f"填的是一个文件夹：{example}"),
+                          (f" {self.folder} ", f"填的是一个文件夹：{example}"), (f"{self.folder}/new/", f"填的是一个文件夹：{example}"),
+                          (f"{self.folder}/bot.sqlite3/x.sqlite3", f"前半段（bot.sqlite3）是一个文件，不是文件夹：{example}"),
+                          (f"{self.folder}/bot.sqlite3/a/x.sqlite3", f"前半段（bot.sqlite3）是一个文件，不是文件夹：{example}")):
+            config = self.start(path)
+            self.assertEqual((config.safe, config.safe_names, config.db_path), (f"STATE_DB：{why}", ("STATE_DB",), "./data/bot.sqlite3"), path)
+            said = m.safe_text(config, "机器人认不出账户上哪些挂单是自己的")
+            self.assertIn(f"• STATE_DB：{why}\n", said)
+            self.assertIn("控制台保存过的设置和交易记录都在原来的数据库里，现在读不到，改对后照旧。", said)
+            self.assertNotIn("会全部撤掉", said)
+            with self.assertRaises(ValueError) as caught:  # (a one-off run: --check, --live-check …)
+                m.Config.from_env({**self.env, "STATE_DB": path})
+            self.assertEqual(str(caught.exception), f"STATE_DB {why}")
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["bot.sqlite3"], "nothing made")
+
+    def test_what_is_a_place_for_one(self):
+        (self.folder / "empty.sqlite3").touch()
+        for path in (f"{self.folder}/bot.sqlite3", f"{self.folder}/not/there/yet/bot.sqlite3", f"{self.folder}/empty.sqlite3", ":memory:", "./data/bot.sqlite3", "bot.sqlite3"):
+            for typed in (path, f" {path}\n"):  # (blanks round a pasted value are none of it: one alone was a file of that name)
+                config = self.start(typed)
+                beside = ":memory:" if path == ":memory:" else str(pathlib.Path(path).with_suffix(".preopen.sqlite3"))
+                self.assertEqual((config.safe, config.db_path, config.preopen.db), ("", path, beside), typed)
+        self.assertEqual(m.Config.from_env(self.env).db_path, "./data/bot.sqlite3", "not set")
+
+    def test_records_kept_under_a_name_with_blanks(self):
+        """A value with a line's end pasted along: the versions before opened a file of that very name, and it is the one with the records.
+        It is read on — the plain name beside it was a new, empty one, every setting saved and every order's record gone from view."""
+        plain, typed = f"{self.folder}/bot.sqlite3", f"{self.folder}/bot.sqlite3\n"
+        self.assertEqual(self.start(typed).db_path, plain, "none of either: the name that was meant")
+        store = m.Store(typed)
+        store.put("control:env", {"LIVE": "pause"})
+        store.close()
+        for beside in (False, True):
+            if beside:
+                m.Store(plain).close()
+            config = self.start(typed)
+            self.assertEqual((config.safe, config.db_path, config.preopen.db), ("", typed, f"{self.folder}/bot.preopen.sqlite3"), beside)
+            self.assertEqual(m.Config.from_env({**self.env, "STATE_DB": typed}).db_path, typed, "read again with every setting saved: the same")
+            store = m.Store(config.db_path)
+            self.assertEqual(store.get("control:env"), {"LIVE": "pause"})
+            store.close()
+        self.assertEqual((self.start(plain).db_path, self.start(f" {plain}").db_path), (plain, plain))
+        (self.folder / "bot.sqlite3 ").mkdir()
+        self.assertEqual(self.start(f"{plain} ").db_path, plain, "a folder of that name holds no records")
+
+    def test_a_disk_that_does_not_answer(self):
+        """...is no wrong variable: no safe mode till somebody deploys again. That start fails where the file is opened, and the next is tried."""
+        path, real = f"{self.folder}/vol/bot.sqlite3", os.stat
+        for code in (errno.EIO, errno.EACCES, errno.ESTALE):
+            def stat(at, *a, **k):
+                if str(at).startswith(f"{self.folder}/vol"):
+                    raise OSError(code, os.strerror(code), str(at))
+                return real(at, *a, **k)
+            with mock.patch.object(os, "stat", stat):
+                for typed in (path, f"{path}\n"):
+                    config = self.start(typed)
+                    self.assertEqual((config.safe, config.db_path), ("", path), (errno.errorcode[code], typed))
+                    self.assertEqual(m.Config.from_env({**self.env, "STATE_DB": typed}).db_path, path)
+
+    def test_a_file_that_is_no_database(self):
+        good, other = str(self.folder / "bot.sqlite3"), str(self.folder / "notes.txt")
+        m.Store(good).close()
+        pathlib.Path(other).write_text("a note of some kind, longer than a header")
+        self.assertEqual((self.start(good).safe, m.state_other(good), m.state_other(f"{self.folder}/none"), m.state_other(str(self.folder))), ("", "", "", ""))
+        why = "填的文件（notes.txt）不是数据库：填错了文件，或者文件坏了"
+        config = self.start(other)
+        self.assertEqual((config.safe, config.safe_names, config.db_path), (f"STATE_DB：{why}", ("STATE_DB",), "./data/bot.sqlite3"))
+        # beside another variable that is wrong: each named; what reads is kept
+        config = self.start(other, POLL_SECONDS="abc", LIVE_MAX_ORDER_USD="77", PREOPEN_DB=f"{self.folder}/p.sqlite3")
+        self.assertEqual((config.safe_names, config.safe.split("\n")[-1], config.live_max_order_usd, config.preopen.db),
+                         (("POLL_SECONDS", "STATE_DB"), f"STATE_DB：{why}", 77.0, f"{self.folder}/p.sqlite3"))
+        self.assertEqual(sorted(self.start(str(self.folder), POLL_SECONDS="abc").safe_names), ["POLL_SECONDS", "STATE_DB"])
+        self.assertEqual(pathlib.Path(other).read_text(), "a note of some kind, longer than a header", "left as it is")
+
+    def test_the_program(self):
+        """main() with a folder for a file: a bot in its safe mode, its records in the default place; the exit its own."""
+        made, here = [], os.getcwd()
+
+        async def run_out(bot, over):
+            made.append((type(bot).__name__, bot.config.safe_names, bot.store.path))
+            return 0
+        port = {"WEB_PORT": "0"}
+        with mock.patch.dict(os.environ, {**self.env, **port, "STATE_DB": str(self.folder)}, clear=True), mock.patch.object(m, "run_out", run_out), \
+                mock.patch.object(sys, "argv", ["main.py"]), mock.patch.object(os, "umask"):
+            os.chdir(self.folder)
+            try:
+                self.assertEqual(m.main(), 0)
+            finally:
+                os.chdir(here)
+        self.assertEqual(made, [("LiveBot", ("STATE_DB",), "./data/bot.sqlite3")])
 
 
 class SettingTests(unittest.TestCase):

@@ -335,19 +335,19 @@ async def run():
     # instead of every one, and not at all while it is not looked at
     # (1.154.78: a busy answer marked as such — the export's alert then points to 强制刷新, tests/test_force_refresh.py)
     # (1.155.48: with every page's own words for an answer that is not the bot's — PAGE_FAILS, driven in test_start_page.py)
-    assert 'const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}' in m.JOURNAL_PAGE
+    assert 'const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.soon=!!j.soon;e.starting=!!j.starting}return e}' in m.JOURNAL_PAGE
     # (1.154.80: 周末数据's own loader the eighth — tests/test_weekend.py)
     # (1.155.10: six of them through readJ, under fetchTimed's deadline — the list's own read and the export's keep theirs)
     assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE
     # (1.155.19: 预挂按价格档位's picked cards' read the ninth — tests/test_level_pick.py)
-    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 9 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
+    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count("await askJ(base+") == 9 and m.JOURNAL_PAGE.count(",readJ)") == 1 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
     # (1.155.25: minutes old — said with the reason the server gave: nothing rebuilt now (kept 0), or the body's own keep)
     assert 'const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;' in m.JOURNAL_PAGE and "OLD_MS=180000" in m.JOURNAL_PAGE
-    assert '(old?"（"+Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算")+"）":"")' in m.JOURNAL_PAGE
+    assert 'metaLine(old?Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算"):"")' in m.JOURNAL_PAGE
     # (1.155.25: no fixed interval — the next read by the answer's X-Kept-Seconds, and at once as the page is looked at again:
     # tests/test_review_refresh.py)
     assert "setInterval(" not in m.JOURNAL_PAGE[m.JOURNAL_PAGE.index("async function load(){"):] and "setInterval(load,60000)" not in m.JOURNAL_PAGE
-    assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});' in m.JOURNAL_PAGE
+    assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){hidAt=Date.now();lastKeep()}else{seenAt=Date.now();back()}});' in m.JOURNAL_PAGE
     # --- 1.107.0: 按设置版本 — a table per setting that changed, a row per value with the stretch it ran ---------------------------
     v0 = dict(bot.sim_version())
     assert "sim_maker_follow_settle" in v0 and "sigma_calib" in v0 and "sim_maker_min_bid" not in v0  # (the fixture: SIM_MAKER_MIN_BID=0)
@@ -800,6 +800,19 @@ async def browser_check(bot, data):
         await po_line.locator("td").first.click()
         await page.wait_for_selector("#s-detail ul.notes")
         assert (await po_line.inner_text()).startswith("▾ ") and "BTC 15分涨跌 · 开盘前预挂 · 今天：钱亏在哪" in await page.inner_text("#s-detail h3")
+
+        async def head_fits(box: str):
+            """1.155.58: on a phone the title of an opened line or day is read on one line, two at most, with its buttons below it where both do
+            not fit — it was left a column one or two words wide, and the pre-open line's link stood past the edge: the page grew wider than the screen."""
+            for w in (390, 320):
+                await page.set_viewport_size({"width": w, "height": 900})
+                wide, high, right = await page.evaluate("""d => {const h = document.querySelector('#' + d + ' h3'), t = h.querySelector('span').getBoundingClientRect();
+                    return [document.documentElement.scrollWidth, t.height, Math.max(...[...h.children].map(e => e.getBoundingClientRect().right))]}""", box)
+                assert wide == w and high < (24 if w == 390 else 44) and right <= w - 15, (box, w, wide, high, right)
+            bars = await page.evaluate("d => {const h = document.querySelector('#' + d + ' h3'); return [h, h.firstChild].map(e => getComputedStyle(e, '::before').content)}", box)
+            assert bars == ["none", '""'], ("one bar, the title's", bars)
+            await page.set_viewport_size({"width": 390, "height": 900})
+        await head_fits("s-detail")
         text = await page.inner_text("#s-detail")
         for want in ("亏损集中在 06:00（北京时间）开始的场次", "成交那边赢 0 场（0%，五五开该一半，偏离 −1.4σ）", "按开始时间", "开场前 6 小时以上", "按方向",
                      "按价格档：预期（按五五开）对实际", "+3.0¢ → −47.0¢", "+$0.60", "−$10.00（−1.4σ）", "0/2（0%，保本 47%）",  # 1.154.34
@@ -818,6 +831,7 @@ async def browser_check(bot, data):
         await hs_line.locator("td").first.click()
         await page.wait_for_selector("#s-detail table tr.rec")
         assert (await hs_line.inner_text()).startswith("▾ 恒生指数") and "恒生指数 · 今天的每一笔" in await page.inner_text("#s-detail h3")
+        await head_fits("s-detail")
         assert await page.locator("#s-detail tr.rec").count() == 2 and "2 笔" in await page.inner_text("#s-detail .day") and "已结算" in await page.inner_text("#s-detail .day")
         # 1.114.1: one compact table — the record's market (the day), time, side, price, shares, cost, result, P&L, state, order id;
         # one market today, so no subtotal; the total line adds the two up to the card's line; a row opens the whole record

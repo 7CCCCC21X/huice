@@ -357,6 +357,7 @@ async def the_same_bodies() -> None:
                 status, _, plain = web.journal_json(query)
                 assert status == 200, (label, status)
                 web.cache.clear(); web.built.clear()
+                bot.preopen.ledger.shifts.clear()  # (1.155.58: the sums the build in one piece left are not found made — the slices make their own)
                 misses, made, ticks = getattr(bot, "review_misses", 0), web.warms[0], [0]
 
                 async def tick() -> None:
@@ -576,6 +577,7 @@ async def over_http() -> None:
             def expire(name: str = "journal.json") -> bytes:
                 kept = web.cache[name][1]
                 web.cache[name] = (time.monotonic() - 1.0, kept)
+                bot.preopen.ledger.shifts.clear()  # (1.155.58: with the sums kept there would be next to nothing left to make in slices)
                 return kept
             status, heads, fresh = await get(port, target + "?soft=1")
             assert status == 200 and "x-warming" not in heads and int(heads["x-kept-seconds"]) > 0, "kept and not due: served as it is"
@@ -619,9 +621,18 @@ async def over_http() -> None:
             hold["on"] = False
             status, heads, _ = await forced
             assert status == 200 and "x-warming" not in heads
-            # a body kept longer ago than SOFT_MAX_S is not shown first
+            # however old it is, while it is of the same day (1.155.58; before, ten minutes at the most)
+            old = expire()
+            web.built["journal.json"] = time.monotonic() - web.day_gone() + 60  # (a minute after the last midnight)
+            hold["on"] = True
+            status, heads, body = await get(port, target + "?soft=1")
+            assert status == 200 and body == old and heads.get("x-warming") == "1" and heads["x-kept-seconds"] == "0", heads
+            hold["on"] = False
+            status, heads, _ = await get(port, target)
+            assert status == 200 and "x-warming" not in heads
+            # another day's is not shown first: its 今天 is not today
             expire()
-            web.built["journal.json"] = time.monotonic() - web.SOFT_MAX_S - 5
+            web.built["journal.json"] = time.monotonic() - web.day_gone() - 60
             hold["on"] = True
             stale = asyncio.ensure_future(get(port, target + "?soft=1"))
             await asyncio.sleep(0.05)
@@ -794,7 +805,7 @@ async def over_http() -> None:
             # --- busy(), asked between every two slices, is asked once every BUSY_SEEN_S ---------------------------------------------
             asks: list = []
             plain_busy = web.busy
-            web.busy = lambda: asks.append(bool(m.WEB_FORCE.get())) or False
+            web.busy = lambda sliced=False: asks.append(bool(m.WEB_FORCE.get())) or not sliced
             web.BUSY_SEEN_S = 30.0
             web.__dict__.pop("busy_said", None)
             assert [web.busy_seen() for _ in range(50)] == [False] * 50 and asks == [False]
@@ -847,10 +858,10 @@ def page_source() -> None:
                  "if(warming)plan(300,0);",
                  "const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));",
                  "plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}",
-                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}",
-                 'addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});',
+                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting||e.soon?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}",
+                 'addEventListener("pageshow",e=>{if(e.persisted){pageNew=true;seenAt=Date.now();back(true)}});',
                  'addEventListener("focus",()=>{seenAt=Date.now();back()});', 'addEventListener("online",()=>back());',
-                 "if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}"):
+                 "if(load.began<hidAt&&Date.now()-hidAt>3000){load.again=true;if(load.ctl){load.ctl.gone=true;load.ctl.abort()}}return}"):
         assert want in page, want
     assert "setInterval(" not in page[page.index("async function load(){"):], "no fixed interval: the next read by what the server said"
     assert page.count('addEventListener("visibilitychange"') == 1
@@ -979,6 +990,16 @@ async def the_page() -> None:
             assert "规则吃单正在优先时段" in s["meta"] and "10 秒后自动重试" in s["meta"] and s["force"], s
             plan.update(status=200, body=None)
             await page.clock.run_for(10_100)
+            s = await settled(n + 2)
+            assert s["meta"].startswith("数据 ") and s["fails"] == 0
+            # ...a pre-open cancel's seconds (soon, 1.155.58): three
+            plan.update(status=503, body={"ok": False, "busy": True, "soon": True, "message": "开盘前预挂马上到撤单时间"})
+            n = len(asked)
+            await page.evaluate("void load()")
+            s = await settled(n + 1)
+            assert "开盘前预挂马上到撤单时间" in s["meta"] and "3 秒后自动重试" in s["meta"], s
+            plan.update(status=200, body=None)
+            await page.clock.run_for(3_100)
             s = await settled(n + 2)
             assert s["meta"].startswith("数据 ") and s["fails"] == 0
             # locked for wrong keys: read again when the lock ends, not hammered meanwhile, no key asked for

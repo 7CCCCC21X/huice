@@ -118,13 +118,13 @@ TALLY = {"version": m.VERSION, "key": "BTC-5M", "name": "BTC 5分", "from": "202
 # --- the page's source ---------------------------------------------------------------------------------------------------------------------
 # (1.155.25: it reads when a newer body can be had — back; tests/test_review_refresh.py)
 assert PAGE.count('addEventListener("visibilitychange"') == 1, "UI-P0-09: one visibilitychange — the tab read once on coming back"
-assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});' in PAGE
-assert "function back(now){if(dead||load.keyBad||document.visibilityState===\"hidden\")return;" in PAGE and "if(now||fails||Date.now()>=freshAt)load()}" in PAGE
+assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){hidAt=Date.now();lastKeep()}else{seenAt=Date.now();back()}});' in PAGE
+assert "function back(now){if(outHere())now=true;if(dead||load.keyBad||document.visibilityState===\"hidden\")return;" in PAGE and "if(now||fails||Date.now()>=freshAt)load()}" in PAGE
 assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){input,select,textarea{font-size:16px!important}}" in PAGE
 assert "每 60 秒" not in PAGE and "页面每 5 分钟也会自动刷新" not in PAGE and PAGE.count("页面也会自己刷新：服务器有新数据时就读") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top; 1.155.25: as it reads now)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
 assert "innerHTML" not in PAGE and "(function(){" not in PAGE.split("<script>", 2)[2][:200]
-assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count(",readJ)") == 9, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's; 1.155.19: the picked cards' table, the ninth)"
+assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count("await askJ(base+") == 9 and PAGE.count(",readJ)") == 1, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's; 1.155.19: the picked cards' table, the ninth)"
 for fn in ("function tallyCheck(", "function evTicks(", "function renderList(", "function seekPlan(", "function keepDetail(", "function exportNotes(",
            "function rowBtn(", "function keyBtn(", "function colorStyle(", "function keepX(", "function oidCell("):
     assert fn in PAGE, fn
@@ -182,7 +182,7 @@ const [url, urlKey, urlNoKey, fxPath, key] = process.argv.slice(2);
 const fx = JSON.parse(require('fs').readFileSync(fxPath, 'utf8'));
 const errors = [];
 const watch = p => p.on('pageerror', e => errors.push(String(e)));
-const ready = async p => p.waitForFunction(() => /^数据 /.test((document.querySelector('#meta span') || {}).textContent || ''), null, { timeout: 15000 });
+const ready = async p => p.waitForFunction(() => /^数据 /.test((document.querySelector('#meta span') || {}).textContent || '') && !load.busy, null, { timeout: 15000 });  // (1.155.58: a body is drawn a part at a time — ready once it is drawn)
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   const browser = await chromium.launch();
@@ -266,7 +266,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     return res });
   // J02: a span's failed re-read said by the chart it kept, until a read of that span works
   const evq = async (r, rx) => { await page.click('#cbar .tq[data-r="' + r + '"]');  // (1.155.3: the one date bar)
-    await page.waitForFunction(rx => new RegExp(rx).test(document.getElementById('evrng').textContent) && !/读取中/.test(document.getElementById('a-ev').textContent), rx, { timeout: 10000 }) };
+    await page.waitForFunction(rx => new RegExp(rx).test(document.getElementById('evrng').textContent) && !/读取中/.test(document.getElementById('a-ev').textContent) && !document.querySelector('.hold'), rx, { timeout: 10000 }) };
   await evq('7d', '7 天'); await evq('all', '全部');
   await page.route(/journal\.json\?ev=1/, route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, busy: true, message: '规则吃单优先，复盘数据这会儿不重算' }) }));
   await page.click('#scref');
@@ -331,7 +331,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await sleep(500);
   out.colAfter = await col();
   // J13: a 77-digit order id
-  out.oid = await page.evaluate(() => { const id = '1'.repeat(40) + '2'.repeat(37); data.trades[0].order_id = id; HAY.delete(data.trades[0]); renderList();
+  out.oid = await page.evaluate(() => { const id = '1'.repeat(40) + '2'.repeat(37); data.trades[0] = { ...data.trades[0], order_id: id }; renderList();
     const row = document.querySelector('#list .tr .t2'); const c = oidCell(id);
     return { sw: document.documentElement.scrollWidth, vw: innerWidth, full: row.textContent.includes('#' + id.slice(0, 6) + '…' + id.slice(-6)) && !row.textContent.includes(id), short: c.textContent, title: c.title } });
   // P03: 120 records opened and closed — 20 whole ones kept, the open one among them

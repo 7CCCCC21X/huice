@@ -165,7 +165,7 @@ async def review_phone(browser, url: str) -> None:
     assert r["t2"].endswith("#123456…234567"), r["t2"]
     assert r["rangebar"] == "static" and abs(r["theme"][0] - r["theme"][1]) <= 6 and r["links"] == 2 and not r["btns"], r
     # ...and a status line long without any id kept within the phone too (the badge shortened, its whole on hover)
-    r = await page.evaluate("""oid => { const t = data.trades.find(x => x.order_id === oid); t.text = '状态未知，对账中（已成交 0/100 份；额度照旧占用；' + '这一段说明很长'.repeat(8) + '）';
+    r = await page.evaluate("""oid => { data.trades = data.trades.map(x => x.order_id === oid ? {...x, text: '状态未知，对账中（已成交 0/100 份；额度照旧占用；' + '这一段说明很长'.repeat(8) + '）'} : x);
         renderList(); const b = [...document.querySelectorAll('#list .tr .badge')].find(x => x.title.includes('这一段说明很长')); return [document.documentElement.scrollWidth, innerWidth, !!b] }""", LONG_OID)
     assert r[0] <= 390 and r[2], r
     assert not errors, errors
@@ -303,6 +303,12 @@ async def review_desk(browser, url: str, jbot) -> None:
         window.load.asked = false; b.click(); const v = asked; window.load = f; load.asked = false; return v }""")
     assert r is True, r
     # exports: closed, said, a second tap not sent; the date bar among what does not apply; "/" and Esc; dates closed by a tap elsewhere
+    gate = asyncio.Event()  # (1.155.58: the file held back — answered before the next look, 下载准备中 was gone already)
+
+    async def held(route) -> None:
+        await gate.wait()
+        await route.continue_()
+    await page.route(lambda u: "samples.csv" in u, held)
     await page.click("#exports > summary")
     assert "顶部选的日子" in await page.text_content("#exnote")
     await page.evaluate("document.querySelector('#mcsv').addEventListener('click', e => e.preventDefault())")  # (nothing downloaded here)
@@ -311,6 +317,7 @@ async def review_desk(browser, url: str, jbot) -> None:
     assert r == [False, "下载准备中…", "1"], r
     r = await page.evaluate("(() => { const e = new MouseEvent('click', {cancelable: true, bubbles: true}); document.getElementById('mcsv').dispatchEvent(e); return e.defaultPrevented })()")
     assert r is True
+    gate.set()
     await page.evaluate("document.activeElement && document.activeElement.blur(); scrollTo(0, 0)")
     await page.keyboard.press("/")
     assert await page.evaluate("document.activeElement && document.activeElement.id") == "q"

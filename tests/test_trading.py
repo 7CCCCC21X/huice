@@ -2822,7 +2822,7 @@ async def preopen_fills_not_adopted():
     # the pre-open mode's order on the same outcome filled 10 at 49¢ a few seconds ago: the account shows it, the ledger has not read it
     pair = {"slug": "w1", "key": "HSI", "name": "恒生指数 10:00–10:15", "market_id": "101", "start_ms": NOW + 600_000, "price": "0.49", "shares": "10",
             "phase": "active", "orders": {"up": {"state": "open", "filled": 0.0, "index_set": k[1], "hash": "0xp", "id": "p1"}}}
-    bot.preopen = types.SimpleNamespace(alive=True, risk=lambda: 0.0, daily_pnl=lambda: 0.0, ledger=types.SimpleNamespace(rows={"w1": pair}),
+    bot.preopen = types.SimpleNamespace(alive=True, risk=lambda: 0.0, daily_pnl=lambda: 0.0, ledger=types.SimpleNamespace(rows={"w1": pair}, sheet=lambda: P.Sheet([pair]), summed=lambda: True),
                                         unmanaged_rows=lambda rows: [r for r in rows if str(r.get("id")) != "p1"],
                                         filled_by_outcome=lambda days=30: P.fills_by_outcome([pair], NOW, days))
     fake.positions_rows = [{"id": "p1", "market": {"id": 101, "title": "恒生指数"}, "outcome": {"name": want["outcome"], "indexSet": k[1], "onChainId": want["token"]},

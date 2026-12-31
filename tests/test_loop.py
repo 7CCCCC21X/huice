@@ -439,7 +439,7 @@ async def control_page():
     first["health"] = "改了"  # (the page's copy is its own)
     assert bot.control_payload()["preopen"]["health"] == {"hold": "状态 1"}
     held = bot.preopen_page_held
-    bot.__dict__["preopen_page_held"] = (held[0], held[1] - bot.PREOPEN_PAGE_SECONDS - 1, held[2])  # ...fifteen seconds on
+    bot.__dict__["preopen_page_held"] = (held[0], held[1] - bot.PREOPEN_PAGE_SECONDS - 1, *held[2:])  # ...fifteen seconds on
     assert bot.control_payload()["preopen"]["health"] == {"hold": "状态 2"} and len(built) == 2
     assert (await bot.control_action({"action": "没有这个动作"}))["ok"] is False  # whatever the page asked for, done or refused
     assert "preopen_page_held" not in bot.__dict__ and bot.control_payload()["preopen"]["health"] == {"hold": "状态 3"}

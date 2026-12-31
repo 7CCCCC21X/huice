@@ -532,7 +532,9 @@ async def the_pages() -> None:
     web.CACHE_SECONDS = {}
     base = f"http://127.0.0.1:{await web.start()}/p/{LINK}"
     # page -> (its path, its data, a read asked for and waited out, its line, whether it took the link for dead)
-    pages = {"复盘": ("/journal", "/journal.json", "(async()=>{await load();return document.getElementById('meta').textContent})()", "dead"),
+    # (the review page draws in parts, 1.155.58: one asked for while the last is still being drawn is none — that one's end waited for)
+    pages = {"复盘": ("/journal", "/journal.json", "(async()=>{const end=async()=>{while(load.busy)await new Promise(r=>setTimeout(r,5))};await end();await load();await end();"
+                                                  "return document.getElementById('meta').textContent})()", "dead"),
              "概率": ("", "/data.json", "(async()=>{await load();drawStale();return document.getElementById('stale').hidden?'':document.getElementById('stalemsg').textContent})()", "dead"),
              "控制台": ("/control", "/control.json", "(async()=>{await load(true);return document.getElementById('stale').textContent})()", "gone")}
 

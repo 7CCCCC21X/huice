@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.56"
+VERSION = "1.155.58"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -1172,6 +1172,44 @@ def preopen_surge_of(e: Mapping) -> dict[str, Any]:
     return {"surge": on, "surge_pct": pct, "surge_seconds": seconds}
 
 
+STATE_EXAMPLE = "要写到文件，例如 /data/bot.sqlite3"
+
+
+def state_file(e: Mapping) -> str:
+    """STATE_DB: the file the bot keeps its records in. 1.155.57 (an outside audit, 12-30: P2-05): a value no file can be kept at — nothing,
+    a folder (the volume's own, /data), a place under a file — is refused by its name, so that the bot starts in its safe mode and says
+    so (start_config). It went down with "unable to open database file" at every start, its quotes left on the book, nobody told. The
+    blanks round a pasted value are none of it (one alone was a file of that name beside the program, gone with every deploy) — unless
+    the records stand under that very name: a value with a line's end pasted along named the file so in every version before, and without it
+    the bot would begin again with an empty one beside it. What the value itself tells, and no more: a disk that does not answer
+    (OSError) is no wrong variable — that start fails, and the next is tried."""
+    given = str(e.get("STATE_DB", "./data/bot.sqlite3"))
+    path = given.strip()
+    if not path:
+        raise ValueError(f"STATE_DB 是空的：{STATE_EXAMPLE}")
+    if path == ":memory:":
+        return path
+    with contextlib.suppress(OSError):
+        if given != path and Path(given).is_file():
+            return given
+        if path.endswith("/") or Path(path).is_dir():
+            raise ValueError(f"STATE_DB 填的是一个文件夹：{STATE_EXAMPLE}")
+        if (over := next((p for p in Path(path).parents if p.exists()), None)) is not None and not over.is_dir():
+            raise ValueError(f"STATE_DB 前半段（{over.name}）是一个文件，不是文件夹：{STATE_EXAMPLE}")
+    return path
+
+
+def state_other(path: str) -> str:
+    """Why the file at ``path`` is not the bot's database ("" where it is one, is empty, is not there, or does not read): a SQLite file
+    begins with its name. Not for one a connection has open: closing a second handle on it lets go of this process's locks."""
+    try:
+        with open(path, "rb") as file:
+            head = file.read(16)
+    except OSError:
+        return ""
+    return f"STATE_DB 填的文件（{Path(path).name}）不是数据库：填错了文件，或者文件坏了" if head and head != b"SQLite format 3\x00" else ""
+
+
 @dataclasses.dataclass(frozen=True)
 class PreopenSettings:
     """The pre-open quoting mode's settings (preopen.py), read with the rest of Config from the environment and the control
@@ -1310,7 +1348,7 @@ class PreopenSettings:
 
     @staticmethod
     def db_of(e: Mapping) -> str:
-        state = str(e.get("STATE_DB", "./data/bot.sqlite3"))
+        state = state_file(e)
         return str(e.get("PREOPEN_DB") or (":memory:" if state == ":memory:" else str(Path(state).with_suffix(".preopen.sqlite3"))))
 
     @classmethod
@@ -2436,7 +2474,7 @@ class Config:
         return cls(
             token=e.get("TELEGRAM_BOT_TOKEN", "").strip(),
             admin_id=bounded_int(e, "ADMIN_USER_ID", 0, 0, 10**15),
-            symbols=symbols, db_path=e.get("STATE_DB", "./data/bot.sqlite3"), preopen=preopen, rules=rules,
+            symbols=symbols, db_path=state_file(e), preopen=preopen, rules=rules,
             threshold=threshold,
             cooldown=bounded_int(e, "ALERT_COOLDOWN_SECONDS", 300, 0, 86400),
             poll=bounded_int(e, "POLL_SECONDS", 5, 3, 3600),
@@ -2690,6 +2728,9 @@ def start_config(env: Mapping[str, str] | None = None) -> Config:
         config = Config.from_env(e)
     except Exception as error:
         config = safe_config(e, error)
+    if other := state_other(config.db_path):  # 1.155.57 (P2-05): some other file there — known by reading it, once, before anything has it open
+        config = Config.from_env({**{k: v for k, v in config.env.items() if k != "STATE_DB"},
+                                  SAFE_ENV: "\n".join(x for x in (config.safe, f"STATE_DB：{safe_why('STATE_DB', ValueError(other), config.db_path)}") if x)})
     if not TELEGRAM_TOKEN.fullmatch(config.token):
         refused = ValueError("请在 Railway Variables 配置 TELEGRAM_BOT_TOKEN，不要写进代码或提交到 GitHub")
         if not config.live_key:
@@ -4409,8 +4450,11 @@ class JumpGuard:
         of one more request, some 0.2 s;
       - while another source's quote, stamped no earlier than the print in doubt, still stands at the old price: not at all — until
         the two agree, or the first is back;
-      - with no other source to ask: by itself, once the source has printed there anew and ALONE_S has passed. OLDER_S after it was
-        first seen where the other's print is older than its own, and after the other's last word where that one did contradict it.
+      - with no other source to ask: by itself, once the source has printed there anew and ALONE_S has passed; OLDER_S after it was first
+        seen though nothing newer was printed (1.155.57: this was not said here — an outside audit, 12-30, P1-04, took it for a slip. A
+        wrong print that stands still is taken then too; but so stands the last trade before a halt or of a night session that ended
+        on a jump, and to wait for a newer one would keep its card from trading for hours);
+      - OLDER_S as well where the other's print is older than its own, and after the other's last word where that one did contradict it.
     Meanwhile the price in hand stays and the card sends nothing new (Bot.odds_items); what rests on it is withdrawn too unless the
     second source settles it within SOON_S (an order pulled and placed again a moment later has lost its place for nothing). So it
     stands until the next word of its source, however long that takes (stands): the last one was that the price in hand is wrong.
@@ -6400,6 +6444,14 @@ class IndexFutures:
             if spot_error:
                 self.spot_error = (f"{quote.source}: {why}；" if quote.spot_source == quote.source else "") + spot_error
                 LOG.debug("HSI spot unavailable: %s", self.spot_error)
+        cur = self.quote
+        if (cur is not prev and cur is not None and cur.spot is not None and self.cash_open(now_ms)
+                and (quote.spot is None or self.spot_market_ms(cur) > self.spot_market_ms(quote))):
+            # 1.155.57 (an outside audit, 12-30: P1-05): the index's own round, beside this one (refresh), has brought a newer one while this
+            # one waited — for a timed feed, for a jump to be borne out. It stands: put over it, the older one was the card's price
+            # for a second, until that round's next
+            quote = dataclasses.replace(quote, spot=cur.spot, spot_prev=cur.spot_prev, spot_source=cur.spot_source, spot_ms=cur.spot_time, water=None)
+            self.spot_error = ""
         if not self.spot_error:
             self.spot_at = time.monotonic()
         self.quote, self.error = quote, ""
@@ -6417,10 +6469,9 @@ class IndexFutures:
             session += "（已收市）"
         parts = [f"📈 {bold('恒指期货 ' + session)} {bold(fmt(q.last))}"]
         if q.spot is not None:
-            local = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
-            cash_open = hk_trading_day(local.date(), self.holidays) and dt.time(9, 30) <= local.time() <= dt.time(16, 10)
             water = "高水" if q.basis > 0 else "低水" if q.basis < 0 else "平水"
-            parts[0] += (f" → 恒指{'' if cash_open else '收盘'} {bold(fmt(q.spot))} {pct_text(percent(q.last, q.spot), style)}"
+            # 1.155.57 (an outside audit, 12-30: P3-06): by the day's own close — a half day's afternoon has 恒指收盘 too
+            parts[0] += (f" → 恒指{'' if self.cash_open(now_ms) else '收盘'} {bold(fmt(q.spot))} {pct_text(percent(q.last, q.spot), style)}"
                          f"（{water} {abs(q.basis):,.0f}）")
             if q.spot_prev:
                 parts.append(f"恒指当日 {pct_text(percent(q.spot, q.spot_prev), style)}")
@@ -17408,6 +17459,16 @@ def control_named(text: str) -> str:
     return text + (f"（{'，'.join(f'{k} 就是“{CONTROL_NAMES[k]}”' for k in keys[:3])}）" if keys else "")
 
 
+def control_list(key: str, value: Any) -> frozenset:
+    """1.155.57: the cards or markets a list setting's value names, whatever their order, case and spacing; a ``multi`` one's all and its
+    word for none read as what they stand for (Bot.control_moved compares two of them)."""
+    form = CONTROL_FORMS.get(key, {})
+    names = frozenset(x.strip().lower() for x in str(value or "").split(",") if x.strip())
+    if form.get("kind") != "multi":
+        return names
+    return frozenset(o[0] for o in form["options"]) if names == {"all"} else names - {str(form.get("none") or "")}
+
+
 CONTROL_CLEARABLE = (frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
                      # 1.155.10 (outside audits, 12-04: B P1-15): ...and the pre-open ladders whose empty button means something of its own —
                      # 只挂第一档, 跟所有卡一样, 不用: it removed the saved value, and the environment's ladder (a longer one) came back
@@ -19226,6 +19287,18 @@ class EvSpread:
             held[0] += spread
             held[1] += 1
 
+    def join(self, other: "EvSpread") -> None:
+        """...and what another one added up: the same as its bets added here (1.155.58)."""
+        self.alone += other.alone
+        self.alone_n += other.alone_n
+        for key, held in other.events.items():
+            mine = self.events.get(key)
+            if mine is None:
+                self.events[key] = [*held]
+            else:
+                mine[0] += held[0]
+                mine[1] += held[1]
+
     @property
     def var(self) -> float:
         return self.alone + sum(e[2] if e[1] == 1 else e[0] * e[0] for e in self.events.values())
@@ -19235,24 +19308,53 @@ class EvSpread:
         return self.alone_n + len(self.events)
 
 
+class EvSum:
+    """Bets added up for a group's figures (ev_figures). 1.155.58: the review's groups — a day's, a strategy's, a card's — are sums of one
+    walk's (sim_ev_timeline: it went through every bet again for each of them, 0.3 s of the event loop at 24,000)."""
+    __slots__ = ("bets", "ev", "pnl", "shares", "cost", "spread")
+
+    def __init__(self) -> None:
+        self.bets, self.ev, self.pnl, self.shares, self.cost, self.spread = 0, 0.0, 0.0, 0.0, 0.0, EvSpread()
+
+    def add(self, b: dict) -> None:
+        shares = float(b.get("shares") or 0)
+        self.bets += 1
+        self.ev += b["ev"]
+        self.pnl += b["pnl"]
+        self.shares += shares
+        self.cost += shares * float(b.get("price") or 0)
+        self.spread.add(b)
+
+    def join(self, other: "EvSum") -> None:
+        self.bets += other.bets
+        self.ev += other.ev
+        self.pnl += other.pnl
+        self.shares += other.shares
+        self.cost += other.cost
+        self.spread.join(other.spread)
+
+
 def ev_group(name: str, bets: list[dict]) -> dict:
+    """One group's figures over its bets (ev_figures)."""
+    every = EvSum()
+    for b in paced(bets):
+        every.add(b)
+    return ev_figures(name, every)
+
+
+def ev_figures(name: str, of: EvSum) -> dict:
     """One group's figures: the bets, their EV and P&L summed, σ = the root of the summed variance, z = (P&L − EV) / σ, and
     the verdict — 样本不足 under EV_MIN_BETS bets; beyond EV_FLAG_Z σ 激进 (the model claimed more than the market paid) or
     保守 (less); else 相符. ``flag``: 激进 on enough bets — the model is overclaiming, which is what the hourly check announces."""
-    spread, bets = EvSpread(), paced(bets)
-    for b in bets:
-        spread.add(b)
-    ev, pnl, var = sum(b["ev"] for b in bets), sum(b["pnl"] for b in bets), spread.var
+    var, samples = of.spread.var, of.spread.samples
     sigma = math.sqrt(var) if var > 0 else 0.0
-    z = (pnl - ev) / sigma if sigma > 0 else 0.0
-    enough = spread.samples >= EV_MIN_BETS  # 1.154.73: independent samples — the events (EvSpread), not the bets
+    z = (of.pnl - of.ev) / sigma if sigma > 0 else 0.0
+    enough = samples >= EV_MIN_BETS  # 1.154.73: independent samples — the events (EvSpread), not the bets
     verdict = "样本不足" if not enough else "激进" if z <= -EV_FLAG_Z else "保守" if z >= EV_FLAG_Z else "相符"
     # 1.155.0 (the owner's screenshot of another review, "复盘可以参考这种 优化下"): the shares bought and what they cost, beside
     # the windows (events) they were bought in — the table's 成交场次 / 份数 / 成本
-    shares = sum(float(b.get("shares") or 0) for b in bets)
-    cost = sum(float(b.get("shares") or 0) * float(b.get("price") or 0) for b in bets)
-    return {"name": name, "bets": len(bets), "events": spread.samples, "ev": ev, "pnl": pnl, "sigma": sigma, "z": z, "verdict": verdict,
-            "flag": enough and z <= -EV_FLAG_Z, "shares": round(shares, 4), "cost": round(cost, 4)}
+    return {"name": name, "bets": of.bets, "events": samples, "ev": of.ev, "pnl": of.pnl, "sigma": sigma, "z": z, "verdict": verdict,
+            "flag": enough and z <= -EV_FLAG_Z, "shares": round(of.shares, 4), "cost": round(of.cost, 4)}
 
 
 def ev_points(bets: list[dict], limit: int = EV_POINTS_MAX) -> list[dict]:
@@ -19307,28 +19409,47 @@ def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: s
     else:
         days = (dt.date.fromisoformat(last) - dt.date.fromisoformat(first)).days + 1
     kept = sorted([b for b in paced(bets) if first <= b["day"] <= last and int(b["at"]) >= since_ms], key=lambda b: b["at"])
-    walk = paced(kept)  # (1.155.25: the walks of every bet below with their pause points in a stepped build)
-    by_day: dict[str, list[dict]] = {}
-    for b in walk:
-        by_day.setdefault(b["day"], []).append(b)
+    cells: dict[tuple[str, str, str], EvSum] = {}  # (its day, strategy, card) -> their bets: every group below is some of these (1.155.58)
+    for b in paced(kept):
+        key = (b["day"], b["strategy"], b["card"])
+        held = cells.get(key)
+        if held is None:
+            held = cells[key] = EvSum()
+        held.add(b)
+
+    def total(of: Any = None) -> EvSum:
+        out = EvSum()
+        for key, held in cells.items():
+            if of is None or of(key):
+                out.join(held)
+        pause()
+        return out
+
+    def groups(place: int) -> dict[str, EvSum]:
+        out: dict[str, EvSum] = {}
+        for key, held in cells.items():
+            out.setdefault(key[place], EvSum()).join(held)
+        pause()
+        return out
+    by_day, by_strategy, by_card = groups(0), groups(1), groups(2)
     rows, cum_ev, cum_pnl, running = [], 0.0, 0.0, EvSpread()
     for day in sorted(by_day):
-        g = ev_group(day, by_day[day])
+        g = ev_figures(day, by_day[day])
         cum_ev, cum_pnl = cum_ev + g["ev"], cum_pnl + g["pnl"]
-        for b in by_day[day]:
-            running.add(b)  # 1.154.73: an event's bets of several days are one spread (EvSpread)
+        running.join(by_day[day].spread)  # 1.154.73: an event's bets of several days are one spread (EvSpread)
         cum_var = running.var
         sigma = math.sqrt(cum_var) if cum_var > 0 else 0.0
         d = dt.date.fromisoformat(day)
         rows.append({"day": day, "label": f"{d:%m-%d} {WEEKDAYS[d.weekday()]}", "bets": g["bets"], "events": g["events"], "ev": g["ev"], "pnl": g["pnl"],
                      "cum_ev": cum_ev, "cum_pnl": cum_pnl, "sigma": sigma, "z": (cum_pnl - cum_ev) / sigma if sigma > 0 else 0.0})
+        pause()
     since = (dt.date.fromisoformat(last) - dt.timedelta(days=EV_WINDOW_DAYS - 1)).isoformat()
-    names = lambda key, order: [n for n in order if n in {b[key] for b in walk}] + sorted({b[key] for b in walk} - set(order))
-    groups = lambda key, order=(): [ev_group(name, [b for b in walk if b[key] == name]) for name in names(key, order)]
     # 1.155.0: the windows / records of the span with a fill the result has not priced yet — not in the figures, said beside them
     waiting = {str(p.get("event") or p.get("at")) for p in pending or () if first <= p["day"] <= last and int(p["at"]) >= since_ms}
-    return {"days": rows, "total": ev_group("全部", kept), "recent": ev_group(f"近 {EV_WINDOW_DAYS} 天", [b for b in walk if b["day"] >= since]),
-            "strategies": groups("strategy", EV_STRATEGIES), "cards": sorted(groups("card"), key=lambda g: (-g["bets"], g["name"])),
+    names = [n for n in EV_STRATEGIES if n in by_strategy] + sorted(by_strategy.keys() - set(EV_STRATEGIES))
+    return {"days": rows, "total": ev_figures("全部", total()), "recent": ev_figures(f"近 {EV_WINDOW_DAYS} 天", total(lambda key: key[0] >= since)),
+            "strategies": [ev_figures(name, by_strategy[name]) for name in names],
+            "cards": sorted([ev_figures(name, of) for name, of in by_card.items()], key=lambda g: (-g["bets"], g["name"])),
             "days_span": days, "window_days": EV_WINDOW_DAYS, "min_bets": EV_MIN_BETS, "flag_z": EV_FLAG_Z, "label": label,
             "points": ev_points(kept), "points_max": EV_POINTS_MAX, "pending": len(waiting), "first": first, "last": last}
 
@@ -20520,7 +20641,7 @@ PAGE_FAILS = r"""// 1.155.48: this bot's own answers are taken at their word (it
 async function oops(r){let t="",j=null;try{t=await r.text();j=JSON.parse(t)}catch(e){}
   const s=r.status,own=!!j&&typeof j.message==="string"&&!("code" in j);
   if(!own&&(s===502||s===503||s===504||s===404&&t.trim()!=="not found"))return noAnswer("机器人没有应答（HTTP "+s+"）：多半是刚部署、正在重启，一般一两分钟就好");
-  const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}
+  const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.soon=!!j.soon;e.starting=!!j.starting}return e}
 function noAnswer(why,off){const e=new Error(why);e.down=true;e.off=!!off;return e}
 function noNet(e){  // (fetch itself failed: no answer at all)
   throw e&&e.name==="AbortError"?e:navigator.onLine===false?noAnswer("这台设备现在没有网络",true):noAnswer("连不上机器人：多半是正在重启，也可能是这台设备的网络不通")}
@@ -20538,7 +20659,7 @@ WEB_PAGE = """<!doctype html>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on white was 3.4:1, on its tint 3.0:1 (AA asks 4.5:1) */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#e4262d;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#ca2329;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -20713,7 +20834,7 @@ button.tog{font-family:inherit;padding:4px 11px}.tog.on{border-color:var(--best)
 @media(max-width:560px){.wrap{padding:10px 16px 24px}header{padding:2px 0 4px}h1{font-size:19px}.grid{gap:10px}.card{padding:10px 12px 8px;gap:6px}.card.hot{padding:9px 11px 7px}body.olddata .card.hot{padding:10px 12px 8px}
 h2{margin:12px 2px 6px}.legend{margin-bottom:4px}.edge{min-height:40px}.pb{padding-top:6px}.odds{margin-top:0}.tag,.cd{padding:1px 7px}.quote a.open{padding:3px 10px}.skel{height:150px}}
 #fsent{height:1px;margin-top:-1px}
-.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
+.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kkeep{flex:none}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
 #empty,.emptyc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;font-size:13px;line-height:1.5;color:var(--text);box-shadow:var(--shadow)}
 #empty b,.emptyc b{font-weight:650}.grid>.emptyc{grid-column:1/-1;margin:0}h2 .peekn{font-weight:400;color:var(--warn);letter-spacing:0}.whyerr{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 /* a touch screen (1.154.89, an outside audit, 11-29: UI-P1-12): last, so no later rule of the same weight undoes it — the grips, edge chips
@@ -20759,11 +20880,11 @@ summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{dis
 <h2 id="h-flat" hidden></h2><div class="grid" id="g-flat" hidden></div>
 <h2 id="h-fav" hidden>⭐ 收藏</h2><div class="grid" id="g-fav"></div>
 <h2 id="h-index">指数</h2><div class="grid" id="g-index"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
-<h2 id="h-contract">合约标的</h2><div class="grid" id="g-contract"></div>
-<h2 id="h-crypto">加密</h2><div class="grid" id="g-crypto"></div>
-<h2 id="h-levels">价格阶梯</h2><div class="grid wide" id="g-levels"></div>
-<h2 id="h-ladder">市值阶梯</h2><div class="grid wide" id="g-ladder"></div>
-<h2 id="h-sim">模拟交易</h2><div class="grid wide" id="g-sim"></div>
+<h2 id="h-contract" hidden>合约标的</h2><div class="grid" id="g-contract"></div>
+<h2 id="h-crypto" hidden>加密</h2><div class="grid" id="g-crypto"></div>
+<h2 id="h-levels" hidden>价格阶梯</h2><div class="grid wide" id="g-levels"></div>
+<h2 id="h-ladder" hidden>市值阶梯</h2><div class="grid wide" id="g-ladder"></div>
+<h2 id="h-sim" hidden>模拟交易</h2><div class="grid wide" id="g-sim"></div>
 <footer id="foot">模型参考，非投资建议。</footer>
 <button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button>
 </div>
@@ -21033,27 +21154,43 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
 // WEB_CONTROL_KEY configured answers 403 with "nokey": there is no key to type, so the row shows the server's message once
 // (no prompt, no 5 s re-polls; a click on the title reads again) instead of asking after every value typed
 let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false,whySig="";
-function whyKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function whyKey(){try{if(outAt()>Number(sessionStorage.getItem("ctlkeyat")))keyDrop();return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
+// and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies. (ctldev: the console, opened
+// next, stands as 已记住 from its first moment — typed here, it showed its empty field until its first answer)
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+// (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
+// one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0");sessionStorage.setItem("ctlkeyat",Math.max(Date.now(),outAt()+1))}catch(e){}}
+function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
+// (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
+// its tab until the tab's next read, minutes later)
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev){keyDrop();return localStorage.setItem("ctldev","1")}
+  const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
+  keepTrust.asked=at;fetch(location.pathname.replace(/\\/$/,"")+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
-  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
+  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
+    kb.type="checkbox";kb.className="kkeep";kb.checked=keyKeep();kl.append(kb,"在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
-    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
-      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
-    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();keyKeep(kb.checked);end(inp.value)});no.addEventListener("click",()=>end(null));
+    const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
+    box.append(p,inp,kl,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实盘账户的挂单和持仓，需要控制口令（环境变量 WEB_CONTROL_KEY）：");
-  if(k===null||!k.trim()){whyKeyBad=true;return false}try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}whyKeyBad=false;return true}
+  if(k===null||!k.trim()){whyKeyBad=true;return false}keyHold(k.trim());whyKeyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-11): a read is cut off after WHY_TIMEOUT_MS (it waited for ever, and no other read went out
 // meanwhile); an answer whose reasons are the same as the last one's moves its time in place, nothing rebuilt; a refused key is typed
 // again with the row's own button (the words said to tap the title, which folds the row away)
@@ -21067,6 +21204,8 @@ async function whyFetch(){  // [status, the answer's JSON or null] of one read o
 async function loadWhy(force){
   if(whyBusy||(!force&&(whyKeyBad||Date.now()-whyAt<5000)))return;whyBusy=true;let again=false,same=false;
   try{const[st,body]=await whyFetch(),j=body&&typeof body==="object"?body:{};
+    // (1.155.58, its own review: signed out, or refused — an account's orders are not left standing under the question)
+    if(st===403&&whyData){whyData=null;whySig="";if(last)try{show(last)}catch(e){}}
     if(st===403||st===429){whyNoKey=st===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(st===403&&await whyAsk(j.message||"需要控制口令"))again=true;
       throw new Error(j.message||("HTTP "+st))}
     if(st<200||st>=300)throw new Error(st===503&&j.starting?j.message:"HTTP "+st);if(j!==body)throw new Error("数据格式不对");
@@ -21077,6 +21216,7 @@ async function loadWhy(force){
   if(again)return loadWhy(true);
   if(same){document.querySelectorAll(".whyat").forEach(e=>{e.textContent="数据 "+whyData.generated_at});return}
   if(last){try{show(last)}catch(e){}}}
+function whyOut(){if(!whyData||outAt()<=whyAt)return false;whyData=null;whySig="";whyErr="";whyAt=0;return true}  // 退出 since they were read
 async function whyRekey(){whyKeyBad=false;if(await whyAsk("重新输入控制口令"))loadWhy(true);else if(last)render(last)}
 function whyRow(p){
   if(!p||!p.market_id||!p.taker)return null;  // the books the trader prices: they carry its distance to a taker buy (with real trading set up only a stub of it, state off: the lines themselves are an account's orders and come with the key, in this row)
@@ -21389,8 +21529,9 @@ function drawStale(){  // a failed refresh says the cards are old; past STALE_MS
   document.body.classList.toggle("olddata",old&&(!!okAt||!!failMsg));el.hidden=!bad;if(!bad)return;
   if(doing){document.getElementById("stalemsg").textContent="⏳ "+doing+"：行情和下单情况要等它启动完才齐";return}  // 1.155.48: open while the bot still starts
   const hms=okAt?BJT.format(new Date(okAt)):"";
-  document.getElementById("stalemsg").textContent=(failSoft?"⏳ ":"⚠️ ")+(failMsg?(failSoft?failMsg+"；":"刷新失败（"+failMsg+"），"):"")+(okAt?"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）":"还没取到数据")+
-    (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮")}
+  document.getElementById("stalemsg").textContent=(failSoft?"⏳ ":"⚠️ ")+(!okAt?(failSoft?"":"刷新失败：")+failMsg:  // (nothing drawn yet: the reason alone)
+    (failMsg?(failSoft?failMsg+"；":"刷新失败（"+failMsg+"），"):"")+"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）"+
+    (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮"))}
 let plan={};  // section -> the card keys it shows, for the ◀ ▶ buttons while a render is being built
 function keysOrder(g){return plan[g]||[]}
 function scrollMarks(){  // where each card's table (.pg, scrolling inside a wide 市值阶梯 card) stands, by card key
@@ -21544,6 +21685,10 @@ document.getElementById("reset").addEventListener("click",e=>{const b=e.currentT
   ["order","hidden","secs","hot","oppOff","oppTaker","oppMakers","oppTakers","oppPoints","folded","oneRow","secsort","hotmap"].forEach(k=>{try{localStorage.removeItem(k)}catch(e){}});keep("hideSec",hideSec);
   drawPanel();drawLegend();if(last)render(last)});
 /*PAGE_FAILS*/
+// 1.155.58 (its own review): Back brings a page from the browser's own cache without asking — kept there since this version: after an update the page
+// before it ran on the new one's figures. Its version stands in its first line (data-v); the first answer of another one loads it anew, once
+let pageNew=true;function pageOld(v){const mine=document.documentElement.dataset.v;if(!pageNew)return false;pageNew=false;if(!mine||!v||v===mine)return false;
+  try{if(sessionStorage.getItem("oddsv")===v)return false;sessionStorage.setItem("oddsv",v)}catch(e){return false}location.reload();return true}
 let loading=null,lastSig="",dead=false,behind=false;  // the fetch in flight: a slow answer never piles up behind the next tick, and a hung one is cut off
 // (behind: something came in while the tab was hidden and was not drawn — its next answer is drawn whatever it is: 1.154.89, P04)
 const LOAD_TIMEOUT_MS=8000;
@@ -21555,6 +21700,7 @@ function load(){
     if(!r.ok)throw await oops(r);
     const d=await r.json();
     if(!d||typeof d!=="object"||!Array.isArray(d.items))throw new Error("数据格式不对");
+    if(pageOld(d.version))return;
     if(fin(d.server_ms))skew=d.server_ms-Date.now();
     if(last)for(const it of d.items){const k=it&&favKey(it),o=last.items.find(x=>favKey(x)===k);  // a fair price that moved since the last refresh
       if(o&&o.fair_up!=null&&it.fair_up!=null&&Math.abs(o.fair_up-it.fair_up)>=5e-4)changedAt[k]={at:Date.now(),up:it.fair_up>o.fair_up}}
@@ -21571,7 +21717,8 @@ function load(){
     document.getElementById("foot").textContent=d.note;tick();
   }catch(e){failMsg=(e.name==="AbortError"?"超过 "+LOAD_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误"))+downFor(e);failSoft=!!e.starting;  // (1.155.48: the bot has just restarted)
     if(e.message==="HTTP 404"){dead=true;failMsg="这个链接已失效（令牌已更换或网页已关闭）：请在 Telegram 重新发送 /web 取得新链接；本页不再自动刷新"}
-    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn",(failSoft?"⏳ ":"刷新失败：")+failMsg+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove())}drawStale()}
+    // 1.155.57 (an outside audit, 12-30: P3-02): nothing drawn yet — the reason is said once, in the strip with 立即重试 (the line here had it again), and no title stands over nothing
+    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn","还没取到数据"+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove());document.getElementById("h-index").hidden=true}drawStale()}
   finally{clearTimeout(timer);loading=null}})();
   return loading}
 function pruneOpen(d){  // 1.154.89 (an outside audit, 11-29: UI-P1-11): what is open (details, a 为什么挂 / 不挂单 row, an edge chip) of cards and markets that are gone
@@ -21671,11 +21818,13 @@ const SYNC={favs:()=>{favs=readFavs()},hidden:()=>{hidden=stored("hidden",[],str
   hot:()=>{hotCents=stored("hot",10,okHot);HOT=hotCents/100},hotmap:()=>{hotMap=stored("hotmap",{},okHotMap)},oppOff:()=>{oppOff=stored("oppOff",[],strs)},
   oppMakers:()=>{oppMakers=stored("oppMakers",true,isBool)},oppTakers:()=>{oppTakers=stored("oppTakers",true,isBool)},oppPoints:()=>{oppPoints=stored("oppPoints",true,isBool)},
   secsort:()=>{secSort=stored("secsort",{},v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(x=>typeof x==="string"))},
-  theme:()=>{theme=stored("theme","auto",v=>typeof v==="string"&&Object.prototype.hasOwnProperty.call(THEMES,v));applyTheme()}};
+  theme:()=>{theme=stored("theme","auto",v=>typeof v==="string"&&Object.prototype.hasOwnProperty.call(THEMES,v));applyTheme()},jrnout:whyOut};
 addEventListener("storage",e=>{if(e.storageArea&&e.storageArea!==localStorage)return;
   const run=e.key===null?Object.values(SYNC):SYNC[e.key]?[SYNC[e.key]]:[];if(!run.length)return;run.forEach(f=>f());
   if(editing)drawPanel();drawLegend();if(last)render(last)});
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")load()});  // back from another tab: fetch at once (what came in hidden with it: behind)
+const cameBack=()=>{if(whyOut()&&last)render(last);load()};
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")cameBack()});  // back from another tab: fetch at once (what came in hidden with it: behind)
+addEventListener("pageshow",e=>{if(e.persisted){pageNew=true;cameBack()}});  // 1.155.58
 load();connectLive();setInterval(()=>{if(document.visibilityState!=="hidden")load()},5000);setInterval(tick,1000);  // a hidden tab waits: visibilitychange fetches at once on return
 </script></body></html>"""
 
@@ -21687,12 +21836,13 @@ JOURNAL_PAGE = r"""<!doctype html>
 <meta name="robots" content="noindex">
 <title>交易复盘</title>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}
-try{if(localStorage.getItem("jrncolor")==="us")document.documentElement.dataset.color="us"}catch(e){}</script>
+try{if(localStorage.getItem("jrncolor")==="us")document.documentElement.dataset.color="us"}catch(e){}
+try{var h=JSON.parse(localStorage.getItem("jrntiles"));if(h&&h[0]===innerWidth&&h[1]>60)document.documentElement.style.setProperty("--tilesh",h[1]+"px")}catch(e){}</script>
 <style>
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker (and --evm below), the table heads in --muted — the
    tally's green on white was 3.4:1, the EV sums on their chip 2.7:1, a head 2.3:1 (AA asks 4.5:1); .tbl.tdays: the picked day's first cell kept its tint under the pointer;
    .thb: a sortable head's button (sortable) as tall as its cell, its padding taken back by its margin — a touch target, the row's height as it was */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--hot:#e4262d;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--hot:#ca2329;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 /* 1.154.89 (an outside audit, 11-29: UI-P0-07): the EV chart's grid and ±2σ band as tokens of each theme — var(--line2) on var(--chip) was
@@ -21734,6 +21884,7 @@ a{color:var(--best)}.mut{color:var(--muted)}.small{font-size:12.5px}.warn{color:
 .tile:has(>.v.ok){background:linear-gradient(180deg,color-mix(in srgb,var(--best-bg) 80%,var(--card)),var(--card) 50px) var(--card)}.tile:has(>.v.bad){background:linear-gradient(180deg,color-mix(in srgb,var(--hot-bg) 80%,var(--card)),var(--card) 50px) var(--card)}
 .tile .k{font-size:12px;color:var(--muted)}.tile .v{font-size:20px;font-weight:750;letter-spacing:-.01em;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.3}
 .tile .s{font-size:12px;color:var(--muted);margin-top:2px}.tile .s .sg{display:inline-block}b.ok,b.bad{white-space:nowrap}  /* (1.155.16: "−" ended a line and "$207.60" began the next) */
+@media(max-width:560px){.tile .rebate .sg{display:block}.tile .rebate .dot{display:none}}  /* (1.155.58: two lines on a phone — the dot between them stood on a line of its own) */
 .box{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);margin:10px 0;padding:0 14px}
 .box .hd{display:flex;align-items:center;gap:10px;padding:10px 0;cursor:pointer;user-select:none}
 .box .hd .sum{flex:1 1 auto;min-width:0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -21774,11 +21925,15 @@ th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.03em;back
 .tag{font-size:10.5px;border-radius:6px;padding:0 5px;background:var(--chip2);color:var(--muted);font-weight:600;vertical-align:1px;white-space:nowrap}
 .morebar{display:flex;justify-content:center;margin:12px 0}
 .det{border-top:1px solid var(--line2);padding:10px 14px 14px;display:flex;flex-direction:column;gap:14px;min-width:0}
-.sec h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;color:var(--text)}.sec h3:before{content:"";width:3px;height:14px;border-radius:2px;background:var(--best)}
+.sec h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;color:var(--text)}.sec h3:before{content:"";width:3px;height:14px;border-radius:2px;background:var(--best)}.sec h3.acts{flex-wrap:wrap;gap:0 8px}.sec h3.acts:before{content:none}.sec h3.acts>span{display:flex;align-items:center;gap:8px;min-width:0}.sec h3.acts>span:before{content:"";flex:none;width:3px;height:14px;border-radius:2px;background:var(--best)}
 .sec .sub{font-size:12px;color:var(--muted);margin:8px 0 4px}
 dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:0;font-size:12.5px;padding:8px 11px;background:var(--chip);border-radius:10px}dt{color:var(--muted);white-space:nowrap}
 dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
 .note{font-size:12.5px;background:var(--chip);border-radius:10px;padding:8px 10px;border-left:3px solid var(--warn)}.note.bad{border-left-color:var(--hot)}
+/* 1.155.58: the room of what is still being read as the page opens — the four numbers at the height they had here last — so that nothing is pushed down as it comes */
+.tiles.wait{min-height:var(--tilesh,118px)}.tiles .sk{display:block;min-height:96px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);opacity:.6}
+#s-cards:empty{min-height:100vh}.mw{min-width:4em}@media (max-width:600px){.tiles.wait{min-height:var(--tilesh,466px)}#meta{min-height:3.1em}}
+.still{overflow-anchor:none}.hold>*:not(.fline):not(.hint){opacity:.45;transition:opacity .15s ease .12s}  /* 1.155.58: the days before, till the picked ones' figures come */
 footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px}
 .evchart{width:100%;height:auto;display:block;margin:6px 0 2px;background:var(--chip);border-radius:10px}.evchart .grid{stroke:var(--grid)}.evchart .zero{stroke:var(--muted);stroke-dasharray:3 3}.evchart text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}.evchart .band{fill:var(--evband)}.evchart .ev{fill:none;stroke:var(--evm);stroke-width:2}.evchart .pnl{fill:none;stroke:var(--best);stroke-width:2}.evchart circle.pnl{fill:var(--best)}.evchart circle.ev{fill:var(--evm)}.evchart text.end{font-size:12.5px;font-weight:700;stroke:none}.evchart text.end.ev{fill:var(--evm)}.evchart text.end.pnl{fill:var(--best)}
 .evcon{font-weight:700;font-size:15px;line-height:1.55;margin:6px 0 2px}th.srt{cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}th.srt::after{content:" ↕";color:var(--faint);font-weight:400}th.srt[data-sort=desc]::after{content:" ▼";color:var(--best)}th.srt[data-sort=asc]::after{content:" ▲";color:var(--best)}.thb{font:inherit;color:inherit;background:none;border:0;padding:6px 0;margin:-6px 0;text-align:inherit;cursor:pointer;letter-spacing:inherit;white-space:inherit}#jtoast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:40;width:max-content;max-width:min(560px,calc(100vw - 32px));display:flex;gap:8px;align-items:flex-start;padding:10px 12px;background:var(--card);color:var(--text);border:1px solid var(--hot);border-left-width:4px;border-radius:12px;box-shadow:var(--shadow2);font-size:13.5px;line-height:1.5;white-space:pre-line}.evcon.bad{color:var(--hot)}.evcon.ok{color:var(--best)}.evleg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin:8px 0 0}.evleg i{display:inline-block;width:18px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}.evleg i.pnl{background:var(--best)}.evleg i.ev{background:var(--evm)}.evleg i.band{height:11px;background:var(--evband)}.tbl tr.tot td{font-weight:700;background:var(--chip)}
@@ -21814,7 +21969,7 @@ footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:v
   .tdots .tdot{width:18px;height:18px}.trow .tcells{gap:6px}.trow .tl{line-height:18px}.rowbtn{min-height:28px}}.tbl tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
 .ulist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px 12px}.ulist .urow{padding:8px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.5}.ulist .urow:last-child{border-bottom:0}.ulist .urow>a,.ulist .urow>span{overflow-wrap:anywhere}.ulist .urow .small{margin-top:2px}
 details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tbl.tdays tr.on td{background:var(--best-bg)}
-.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
+.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kkeep{flex:none}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
 /* 1.154.89 (an outside audit, 11-29: J12): a record opened in a table of records (recTable) — its row a table row again (tr.det took the
    list's .det, display:flex: the row went into an anonymous cell of the first column, 95px to 543px on a phone), the detail as wide as the
    table's visible part (100cqw of .rtbl, a size container) and pinned to its left edge: the columns keep their widths */
@@ -21822,10 +21977,12 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 .rtbl{container-type:inline-size}.rtbl tr.det>td{padding:0;min-width:0}.rtbl .dwrap{width:100cqw;max-width:100cqw;position:sticky;left:0}
 /* UI-P1-12: 16px in the fields on a touch screen — iOS zooms the page into a smaller one when it is focused */
 @media (pointer:coarse){input,select,textarea{font-size:16px!important}}
+/* 1.155.58 (its own review): signed out, or the key refused — nothing but the title and its line (locked) */
+body.locked .wrap>:not(header):not(.btns),body.locked .btns>:not(#scref),body.locked #totop,body.locked #jtoast{display:none!important}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1 id="title">交易复盘</h1><div class="meta" id="meta">加载中…</div></div><div class="hlinks"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button></div></header>
 <div class="btns"><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV<small id="csvwhat">全部记录，一笔一行</small></a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV<small id="scsvwhat">每日汇总，全部记录</small></a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV<small>模型定价的样本，和筛选无关</small></a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON<small>全部记录的完整内容，不按筛选</small></a><p class="mnote" id="exnote">搜索框、状态筛选（持仓、挂单中、已结算…）和顶部选的日子都不影响导出</p></div></details><button type="button" class="btn" id="findbtn" title="跳到交易列表的搜索框">🔍 查交易</button><button type="button" class="btn" id="scref" title="立即重读整页（列表、按市场、模型 EV、每日汇总、复盘分析一起）；页面也会自己刷新：服务器有新数据时就读，切回这个页面时马上读；没人操作 15 分钟后放慢到每 5 分钟">刷新</button><span class="small mut bat" id="scat"></span></div>
-<div class="tiles" id="tiles"></div>
+<div class="tiles wait" id="tiles"><i class="sk"></i><i class="sk"></i><i class="sk"></i><i class="sk"></i></div>
 <div id="rbsent" aria-hidden="true"></div><div class="rangebar" id="rangebar"><div class="tbar" id="cbar"><span class="rlab">日期</span><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><p class="small mut rnote">下面的按市场、模型 EV 对实际盈亏、预挂按价格档位 / 开始小时都按这里选的日子（北京时间）</p><nav class="jnav" id="jnav" aria-label="跳到"><a href="#mktbox">按市场</a><a href="#plbox">价格档位</a><a href="#phbox">开始小时</a><a href="#h-ev">模型 EV</a><a href="#sumbox">每日汇总</a><a href="#wkbox">周末</a><a href="#tallybox">涨跌统计</a><a href="#anabox">复盘分析</a><a href="#statsbox">统计与风险</a><a href="#filters">交易列表</a></nav></div>
 <section class="box" id="mktbox"><div class="hd" id="mkthd"><h2>按市场</h2><span class="sum" id="scrng">今天</span><button type="button" class="lnk" id="foldmkt">收起</button></div>
 <div class="body" id="mktbody"><div class="note fline" id="mktfilt" hidden></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span><button type="button" class="lnk plpk" id="plpk" aria-expanded="false" aria-controls="plchips">市场：全部 ▾</button></h3><div class="plchips" id="plchips" role="group" aria-label="预挂按价格档位：选市场" hidden></div><div id="p-levels"></div></div><div id="phbox" hidden><h3>预挂按开始小时 · <span id="phrng">今天</span> <span class="small mut" style="font-weight:normal">（北京时间，全部卡合在一起）</span></h3><div id="p-hours"></div></div></div></section>
@@ -21914,7 +22071,7 @@ let qF="",qW=[];  // the search box (1.118.1): every word must appear in the row
 // with 10,000 records, seconds with 100,001; the words split once a search
 const HAY=new WeakMap();
 function hayOf(t){return [t.item,t.label,t.card,t.order_id?"#"+t.order_id:"",cent(t.price),num(t.shares),t.maker&&t.order?num(t.order):"",t.text,t.state,t.note,t.id].filter(Boolean).join(" ").toLowerCase()}
-function prepSearch(ts){(ts||[]).forEach(t=>HAY.set(t,hayOf(t)))}
+function prepSearch(ts){(ts||[]).forEach(t=>{if(!HAY.has(t))HAY.set(t,hayOf(t))})}  // (1.155.58: a record that says the same is the one it was, keepParts)
 function matches(t){if(!qW.length)return true;let hay=HAY.get(t);if(hay===undefined){hay=hayOf(t);HAY.set(t,hay)}
   return qW.every(w=>hay.includes(w))}
 // 1.154.89 (UI-P0-10): a link's id read safely — decodeURIComponent threw on a broken escape (#%E4%B8) and the page stayed at 加载中
@@ -21923,7 +22080,7 @@ let data=null,stateF="all",wayF="all",kindF="all",cardF="all",openId="",linkSeek
 // 1.154.89 (an outside audit, 11-29: P03): trade id -> its whole record, fetched when the trade is opened — the last DETAIL_KEEP kept (and the
 // open one, whatever its age): 120 opened and closed kept 120 whole records
 const details=new Map(),DETAIL_KEEP=20;
-function keepDetail(id,rec){details.delete(id);details.set(id,rec);
+function keepDetail(id,rec){const was=details.get(id);if(was&&eq(was,rec))rec=was;details.delete(id);details.set(id,rec);
   for(const k of [...details.keys()]){if(details.size<=DETAIL_KEEP)break;if(k!==openId)details.delete(k)}}
 try{statsOpen=localStorage.getItem("jrnstats")==="1"}catch(e){}
 let sumOpen=true;try{sumOpen=localStorage.getItem("jrnsum")!=="0"}catch(e){}  // the daily summary: open unless folded by hand
@@ -21951,11 +22108,32 @@ async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new Abort
   catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
   finally{clearTimeout(timer)}}
 const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
+// 1.155.58: told to come back in a moment (soon: a pre-open cancel's seconds) — asked again by itself, what stands held meanwhile: a filter picked just then
+// stood at 读取失败 until the next refresh, an export had to be tapped again
+const patient=async ask=>{for(let n=0;;n++)try{return await ask()}catch(e){if(!e.soon||n>=6)throw e;await new Promise(f=>setTimeout(f,3000))}};
+const askJ=url=>patient(()=>fetchTimed(url,readJ));
 // 1.155.29 (an outside UX audit, 12-17): a part's answer read again at a refresh (按市场, 价格档位, 模型 EV, a line's records, 周末数据) that says
 // the same as the last — but when it was made — leaves what is drawn as it stands (the curve and the tables were made anew each time);
 // each part keeps its last 20 answers (one a filter, a span, a card: they piled up for as long as the page was open)
 const VOLATILE=new Set(["server_ms","generated_at"]),sameJson=(x,y)=>JSON.stringify(x,(k,v)=>VOLATILE.has(k)?undefined:v)===JSON.stringify(y,(k,v)=>VOLATILE.has(k)?undefined:v);
 const sameData=(old,d)=>!!old&&!old.error&&old.data!=null&&sameJson(old.data,d);
+// 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅 深度体验一遍 优化下"): every section was taken out and made anew at every read of the page — once
+// or twice a minute — and at every tap on a day, most of them saying what they said. A new body is laid beside the one on screen part by
+// part (keepParts): what says the same stays the very object it was, so that what was drawn of it is known to stand (stands) and only
+// what has moved is drawn again
+function eq(a,b){if(a===b)return true;if(!a||!b||typeof a!=="object"||typeof b!=="object")return false;
+  const xs=Array.isArray(a);if(xs!==Array.isArray(b))return false;
+  if(xs){if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(!eq(a[i],b[i]))return false;return true}
+  const ks=Object.keys(a);if(ks.length!==Object.keys(b).length)return false;for(const k of ks)if(!(k in b)||!eq(a[k],b[k]))return false;return true}
+function keepSame(was,now){if(was&&now)for(const k in now)if(k in was&&eq(was[k],now[k]))now[k]=was[k];return now}
+function keepParts(was,now){if(!was)return now;const by=new Map((was.trades||[]).map(t=>[t.id,t]));
+  if(now.trades)now.trades=now.trades.map(t=>{const o=by.get(t.id);return o&&eq(o,t)?o:t});if(was.analysis&&now.analysis)keepSame(was.analysis,now.analysis);
+  return keepSame(was,now)}
+const DRAWN=new Map();  // an element's id → what it was last drawn of (words put in its place, a part taken out: forgotten)
+function stands(id,...of){const was=DRAWN.get(id);if(was&&was.length===of.length&&was.every((x,i)=>x===of[i])&&document.getElementById(id).childNodes.length)return true;DRAWN.set(id,of);return false}
+// ...and figures on their way hold what is drawn, dimmed, their heading saying so: 读取中… in the tables' place pulled the page together by
+// thousands of pixels at every tap on a day, and pushed it apart again when they came
+function hold(id,on){const el=document.getElementById(id);if(el.classList.contains("hold")===!!on)return;el.classList.toggle("hold",!!on);if(on)el.setAttribute("aria-busy","true");else el.removeAttribute("aria-busy")}
 function capCache(c,keep){const ks=Object.keys(c);for(let i=0,n=ks.length-20;i<ks.length&&n>0;i++)if(ks[i]!==keep){delete c[ks[i]];n--}}
 // 1.155.10 (B P2-13): a note in the page, not alert() — some in-app browsers (Telegram's, where this page is mostly opened) show none
 function toast(text){let box=document.getElementById("jtoast");if(!box){box=$("div","");box.id="jtoast";box.setAttribute("role","alert");document.body.append(box)}
@@ -22023,6 +22201,8 @@ const FOLDS=(()=>{try{return new Set(JSON.parse(localStorage.getItem("jfolds")||
 function keepFold(d,key){key=key.replace(/\d[\d,.]*/g,"#");d.open=FOLDS.has(key);d.addEventListener("toggle",()=>{if(d.open===FOLDS.has(key))return;if(d.open)FOLDS.add(key);else FOLDS.delete(key);
   if(FOLDS.size>60)FOLDS.delete(FOLDS.values().next().value);try{localStorage.setItem("jfolds",JSON.stringify([...FOLDS]))}catch(e){}});return d}
 function hint(...texts){const d=$("details","hint");d.append($("summary","","说明"),...texts.map(t=>$("p","",t)));return keepFold(d,"h:"+String(texts[0]||"").slice(0,40))}  // an explanation, folded behind 说明 (1.152.1)
+// 1.155.58: what is folded is made when it is opened — 360 lines of numbers were made for the folded 曲线每个点的数字 at every drawing of the curve
+function unfold(d,make){let made=false;const go=()=>{if(d.open&&!made){made=true;d.append(make())}};go();d.addEventListener("toggle",go)}
 function bigTable(title,node,count,n){if(count<=(n||12))return [$("div","sub",title),node];  // a long table folded behind its title and row count (1.152.1)
   const d=$("details","fold sub");d.append($("summary","",title+"（"+count+" 行，点开）"),node);return [keepFold(d,"t:"+title)]}
 function sec(title,...kids){const s=$("div","sec"),h=$("h3","",title);s.append(h,...kids.filter(Boolean));return s}
@@ -22107,7 +22287,7 @@ function detail(t){
   const f=$("div","detfoot");f.append(a,x);d.append(f);
   return d}
 function row(t){
-  const open=openId===t.id,w=$("div","tr"+(open?" open":"")),b=$("button","row");b.type="button";b.setAttribute("aria-expanded",open?"true":"false");
+  const w=$("div","tr"),b=$("button","row");b.type="button";b.setAttribute("aria-expanded","false");
   const l=$("div","l"),r=$("div","r"),t1=$("div","t1");
   t1.append(t.item+" "+t.label+" @ "+cent(t.price)+" × "+num(t.shares)+(t.maker&&t.shares<t.order?"/"+num(t.order):""));
   if(data.live&&!t.real)t1.append(" ",$("span","tag","模拟"));if(t.deep)t1.append(" ",$("span","tag","低价挂单"));
@@ -22119,13 +22299,12 @@ function row(t){
   l.append($("div","t2",bits.join(" · ")));
   if(t.wait)l.append($("div","t3","⏳ "+t.wait));
   const pn=$("b","",t.pnl==null?"":money(t.pnl));if(t.pnl!=null)pn.className=tone(t.pnl);r.append(pn,badge(t));
-  b.append(l,r);b.addEventListener("click",()=>toggleTrade(t.id,open));w.dataset.id=t.id;
-  w.append(b);if(open)w.append(detailBox(t));return w}
-function toggleTrade(id,open){openId=open?"":id;linkSeek="";linkNote(null);  // (a trade opened by hand: a link's search is over)
-  history.replaceState(null,"",openId?"#"+encodeURIComponent(openId):location.pathname);openRedraw()}
+  b.append(l,r);b.addEventListener("click",()=>toggleTrade(t.id,openId===t.id,()=>w));w.dataset.id=t.id;w.append(b);return w}
+function toggleTrade(id,open,tapped){openId=open?"":id;linkSeek="";linkNote(null);  // (a trade opened by hand: a link's search is over)
+  history.replaceState(null,"",openId?"#"+encodeURIComponent(openId):location.pathname);openRedraw(tapped)}
 // 1.155.10 (outside audits, 12-04: B P2-14): a record opened or closed (or its whole record come) draws what shows it — the list, and the
 // summary when a panel of records is open under it (a card's, a day's) — not the whole page: 9–16 ms a tap with 300 records
-function openRedraw(){renderList();if(cardOpen||dayOpen)summary()}
+function openRedraw(tapped){steady(()=>{renderList();if(cardOpen||dayOpen)summary()},tapped)}
 function detailBox(t){const d=details.get(t.id);if(d)return detail(d);loadDetail(t.id);const p=$("div","det");p.append($("p","small mut","读取这笔的完整记录…"));return p}
 // 1.155.10 (outside audits, 12-04: A §4 d): an answer kept only when it is the last read asked for that record — a slow first read landing
 // after a newer one (the trade opened again, the list refreshed: settled +$53) put back the state before it (filled) until the next
@@ -22142,7 +22321,7 @@ async function loadDetail(id,fresh){  // one trade's whole record (its snapshots
     if(last())keepDetail(id,rec);return rec})();
   go.set(id,{p,seq});
   try{return await p}
-  finally{if(last()){go.delete(id);if(openId===id)openRedraw()}}}
+  finally{if(last()){go.delete(id);if(openId===id){await calm();if(openId===id)openRedraw()}}}}
 function filterKey(){const p=[];if(cardF!=="all")p.push("card="+encodeURIComponent(cardF));if(kindF!=="all")p.push("kind="+encodeURIComponent(kindF));
   if(wayF!=="all")p.push("way="+wayF);return p.join("&")}
 function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]||kindF):"",wayF!=="all"?(wayF==="maker"?"挂单":"吃单"):""].filter(Boolean).join(" · ")}
@@ -22151,47 +22330,49 @@ function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]
 // stood silently under the list's newer 已刷新 time)
 async function loadAna(){  // the daily summary and the analysis over the filter: the server's, the records the list holds being only the latest
   const fk=filterKey();if(!fk||loadAna.busy===fk)return;loadAna.busy=fk;
-  try{const j=await fetchTimed(base+"/journal.json?analysis=1&"+fk,readJ);if(fk!==filterKey())return;ana=Object.assign(j,{key:fk,ok:Date.now()})}
+  try{const j=await askJ(base+"/journal.json?analysis=1&"+fk);if(fk!==filterKey())return;ana=Object.assign(keepParts(ana&&ana.key===fk&&ana.ok?ana:null,j),{key:fk,ok:Date.now()})}
   catch(e){if(fk!==filterKey())return;if(ana&&ana.key===fk&&ana.ok)ana.error=e.message||"读取失败";else ana={key:fk,error:e.message||"读取失败"}}  // a failed refresh keeps what was shown
   finally{if(loadAna.busy===fk)loadAna.busy=null}
-  if(fk===filterKey())render()}
+  await calm();if(fk===filterKey())steady(()=>render(true))}  // (1.155.58: the list, the tiles and the chips are not theirs)
 function src(){  // what the summary and the analysis show: every record, or the filter's (fetched once per filter, then with each refresh) — at: read when; fail: its refresh failed
   const fk=filterKey();if(!fk)return{s:data.summary||[],a:data.analysis||{},label:"",at:okAt};
   if(ana&&ana.key===fk)return !ana.ok?{s:null,a:null,label:filterText(),err:ana.error}:{s:ana.summary||[],a:ana.analysis||{},label:filterText(),at:ana.ok,fail:ana.error||""};
   loadAna();return{s:null,a:null,label:filterText()}}
 function filterLine(el,S){el.hidden=!S.label;if(!S.label)return;
-  const b=$("button","lnk","清除筛选");b.type="button";b.addEventListener("click",e=>{e.stopPropagation();cardF=kindF=wayF="all";shown=PAGE;render()});
+  const b=$("button","lnk","清除筛选");b.type="button";b.addEventListener("click",e=>{e.stopPropagation();cardF=kindF=wayF="all";shown=PAGE;const box=b.closest(".box");steady(render,()=>box)});
   el.replaceChildren("按筛选：",$("b","",S.label),"（下面列表的市场、类型、挂/吃筛选；状态筛选只管列表） ",b);
   if(S.fail)el.append($("div","bad","按筛选刷新失败："+S.fail+"，下面是 "+clock(S.at)+" 的"))}
-function summary(){  // per day the records were opened on: records, markets, what filled, what settled and its P&L, what is open — by kind and way under each
+function summary(){daily();market()}
+function daily(){  // 每日汇总: per day the records were opened on: records, markets, what filled, what settled and its P&L, what is open — by kind and way under each
   if(!data)return;  // (1.155.50: 仅周末, a range, a market picked before the first figures came: drawn with them)
-  const S=src(),rows=S.s,el=document.getElementById("summary"),head=document.getElementById("sumsum"),sx=el.scrollLeft;el.replaceChildren();
-  filterLine(document.getElementById("sumfilt"),S);const fk=filterKey();document.getElementById("scsv").href=base+"/summary.csv"+(fk?"?"+fk:"");document.getElementById("csv").href=base+"/journal.csv"+(fk?"?"+fk:"");
-  exportNotes();
-  const cel=document.getElementById("s-cards");document.getElementById("scat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
-  if(rows===null){el.append($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;
-    document.getElementById("sumbody").hidden=!sumOpen;return}
-  if(!rows.length){el.append($("p","small mut",S.label?"这个筛选下没有交易":"还没有交易"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;document.getElementById("sumbody").hidden=!sumOpen;return}
-  const t=$("table"),h=$("tr");["日期 / 类别","盈亏","已结算","浮动盈亏","持仓中","成交额","成交份数","记录","市场"].forEach(x=>h.append($("th","",x)));t.append(h);  // 1.155.3: the P&L first
-  const cell=(v,cls)=>{const c=$("td","",v);if(cls)c.className=cls;return c};
-  const wl=r=>r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）";
-  const line=(r,name,cls)=>{const tr=$("tr",cls);tr.append(cell(name),cell(r.settled?money(r.pnl):"—",r.settled?tone(r.pnl):""),cell(r.settled?wl(r):"—"),
-    cell(r.marked?money(r.unrealized)+(r.marked<r.open?"（"+r.marked+"/"+r.open+" 笔有报价）":""):"—",r.marked?tone(r.unrealized):""),
-    cell((r.open?r.open+"（"+usd(r.open_cost)+"）":"")+(r.resting?(r.open?" · ":"")+"挂单 "+r.resting:"")||"—"),cell(usd(r.volume)),cell(num(r.filled)),cell(r.records),cell(r.markets));return tr};
+  const S=src(),rows=S.s,el=document.getElementById("summary"),head=document.getElementById("sumsum"),fk=filterKey();
+  filterLine(document.getElementById("sumfilt"),S);document.getElementById("scsv").href=base+"/summary.csv"+(fk?"?"+fk:"");document.getElementById("csv").href=base+"/journal.csv"+(fk?"?"+fk:"");
+  exportNotes();document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开";
+  const say=w=>{hold("sumbody");DRAWN.delete("summary");el.replaceChildren($("p","small mut",w));dayDetail(null);head.textContent=S.label};
+  if(rows===null){if(S.err)return say("按筛选读取失败："+S.err);if(!el.querySelector("table"))return say("按筛选读取中…");
+    head.textContent=S.label+"｜按筛选读取中…";return hold("sumbody",true)}  // (1.155.58: the table held till the filter's comes)
+  if(!rows.length)return say(S.label?"这个筛选下没有交易":"还没有交易");
+  hold("sumbody");
   if(dayOpen&&!rows.some(r=>r.day===dayOpen))dayOpen="";  // 1.113.0: a day is one line until it is clicked; 1.115.0: the open day's records show under the table (dayDetail)
-  rows.forEach(r=>{if(!r.day){t.append(line(r,r.label,"all"));return}  // 累计: one line
-    const open=r.day===dayOpen,tr=line(r,(open?"▾ ":"▸ ")+r.label,"dayrow"+(open?" open":""));tr.title=open?"收起这一天的明细":"点开看这一天按类型和挂单 / 吃单的明细，和这一天的每一笔";
-    rowBtn(tr.firstChild,open,"sum:"+r.day);tr.addEventListener("click",()=>{dayOpen=open?"":r.day;summary();if(dayOpen)reveal("d-detail")});t.append(tr);
-    if(open)(r.parts||[]).forEach(p=>{const way=p.name==="挂单"||p.name==="吃单";  // 1.155.2: 挂单 / 吃单 split 原策略's kinds above them (not a part beside them)
-      t.append(line(p,way?"└ "+p.name+"（原策略）":p.name,"sub"+(way?" way":"")))})});
-  el.append(t);if(sx)el.scrollLeft=sx;
-  const RV=realView();if(RV&&RV.paper&&RV.paper.total&&RV.paper.total.trades)el.append($("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片"));  // 1.154.82: the live mode's days, not split
+  const RV=realView(),both=!!(RV&&RV.paper&&RV.paper.total&&RV.paper.total.trades);
+  if(!stands("summary",rows,dayOpen,both)){const sx=el.scrollLeft;
+    const t=$("table"),h=$("tr");["日期 / 类别","盈亏","已结算","浮动盈亏","持仓中","成交额","成交份数","记录","市场"].forEach(x=>h.append($("th","",x)));t.append(h);  // 1.155.3: the P&L first
+    const cell=(v,cls)=>{const c=$("td","",v);if(cls)c.className=cls;return c};
+    const wl=r=>r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）";
+    const line=(r,name,cls)=>{const tr=$("tr",cls);tr.append(cell(name),cell(r.settled?money(r.pnl):"—",r.settled?tone(r.pnl):""),cell(r.settled?wl(r):"—"),
+      cell(r.marked?money(r.unrealized)+(r.marked<r.open?"（"+r.marked+"/"+r.open+" 笔有报价）":""):"—",r.marked?tone(r.unrealized):""),
+      cell((r.open?r.open+"（"+usd(r.open_cost)+"）":"")+(r.resting?(r.open?" · ":"")+"挂单 "+r.resting:"")||"—"),cell(usd(r.volume)),cell(num(r.filled)),cell(r.records),cell(r.markets));return tr};
+    rows.forEach(r=>{if(!r.day){t.append(line(r,r.label,"all"));return}  // 累计: one line
+      const open=r.day===dayOpen,tr=line(r,(open?"▾ ":"▸ ")+r.label,"dayrow"+(open?" open":""));tr.title=open?"收起这一天的明细":"点开看这一天按类型和挂单 / 吃单的明细，和这一天的每一笔";
+      rowBtn(tr.firstChild,open,"sum:"+r.day);tr.addEventListener("click",()=>{dayOpen=open?"":r.day;daily();if(dayOpen)reveal("d-detail")});t.append(tr);
+      if(open)(r.parts||[]).forEach(p=>{const way=p.name==="挂单"||p.name==="吃单";  // 1.155.2: 挂单 / 吃单 split 原策略's kinds above them (not a part beside them)
+        t.append(line(p,way?"└ "+p.name+"（原策略）":p.name,"sub"+(way?" way":"")))})});
+    // 1.154.82: the live mode's days, not split
+    el.replaceChildren(t,...(both?[$("p","small warn","每日汇总里真实订单和模拟（只记账）的记录合在一起算；只看真实订单的，看最上面标“真实”的四张卡片")]:[]));if(sx)el.scrollLeft=sx}
   dayDetail(rows);
   const d=rows[0];head.replaceChildren((S.label?S.label+"｜":"")+d.label+"："+(d.settled?"盈亏 ":""));  // 1.155.2: the P&L first (a phone cut the line before it)
   if(d.settled){const b=$("b","",money(d.pnl));b.className=tone(d.pnl);head.append(b," · ")}
-  head.append("成交 "+usd(d.volume)+" · 记录 "+d.records);
-  cardsView(S);
-  document.getElementById("sumbody").hidden=!sumOpen;document.getElementById("foldsum").textContent=sumOpen?"收起":"展开"}
+  head.append("成交 "+usd(d.volume)+" · 记录 "+d.records)}
 function pn(x){const b=$("b","",money(x));b.className=tone(x);return b}
 // 1.154.89 (an outside audit, 11-29: A01): a line that opens (a day, a market, a weekend) or picks (a day of 市场涨跌统计) — its first cell a
 // button, so Tab reaches it and Enter / Space opens it (aria-expanded / aria-pressed); the click goes on to the line's own handler. The
@@ -22201,7 +22382,7 @@ let rowFocus="";document.addEventListener("focusin",e=>{const t=e.target;rowFocu
 // tapped: off a laptop's screen, as if the tap did nothing. Brought into view (when it is not); its 收起 goes back to the line
 const smooth=()=>matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth";
 function reveal(id){requestAnimationFrame(()=>{const el=document.getElementById(id);if(!el||el.hidden)return;const r=el.getBoundingClientRect();
-  if(r.top>innerHeight-140||r.top<0)el.scrollIntoView({block:"start",behavior:smooth()})})}
+  if(r.top>innerHeight-140||r.top<0){ours=true;el.scrollIntoView({block:"start",behavior:smooth()})}})}
 function backTo(key){requestAnimationFrame(()=>{const b=document.querySelector('button.rowbtn[data-k="'+CSS.escape(key)+'"]');
   if(b){const r=b.getBoundingClientRect();if(r.top<0||r.bottom>innerHeight)b.scrollIntoView({block:"center"})}})}
 function rowBtn(td,on,key,pick){const b=$("button","rowbtn",td.textContent);b.type="button";b.setAttribute(pick?"aria-pressed":"aria-expanded",on?"true":"false");
@@ -22217,21 +22398,31 @@ function fillVersions(sel,cur){  // 1.154.70: the versions a span may begin at (
   if(sel.dataset.k!==key){sel.dataset.k=key;const head=$("option","","版本更新起…");head.value="";
     sel.replaceChildren(head,...vs.map(v=>{const o=$("option","",v.label);o.value=String(v.at);return o}))}
   sel.value=cur?String(cur):"";sel.classList.toggle("on",!!cur)}
-function cardsView(S){  // 按市场: today's rows come with the summary's analysis; other days are read from the server (journal.json?cards=1&…), again after each refresh
-  const cel=document.getElementById("s-cards"),lab=document.getElementById("scrng");fillVersions(document.getElementById("cver"),cardSince);filterLine(document.getElementById("mktfilt"),S);
-  if(cardRng==="today"&&!cardSince&&!cardWeek){lab.textContent="今天";const ct=(S.a||{}).cards_today||[];keepX(cel,()=>cel.replaceChildren(ct.length?cardsTable(ct):$("p","small mut","今天还没有记录")));cardDetail(ct,"今天");
-    levelsView((S.a||{}).preopen_levels_today,"今天");hoursView((S.a||{}).preopen_hours_today,"今天");return}
-  const fk=filterKey(),q=["cards=1",...cardsRange()].join("&")+(fk?"&"+fk:""),c=cardsCache[q];if(!c||c.at!==okAt)loadCards(q);
-  if(!c||!c.data){cel.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));cardDetail([],"");levelsView(null,"",c&&c.error?"读取失败："+c.error:"读取中…");hoursView(null,"",c&&c.error?"读取失败："+c.error:"读取中…");return}
-  const j=c.data,fi=document.getElementById("cfrom"),ti=document.getElementById("cto");lab.textContent=j.label;
-  if(document.activeElement!==fi&&document.activeElement!==ti){fi.value=j.from;ti.value=j.to}fi.max=ti.max=j.today;
-  const kids=[];if(c.error)kids.push($("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"));
-  kids.push((j.rows||[]).length?cardsTable(j.rows):$("p","small mut","这段时间没有记录"));keepX(cel,()=>cel.replaceChildren(...kids));cardDetail(j.rows||[],j.label);levelsView(j.preopen_levels,j.label);hoursView(j.preopen_hours,j.label)}
+function market(part){  // 按市场: today's rows come with the summary's analysis; other days are read from the server (journal.json?cards=1&…), again after each refresh — part "cards": its table alone (a body drawn in turns, drawBody)
+  if(!data)return;
+  const S=src(),cel=document.getElementById("s-cards"),lab=document.getElementById("scrng");document.getElementById("scat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
+  fillVersions(document.getElementById("cver"),cardSince);filterLine(document.getElementById("mktfilt"),S);
+  const say=(w,rest)=>{hold("mktbody");DRAWN.delete("s-cards");cel.replaceChildren($("p","small mut",w));cardDetail([],"");const of=/失败/.test(rest||"")?"没读到":"";levelsView(null,of,rest);hoursView(null,of,rest)};
+  const wait=(w,rest)=>{if(!cel.querySelector("table"))return say(w,rest);lab.textContent=w;hold("mktbody",true)};  // (1.155.58: the tables held till the days' own come)
+  // 1.155.57 (an outside audit, 12-30: P2-14): 按市场 says so too, and 按价格档位 / 按开始小时 go, as with any filter — they kept every record's figures under it
+  if(S.s===null)return S.err?say("按筛选读取失败："+S.err):wait("按筛选读取中…");
+  if(S.label&&!S.s.length)return say("这个筛选下没有交易");
+  const a=S.a||{},today=cardRng==="today"&&!cardSince&&!cardWeek;let rows=a.cards_today||[],label="今天",bad="",pl=a.preopen_levels_today,ph=a.preopen_hours_today;
+  if(!today){const fk=filterKey(),q=["cards=1",...cardsRange()].join("&")+(fk?"&"+fk:""),c=cardsCache[q];if(!c||c.at!==okAt)loadCards(q);
+    if(!c||!c.data){if(!c||!c.error)return wait("读取中…","读取中…");lab.textContent="没读到";return say("读取失败："+c.error,"读取失败："+c.error)}
+    const j=c.data,fi=document.getElementById("cfrom"),ti=document.getElementById("cto");
+    if(document.activeElement!==fi&&document.activeElement!==ti){fi.value=j.from;ti.value=j.to}fi.max=ti.max=j.today;
+    rows=j.rows||[];label=j.label;bad=c.error||"";pl=j.preopen_levels;ph=j.preopen_hours}
+  lab.textContent=label;hold("mktbody");
+  if(!stands("s-cards",rows,today,bad))keepX(cel,()=>cel.replaceChildren(...(bad?[$("p","small bad","刷新失败："+bad+"，下面是上一次读到的")]:[]),
+    rows.length?cardsTable(rows):$("p","small mut",today?"今天还没有记录":"这段时间没有记录")));
+  cardMark(rows);cardDetail(rows,label);if(part==="cards")return;
+  levelsView(pl,label);hoursView(ph,label)}
 function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owner: "复盘可以看主要盈利都在哪个时间段不"): every card's windows by the Beijing hour they start, on 按市场's days (preopen.hours_between)
   const box=document.getElementById("phbox"),el=document.getElementById("p-hours");
-  if(wait){if(!box.hidden)el.replaceChildren($("p","small mut",wait));return}
-  if(!ph){box.hidden=true;el.replaceChildren();return}  // no pre-open mode (or the filter bar on)
-  box.hidden=false;document.getElementById("phrng").textContent=label;
+  if(wait){if(!box.hidden){DRAWN.delete("p-hours");document.getElementById("phrng").textContent=label;el.replaceChildren($("p","small mut",wait))}return}
+  if(!ph){box.hidden=true;DRAWN.delete("p-hours");el.replaceChildren();return}  // no pre-open mode (or the filter bar on)
+  box.hidden=false;document.getElementById("phrng").textContent=label;if(stands("p-hours",ph))return;
   const done=ph.filter(r=>r.settled_shares>0),pick=(xs,n)=>xs.slice(0,n).map(r=>{const s=$("span","",r.name+" ");s.append(poPn(r.pnl));return s});
   const kids=[];
   if(done.length){const up=[...done].filter(r=>r.pnl>0).sort((a,b)=>b.pnl-a.pnl),down=[...done].filter(r=>r.pnl<0).sort((a,b)=>a.pnl-b.pnl);
@@ -22241,17 +22432,17 @@ function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owne
     hint("按场次开始的小时（北京时间）合在一起：所有卡、选的这几天里同一个小时算一行。预期 = 按五五开一份值 50¢ 减买价（47¢ 一份预期赚 3¢）；实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。"
       +"两边都成交的场次配成对的部分稳赚 1 − 两边价格；只成交一边：那边赢的场次 / 只成交一边的场次，赢的比例要高过保本线（买价）才赚。没成交就撤掉的单不在这里（归档只按日期记，分不出小时），所以没有成交率。"
       +"返佣预估 = 吃单方手续费的 25%（Predict 给挂单方的返佣），不算在实际里。"));
-  el.replaceChildren(...kids)}
+  keepX(el,()=>el.replaceChildren(...kids))}
 // 1.155.19 (the owner, of 预挂按价格档位: "旁边加一个可以自定义市场选择的"): the cards its table counts — every card, or those picked
 // (the span's cards as chips, 加密 / 美股 / 其他 at a tap), kept in this browser; the picked ones' table read for them (journal.json?levels=1&…)
 let plPick=(()=>{try{const v=JSON.parse(localStorage.getItem("jrnplpick")||"[]");return Array.isArray(v)?v.filter(x=>typeof x==="string").slice(0,40):[]}catch(e){return[]}})(),plOpen=false;
 const lvCache={},lvBusy=new Set();
-function plSet(keys){plPick=keys;try{localStorage.setItem("jrnplpick",JSON.stringify(keys))}catch(e){}summary()}
+function plSet(keys){plPick=keys;try{localStorage.setItem("jrnplpick",JSON.stringify(keys))}catch(e){}market()}
 async function loadLevels(q){const at=okAt;if(lvBusy.has(q))return;lvBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=lvCache[q];same=sameData(old,d);lvCache[q]={at,data:same?old.data:d}}
+  try{const d=await askJ(base+"/journal.json?"+q),old=lvCache[q];same=sameData(old,d);lvCache[q]={at,data:same?old.data:d}}
   catch(e){lvCache[q]={at,error:e.message||"读取失败",data:(lvCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{lvBusy.delete(q);capCache(lvCache,q)}
-  if(!same)summary()}
+  if(!same){await calm();steady(market)}}
 function plPicker(cards,pick){  // the button beside the heading says what is counted; the chips under it (shown on a tap) pick
   const btn=document.getElementById("plpk"),row=document.getElementById("plchips"),names=cards.filter(c=>pick.includes(c.key)).map(c=>c.label);
   const PL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],grp=PL_GROUPS.find(([g])=>{const ks=cards.filter(c=>c.group===g);return ks.length>1&&ks.length===pick.length&&ks.every(c=>pick.includes(c.key))});
@@ -22269,26 +22460,28 @@ function plPicker(cards,pick){  // the button beside the heading says what is co
   row.replaceChildren(...kids);if(at)row.scrollLeft=at}
 function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the user: "这个也可以用时间选择，给这个查看方式往上调"): under 按市场, on its days — each price level's settled fills against a coin toss (preopen.levels_between)
   const box=document.getElementById("plbox"),el=document.getElementById("p-levels");
-  if(wait){if(!box.hidden)el.replaceChildren($("p","small mut",wait));return}  // (the days' figures on their way: the block keeps its place)
-  if(!pl){box.hidden=true;el.replaceChildren();return}  // no pre-open mode (or the filter bar on: the mode's records are not the filter's)
+  if(wait){if(!box.hidden){hold("p-levels");DRAWN.delete("p-levels");document.getElementById("plrng").textContent=label;el.replaceChildren($("p","small mut",wait))}return}  // (the days' figures on their way: the block keeps its place)
+  if(!pl){box.hidden=true;hold("p-levels");DRAWN.delete("p-levels");el.replaceChildren();return}  // no pre-open mode (or the filter bar on: the mode's records are not the filter's)
   box.hidden=false;document.getElementById("plrng").textContent=label;
   // 1.155.19: the cards picked (those of the span: a pick of none of them, or of all, counts every card)
-  const cards=pl.cards||[],have=new Set(cards.map(c=>c.key)),pick=plPick.filter(k=>have.has(k));plPicker(cards,pick);
-  let shown=pl,note=null;
-  if(pick.length&&pick.length<cards.length){
-    const q=["levels=1",...cardsRange(),"cards="+pick.map(encodeURIComponent).join(",")].join("&"),c=lvCache[q];if(!c||c.at!==okAt)loadLevels(q);
-    if(!c||!c.data){el.replaceChildren($("p","small "+(c&&c.error?"bad":"mut"),c&&c.error?"读取失败："+c.error:"读取中…"));return}
-    shown=c.data.preopen_levels||{levels:[]};
-    note=c.error?$("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"):$("p","small mut","只算选中的 "+pick.length+" 张卡"
-      +(shown.archive_left?"；两天前已撤、没成交的单归档时不分市场，较早日子的“场次”会偏少（有成交的、盈亏都不受影响）":"")+"。")}
+  const cards=pl.cards||[],have=new Set(cards.map(c=>c.key)),pick=plPick.filter(k=>have.has(k)),few=pick.length>0&&pick.length<cards.length;
+  if(!stands("plchips",pl.cards,pick.join(),plOpen))plPicker(cards,pick);
+  let shown=pl,bad="";
+  if(few){const q=["levels=1",...cardsRange(),"cards="+pick.map(encodeURIComponent).join(",")].join("&"),c=lvCache[q];if(!c||c.at!==okAt)loadLevels(q);
+    if(!c||!c.data){if(!(c&&c.error)&&el.querySelector("table")){document.getElementById("plrng").textContent=label+" · 读取中…";return hold("p-levels",true)}  // (1.155.58: the table held till the picked cards' comes)
+      hold("p-levels");DRAWN.delete("p-levels");el.replaceChildren($("p","small "+(c&&c.error?"bad":"mut"),c&&c.error?"读取失败："+c.error:"读取中…"));return}
+    shown=c.data.preopen_levels||{levels:[]};bad=c.error||""}
+  hold("p-levels");if(stands("p-levels",shown,few?pick.join():"",bad))return;
+  const note=!few?null:bad?$("p","small bad","刷新失败："+bad+"，下面是上一次读到的"):$("p","small mut","只算选中的 "+pick.length+" 张卡"
+      +(shown.archive_left?"；两天前已撤、没成交的单归档时不分市场，较早日子的“场次”会偏少（有成交的、盈亏都不受影响）":"")+"。");
   const d=$("dl");[...poRebate(shown),...poEvRows(shown.ev,shown.pnl)].forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
-  el.replaceChildren(...(note?[note]:[]),...(d.children.length?[d]:[]),(shown.levels||[]).length?poLevels(shown.levels):$("p","small mut",pick.length?"选中的卡这段时间预挂没有记录":"这段时间预挂没有记录"),hint(PO_LEVEL_HINT))}
+  keepX(el,()=>el.replaceChildren(...(note?[note]:[]),...(d.children.length?[d]:[]),(shown.levels||[]).length?poLevels(shown.levels):$("p","small mut",few?"选中的卡这段时间预挂没有记录":"这段时间预挂没有记录"),hint(PO_LEVEL_HINT)))}
 async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=cardsCache[q];same=sameData(old,d);cardsCache[q]={at,data:same?old.data:d}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=cardsCache[q];same=sameData(old,d);cardsCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){cardsCache[q]={at,error:e.message||"读取失败",data:(cardsCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{cardsBusy.delete(q);capCache(cardsCache,q)}
-  if(!same)summary()}
-function cardsPick(rng,from,to,since){cardRng=rng;cardFrom=from||"";cardTo=to||"";cardSince=since||"";cardOpen="";document.querySelectorAll("#cbar .tq[data-r]").forEach(b=>b.classList.toggle("on",!cardSince&&b.dataset.r===cardRng));summary();analysis()}  // (1.155.3: 模型 EV too)
+  if(!same){await calm();steady(market)}}
+function cardsPick(rng,from,to,since){cardRng=rng;cardFrom=from||"";cardTo=to||"";cardSince=since||"";cardOpen="";document.querySelectorAll("#cbar .tq[data-r]").forEach(b=>b.classList.toggle("on",!cardSince&&b.dataset.r===cardRng));market();curve()}  // (1.155.3: 模型 EV too; 1.155.58: what goes by the days alone)
 const evCache={},evBusy=new Set();  // 1.154.70: 模型 EV 对实际盈亏 over a span, read for it (journal.json?ev=1&…) — 1.155.3: the span picked in the date bar at the top, 按市场's
 let evQ="";  // 1.154.89: the span shown's query (journal.json?ev=1&…), "" for the analysis' own 近 30 天
 function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模型 EV): the days picked at the top — the analysis' own 近 30 天, or read for the span
@@ -22303,19 +22496,23 @@ function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模�
   // 1.154.89 (an outside audit, 11-29: J05): the section whatever the span holds — an empty 近 30 天 hid it, the way to 全部 with it
   ["h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=false});
   const stale=c&&c.error&&c.data?evStale(c,evQ):null;  // J02: the last read of this span failed — said by the chart it kept
-  if(wait){box.replaceChildren($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
+  // 1.155.57 (an outside audit, 12-30: P1-09): words in the chart's place — forgotten as drawn: 仅周末 and back, or two spans of one answer, kept them there
+  const say=(...kids)=>{evSection.ev=null;box.replaceChildren(...kids)};
+  if(wait&&!(c&&c.error)&&box.querySelector("table")){lab.textContent=wait;return hold("evbody",true)}  // (1.155.58: the chart and its tables held till the span's own come)
+  hold("evbody");
+  if(wait){lab.textContent=c&&c.error?"没读到":wait;say($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
   if(has)evSection(ev,stale);
-  else box.replaceChildren(...(stale?[stale]:[]),$("p","small mut",(own?"近 30 天":"这段时间")+"没有已结算的记录（原策略按下单日、预挂按场次开始日）：可以在最上面的日期栏换成“全部”或别的日子"))}
+  else say(...(stale?[stale]:[]),$("p","small mut",(own?"近 30 天":"这段时间")+"没有已结算的记录（原策略按下单日、预挂按场次开始日）：可以在最上面的日期栏换成“全部”或别的日子"))}
 // 1.154.89 (an outside audit, 11-29: J02): each span its own last good read (ok, its time) and its last error — a span re-read that failed (a
 // 503 in the rule taker's priority) kept its old chart under 已刷新 with nothing said; now said there, with the time it was read, until a
 // read of that span works (another span's warning stays its own)
 function evRetry(q){const b=$("button","lnk","重试");b.type="button";b.addEventListener("click",()=>{b.disabled=true;b.textContent="重试中…";loadEv(q)});return b}
 function evStale(c,q){const p=$("p","small bad evnote","这个区间这次没读到（"+c.error+"），下面是 "+(c.ok?clock(c.ok):"上一次")+" 读到的");p.append(evRetry(q));return p}
 async function loadEv(q){const at=okAt;if(evBusy.has(q))return;evBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=evCache[q];same=sameData(old,d);evCache[q]={at,ok:Date.now(),data:same?old.data:d}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=evCache[q];same=sameData(old,d);evCache[q]={at,ok:Date.now(),data:same?old.data:d}}  // (1.155.10: fetchTimed)
   catch(e){const old=evCache[q]||{};evCache[q]={at,ok:old.ok||0,error:e.message||"读取失败",data:old.data}}  // a failed re-read keeps what was shown, and when it was read
   finally{evBusy.delete(q);capCache(evCache,q)}
-  if(!same)analysis()}
+  if(!same){await calm();steady(curve)}}
 function luckCell(r){  // 偏离 (1.151.0): the settled P&L against the expectation at the order, in the σ the order's own probabilities give
   const l=r.luck;if(!l||!l.bets||!(l.sigma>0))return"—";const z=l.z,out=$("span","");
   const b=$("b",z<=-2?"bad":z>=2?"ok":"",(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ");
@@ -22323,17 +22520,22 @@ function luckCell(r){  // 偏离 (1.151.0): the settled P&L against the expectat
   out.title="实际 "+money(l.pnl)+"，下单时预期 "+money(l.ev)+"，相差 "+money(l.pnl-l.ev)+"；按下单时的概率算，这些单的波动 σ = "+usd(l.sigma)+"（"+l.bets+" 笔、"+n+" 场有结果；同一个市场的几笔一起赢一起输，算一场）";
   out.append(b,(z<=-2?" 不像运气":z>=2?" 好于预期":"")+(n<30?"（"+n+" 场）":""));return out}  // within ±2σ the number alone: it can be luck
 function cardsTable(ct){  // 按市场: anaTable's lines and 偏离, each opening under the table (cardDetail) the card's records — or, a pre-open line, where its money went (1.151.0)
-  if(cardOpen&&!ct.some(r=>r.name===cardOpen))cardOpen="";
-  const w=anaTable(ct,{head:["偏离"],cells:r=>[luckCell(r)],front:true});[...w.querySelectorAll("tr")].slice(1).forEach((tr,i)=>{const r=ct[i],open=r.name===cardOpen;
-    tr.className="dayrow"+(open?" open":"");
-    tr.title=open?"收起":r.preopen?"点开看钱亏在哪：只成交一边时那边赢几成，按开始时间、按成交时距开场、按方向和价格档":"点开看这个市场这段时间的每一笔：已结算的盈亏和确认状态、持仓、挂单";
-    tr.firstChild.textContent=(open?"▾ ":"▸ ")+r.name;rowBtn(tr.firstChild,open,"card:"+r.name);tr.addEventListener("click",()=>{cardOpen=open?"":r.name;summary();if(cardOpen)reveal("s-detail")})});
+  const w=anaTable(ct,{head:["偏离"],cells:r=>[luckCell(r)],front:true});[...w.querySelectorAll("tr")].slice(1).forEach((tr,i)=>{const r=ct[i];tr.dataset.card=r.name;if(r.preopen)tr.dataset.pre="1";
+    tr.firstChild.textContent="▸ "+r.name;rowBtn(tr.firstChild,false,"card:"+r.name);tr.addEventListener("click",()=>{cardOpen=cardOpen===r.name?"":r.name;market();if(cardOpen)reveal("s-detail")})});
   return w}
+function cardMark(ct){  // the line opened, marked where it stands (1.155.58: the whole table was made anew for one line's ▾)
+  if(cardOpen&&!ct.some(r=>r.name===cardOpen))cardOpen="";
+  document.querySelectorAll("#s-cards tr[data-card]").forEach(tr=>{const name=tr.dataset.card,open=name===cardOpen,b=tr.querySelector(".rowbtn"),t=(open?"▾ ":"▸ ")+name;
+    tr.className="dayrow"+(open?" open":"");if(b.textContent!==t)b.textContent=t;b.setAttribute("aria-expanded",open?"true":"false");
+    tr.title=open?"收起":tr.dataset.pre?"点开看钱亏在哪：只成交一边时那边赢几成，按开始时间、按成交时距开场、按方向和价格档":"点开看这个市场这段时间的每一笔：已结算的盈亏和确认状态、持仓、挂单"})}
 const itemLess=(it,name)=>{it=it||"";const s=name&&it.startsWith(name)?it.slice(name.length).replace(/^[\s｜|·]+/,""):it;return s||it||"—"};  // an item less its card's name (a window, a day); the whole item when nothing is left
 function panelQuery(parts){const q=["rows=1","lean=1",...parts];if(kindF!=="all")q.push("kind="+encodeURIComponent(kindF));if(wayF!=="all")q.push("way="+encodeURIComponent(wayF));return q.join("&")}
+// the title of an opened line or day and its buttons (1.155.58: below it where both do not fit — on a phone the title was left a column one or two words
+// wide, and a pre-open line's link past the edge made the whole page wider than the screen)
+function headOf(title,...buttons){const h=$("h3","acts");h.append($("span","",title),...buttons);return h}
 function panel(el,title,buttons,q,note,grp,empty){  // one records panel (a card's today, a day's): the heading with its buttons, the line over every record (listed or not), the note, the table of the settled / open / resting ones — read from the server by q, again after each refresh
-  const c=rowsCache[q];el.hidden=false;if(!c||c.at!==okAt)loadRows(q);
-  const h=$("h3","",title);h.append(...buttons);const kids=[h];
+  const c=rowsCache[q];DRAWN.delete(el.id);el.hidden=false;if(!c||c.at!==okAt)loadRows(q);
+  const h=headOf(title,...buttons),kids=[h];
   if(!c||!c.rows)kids.push($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));
   else{const ts=c.rows.trades||[],total=c.rows.total||{},rest=(total.records||0)-ts.length;
     const line=$("div","day");line.append(totalLine(total));kids.push(line);
@@ -22345,9 +22547,9 @@ function keepX(el,fn){  // 1.154.89 (an outside audit, 11-29: J12): a table scro
   const all=()=>[el,...el.querySelectorAll(".tbl")],xs=all().map(n=>n.scrollLeft);fn();
   if(xs.some(Boolean))all().forEach((n,i)=>{if(xs[i])n.scrollLeft=xs[i]})}
 function cardDetail(ct,span){  // under 按市场: the opened card's records of the days shown (journal.json?rows=1&…&card=…: the list below holds only the latest records), by market (a 15-minute card's windows); a pre-open line's breakdown instead (poDiag, 1.151.0)
-  const el=document.getElementById("s-detail"),r=cardOpen?ct.find(x=>x.name===cardOpen):null;if(!r){el.replaceChildren();el.hidden=true;return}
-  const name=cardOpen,fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{cardOpen="";summary();backTo("card:"+name)});
-  if(r.preopen){el.hidden=false;el.replaceChildren(...poDiag(r,span,fold));return}
+  const el=document.getElementById("s-detail"),r=cardOpen?ct.find(x=>x.name===cardOpen):null;if(!r){DRAWN.delete("s-detail");el.replaceChildren();el.hidden=true;return}
+  const name=cardOpen,fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{cardOpen="";market();backTo("card:"+name)});
+  if(r.preopen){el.hidden=false;if(!stands("s-detail",r,span))keepX(el,()=>el.replaceChildren(...poDiag(r,span,fold)));return}
   const flt=$("button","lnk","在下面列表里筛选这个市场");flt.type="button";
   flt.addEventListener("click",()=>{cardF=name;stateF="all";shown=PAGE;render();document.getElementById("filters").scrollIntoView({block:"start"})});
   const today=cardRng==="today"&&!cardWeek;  // (1.154.80: a week picked reads the range, as 按市场 does)
@@ -22362,7 +22564,7 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
   go.addEventListener("click",()=>openAnaFold("preopen"));  // (1.155.29: opened — it landed on the folded title)
   // 1.155.29 (an outside UX audit, 12-17): where the money went, and the card's settings a tap away — the console searched for it
   const cfg=$("a","lnk","去控制台调这张卡 →");cfg.href=base+"/control?q="+encodeURIComponent(String(r.name).replace(/\s*·.*$/,"").replace(/涨跌$/,"").trim());
-  const h=$("h3","",r.name+" · "+span+"：钱亏在哪");h.append(fold,go,cfg);const kids=[h],d=r.diag;
+  const h=headOf(r.name+" · "+span+"：钱亏在哪",fold,go,cfg),kids=[h],d=r.diag;
   if(!d){kids.push($("p","small mut","没有明细"));return kids}
   if((d.notes||[]).length){const ul=$("ul","notes");d.notes.forEach(n=>ul.append($("li","",n)));kids.push(ul)}
   const o=d.one||{},b=d.both||{};
@@ -22409,7 +22611,7 @@ function poLevels(rows,key){  // 按价格档位 (1.154.34; the user: "47 抽 3 
         o.windows?o.won+"/"+o.windows+"（"+pc(o.won,o.windows)+"，保本 "+(r.price*100).toFixed(0)+"%）":"—"]}),{first:["实际","实际 − 预期（偏离）","返佣预估","预期","每份：预期 → 实际","已结算","已结算份数"],key})}
 function dayDetail(rows){  // under the daily summary (1.115.0): the opened day's records (the filter's; journal.json?rows=1&day=…), by card with each card's figures first
   const el=document.getElementById("d-detail"),r=dayOpen&&rows?rows.find(x=>x.day===dayOpen):null;if(!r){el.replaceChildren();el.hidden=true;return}
-  const fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{const was=dayOpen;dayOpen="";summary();backTo("sum:"+was)});
+  const fold=$("button","lnk","收起");fold.type="button";fold.addEventListener("click",()=>{const was=dayOpen;dayOpen="";daily();backTo("sum:"+was)});
   panel(el,r.label+" · 这一天的每一笔",[fold],panelQuery(["day="+r.day,...(cardF!=="all"?["card="+encodeURIComponent(cardF)]:[])]),
     "按市场分组，每组第一行是这个市场这一天的合计；盈亏 = (结算价 − 买价) × 份数；状态是结果的确认情况（预结算 / 已确认 / 结果不一致）。点一行看完整记录。",
     {key:t=>t.card||"",label:k=>k||"—",sub:t=>itemLess(t.item,t.card)},"这一天没有成交、持仓或挂单")}
@@ -22443,15 +22645,15 @@ function recTable(ts,g){  // one compact table of records (1.114.1): in groups b
         cell(num(t.shares)+(t.maker&&t.shares<t.order?"/"+num(t.order):"")),cell(t.shares>0?usd(t.shares*t.price):"—"),cell(st(t)),cell(t.order_id?oidCell(t.order_id):"—"));
       // (1.155.10, outside audits, 12-04: B P2-13: the time a button — Tab reaches the row, Enter / Space opens it, as the list's rows)
       const rb=rowBtn(tr.cells[1],open,"rec:"+t.id);rb.setAttribute("aria-label",[t.item,t.label,rb.textContent].filter(Boolean).join(" "));
-      tr.addEventListener("click",()=>toggleTrade(t.id,open));tb.append(tr);
+      tr.addEventListener("click",()=>{const box=w.parentElement&&w.parentElement.closest("[id]");toggleTrade(t.id,open,()=>box&&box.querySelector('button.rowbtn[data-k="'+CSS.escape("rec:"+t.id)+'"]'))});tb.append(tr);
       // 1.154.89 (J12): the record in a row across the table, as wide as the table's visible part (.dwrap) — not widening the first column
       if(open){const d=$("tr","det"),td=$("td","wrap"),box=$("div","dwrap");td.colSpan=10;box.append(detailBox(t));td.append(box);d.append(td);tb.append(d)}})});
   tb.append(sumRow("合计",stat(ts),"all"));w.append(tb);return w}
 async function loadRows(q){const at=okAt;if(rowsBusy.has(q))return;rowsBusy.add(q);  // a panel's records, as the page stood (at): read again once it refreshes
-  let same=false;try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
+  let same=false;try{const d=await askJ(base+"/journal.json?"+q),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
   catch(e){rowsCache[q]={at,error:e.message||"读取失败",rows:(rowsCache[q]||{}).rows}}  // a failed re-read keeps what was shown
   finally{rowsBusy.delete(q);capCache(rowsCache,q)}
-  if(!same)summary()}
+  if(!same){await calm(true);steady(summary)}}
 function anaTable(rows,extra){  // one summary table: records, fills, the settled P&L against the model's expectation, the hit rate against the mean fair price, open, unrealized — plus a table's own columns
   // (1.155.10, B P2-11: extra.ord — the groups are buckets, sorted by their place: <10¢ … ≥30¢, 剩 ≥12 分 … 剩 <3 分, a setting's values as they
   // came; 持仓中 by the positions, then the resting orders — 挂单 N went last; extra.key — the table's own name, sortable)
@@ -22482,10 +22684,10 @@ function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledge
   poEvRows(po.ev,t.pnl).forEach(([k,v])=>p(k,v));  // 1.154.34: the settled fills against a coin toss, and where the gap came from
   if(po.archive_note)el.append($("p","small warn","⚠️ "+po.archive_note));  // 1.154.53: the archive's records not counted in yet (being counted in the background)
   el.append(d,...bigTable("按日期",poTable(po.days||[],"days"),(po.days||[]).length),$("div","sub","按标的"),poTable(po.cards||[],"cards"));
-  if((po.levels||[]).length)el.append($("p","small mut","按价格档位的预期对实际在上面“按市场”下方，跟着那里选的日期（全部日子选“全部”）。"));  // 1.154.35: moved up
+  el.append($("p","small mut","按价格档位的预期对实际在上面“按市场”下方，跟着那里选的日期（全部日子选“全部”）。"));  // 1.154.35: moved up
   // 1.155.29 (an outside UX audit, 12-17): 按开始时间 and 周末 vs 工作日 were the tables above again (预挂按开始小时, 周末数据 ①), with fewer columns
-  if((po.hours||[]).length)el.append($("p","small mut","按开始小时的预期对实际在上面“按市场”下方（预挂按开始小时），跟着那里选的日期（全部日子选“全部”）。"));
-  if((po.weekly||[]).length){const go=$("button","lnk","看完整的周末数据 ↑");go.type="button";go.addEventListener("click",()=>{wkFold(true);document.getElementById("wkbox").scrollIntoView({block:"start"})});
+  el.append($("p","small mut","按开始小时的预期对实际在上面“按市场”下方（预挂按开始小时），跟着那里选的日期（全部日子选“全部”）。"));
+  {const go=$("button","lnk","看完整的周末数据 ↑");go.type="button";go.addEventListener("click",()=>{wkFold(true);document.getElementById("wkbox").scrollIntoView({block:"start"})});
     const h=$("p","small mut","周末和工作日分开的预挂盈亏在上面“周末数据”里（周末 = 北京时间周六 00:00 到周一 08:00，和“周末也挂”的开关同一区间） ");h.append(go);el.append(h)}  // 1.154.80: the whole of it above
   el.append($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏","返佣预估"],(po.sides||[]).map(r=>[r.name,r.records,r.filled_windows||"—",num(r.filled),usd(r.volume),poWl(r),r.settled?poPn(r.pnl):"—",r.settled?money(r.rebate||0):"—"]),{first:["盈亏","返佣预估","已结算"]}));
   if((po.recent||[]).length){const res=x=>x==="up"?"涨":x==="down"?"跌":x==="split"?"平":"未出";
@@ -22625,8 +22827,8 @@ function evSection(ev,stale){  // (1.155.29: the same answer, nothing stale, alr
   if((ev.cards||[]).length)el.append($("div","sub","按市场"),tbl("市场",ev.cards));
   if(names.length>1)el.append($("div","sub","按策略"),tbl("策略",ev.strategies));
   if(pts.length){const d=keepFold($("details","evpts"),"evpts");  // 曲线每个点的数字 (the screenshot's): the newest first
-    d.append($("summary","","曲线每个点的数字（"+pts.length+" 个"+(ev.points_max&&pts.length>=ev.points_max?"，点太多已按时间均匀抽取":"")+"）"),
-      table(["时间（北京）","模型 EV 累计","实际累计","实际 − 模型","运气范围（±2σ）","笔数"],pts.slice().reverse().map(p=>[sk(evWhen(p.t),p.t),money(p.ev),pn(p.pnl),pn(p.pnl-p.ev),money(p.ev-2*p.sigma)+" ～ "+money(p.ev+2*p.sigma),num(p.bets)])));
+    d.append($("summary","","曲线每个点的数字（"+pts.length+" 个"+(ev.points_max&&pts.length>=ev.points_max?"，点太多已按时间均匀抽取":"")+"）"));
+    unfold(d,()=>table(["时间（北京）","模型 EV 累计","实际累计","实际 − 模型","运气范围（±2σ）","笔数"],pts.slice().reverse().map(p=>[sk(evWhen(p.t),p.t),money(p.ev),pn(p.pnl),pn(p.pnl-p.ev),money(p.ev-2*p.sigma)+" ～ "+money(p.ev+2*p.sigma),num(p.bets)])));
     el.append(d)}
   if((ev.days||[]).length>1)el.append(...bigTable("按日期（新的在前）",table(["日期","笔数","当日预期","当日实际","累计预期","累计实际","偏离"],ev.days.slice().reverse().map(x=>[sk(x.label,x.day||x.label),evN(x),money(x.ev),pn(x.pnl),money(x.cum_ev),pn(x.cum_pnl),evZ(x)])),ev.days.length,7))}
 function rulesSection(ru){  // 规则吃单 (1.153.0): each rule's totals, the real and the paper apart, and the last windows bought
@@ -22662,32 +22864,42 @@ function rulesSection(ru){  // 规则吃单 (1.153.0): each rule's totals, the r
   if(rec.length)kids.push(...bigTable("最近的场次（北京时间）",table(["场次","规则","买","份数","均价","成本","结果","盈亏","模式"],
     rec.map(r=>[sk(dayKey(r.start_ms).slice(5)+" "+(r.window||""),r.start_ms),r.name,side(r.side),num(r.shares)+(r.live?"（盘中 "+num(r.live)+"）":""),cent(r.avg),usd(r.cost),RES[r.result]||"待结算",r.pnl==null?"—":money(r.pnl),MODE[r.mode]||r.mode])),rec.length));
   document.getElementById("a-rules").replaceChildren(...kids)}
-function analysis(){  // per setting, per underlying, per net edge and fair price at the order, per part of the underlying's day, the 15-minute windows, the pre-open quotes, the resting orders' record, the refused buys' outcomes: folded away
+function analysis(){curve();tables()}
+function anaAt(S){  // the figures' own time (1.155.10, src) over 复盘分析, and what of 模型 EV could not be read (1.154.89, J02)
+  const ec=S.a&&evQ&&evCache[evQ];document.getElementById("anaat").textContent=(S.at?"已刷新 "+clock(S.at):"")
+    +(ec&&ec.error?"；模型 EV（"+document.getElementById("evrng").textContent+"）这次没读到，见上面的模型 EV":"")}
+function curve(){  // 模型 EV 对实际盈亏, a section of its own (1.155.3) over the days picked at the top (1.154.70)
+  if(!data)return;const S=src(),el=document.getElementById("a-ev");filterLine(document.getElementById("evfilt"),S);
+  if(S.a)evView(S.a);
+  else if(!S.err&&el.querySelector("table")){document.getElementById("evrng").textContent="按筛选读取中…";hold("evbody",true)}  // (1.155.58: held till the filter's comes)
+  else{hold("evbody");["h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=true})}
+  anaAt(S)}
+function tables(){  // 复盘分析: per setting, per underlying, per net edge and fair price at the order, per part of the underlying's day, the 15-minute windows, the pre-open quotes, the resting orders' record, the refused buys' outcomes: folded away
   if(!data)return;
-  const S=src(),hd=document.getElementById("anasum");filterLine(document.getElementById("anafilt"),S);filterLine(document.getElementById("evfilt"),S);  // (1.155.3: 模型 EV is a section of its own)
-  document.getElementById("anaat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
+  const S=src(),hd=document.getElementById("anasum");filterLine(document.getElementById("anafilt"),S);anaAt(S);
+  document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开";
   const ids=["a-versions","a-items","a-edges","a-fairs","a-sessions","a-makers","a-blocked"];
-  if(S.a===null){ids.forEach(id=>document.getElementById(id).replaceChildren($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…")));
-    ["h-windows","a-windows","p-windows","h-preopen","a-preopen","p-preopen","h-rules","h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=true});hd.textContent=S.label;
-    document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开";return}
-  const a=S.a,put=(id,rows,extra)=>{const el=document.getElementById(id);el.replaceChildren(rows&&rows.length?anaTable(rows,extra):$("p","small mut","还没有记录"))};
+  if(S.a===null){hd.textContent=S.label+(S.err?"":"｜按筛选读取中…");if(!S.err&&document.querySelector("#anabody table"))return hold("anabody",true);  // (1.155.58: held till the filter's come)
+    hold("anabody");ids.forEach(id=>{DRAWN.delete(id);document.getElementById(id).replaceChildren($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…"))});
+    ["h-windows","a-windows","p-windows","h-preopen","a-preopen","p-preopen","h-rules"].forEach(id=>{document.getElementById(id).hidden=true});return}
+  hold("anabody");
+  const a=S.a,put=(id,rows,extra)=>{const el=document.getElementById(id);if(!stands(id,rows))keepX(el,()=>el.replaceChildren(rows&&rows.length?anaTable(rows,extra):$("p","small mut","还没有记录")))};
   // 1.155.27 (the seventh outside audit): the tables only while the section is open — folded (as it starts), each refresh built every one
   // of them for nothing, about a third of the page's work where measured; opened (its heading, the 预挂 link), they are made then (later)
   const open=anaOpen;analysis.later=!open;
-  if(open){versions(a);put("a-items",a.items);put("a-edges",a.edges,{ord:true});put("a-fairs",a.fairs,{ord:true})}  // (1.155.10: buckets, anaTable's ord)
+  if(open){if(!stands("a-versions",a.versions,verAll))versions(a);put("a-items",a.items);put("a-edges",a.edges,{ord:true});put("a-fairs",a.fairs,{ord:true})}  // (1.155.10: buckets, anaTable's ord)
   const mo=(r,k)=>r.markout&&r.markout[k]?sg(r.markout[k].avg)+"（"+r.markout[k].n+" 笔）":"—";
   if(open)put("a-sessions",a.sessions,{head:["成交后 5 分钟","成交后 30 分钟"],cells:r=>[mo(r,"5m"),mo(r,"30m")]});
   const w=a.windows||{},wins=(w.hours||[]).length>0;["h-windows","a-windows","p-windows"].forEach(id=>{document.getElementById(id).hidden=!wins});
-  if(wins&&open){const ex={head:["成交后 1 分钟","成交后 5 分钟"],cells:r=>[mo(r,"1m"),mo(r,"5m")]};
+  if(wins&&open&&!stands("a-windows",w)){const ex={head:["成交后 1 分钟","成交后 5 分钟"],cells:r=>[mo(r,"1m"),mo(r,"5m")]};
     document.getElementById("a-windows").replaceChildren(...bigTable("按窗口开始（北京时间）",anaTable(w.hours,{...ex,key:"hours"}),w.hours.length),$("div","sub","按下单时离窗口结束"),anaTable(w.left||[],{...ex,ord:true,key:"left"}),$("div","sub","按方向（涨 / 跌各算）"),anaTable(w.sides||[],{...ex,key:"sides"}))}  // (1.155.10: each its own sort)
   const po=a.preopen,pos=!!(po&&po.total&&po.total.records);["h-preopen","a-preopen","p-preopen"].forEach(id=>{document.getElementById(id).hidden=!pos});
-  if(pos&&open)preopenSection(po);
+  if(pos&&open&&!stands("a-preopen",po))preopenSection(po);
   const ru=a.rules,rus=!!(ru&&((ru.rules||[]).length||(ru.recent||[]).length));document.getElementById("h-rules").hidden=!rus;
-  if(rus&&open)rulesSection(ru);
-  const ev=a.ev,evs=!!(ev&&ev.total&&ev.total.bets);evView(a);  // 1.154.70: the span picked above it, or the last 30 days (the fold's own line below keeps the last 7 days')
-  const ec=evQ&&evCache[evQ];if(ec&&ec.error)document.getElementById("anaat").textContent+="；模型 EV（"+document.getElementById("evrng").textContent+"）这次没读到，见上面的模型 EV";  // 1.154.89 (J02)
+  if(rus&&open&&!stands("a-rules",ru))rulesSection(ru);
+  const ev=a.ev,evs=!!(ev&&ev.total&&ev.total.bets);  // (the fold's own line below keeps the last 7 days')
   const mk=a.makers||{},mb=document.getElementById("a-makers");
-  if(open){mb.replaceChildren();if(!mk.placed)mb.append($("p","small mut","还没有挂单"));
+  if(open&&!stands("a-makers",a.makers)){mb.replaceChildren();if(!mk.placed)mb.append($("p","small mut","还没有挂单"));
   else{const d=$("dl"),p=(k,v)=>d.append($("dt","",k),$("dd","",v));
     p("挂出",mk.placed+" 笔");p("全部成交",mk.filled+" 笔");p("部分成交",mk.partial+" 笔");p("没成交",mk.unfilled+" 笔（到期 "+mk.expired+" · 撤单 "+mk.cancelled+"）");p("还在挂",mk.resting+" 笔");
     p("成交率",mk.fill_rate==null?"还没有结束的挂单":(mk.fill_rate*100).toFixed(0)+"%（按笔，有成交的）· "+(mk.share_rate*100).toFixed(0)+"%（按份数）");
@@ -22695,7 +22907,7 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
     p("没成交的挂了多久",mk.rest_n?"平均 "+span(mk.rest_avg)+"（"+mk.rest_n+" 笔）":"—");
     mb.append(d);if((mk.reasons||[]).length)mb.append($("div","sub","撤单原因（数字换成 N 后归并）"),table(["笔数","原因"],mk.reasons.map(x=>[x.n,x.why])))}}
   const bl=a.blocked||{},bb=document.getElementById("a-blocked");
-  if(open){bb.replaceChildren();if(!bl.n)bb.append($("p","small mut","最近一周没有被拦下的买入"+(bl.went?"（"+bl.went+" 次几分钟内就买成或挂上了）":"")));
+  if(open&&!stands("a-blocked",a.blocked)){bb.replaceChildren();if(!bl.n)bb.append($("p","small mut","最近一周没有被拦下的买入"+(bl.went?"（"+bl.went+" 次几分钟内就买成或挂上了）":"")));
   else{const tk=bl.taker||{},bm=bl.maker||{},wl=x=>"赢 "+x.wins+" 输 "+x.losses+(x.ties?" 平 "+x.ties:"");  // 1.155.42: a refused taker buy and a refused resting bid apart — a bid fills only when someone sells into it
     bb.append($("p","small","最近一周被拦下 "+bl.n+" 次（吃单 "+(tk.n||0)+"、挂单 "+(bm.n||0)+"），其中市场已出结果的 "+bl.settled+" 次"+(bl.went?"；另有 "+bl.went+" 次几分钟内就买成或挂上了，不算":"")));
     if((bl.kinds||[]).length)bb.append(table(["原因","次数","吃单","挂单","吃单已出结果","若当时买入（吃单）"],bl.kinds.map(k=>[k.name,k.n,k.taker,k.n-k.taker,k.settled?wl(k):"—",k.settled?money(k.pnl):"—"])));  // 1.155.50: what refused them
@@ -22706,8 +22918,7 @@ function analysis(){  // per setting, per underlying, per net edge and fair pric
   hd.replaceChildren((S.label?S.label+"｜":"")+"标的 "+(a.items||[]).length+" 个"+((a.versions||[]).length?" · 改过的设置 "+a.versions.length+" 个":"")+(mk.fill_rate!=null?" · 挂单成交率 "+(mk.fill_rate*100).toFixed(0)+"%":"")+(pos?" · 预挂 "+po.total.windows+" 场"+(po.total.settled?"，已结算 ":""):""));
   if(pos&&po.total.settled)hd.append(poPn(po.total.pnl));
   if(evs)hd.append(" · EV 对实际（近 "+(ev.window_days||7)+" 天）"+(ev.recent.bets?evZ(ev.recent)+"（"+ev.recent.verdict+"）":"—"));
-  if((bl.taker||{}).settled)hd.append(" · 被拦下的吃单若买入 ",pn(bl.pnl));  // (1.155.42: the takers' alone — a refused resting bid has no P&L to add)
-  document.getElementById("anabody").hidden=!anaOpen;document.getElementById("foldana").textContent=anaOpen?"收起":"展开"}
+  if((bl.taker||{}).settled)hd.append(" · 被拦下的吃单若买入 ",pn(bl.pnl))}  // (1.155.42: the takers' alone — a refused resting bid has no P&L to add)
 function realView(){  // 1.155.2 (a check of the review page, 12-02): the live mode's real money in all — 原策略's real orders (data.real), 预挂's quotes and
   // 规则吃单's real windows (data.real_more) — each a part with its today, last 7 days, lifetime and what it holds open; the model trader's paper records
   // apart (模拟另计). null outside the live mode or with no real money at all: the tiles are then the records', as before
@@ -22721,7 +22932,7 @@ const seg=(box,text)=>{String(text).split(" · ").forEach((p,i)=>{if(i)box.appen
 function tiles(){  // today, the last 7 days, the lifetime, what is open: the four numbers a glance needs — 1.154.82: in the live mode the real orders', the paper
   // records' apart (模拟另计); 1.155.2: the real money in all — 原策略, 预挂, 规则吃单 (realView) — each strategy's own in a line under it ("今天 · 真实" read
   // "没有结算的交易" on a day of real pre-open losses, and the rule taker's money was in no total)
-  const V=realView(),el=document.getElementById("tiles"),tag=V?" · 真实":"";
+  const V=realView(),el=document.getElementById("tiles"),tag=V?" · 真实":"";el.classList.remove("wait");
   const tile=(k,v,cls,...lines)=>{const x=$("div","tile");x.append($("div","k",k));const vv=$("div","v",v);if(cls)vv.className+=" "+cls;x.append(vv);
     lines.forEach(l=>{if(l)x.append(typeof l==="string"?seg($("div","s"),l):l)});return x};
   const wl=r=>"赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"");
@@ -22730,7 +22941,7 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   // 1.155.20 (the owner, of 今天 · 真实: "返佣在复盘那边看当天盈亏显示"): the pre-open fills' maker rebate — 25% of the takers' fee, paid in
   // the fill's own transaction (preopen.maker_rebate) — under the parts, with the two together; beside the P&L, never in it
   const reb=r=>{if(!r||!(Math.round(r.rebate*100)))return "";const s=$("div","s rebate"),a=$("span","sg"),b=$("span","sg");
-    a.append("预挂返佣预估 ",pn(r.rebate));b.append("盈亏 + 返佣 ",pn(r.pnl+r.rebate));s.append(a," · ",b);s.title="Predict 给挂单方的返佣：涨跌类市场是吃单方手续费的 25%，成交那一刻发；按成交时的价值估，不算在上面的盈亏里";return s};
+    a.append("预挂返佣预估 ",pn(r.rebate));b.append("盈亏 + 返佣 ",pn(r.pnl+r.rebate));s.append(a,$("span","dot"," · "),b);s.title="Predict 给挂单方的返佣：涨跌类市场是吃单方手续费的 25%，成交那一刻发；按成交时的价值估，不算在上面的盈亏里";return s};
   const rc=n=>(data.recent||[]).find(r=>r.name===n);
   const parts=V?V.parts:[{name:"",today:rc("今天"),week:rc("近 7 天"),total:data.total,open:data.total.open,open_cost:data.total.open_cost,resting:data.total.resting}];
   const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
@@ -22745,10 +22956,11 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   if(t0&&t0.mismatch)sub.append(" · ",$("span","bad sg","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn sg","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
-  el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
+  const now=[recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
     tile("累计"+tag,money(s.pnl),tone(s.pnl),sub,split(p=>p.total),reb(s),V?paper(po):""),
     tile("进行中"+tag,"持仓 "+sum("open"),"","成本 "+usd(sum("open_cost"))+(mt&&mt.marked?" · 浮动 "+money(mt.unrealized)+"（"+(several?"原策略 ":"")+mt.marked+" 笔有报价）":"")
-      +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held))}
+      +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held)];
+  place(el,now.map((x,i)=>{const was=el.children[i];return was&&was.isEqualNode(x)?was:x}))}  // (1.155.58: one that says the same stands)
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -22783,6 +22995,9 @@ function risk(){  // the open positions by the event that settles them (ten mark
     const gb=bl.filter(b=>/组上限/.test(b.why||"")).length;  // 1.155.50: the group cap's own; the other reasons' (a quiet time, the order before) counted apart
     const p=$("p","small",(gb?"最近一周被组上限拦下 "+gb+" 次":"最近一周没有被组上限拦下的买入")+(bl.length>gb?"，因别的原因没下成 "+(bl.length-gb)+" 次":"")+"：每一次的时间、价格、原因和市场出结果后若买入的盈亏都在复盘分析里 ");p.append(go);parts.push($("div","sub","被拦下的买入"),p)}
   el.replaceChildren(...parts)}
+function chipsLeft(){  // 1.155.58 (its own review): a filter that matches nothing in the new list is let go before anything is drawn — the chips said 全部, the tables stayed on it
+  const any=fn=>data.trades.some(fn);if(!STATES.some(([k,,fn])=>k===stateF&&any(fn)))stateF="all";if(!any(t=>t.maker)||!any(t=>!t.maker))wayF="all";
+  if(!any(t=>t.kind===kindF))kindF="all";if(!any(t=>t.card===cardF))cardF="all"}
 function filters(){  // one row of chips with counts; a chip nobody matches is not shown; 全部 is the status's own, 清除筛选 clears them all (1.143.1)
   const ts=data.trades,cnt=fn=>ts.filter(fn).length,parts=[];
   const chip=(key,t,n,on,fn)=>{const b=$("button","chip"+(on?" on":""));b.type="button";b.dataset.f=key;b.append(t,$("span","n",String(n)));b.addEventListener("click",fn);return b};
@@ -22791,17 +23006,17 @@ function filters(){  // one row of chips with counts; a chip nobody matches is n
   // (1.155.27, the seventh outside audit: the state filter is the list's alone — 状态筛选只管列表 — a chip redrew every section above it)
   counts.forEach(([k,t,n])=>{if(k==="all"||n)parts.push(chip(k,t,n,stateF===k,()=>{stateF=k;shown=PAGE;filters();renderList()}))});
   const mk=cnt(t=>t.maker),tk=ts.length-mk;if(!(mk&&tk))wayF="all";
-  if(mk&&tk)parts.push($("i","sep"),...[["maker","挂单",mk],["taker","吃单",tk]].map(([k,t,n])=>chip(k,t,n,wayF===k,()=>{wayF=wayF===k?"all":k;shown=PAGE;render()})));
+  if(mk&&tk)parts.push($("i","sep"),...[["maker","挂单",mk],["taker","吃单",tk]].map(([k,t,n])=>chip(k,t,n,wayF===k,()=>{wayF=wayF===k?"all":k;shown=PAGE;railed(render)})));
   const kinds=Object.entries(KINDS).map(([k,t])=>[k,t,cnt(x=>x.kind===k)]).filter(x=>x[2]);if(!kinds.some(([k])=>k===kindF))kindF="all";
-  if(kinds.length>1)parts.push($("i","sep"),...kinds.map(([k,t,n])=>chip("k:"+k,t,n,kindF===k,()=>{kindF=kindF===k?"all":k;shown=PAGE;render()})));
+  if(kinds.length>1)parts.push($("i","sep"),...kinds.map(([k,t,n])=>chip("k:"+k,t,n,kindF===k,()=>{kindF=kindF===k?"all":k;shown=PAGE;railed(render)})));
   const cards=[...new Set(ts.map(x=>x.card).filter(Boolean))].map(c=>[c,cnt(x=>x.card===c)]).sort((a,b)=>b[1]-a[1]);if(!cards.some(([c])=>c===cardF))cardF="all";
   // 1.105.1: one chip per card. 1.155.16: in a row of their own (.cardchips) — a phone showed seventeen of them as eight rows above the
   // list; there the row scrolls sideways (its place kept through a re-draw), elsewhere the chips flow on as they did (display:contents)
   const was=document.querySelector("#filters .cardchips"),at=was?was.scrollLeft:0;let rail=null;
   if(cards.length>1){const sep=$("i","sep pre");rail=$("div","cardchips");rail.setAttribute("role","group");rail.setAttribute("aria-label","按市场筛选");
-    rail.append(...cards.map(([c,n])=>chip("c:"+c,c,n,cardF===c,()=>{cardF=cardF===c?"all":c;shown=PAGE;render()})));parts.push(sep,rail)}
+    rail.append(...cards.map(([c,n])=>chip("c:"+c,c,n,cardF===c,()=>{cardF=cardF===c?"all":c;shown=PAGE;railed(render)})));parts.push(sep,rail)}
   if(stateF!=="all"||wayF!=="all"||kindF!=="all"||cardF!=="all"){const b=$("button","lnk","清除筛选");b.type="button";b.id="fclear";
-    b.addEventListener("click",()=>{stateF=wayF=kindF=cardF="all";shown=PAGE;render()});parts.push(b)}
+    b.addEventListener("click",()=>{stateF=wayF=kindF=cardF="all";shown=PAGE;railed(render)});parts.push(b)}
   document.getElementById("filters").replaceChildren(...parts);if(rail&&at)rail.scrollLeft=at}
 function dayLine(items){  // one line over some rows: fills, the settled P&L, what is open (a day's heading in the list; a card's records under 今日按市场)
   const done=items.filter(t=>t.pnl!=null),pnl=done.reduce((a,t)=>a+t.pnl,0),filled=items.filter(t=>t.shares>0);
@@ -22820,21 +23035,70 @@ function more(n){const el=document.getElementById("more");el.replaceChildren();
   el.hidden=!el.childNodes.length}
 function foot(){document.getElementById("foot").textContent=data.live?"真实订单的成交、撤单与结算以 Predict 的记录为准（点开一笔看订单事件）；标“模拟”的是只记账的模拟交易，其挂单成交按盘口快照推定。"
   :"只记账，不会向 Predict 下单。挂单的成交是按盘口快照推定的（推定成交），不代表真实成交。"}
+function heading(){const name=data.live?"交易复盘":"模拟交易复盘";document.getElementById("title").textContent=name;document.title=name}
+// 1.155.58: what is being read stays where it is when a part above it grows or shrinks — a browser that holds the scroll by itself
+// (overflow-anchor) does so, an iPhone's does not: the page slid under the eyes at a refresh. The first thing in view, and all it stands
+// in, before and after: the innermost still on the page is put back where it was
+const HOLDS=!!(window.CSS&&CSS.supports&&CSS.supports("overflow-anchor","auto"));
+function inView(){const at=[];for(let e=document.querySelector(".wrap"),go=true;go&&at.length<14;){go=false;
+  for(const c of e.children){const r=c.getBoundingClientRect();if(r.height&&r.bottom>0){at.unshift([c,r.top]);e=c;go=r.top<0&&c.childElementCount>0;break}}}return at}
+// (tapped: gives what was tapped — that keeps its place, in every browser alike, the browser's own holding off meanwhile: it may hold what stands
+// below. And as long as the page has not been moved since, what comes for it — the filter's tables, a record — is drawn around it too. Where
+// too little is left under it for the page to be scrolled that far — a chip with one trade, the last one closed — room is given at its end)
+function steady(fn,tapped){const root=document.documentElement,top=e=>e&&e.isConnected?e.getBoundingClientRect().top:null;
+  const seen=e=>{const r=e&&e.getBoundingClientRect();return r&&r.bottom>0&&r.top<innerHeight?r.top:null};  // (tapped by a script, out of sight: nothing to keep)
+  if(tapped)steady.tap={of:tapped,y:scrollY};else if(steady.tap&&Math.abs(scrollY-steady.tap.y)<1)tapped=steady.tap.of;
+  let was=tapped?seen(tapped()):null;
+  if(was!==null)root.classList.add("still");
+  else{tapped=null;if((steady.off===undefined?HOLDS&&!root.classList.contains("still"):steady.off)||scrollY<=0)return fn();was=inView()}
+  const wrap=document.querySelector(".wrap");if(tapped)wrap.style.minHeight="";
+  try{return fn()}finally{let d=0;if(tapped){const now=top(tapped());if(now!==null)d=now-was}else{const w=was.find(x=>x[0].isConnected);if(w)d=top(w[0])-w[1]}
+    if(Math.abs(d)>=1)scrollBy({top:d,behavior:"instant"});
+    if(tapped){const e=top(tapped()),lack=e===null?0:Math.ceil(e-was);if(lack>1){wrap.style.minHeight=wrap.offsetHeight+lack+"px";scrollBy({top:lack,behavior:"instant"})}
+      steady.tap.y=scrollY;const n=steady.n=(steady.n||0)+1;requestAnimationFrame(()=>requestAnimationFrame(()=>{if(steady.n===n)root.classList.remove("still")}))}}}
+const railed=fn=>steady(fn,()=>document.getElementById("filters"));  // (a chip's tap)
+// ...and the page's own read is not drawn under a moving finger, nor while the page still glides: once it has rested a moment, three seconds
+// at the most (刷新 asked for meanwhile: at once). ours: the page glides by itself, to what was just opened — its records (to) are drawn on the way,
+// under where it goes: they waited for its end, 0.7 s more
+let fingers=0,movedAt=0,ours=false;
+["touchstart","touchend","touchcancel"].forEach(k=>addEventListener(k,e=>{fingers=e.touches.length;movedAt=Date.now();ours=false},{passive:true,capture:true}));
+["wheel","keydown"].forEach(k=>addEventListener(k,()=>{ours=false},{passive:true,capture:true}));
+addEventListener("scroll",()=>{movedAt=Date.now()},{passive:true});
+async function calm(to){for(const end=Date.now()+3000;(fingers||!(to&&ours)&&Date.now()-movedAt<180)&&Date.now()<end&&!load.asked&&!load.again;)await new Promise(r=>setTimeout(r,60))}
+// a new body is drawn a part at a time, what is at the top first, the browser's turn in between (a tap answered, a frame shown): the whole of
+// it at once held a phone for a third of a second. (By a message, not a timer: timers of a page out of sight wait for a second each)
+const turn=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)});
+async function drawBody(repeat){heading();
+  const parts=repeat?[()=>market("cards"),market,curve,daily,tables]:[tiles,()=>market("cards"),market,curve,daily,unrecorded,tables,()=>{stats();filters();foot()},renderList];
+  for(let i=0;i<parts.length;i++){if(i)await turn();steady(parts[i])}}
 function render(light){  // light (1.155.27): the same body again — what has answers of its own drawn (and read anew), the rest as it stands
-  if(!data)return;
-  const name=data.live?"交易复盘":"模拟交易复盘";document.getElementById("title").textContent=name;document.title=name;
+  if(!data)return;heading();
   if(light){summary();analysis();return}
   tiles();unrecorded();summary();analysis();stats();filters();foot();
   renderList()}
 function listAll(){const st=(STATES.find(s=>s[0]===stateF)||STATES[0])[2];  // the records the list holds under the chips and the search, newest first
   return data.trades.filter(t=>st(t)&&(wayF==="all"||(wayF==="maker")===!!t.maker)&&(kindF==="all"||t.kind===kindF)&&(cardF==="all"||t.card===cardF)&&matches(t))}
 const bjDay=ms=>Math.floor(((ms||0)+288e5)/864e5);  // 1.154.89 (J03): a Beijing date's number (UTC+8, no summer time since 1991) — not a DAYF.format a record
+// 1.155.58: a row is the same element as long as it is listed — its line written anew when its record has moved (keepParts), what it holds opened
+// put in and taken out under it; and only what differs is put in or taken out of the list. Every row was made anew at each body and at each tap,
+// and what was read, focused or under the finger went with it
+const ROWS=new Map(),HEADS=new Map();
+function rowOf(t){const live=!!data.live,open=openId===t.id;let r=ROWS.get(t.id);
+  if(!r)ROWS.set(t.id,r={node:row(t),t,live,open:false,d:null});
+  else if(r.t!==t||r.live!==live){r.node.firstChild.replaceChildren(...row(t).firstChild.childNodes);r.t=t;r.live=live}
+  const w=r.node,d=open?details.get(t.id)||null:null;if(r.open===open&&(!open||d&&r.d===d))return w;
+  w.classList.toggle("open",open);w.firstChild.setAttribute("aria-expanded",open?"true":"false");
+  while(w.childNodes.length>1)w.lastChild.remove();if(open)w.append(detailBox(t));r.open=open;r.d=d;return w}
+function dayRow(k,node){const was=HEADS.get(k);if(was&&was.isEqualNode(node))return was;HEADS.set(k,node);return node}
+function place(el,nodes){const want=new Set(nodes);[...el.childNodes].forEach(n=>{if(!want.has(n))n.remove()});
+  let at=el.firstChild;nodes.forEach(n=>{if(n===at)at=at.nextSibling;else el.insertBefore(n,at)})}
 function renderList(){  // 1.154.89 (an outside audit, 11-29: J03): the list alone — what the search draws; the tiles, the summary, the analysis and the chart above stay
   if(!data)return;const all=listAll(),page=all.slice(0,shown);
   document.getElementById("qn").textContent=qF?"匹配 "+all.length+" 笔"+(data.more>0&&!allLoaded?"（更早的 "+data.more+" 笔还没载入，点下面“载入更早的”）":""):"";
   const byDay=new Map();all.forEach(t=>{const k=bjDay(t.opened);let g=byDay.get(k);if(!g)byDay.set(k,g=[]);g.push(t)});
-  const nodes=[];let day=null;page.forEach(t=>{const k=bjDay(t.opened);if(k!==day){day=k;nodes.push(dayHead(t.opened,byDay.get(k)))}nodes.push(row(t))});
-  document.getElementById("list").replaceChildren(...(nodes.length?nodes:[$("p","mut",data.trades.length?"没有符合条件的交易":"还没有交易")]));
+  const nodes=[];let day=null;page.forEach(t=>{const k=bjDay(t.opened);if(k!==day){day=k;nodes.push(dayRow(k,dayHead(t.opened,byDay.get(k))))}nodes.push(rowOf(t))});
+  place(document.getElementById("list"),nodes.length?nodes:[$("p","mut",data.trades.length?"没有符合条件的交易":"还没有交易")]);
+  if(ROWS.size>nodes.length+4*PAGE)for(const [id,r] of [...ROWS])if(!r.node.isConnected)ROWS.delete(id);
   more(all.length)}
 // 1.154.89 (an outside audit, 11-29: J11): a link to one trade (#<id>) — found where it sits in the list (the rows shown grow to it), opened and
 // scrolled to: the 57th record was in the data but past the first 50 rows, the 342nd past them after the whole list was read. A record older
@@ -22870,31 +23134,68 @@ function unrecorded(){  // the positions the account holds beyond the records (1
     it.append(nm,$("div","small mut",["账户多出 "+num(r.shares)+" 份",r.value!=null?"现值 "+usd(r.value):"",r.price!=null?"Predict 均价 "+cent(r.price):"",  // Predict's positions carry no average price: said only when a row states one
       r.status?UNREC_RESULT[r.status]||r.status:"",r.at?"持仓时间 "+when(r.at):""].filter(Boolean).join(" · ")));list.append(it)});
   document.getElementById("unrectbl").replaceChildren(rows.length?list:$("p","small mut","持仓和记录一致"))}
-let okAt=0,dead=false;
+let okAt=0,dead=false,keptAt=0;
+// 1.155.58 (the owner, 12-31: "一切换又要…"): from 概率页 or 控制台 back to this page is the whole page anew — an empty one, till the figures came. What this
+// tab showed last is kept for it as it is left (sessionStorage: gone with the tab, and with 退出 on the control page), and drawn at once when it
+// is opened again within the half hour, the same Beijing day, by the same page; the new figures come behind it as ever
+const LAST="jrnlast",LAST_MS=1800000,LAST_MAX=2000000,pageMark=()=>base+"|"+document.scripts[document.scripts.length-1].textContent.length;
+function lastDrop(){lastKeep.txt="";try{sessionStorage.removeItem(LAST)}catch(e){}}
+// (its own review: 退出 took the figures off no page that stood open — the browser's Back, another tab, showed them all to whoever held the phone
+// then; and a key refused left them under its question. Hidden from then on, until an answer is good again)
+function locked(on){locked.on=on;document.body.classList.toggle("locked",on);if(on)lastDrop()}
+function outHere(){if(dead||!(okAt||keptAt)||outAt()<=Math.max(okAt,keptAt))return false;
+  if(!locked.on){locked(true);document.getElementById("meta").replaceChildren($("span","mut","这台设备已退出，正在核对…"))}return true}
+// (...and Back brings a page from the browser's own cache without asking — kept there since this version: after an update the page before it ran
+// on the new one's figures. Its version stands in its first line (data-v); the first answer of another one loads it anew, once)
+let pageNew=true;function pageOld(v){const mine=document.documentElement.dataset.v;if(!pageNew)return false;pageNew=false;if(!mine||!v||v===mine)return false;
+  try{if(sessionStorage.getItem("jrnv")===v)return false;sessionStorage.setItem("jrnv",v)}catch(e){return false}location.reload();return true}
+function lastKeep(){try{const el=document.getElementById("tiles");if(data)localStorage.setItem("jrntiles",JSON.stringify([innerWidth,el.offsetHeight]));
+    if(!keyKeep())return lastDrop();if(!load.txt||!okAt||allLoaded||dead||locked.on||load.keyBad||load.txt.length>LAST_MAX||lastKeep.txt===load.txt)return;
+    sessionStorage.setItem(LAST,JSON.stringify([pageMark(),okAt])+"\n"+load.txt);lastKeep.txt=load.txt}catch(e){lastDrop()}}
+function lastShow(){let s=null;try{s=sessionStorage.getItem(LAST)}catch(e){}if(!s||linkSeek)return;if(!keyKeep())return lastDrop();
+  const cut=s.indexOf("\n");try{const [mark,at]=JSON.parse(s.slice(0,cut)),now=Date.now();if(mark!==pageMark()||at>now||now-at>LAST_MS||bjDay(at)!==bjDay(now)||at<=outAt())return lastDrop();
+    data=JSON.parse(s.slice(cut+1));keptAt=at;prepSearch(data.trades);colorStyle(data.color_style);document.getElementById("meta").replaceChildren(...metaLine(""));busyMark();render()}
+  catch(e){data=null;keptAt=0;DRAWN.clear();lastDrop();document.getElementById("meta").replaceChildren("加载中…")}}
 function two(n){return String(n).padStart(2,"0")}
 function clock(ms){clock.f=clock.f||new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});  // 1.155.2: Beijing time (it was the device's)
   return clock.f.format(new Date(ms))}
-function ctlKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlKey(){try{if(outAt()>Number(sessionStorage.getItem("ctlkeyat")))keyDrop();return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
+// and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies. (ctldev: the console, opened
+// next, stands as 已记住 from its first moment — typed here, it showed its empty field until its first answer)
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+// (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
+// one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0");sessionStorage.setItem("ctlkeyat",Math.max(Date.now(),outAt()+1))}catch(e){}}
+function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
+// (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
+// its tab until the tab's next read, minutes later)
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev){keyDrop();return localStorage.setItem("ctldev","1")}
+  const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
+  keepTrust.asked=at;fetch(base+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
-  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
+  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
+    kb.type="checkbox";kb.className="kkeep";kb.checked=keyKeep();kl.append(kb,"在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
-    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
-      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
-    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();keyKeep(kb.checked);end(inp.value)});no.addEventListener("click",()=>end(null));
+    const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
+    box.append(p,inp,kl,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function askKey(msg){const k=await keyDialog(msg+"\n这是实盘账户的交易记录，需要控制口令（环境变量 WEB_CONTROL_KEY）：");if(k===null||!k.trim()){load.keyBad=true;return false}
-  try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}load.keyBad=false;return true}
+  keyHold(k.trim());load.keyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-09): the dialog cancelled (or the key refused), 刷新 was stopped by keyBad without a word — the line
 // now has 输入口令, and 刷新 asks again (not where no key is configured: noKey, nothing to type)
 function keyBtn(){const b=$("button","lnk","输入口令");b.type="button";b.id="keybtn";
@@ -22918,23 +23219,30 @@ function plan(ms,fresh){const day=864e5-(Date.now()+288e5)%864e5+2500;  // 1.155
   if(fresh!=null){ms=Math.min(ms,day);fresh=Math.min(fresh,day)}
   clearTimeout(nextT);freshAt=Date.now()+(fresh==null?ms:fresh);  // freshAt: from when a read can bring something new
   nextT=setTimeout(()=>{nextT=0;if(document.visibilityState!=="hidden")load()},ms)}
-function back(now){if(dead||load.keyBad||document.visibilityState==="hidden")return;
-  if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew
-    if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}
+function back(now){if(outHere())now=true;if(dead||load.keyBad||document.visibilityState==="hidden")return;
+  if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew (its answer being drawn: read anew after it)
+    if(load.began<hidAt&&Date.now()-hidAt>3000){load.again=true;if(load.ctl){load.ctl.gone=true;load.ctl.abort()}}return}
   if(now||fails||Date.now()>=freshAt)load()}
+function busyMark(){const m=document.getElementById("meta");if(!m||!m.append||document.getElementById("metabusy"))return;
+  const s=$("span","mut","更新中…");s.id="metabusy";(m.querySelector(".mw")||m).append(s)}
+function metaLine(old){return [$("span","","数据 "+data.generated_at+(old?"（"+old+"）":"")),$("span","","v"+data.version),
+  $("span","",data.trades.length+" 笔"+(data.more>0?"（更早的 "+data.more+" 笔可载入）":"")),$("span","mw")]}  // (.mw: the room of 更新中…, 1.155.58)
 async function load(){  // the list: light rows, the open trades and the last few hundred finished ones (all of them once asked for)
   if(dead||load.busy||load.keyBad)return;load.busy=true;let again=false;const asked=!!load.asked;load.asked=false;  // (asked: a 刷新's — drawn whole whatever it brings)
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),20000);load.ctl=ctl;load.began=Date.now();
   // (1.155.25: 更新中… by the line once a read has waited a moment — the server is making new figures; a kept body comes at once)
-  const slow=setTimeout(()=>{const m=document.getElementById("meta");if(okAt&&m&&m.append&&!document.getElementById("metabusy")){const s=$("span","mut","更新中…");s.id="metabusy";m.append(s)}},600);
+  const slow=setTimeout(()=>{if(okAt)busyMark()},600);
   // (...and soft=1 while nothing is shown yet: what the server has kept comes at once, the new figures made behind it — X-Warming)
   const wantAll=allLoaded||!!load.more,ask=[wantAll?"all=1":"",okAt?"":"soft=1"].filter(Boolean).join("&");
   try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(ask?"?"+ask:""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal}).catch(noNet);keepTrust(r);
+    if(r.status===403)locked(true);
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}load.ctl=null;  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
       if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;
       // (1.155.25: locked for wrong keys — read again when the lock ends, as the answer says; not hammered meanwhile)
       const e=new Error(j.message||("HTTP "+r.status));if(r.status===429){const m=/(\d+) 秒后再试/.exec(e.message);e.wait=m?(Number(m[1])+2)*1000:SLOW_MS}throw e}
     if(!r.ok)throw await oops(r);const txt=await r.text(),j=JSON.parse(txt);load.ctl=null;  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
+    if(pageOld(j.version))return;if(outAt()>load.began){ctl.gone=load.again=true;throw new Error("signed out")}  // (退出 since it was asked: not shown, asked anew)
+    clearTimeout(slow);if(data&&!asked)await calm();  // (1.155.58; the answer has come: no 更新中… after it)
     const head=n=>{try{return r.headers.get(n)}catch(e){return null}},hk=head("X-Kept-Seconds"),kept=hk===null||hk===""?NaN:Number(hk),warming=head("X-Warming")==="1";
     // 1.154.89 (J11): the page shown as read whatever a link asks for — the link's trade looked for after (seekPlan, seekOlder)
     // 1.155.27 (the seventh outside audit): the same body again, word for word (kept on the server: read again before it is made anew), at
@@ -22943,37 +23251,44 @@ async function load(){  // the list: light rows, the open trades and the last fe
     // 按市场, 价格档位, 模型 EV, the filter's tables; the weekend's; an open record's details): each may have moved on while this one was
     // kept. (load.txt: the last body drawn whole)
     const repeat=!!data&&!load.more&&!linkSeek&&!asked&&txt===load.txt;
-    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=j;okAt=Date.now();fails=0;downAt=0;  // (the same: the records the rows on screen hold kept)
-    if(!repeat){prepSearch(data.trades);colorStyle(data.color_style)}if(filterKey())loadAna();  // the filter's tables refreshed with the list
+    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=keepParts(data,j);okAt=Date.now();fails=0;downAt=0;locked(false);  // (the same: the records the rows on screen hold kept)
+    if(!repeat){chipsLeft();prepSearch(data.trades);colorStyle(data.color_style)}if(filterKey())loadAna();  // the filter's tables refreshed with the list
     // (1.155.25: minutes old — why: kept 0 is the server's "nothing rebuilt now, this is the last one"; else its body's own keep)
     const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;
-    document.getElementById("meta").replaceChildren($("span","","数据 "+data.generated_at+(old?"（"+Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算")+"）":"")),$("span","","v"+data.version),$("span","",data.trades.length+" 笔"+(data.more>0?"（更早的 "+data.more+" 笔可载入）":"")));
-    if(warming){const s=$("span","mut","更新中…");s.id="metabusy";document.getElementById("meta").append(s)}
+    document.getElementById("meta").replaceChildren(...metaLine(old?Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算"):""));
+    if(warming)busyMark();
     if(old)showForce();  // 1.155.3: offered when what is shown is minutes old (the line says so), or a read failed — the one 刷新 otherwise
     // (1.155.25: the next read — at once while the new figures are made; else when this body's time is up, see plan above)
     same=data.server_ms&&data.server_ms===lastMs?same+1:0;lastMs=data.server_ms||0;
+    const seek=seekPlan();
+    await drawBody(repeat);  // (1.155.58: ...planned once it is drawn: the draw goes in parts, and a read due meanwhile found this one busy — it was lost, and every one after it)
     if(warming)plan(300,0);
     else{const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));
       plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}
-    const seek=seekPlan();
-    render(repeat);if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
+    if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
+    if(tallyOpen&&tallyLoad.bad)tallyLoad(0,true);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek);
     load.txt=txt}  // (drawn: the next read that says the same is a repeat — a draw that failed is not, it is tried again)
-  catch(e){if(!ctl.gone){const hms=okAt?clock(okAt):"";  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
+  catch(e){DRAWN.clear();if(!ctl.gone){const hms=!locked.on&&(okAt||keptAt)?clock(okAt||keptAt):"";if(dead||load.keyBad)lastDrop();  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
     // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
-    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
+    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting||e.soon?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
     document.getElementById("meta").replaceChildren($("span",e.starting?"warn":"bad",(e.starting?"⏳ ":"⚠️ 读取失败：")+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+downFor(e)+
-      (okAt?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
+      (hms?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());if(!locked.on)showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
-["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
+// 1.155.57 (its own review): the file has come — the button's own words back, and the next one asked for at once (a second within eight seconds of
+// the first, other filters picked meanwhile, was dropped without a word); one still being made (up to a minute) goes on saying so
+function expDone(a){if(a.dataset.wait)return;clearTimeout(a.expT);delete a.dataset.busy;const m=document.getElementById("exports");
+  if(!m.querySelector("a[data-busy]"))m.querySelector("summary").textContent="导出 ▾"}
+["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{if(!ctlKey()&&!keepTrust.dev)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
+  if(a.dataset.busy||a.dataset.wait)return;a.dataset.wait="1";  // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
-  try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
+  try{const u=URL.createObjectURL(await patient(()=>fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true)));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
-  catch(err){toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
-    if(err.busy)showForce()}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
+  catch(err){delete a.dataset.busy;toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
+    if(err.busy)showForce()}finally{delete a.dataset.wait;expDone(a)}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -23129,15 +23444,16 @@ function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{}
   el.append(...tallyFollow(j),...tallyFills(j),...tallyStreaks(j));  // 1.144.0; 1.154.38: 预挂按前面连涨 / 连跌
   el.append($("p","small mut","数据：币安"+(j.source||"").replace("币安","")+"；"+(j.tie?"开始和结束完全一样才记平；"+tallyNear(j)+" 的照涨跌算，画浅色":"只有完全相同才记平")));
   document.getElementById("tallysum").textContent=j.name+" 涨 "+c.up+" · 跌 "+c.down+(c.flat?" · 平 "+c.flat:"")}
-async function tallyLoad(tries){const my=++tallySeq,el=document.getElementById("tally");if(!tries)el.replaceChildren($("p","small mut","读取中…"));
+async function tallyLoad(tries,quiet){tallyLoad.bad=false;const my=++tallySeq,el=document.getElementById("tally");if(!tries&&!quiet){if(el.querySelector(".tdots")){document.getElementById("tallysum").textContent="读取中…";hold("tally",true)}else el.replaceChildren($("p","small mut","读取中…"))}
   const q=tallyRng?"&range="+tallyRng:"&from="+tallyFrom+"&to="+tallyTo;
-  try{const j=await fetchTimed(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,readJ);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
+  try{const j=await askJ(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
     const sel=document.getElementById("tcard");if(!sel.options.length)(j.cards||[]).forEach(c=>{const o=document.createElement("option");o.value=c.key;o.textContent=c.name;sel.append(o)});
     if(j.key!==tallyKey||j.from!==(tallyLast||{}).from||j.to!==(tallyLast||{}).to)tallyDay="";
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
-    if(!j.ready){el.replaceChildren($("p","small mut",j.message||"读取中…"));if((tries||0)<40)setTimeout(()=>{if(my===tallySeq)tallyLoad((tries||0)+1)},1000);return}
+    hold("tally");if(!j.ready){el.replaceChildren($("p","small mut",j.message||"读取中…"));if((tries||0)<40)setTimeout(()=>{if(my===tallySeq)tallyLoad((tries||0)+1)},1000);return}
     tallyRender(j)}
-  catch(e){if(my===tallySeq)el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}
+  // (bad: tried again at the page's next read, quietly — a failure of any other kind stood till a tap, its heading at 读取中…)
+  catch(e){if(my===tallySeq){tallyLoad.bad=true;document.getElementById("tallysum").textContent="没读到";hold("tally");el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
 // 1.154.80 (周末数据): the weekend's windows on their own — against the weekdays of the same weeks, weekend by weekend, by level, by card
 // (where the money went: poDiag), by stretch of hours and by the hour, by how long before the start they filled; the model trader's beside them
 let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkModeSet=false,wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
@@ -23145,10 +23461,10 @@ try{wkOpen=localStorage.getItem("jrnwk")==="1";const m=localStorage.getItem("jrn
   if(m==="preopen"||m==="sim"||m==="both"){wkMode=m;wkModeSet=true}if(c==="crypto"||c==="all")wkScope=c}catch(e){}
 function wkQuery(){return ["weekend=1",...(wkSince?["since="+wkSince]:wkSpan?["span="+wkSpan]:["from="+wkFrom,"to="+(wkTo||wkFrom)]),"scope="+wkScope].join("&")}
 async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:d}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){wkCache[q]={at,error:e.message||"读取失败",data:(wkCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{wkBusy.delete(q);capCache(wkCache,q)}
-  if(!same)wkView()}
+  if(!same){await calm(true);steady(wkView)}}
 function wkTable(rows,head,denom,opt){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones (1.155.10: opt.key, opt.ord as anaTable's)
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
@@ -23208,15 +23524,18 @@ function wkView(){if(!wkOpen)return;const el=document.getElementById("wk"),q=wkQ
   document.querySelectorAll("#wkbar .tq").forEach(b=>b.classList.toggle("on",!wkSince&&!!wkSpan&&b.dataset.s===wkSpan));
   document.querySelectorAll("#wkbar2 .tq[data-c]").forEach(b=>b.classList.toggle("on",b.dataset.c===wkScope));
   const markMode=mode=>document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.classList.toggle("on",b.dataset.m===mode));markMode(wkMode);
-  if(!c||!c.data){el.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));return}
+  if(!c||!c.data){if(!(c&&c.error)&&el.querySelector("table")){document.getElementById("wksum").textContent="读取中…";return hold("wk",true)}  // (1.155.58: held till the picked span's come)
+    hold("wk");DRAWN.delete("wk");document.getElementById("wksum").textContent=c&&c.error?"没读到":"读取中…";el.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));return}
+  hold("wk");
   const j=c.data,fi=document.getElementById("wkfrom"),ti=document.getElementById("wkto");
   const mode=!wkModeSet&&wkMode==="preopen"&&!j.preopen?"sim":wkMode;markMode(mode);  // 1.155.2: no pre-open mode and nothing picked — the model trader's
   if(document.activeElement!==fi&&document.activeElement!==ti){fi.value=j.from;ti.value=j.to}fi.max=ti.max=j.today;
-  const kids=[$("p","small mut",j.label+" · "+j.from+" 至 "+j.to+(j.scope==="all"?" · 全部卡":" · 仅加密（BTC、ETH、BNB）"))];
-  if(c.error)kids.push($("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"));
-  if(mode!=="sim")kids.push(...wkPreopen(j.preopen,j.label));
-  if(mode!=="preopen")kids.push(...wkSim(j.sim,j.label));
-  el.replaceChildren(...kids);
+  if(!stands("wk",j,c.error||"",mode,wkPickSat,wkCardOpen)){
+    const kids=[$("p","small mut",j.label+" · "+j.from+" 至 "+j.to+(j.scope==="all"?" · 全部卡":" · 仅加密（BTC、ETH、BNB）"))];
+    if(c.error)kids.push($("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"));
+    if(mode!=="sim")kids.push(...wkPreopen(j.preopen,j.label));
+    if(mode!=="preopen")kids.push(...wkSim(j.sim,j.label));
+    keepX(el,()=>el.replaceChildren(...kids))}
   const w=j.preopen&&(j.preopen.compare||[])[0],s=j.sim&&(j.sim.compare||[])[0];  // the header's line: the weekend's settled P&L (the pre-open's against a coin toss)
   document.getElementById("wksum").textContent=j.label+(mode!=="sim"&&w&&w.settled?" · 预挂 "+w.settled+" 条已结算 "+money(w.pnl)+(w.z!=null?"（"+(w.z>=0?"+":"−")+Math.abs(w.z).toFixed(1)+"σ）":""):"")
     +(mode!=="preopen"&&s&&s.settled?" · 原策略 "+s.settled+" 笔 "+money(s.pnl):"")}
@@ -23234,12 +23553,12 @@ document.getElementById("tcard").addEventListener("change",e=>{tallyKey=e.target
 function tallyMark(){document.querySelectorAll("#tallybody .tq").forEach(b=>b.classList.toggle("on",!!tallyRng&&b.dataset.r===tallyRng))}  // (1.155.29: the span picked shows)
 document.querySelectorAll("#tallybody .tq").forEach(b=>b.addEventListener("click",()=>{tallyRng=b.dataset.r;tallyMark();tallyLoad(0)}));tallyMark();
 document.querySelectorAll("#cbar .tq[data-r]").forEach(b=>b.addEventListener("click",()=>cardsPick(b.dataset.r)));  // 按市场's days (1.151.0)
-document.getElementById("plpk").addEventListener("click",()=>{plOpen=!plOpen;summary()});  // 1.155.19: 预挂按价格档位's market picker
+document.getElementById("plpk").addEventListener("click",()=>{plOpen=!plOpen;market()});  // 1.155.19: 预挂按价格档位's market picker
 document.querySelectorAll("#cweek .tq").forEach(b=>b.addEventListener("click",()=>{cardWeek=b.dataset.w;cardOpen="";  // 1.154.80: 仅周末 / 仅工作日
-  document.querySelectorAll("#cweek .tq").forEach(x=>x.classList.toggle("on",x===b));summary();analysis()}));  // (1.155.3: 模型 EV too)
+  document.querySelectorAll("#cweek .tq").forEach(x=>x.classList.toggle("on",x===b));market();curve()}));  // (1.155.3: 模型 EV too)
 document.getElementById("cver").addEventListener("change",e=>{const v=e.target.value;if(v)cardsPick("","","",v);else cardsPick("today")});  // 1.154.70: since a version
 document.getElementById("cgo").addEventListener("click",()=>{const f=document.getElementById("cfrom").value,t=document.getElementById("cto").value;if(f)cardsPick("",f,t||f)});
-document.getElementById("tgo").addEventListener("click",()=>{const f=document.getElementById("tfrom").value,t=document.getElementById("tto").value;if(!f)return;tallyRng="";tallyFrom=f;tallyTo=t||f;tallyLoad(0)});
+document.getElementById("tgo").addEventListener("click",()=>{const f=document.getElementById("tfrom").value,t=document.getElementById("tto").value;if(!f)return;tallyRng="";tallyFrom=f;tallyTo=t||f;tallyMark();tallyLoad(0)});
 document.getElementById("tallyhd").addEventListener("click",()=>{tallyOpen=!tallyOpen;try{localStorage.setItem("jrntally",tallyOpen?"1":"0")}catch(e){}
   document.getElementById("tallybody").hidden=!tallyOpen;document.getElementById("foldtally").textContent=tallyOpen?"收起":"展开";if(tallyOpen&&!document.querySelector("#tally .tdots"))tallyLoad(0)});
 document.getElementById("tallybody").hidden=!tallyOpen;document.getElementById("foldtally").textContent=tallyOpen?"收起":"展开";
@@ -23251,7 +23570,7 @@ document.addEventListener("click",e=>{const m=document.getElementById("exports")
 // few seconds), a second tap on it not sent meanwhile; "/" goes to the search; Esc closes the menu and an open box of dates, as a tap elsewhere does
 document.querySelectorAll("#exports .mlist a").forEach(a=>a.addEventListener("click",e=>{if(a.dataset.busy){e.preventDefault();return}
   a.dataset.busy="1";const m=document.getElementById("exports"),s=m.querySelector("summary");m.open=false;s.textContent="下载准备中…";
-  setTimeout(()=>{delete a.dataset.busy;s.textContent="导出 ▾"},8000)}));
+  clearTimeout(a.expT);a.expT=setTimeout(()=>expDone(a),8000)}));
 const CUSTS=["ccust","wkcust","tcustd"];
 document.addEventListener("click",e=>{CUSTS.forEach(id=>{const d=document.getElementById(id);if(d&&d.open&&!d.contains(e.target))d.open=false})});
 document.addEventListener("keydown",e=>{const a=document.activeElement,typing=a&&(a.tagName==="INPUT"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"||a.isContentEditable);
@@ -23267,7 +23586,8 @@ document.addEventListener("keydown",e=>{const a=document.activeElement,typing=a&
   if(typeof ResizeObserver==="function")new ResizeObserver(back).observe(document.body);
   ["wheel","touchmove","keydown","pointerdown"].forEach(k=>addEventListener(k,()=>{to=null},{passive:true}));  // (the jump's own tap sets it after)
   nav.addEventListener("click",e=>{const a=e.target.closest("a");if(!a)return;const t=document.getElementById(a.hash.slice(1));if(!t)return;e.preventDefault();
-    const body=t.querySelector(":scope>.body"),hd=t.querySelector(":scope>.hd");if(body&&body.hidden&&hd)hd.click();t.scrollIntoView({block:"start",behavior:smooth()});to=t;until=Date.now()+4000})})();
+    const up=t.closest(".body");if(up&&up.hidden)up.parentElement.querySelector(":scope>.hd").click();  // 1.155.57 (an outside audit, 12-30: P2-13): 价格档位 / 开始小时 stand in 按市场 — folded, the tap did nothing
+    const body=t.querySelector(":scope>.body"),hd=t.querySelector(":scope>.hd");if(body&&body.hidden&&hd)hd.click();ours=true;t.scrollIntoView({block:"start",behavior:smooth()});to=t;until=Date.now()+4000})})();
 // ...the date bar stuck at the top of a wide screen: its note folded, a shade under it; the room it takes kept for the jumps (--rbh)
 (()=>{const rb=document.getElementById("rangebar"),s=document.getElementById("rbsent");if(!rb||!s)return;
   const room=()=>document.documentElement.style.setProperty("--rbh",rb.offsetHeight+"px");room();addEventListener("resize",room);
@@ -23290,9 +23610,11 @@ window.addEventListener("resize",()=>exportFit());
 // not looked at. 1.155.25: read as the page is looked at (plan / back, by load) — the first read now, then by its own timer when a
 // newer body can be had; and at once, when one can, as the tab is shown again, the window focused, the device back online or the
 // page restored from the browser's history (always then: what it shows is as old as the visit it comes back from)
-load();
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")hidAt=Date.now();else{seenAt=Date.now();back()}});
-addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});
+lastShow();load();
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){hidAt=Date.now();lastKeep()}else{seenAt=Date.now();back()}});
+addEventListener("pagehide",lastKeep);
+addEventListener("pageshow",e=>{if(e.persisted){pageNew=true;seenAt=Date.now();back(true)}});
+addEventListener("storage",e=>{if(e.key==="jrnout"&&outHere())setTimeout(back,500)});  // 退出 in another tab (asked once that is done)
 addEventListener("focus",()=>{seenAt=Date.now();back()});
 addEventListener("online",()=>back());
 ["pointerdown","pointermove","keydown","scroll","touchstart"].forEach(t=>addEventListener(t,()=>{const idle=Date.now()-seenAt>IDLE_MS;seenAt=Date.now();if(idle)back()},{passive:true,capture:true}));
@@ -23312,7 +23634,7 @@ CONTROL_PAGE = r"""<!doctype html>
 <style>
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on its tint (已保存, 运行中) was 3.0:1,
    the stale line's red on its tint 3.8:1, white on 急停's red 4.4:1 (AA asks 4.5:1) */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -23407,6 +23729,8 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px;box-sha
    sentence, the cards changed here marked, a number's own value typed beside its presets; the live rows' buttons wrap beside their label */
 .rb{display:flex;flex-wrap:wrap;gap:8px;flex:1;min-width:0}.row>.lbl{align-self:flex-start;padding-top:7px}
 #keyedit{display:none;justify-self:start}#keycard.keyok:not(.edit) #keyedit{display:inline-flex}#keycard.keyok:not(.edit) #key{display:none}  /* 1.155.29: the field behind 更换口令 */
+#keyout,#keyoutall{display:none;justify-self:start}#keycard.keyok.device:not(.edit) #keyout,#keycard.keyok.many:not(.edit) #keyoutall{display:inline-flex}#keycard.keyok.device:not(.edit) #keyedit{display:none}  /* 1.155.58 */
+#keycard .lnk{font-size:13px;margin-left:-8px;align-items:center}#keycard.keyok:not(.edit) .f label{margin:0;padding:0;line-height:20px}
 #keycard.keyok:not(.edit) .f{display:flex;align-items:center;flex-wrap:wrap;gap:2px 12px;margin:2px 0}  /* (…on the line of 控制口令 ✓, a phone's too) */
 #keycard.keyok{padding:8px 16px}#keycard.keyok small,#keycard.keyok #authnote{display:none}#keycard .ok{display:none;color:var(--down);font-size:13px;margin-left:6px}#keycard.keyok .ok{display:inline}
 .setnav{position:sticky;top:var(--barh,44px);z-index:4;background:var(--card);margin:6px -16px 0;padding:8px 16px 4px;border-bottom:1px solid var(--line)}
@@ -23520,7 +23844,7 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button type="button" id="theme" title="切换主题">◐ 自动</button><button id="reload">刷新</button></div></header>
 <div class="bar" id="bar"><span class="mut">加载中…</span></div><div id="stale" hidden></div><div id="safebar" role="alert" hidden></div>
 <nav class="jump acct" id="jump" aria-label="跳到"><a href="#exbox">待处理</a><a href="#posbox" id="jpos">Predict 持仓</a><a href="#errbox" id="jerr">最近错误</a><a href="#recbox">订单与持仓</a><a href="#checksbox">挂单检查</a><a href="#quick">常用开关</a><a href="#cardlines" id="jcl">每张卡止损线</a><a href="#settings">参数设置</a></nav>
-<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok">✓ 口令正确</span></span></label><button type="button" class="lnk" id="keyedit">更换口令</button><input type="password" id="key" autocomplete="off" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></div><p class="mut" id="authnote"></p></section>
+<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok" id="keysaid">✓ 口令正确</span></span></label><script>try{if(localStorage.getItem("ctldev")==="1"){document.getElementById("keycard").classList.add("keyok","device");document.getElementById("keysaid").textContent="✓ 这台设备已记住"}}catch(e){}</script><button type="button" class="lnk" id="keyedit">更换口令</button><button type="button" class="lnk" id="keyout" aria-label="退出这台设备">退出</button><button type="button" class="lnk" id="keyoutall">全部设备退出</button><input type="password" id="key" autocomplete="current-password" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember" checked> 在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）</label></small></div><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
 <div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off" disabled>off 只记账</button><button data-mode="pause" disabled>pause 登录不开仓</button><button data-mode="on" disabled>on 真实下单</button></div></div>
@@ -23555,11 +23879,20 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): this device remembered — the odds page's words on it. ``device``: the last answer
+// came by the browser's own mark, no key in the page at all; ``noMark``: answers to a key sent with the box ticked that came without
+// it (the first always does: it brings the mark) — from the second on the browser keeps none, and the card says so
+let device=false,noMark=0;
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+function keyAsks(){try{return sessionStorage.getItem("ctlkeep")==="1"}catch(e){return false}}
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}  // (退出 in any tab of this browser: the odds page's words)
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+function keyHeads(k){return k?{"X-Control-Key":k,...(keyAsks()?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
 function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
 let data=null,busy="",folded=false,detailOpen={},checksFolded=false;  // (busy: the name of the ordinary action in flight, 1.154.89)
+let busyOf=null,busyKey="";  // (1.155.57: ...what was sent, and the chip it was tapped on: tapOne)
 // 1.154.88: the settings a group at a time (setTab, remembered), or what a search finds (setQ); hints folded unless opened (one card's, or all)
 let setTab="",setQ="",hintsAll=false;const openHints=new Set();
 const qNorm=x=>String(x||"").toLowerCase().replace(/\s+/g,"");  // (1.155.29: a search without the spaces — "BTC 5分" finds "BTC 5 分钟")
@@ -23577,14 +23910,34 @@ const MAKER_MODES=new Set(["SIM_MAKER_AFTER_HOURS_CENTS","SIM_MAKER_DEEP_CENTS"]
 // 1.154.89 (an outside audit, 11-29: UI-P0-02): the key the requests carry is the one submitted (Enter, leaving the field: its change),
 // never one half typed — that went out with the five-second poll, each try counted towards the five that lock this address out for
 // ten minutes. The field's own value is only what is being typed
-let key="";try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;$("remember").checked=true;key=k.trim()}}catch(e){}
-function keep(){try{if($("remember").checked)sessionStorage.setItem("ctlkey",key);else sessionStorage.removeItem("ctlkey")}catch(e){}}
+// (keyAt: when it was submitted — 退出 in another tab since then lets it go: keyLate)
+let key="",keyAt=0;$("remember").checked=keyKeep();try{const k=sessionStorage.getItem("ctlkey");keyAt=Number(sessionStorage.getItem("ctlkeyat"));if(k){$("key").value=k;key=k.trim();keyLate()}}catch(e){}
+function keep(){const on=$("remember").checked;keyKeep(on);noMark=0;try{if(on&&key){sessionStorage.setItem("ctlkey",key);sessionStorage.setItem("ctlkeep","1");sessionStorage.setItem("ctlkeyat",keyAt)}else{keyDrop();if(!on)sessionStorage.removeItem("jrnlast")}}catch(e){}}
+function keyGo(){key="";if(document.activeElement!==$("key"))$("key").value="";keyDrop()}
+function keyLate(){if(key&&outAt()>keyAt)keyGo()}
+// (1.155.58: an answer to a request sent with ``k`` — by the device's mark: the key typed is let go, unless another was typed since)
+function tookKey(r,k){let d=false;try{d=r.headers.get("X-Control-Device")==="1"}catch(e){}
+  if(!d){noMark=k&&k===key&&r.ok&&keyAsks()?noMark+1:0;if(noMark===1)again=true}  // (its next request says whether this browser keeps the mark: asked at once)
+  else if(k&&k===key)keyGo();
+  if(d!==device)try{localStorage.setItem("ctldev",d?"1":"0")}catch(e){}device=d}
+// (...and a device remembered last time: its card as such from the start — the empty field stood there until the first answer, as if asking. By the
+// script beside its label: the page shows as it comes, this one stands at its end — a slow network's phone showed the field meanwhile)
+async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;let sent=false;
+  // (noted for this browser's other tabs as it goes out — its answer may be lost — and again once it is through: they hide what they show, and ask)
+  const note=()=>{sent=true;try{sessionStorage.removeItem("jrnlast");localStorage.setItem("jrnout",Date.now())}catch(e){}};
+  const done=await askAct({action:all?"devices_forget":"device_forget"},all?"记住过口令的设备（现在 "+n+" 台"+(device?"，包括这台":"")+"）都要重新输入口令。机器人照常运行，不受影响。\n如果口令已经被别人知道，光退出不够：要在 Railway 把 WEB_CONTROL_KEY 换成新的。"
+    :"这台设备再打开控制台和复盘页，都要重新输入口令。机器人照常运行，不受影响。",{title:t+"？",ok:"退出",label:t,onSend:note,onOk:keyGo});
+  if(sent)note();return done}
+// 退出 in another tab of this browser: this one shows nothing any more either, and asks (its own review: it stood as it was until its next read, the
+// browser's Back brought it whole)
+function outHere(){keyLate();if(gone||!data||outAt()<=okMs)return;data=null;device=false;lockView(true,"这台设备已退出，正在核对…");showStale()}
 let keyBad=false;  // the poll stops re-sending a key the server refused: five tries lock the client out for ten minutes
-function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
+function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyAt=Math.max(Date.now(),outAt()+1);keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
 $("remember").addEventListener("change",keep);$("key").addEventListener("change",()=>commitKey());
 $("key").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commitKey(true)}});
 // 1.155.29 (an outside UX audit, 12-17): the key taken, the card one line — the field (72 px; a quarter of a phone held sideways) behind 更换口令
 $("keyedit").addEventListener("click",()=>{$("keycard").classList.add("edit");$("key").focus()});
+$("keyout").addEventListener("click",()=>signOut(false));$("keyoutall").addEventListener("click",()=>signOut(true));
 $("key").addEventListener("blur",()=>setTimeout(()=>{if(document.activeElement!==$("key"))$("keycard").classList.remove("edit")},300));
 // 1.154.89 (an outside audit, 11-29: A06, UI-P1-03): a failure stays until closed (it went in 7 s, its lines run together, nothing read
 // out); its lines kept, a long one scrolls; a success (or a note: "info") read out as a status and gone after a few seconds, a failure as an alert
@@ -23603,7 +23956,7 @@ let theme=readTheme();
 function applyTheme(){const r=document.documentElement;if(theme==="auto")delete r.dataset.theme;else r.dataset.theme=theme;
   const b=$("theme");b.textContent=THEMES[theme][0]+" "+THEMES[theme][1];b.title="主题："+THEMES[theme][1]+"（点击切换：自动 → 浅色 → 深色）"}
 $("theme").addEventListener("click",()=>{const ks=Object.keys(THEMES);theme=ks[(ks.indexOf(theme)+1)%ks.length];try{localStorage.setItem("theme",JSON.stringify(theme))}catch(e){}applyTheme()});applyTheme();
-addEventListener("storage",e=>{if(e.key==="theme"){theme=readTheme();applyTheme()}});
+addEventListener("storage",e=>{if(e.key==="theme"){theme=readTheme();applyTheme()}if(e.key==="jrnout"){outHere();setTimeout(()=>{if(canPoll()&&document.visibilityState==="visible")load(true)},500)}});
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the console's questions asked in the page, not with confirm() / prompt() — some in-app
 // browsers (Telegram's, where this page is mostly opened) show neither. A promise: true (the text typed, with o.input) for the OK button,
 // false (null) for 取消 or Esc; 取消 has the focus first (the field, with o.input), Tab stays in the box, the page behind it is inert, the
@@ -23637,22 +23990,23 @@ const READ={ms:15000,staleS:20};  // a read's deadline; figures this old are sai
 function canPoll(){return !keyBad&&!gone&&Date.now()>=lockUntil}
 function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)again=true;return loading}
   loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
-async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
+async function read(){keyLate();const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
   try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal}).catch(noNet);keepTrust(r);
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
     if(r.status===404){const e=await oops(r);if(e.down)throw e;if(kg!==keyGen)return false;  // (1.155.48: the proxy's, while the bot restarts)
       gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
-    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
+    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;device=false;refused(r.status,j.message,k);return false}
     if(!r.ok)throw await oops(r);
-    const j=await r.json();if(kg!==keyGen)return false;
+    const j=await r.json();if(kg!==keyGen)return false;if(outAt()>from){again=true;return false}tookKey(r,k);  // (signed out since it was asked)
     if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
     data=j;keyBad=false;failMsg="";failSoft=false;downAt=0;okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
   catch(e){if(kg!==keyGen)return false;failMsg=(e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e))+downFor(e);failSoft=!!e.starting;
     $("meta").textContent=(failSoft?"⏳ ":"加载失败：")+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
   finally{clearTimeout(timer);if(ctlRead===ctl)ctlRead=null}}
 function lockFor(msg){const s=/(\d+)\s*秒后再试/.exec(msg||"");lockUntil=Date.now()+(s?Number(s[1]):60)*1000;lockMsg=(msg||"").split("，")[0]||"口令错误次数过多"}
-function refused(st,msg,k){data=null;if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
+function refused(st,msg,k){data=null;try{localStorage.setItem("ctldev","0")}catch(e){}  // (1.155.58: a mark that ended — the card is not to open as 已记住 next time)
+  if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
   $("meta").textContent=(msg||("HTTP "+st))+"｜账户、订单与设置只在口令正确时显示"+(k&&st===403?"｜改一下口令再按回车，或点“刷新”再试":"");
   lockView(true);$("authnote").textContent=st===429?"":(msg||"")+(k&&st===403?"：输入正确的口令后按回车（错 5 次会锁 10 分钟）":"");showStale()}
 // 1.155.10 (outside audits, 12-04: B P2-13): the console's times in Beijing time, as the review page's (they were the device's)
@@ -23685,48 +24039,96 @@ const ACT_NAMES={pause:"暂停开新仓",resume:"恢复",stop:"紧急停止",tes
   set:"保存设置",preset:"套用搭配",reset:"清除全部设置",release:"释放额度"};
 function actName(b){return b.action==="cancel"?(b.id==="all"?"撤掉本策略挂单":b.id==="account"?"撤掉账户全部挂单":"撤单 #"+b.id):ACT_NAMES[b.action]||b.action}
 const pressed={b:null,at:0};  // (1.155.27, A4: the button last pressed — act marks it while its action runs)
-document.addEventListener("pointerdown",e=>{const b=e.target&&e.target.closest&&e.target.closest("button");if(b){pressed.b=b;pressed.at=Date.now()}},true);
+// 1.155.57 (its own review): a control held down while an answer or a read is drawn was drawn anew under the finger, and the browser gives such
+// a tap to no one — nothing sent, nothing said. The page waits for the click (letGo: 0.4 s after the finger is up, 1.5 s in all, at the most);
+// ``owed``: what is to be drawn then (1 the settings, 2 the page). ``spot``: what was touched last among the settings (spotMark)
+const spot={x:null,at:0};let down=false,downT=0,owed=0;
+function letGo(){clearTimeout(downT);if(!down)return;down=false;const n=owed;owed=0;
+  if(n&&data&&!(busyOf&&busyOf.action==="set")){if(n===2)render();else drawSet()}}  // (a save under way: its answer draws)
+function holdDraw(n){if(down)owed=Math.max(owed,n);return down}
+document.addEventListener("pointerdown",e=>{const t=e.target&&e.target.closest?e.target:null,b=t&&t.closest("button"),x=t&&t.closest("button,summary,select,input,textarea,label,a");
+  if(b){pressed.b=b;pressed.at=Date.now()}
+  if(!t||!t.closest(".dlg,#toast")){spot.x=x&&$("cards").contains(x)?x:null;spot.at=Date.now()}
+  if(x){down=true;clearTimeout(downT);downT=setTimeout(letGo,1500)}},true);
+document.addEventListener("pointerup",()=>{if(down){clearTimeout(downT);downT=setTimeout(letGo,400)}},true);
+document.addEventListener("pointercancel",letGo,true);
+// (after the click's own handlers — and dropped by the next press: on a phone busy drawing, two taps are handled one right after the other,
+// before any timer, and the first one's letting go let the second go too)
+document.addEventListener("click",()=>{if(down){clearTimeout(downT);downT=setTimeout(letGo,0)}},true);
 document.addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&document.activeElement&&document.activeElement.tagName==="BUTTON"){pressed.b=document.activeElement;pressed.at=Date.now()}},true);
-function canAct(name,urgent){
+// 1.155.57 (its own review): one chip or quick switch tapped. Twice by accident (a double tap: the second 0.2–0.45 s later, the first one
+// saved by then) undid itself: within half a second it is one tap. Tapped while a save is under way, it was refused, and the words went with
+// that save's answer a moment later: it waits its turn, and is carried out from the settings as they stand then (``run``, given its button) —
+// or named with the answer, when the save before it did not go through (act)
+const tapped={k:"",at:0},turns=[],missed=[];
+function twice(k){const t=Date.now(),yes=tapped.k===k&&t-tapped.at<500;tapped.k=k;tapped.at=t;return yes}
+function tapOne(k,name,b,run){if(twice(k))return;
+  if(!busyOf||busyOf.action!=="set")return run(b);
+  if(k===busyKey||turns.some(t=>t.k===k))return toast("“"+name+"”正在保存，等它返回","info");
+  const sig=focusSig(b);b.classList.add("doing");
+  turns.push({name,k,b,run:()=>{b.classList.remove("doing");run([...document.querySelectorAll("button")].find(y=>focusSig(y)===sig)||null)}});
+  toast("“"+name+"”排在后面：前一个保存完就轮到它","info")}
+function nextTurn(){while(turns.length&&!busy)turns.shift().run()}
+function canAct(name,urgent,more){  // (more: what to call it once the action under way has answered, when that is why it is refused)
   if(gone){toast("页面链接已失效：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false);return false}
   if(!data){toast("还没有读到账户状态：等页面读到数据再操作",false);return false}
-  if(!key){toast("请先输入控制口令（输完按回车）",false);return false}
+  if(!key&&!device){toast("请先输入控制口令（输完按回车）",false);return false}
   if(keyBad){toast("口令被拒绝：请重新输入口令后按回车",false);return false}
   if(Date.now()<lockUntil){toast(lockMsg+"：还要等 "+Math.ceil((lockUntil-Date.now())/1000)+" 秒才能操作",false);return false}
   if(urgent){if(stopping){toast("紧急停止正在执行，等它返回（不会重复发送）","info");return false}return true}
-  if(busy){toast("正在执行“"+busy+"”，请稍候再"+name+"（紧急停止随时可用）","info");return false}
+  if(busy){toast("正在执行“"+busy+"”，请稍候再"+name+"（紧急停止随时可用）","info");if(!missed.includes(more||name))missed.push(more||name);return false}
   return true}
 async function askAct(body,q,o){o=o||{};if(!canAct(o.label||actName(body),o.urgent))return false;
   // 1.155.29 (an outside UX audit, 12-17): the button pressed for it taken before the question — by the time act looked, the question's own
   // 确定 was the last pressed (and gone from the page): 领取已结算, 撤单, 暂停 / 恢复, 切换模式 never showed that they ran
   if(!o.btn&&pressed.b&&Date.now()-pressed.at<1500&&document.contains(pressed.b))o.btn=pressed.b;
   if(q&&!await ask(q,o))return false;return act(body,o.urgent,o)}
-async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!canAct(name,urgent))return false;
-  if(urgent)stopping=true;else busy=name;
+async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
+  if(!canAct(name,urgent,o.label||(body.action==="set"?"改"+Object.keys(body.values||{}).slice(0,2).map(k=>settingOf(k).label).join("、"):"")))return false;
+  if(urgent)stopping=true;else{busy=name;busyOf=body;busyKey=o.k||""}
   const was=data.live||{},ms=SLOW.has(body.action)?ACT_MS.slow:ACT_MS.plain,ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
   // 1.155.27 (the seventh outside audit, A4): the button pressed for it says it runs (dimmed, "…") till the answer, and a slow one
   // (the chain's, the account's: up to 90 s) says so at once — it stood as it was, nothing said, and was pressed again. 急停 aside
   const btn=urgent?null:o.btn?(document.contains(o.btn)&&!o.btn.disabled?o.btn:null):pressed.b&&Date.now()-pressed.at<1500&&document.contains(pressed.b)&&!pressed.b.disabled?pressed.b:null;
   if(btn){btn.classList.add("doing");btn.setAttribute("aria-busy","true");btn.disabled=true}
   if(!urgent&&SLOW.has(body.action))toast("正在执行“"+name+"”……（最多等 "+ms/1000+" 秒；紧急停止随时可用）","info",true);
+  // 1.155.57 (its own review): what was tapped meanwhile and not carried out, named with the answer (``good``: those that wait have their turn)
+  const left=good=>{if(urgent)return"";const l=missed.splice(0);if(!good)turns.splice(0).forEach(t=>{t.b.classList.remove("doing");l.push(t.name)});return l.length?"\n“"+l.join("”、“")+"”没有执行：要的话再点一次":""};
   let ok=false,lost="",reload=false;
+  if(o.onSend)o.onSend();
   try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null,t="";try{t=await r.text();j=JSON.parse(t)}catch(e){}
-    if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
-      toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
-    else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
-    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次",false);  // (1.155.48: turned away at the door — never sent again by itself)
-    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&o.onOk)o.onOk();toast(j.message||("HTTP "+r.status),ok)}
+    if(device&&r.status===200)tookKey(r,"");  // (1.155.58: signed out by it — the read that follows asks for the key)
+    if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else if(key)keyBad=true;else device=false;  // nothing done: the same key is not sent again
+      toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":"")+left(false),false);showStale()}
+    else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接"+left(false),false)}
+    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次"+left(false),false);  // (1.155.48: turned away at the door — never sent again by itself)
+    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&body.action==="set")took(body.values,j.inforce);if(ok&&o.onOk)o.onOk();if(ok&&body.action==="set")drawSet();
+      toast((j.message||("HTTP "+r.status))+left(ok),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
-  finally{clearTimeout(timer);if(urgent)stopping=false;else busy="";if(btn){btn.classList.remove("doing");btn.removeAttribute("aria-busy");btn.disabled=false}}
+  finally{clearTimeout(timer);if(urgent)stopping=false;else{busy=busyKey="";busyOf=null}if(btn){btn.classList.remove("doing");btn.removeAttribute("aria-busy");btn.disabled=false}}
   actGen++;
-  if(lost){toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();
+  if(lost){const more=left(false);toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();
     // 1.155.10 (outside audits, 12-04: B P2-14): the state read shows the values saved — the draft goes as a saved one's does (it stayed 未保存 beside 已保存)
-    if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();renderSettings()}
-    toast(verify(body,name,fresh,was),false)}
-  else if(reload)load(true);
+    if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();drawSet()}
+    toast(verify(body,name,fresh,was)+more,false)}
+  else if(reload){if(!urgent)nextTurn();if(urgent||!busy)load(true);  // (one that waited is under way now: the read follows the last)
+    // (1.155.57: a loss line raised lifts its stop at the bot's next look, within half a second: read once more after it — the page said 已停 for up to 20 s)
+    if(ok&&Object.keys(body.values||{}).some(k=>k.endsWith("_LOSS_USD")))setTimeout(()=>{if(canPoll())load(true)},1200)}
   return ok}
+// 1.155.57 (an outside audit, 12-30: P2-01): the values a save was answered 已保存 for put into the page's data, and the settings drawn with them,
+// before the read that follows: until it came (a second on a phone) the next tap went by the values before, and a preset tapped back was taken
+// for the one in force. The read brings the server's own writing of them, and what follows from them. (Its own review: that it is saved with
+// them — 已保存 and 恢复环境变量 came with the read, a line that pushed the cards below down under the next tap; ``restored``: what stood
+// before the first save is the environment's; a card's own no longer goes by every card's: inforce. 1.155.58: the answer brings what holds now
+// for every card's own left at 0 / empty — ``inforce``, by setting: one set back to 0 or to the environment's read 当前 0 秒 until the read
+// that follows, and with every card's value changed the cards that follow it read the one before)
+function took(values,inforce){const R=data?data.restored=data.restored||{}:{};Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(!s)return;
+  const t=v===null?backTo(s):String(v);if(v===null)delete R[k];else if(!s.saved&&!s.overridden&&!(k in R)&&t!==s.value)R[k]=s.value;
+  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env)});
+  ((data&&data.settings)||[]).forEach(s=>{const f=(inforce||{})[s.key];if(f)s.inforce=f;else delete s.inforce})}
+function drawSet(){if(!data||holdDraw(1))return;const m=focusMark(),sm=spotMark();renderSettings();renderQuick();renderPresets();spotBack(sm);focusBack(m)}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
   if(a!==""&&c!==""&&!isNaN(Number(a))&&!isNaN(Number(c)))return Number(a)===Number(c);
@@ -23785,17 +24187,29 @@ function focusSig(x){const set=x.parentElement&&x.parentElement.closest("[data-k
 function focusMark(){const a=document.activeElement;if(!a||a===document.body||!a.closest)return null;const box=a.closest("[id]");return box?{a,box:box.id,sig:focusSig(a)}:null}
 function focusBack(m,force){const a=document.activeElement;if(!m||(!force&&a&&a!==document.body))return;
   const box=$(m.box),x=m.a.isConnected?m.a:box?[...box.querySelectorAll(m.a.tagName)].find(y=>focusSig(y)===m.sig):null;if(x&&!x.disabled&&x!==a)x.focus({preventScroll:true})}
+// 1.155.57 (its own review): what was touched last among the settings (10 s) keeps its place on the screen when they are drawn anew. The first
+// card switched off writes the list out — 当前 all, then 28 names: 83 px more over the chips on a phone — and the next tap, aimed at a chip
+// where it had stood, hit another card's: that one was switched off. Its card, once it is not there any more
+function spotMark(){const x=spot.x;if(!x||Date.now()-spot.at>1e4||!$("cards").contains(x))return null;
+  const r=x.getBoundingClientRect(),c=x.closest(".set");if(r.bottom<=0||r.top>=innerHeight)return null;  // (scrolled away since)
+  return {tag:x.tagName,sig:focusSig(x),y:r.top,key:c?c.dataset.key:null,cy:c?c.getBoundingClientRect().top:0}}
+function spotBack(m){if(!m)return;const box=$("cards"),seen=y=>y&&y.getClientRects().length>0;
+  const x=box.contains(spot.x)?spot.x:[...box.querySelectorAll(m.tag)].find(y=>focusSig(y)===m.sig);if(x)spot.x=x;
+  const on=seen(x)?x:m.key===null?null:[...box.querySelectorAll(".set")].find(y=>y.dataset.key===m.key);if(!seen(on))return;
+  const d=on.getBoundingClientRect().top-(on===x?m.y:m.cy);if(Math.abs(d)>=1)scrollBy(0,d)}
 // 1.155.27 (the seventh outside audit): the poll draws the settings and the records again only when what they show changed — their own
 // parts of the answer (setSig, recSig: taken when they are drawn). Every 5 s every setting's card and every record's row (690 of them where
 // measured: 0.11–0.15 s) were built anew for the same figures; a click, a tab, a search draws them at once, as before
 let setSig="",recSig="";
 const setSigNow=()=>JSON.stringify([data.settings,data.card_lines,data.catalog,data.enabled,data.preopen&&data.preopen.card_day,data.own_groups]);
 const recSigNow=()=>JSON.stringify([data.records,data.records_older,data.records_cap,!!data.live,data.enabled]);
-function render(){const fm=focusMark();
+function render(){if(holdDraw(2))return;const fm=focusMark(),sm=spotMark();
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("safebar").textContent=data.safe||"";$("safebar").hidden=!data.safe;  // 1.155.44
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
-  $("keycard").classList.toggle("keyok",!!data.enabled&&!!key);  // (1.154.88: the key taken — the card shrinks to its field)
+  $("keycard").classList.toggle("keyok",!!data.enabled&&(!!key||device));  // (1.154.88: the key taken — the card shrinks to its field)
+  $("keycard").classList.toggle("device",device);$("keycard").classList.toggle("many",device||data.devices>0);  // 1.155.58
+  $("keysaid").textContent=device?"✓ 这台设备已记住":noMark>1?"✓ 口令正确（这个浏览器不保存登录，重新打开还要再输）":"✓ 口令正确";
   const L=data.live;
   const liveOn=!!L&&L.mode!=="off";
   // 1.150.0: a pause and today's loss stop side by side — the pause alone was shown, and 恢复, clicked to end it, lifts the stop as well
@@ -23814,7 +24228,7 @@ function render(){const fm=focusMark();
   renderChecks();renderChecksFold();
   $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";$("jpos").hidden=$("jerr").hidden=!L;
   if(L){renderPositions(L);$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
-  focusBack(fm)}
+  spotBack(sm);focusBack(fm)}
 // 挂单检查: a market a row — a card a market on a narrow screen, each cell named (1.154.89, R03: the table was 720 px in a 582 px column)
 const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂单","吃单"];
 function renderChecks(){const cb=$("checks");cb.replaceChildren();
@@ -23889,15 +24303,36 @@ function capOf(s,v){return s.captions&&s.captions[v]?"（"+s.captions[v]+"）":"
 function sayValue(s,v){return s.kind==="number"?fmt(s,v)+capOf(s,v):s.none&&v===s.none?(s.nonecap||"无（一键全关）"):v===""?(s.empty||"空"):v==="none"&&(s.captions||{}).none||v+capOf(s,v)}
 function askValue(s,v){return s.zero&&v==="0"?fmt(s,v)+"（"+s.zero+"）":s.kind==="cardline"&&v!=="off"?fmt(s,v):sayValue(s,v)}  // in a question: a zero with what it means, as the preset buttons say it — $0（不设）
 function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.map(o=>o[0]):s.value.split(",")):[s.value])}
-function pick(s,v){
-  if(s.key==="LIVE")return data.live?switchMode(v):act({action:"set",values:{LIVE:v}});
-  if(s.kind==="multi"){const sel=selected(s);if(sel.has(v)){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
-    const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none}})}
+// 1.155.57 (an outside audit, 12-30: P2-01): a list of cards or markets is saved whole. The list a card was drawn with stood in its taps: a
+// second chip tapped before the page was drawn again (the read after the first save under way; or, on Safari and in Telegram's browser on an
+// iPhone, for as long as a number field above kept the focus) sent the list without the first one's change — ETH switched off, then BNB:
+// ETH was on again, its orders with it. A tap now goes by the list as it stands (settingOf; listNow for a market list) and changes the one
+// chip it was made on — lit: off, not lit: on (``lit``: as it was drawn) — and brings the list it started from (``was``), which the server
+// compares with its own (control_moved): one changed elsewhere meanwhile is not overwritten
+function listNow(key){const v=String(settingOf(key).value||"");return new Set(v?v.split(","):[])}
+// the markets such a list is chosen from, as the settings stand: [a kind, its name, its markets] — all but those left out (SIM_SKIP), where it names those a mode is for
+function listed(spec){const mk={options:[],value:"",...settingOf("SIM_MARKETS")},kinds=selected(mk),skip=listNow("SIM_SKIP");
+  return mk.options.filter(([k])=>kinds.has(k)&&(!spec.kinds||spec.kinds.includes(k)))
+    .map(([k,name])=>[k,name,(data.catalog||[]).filter(x=>x.kind===k&&(spec.mode==="exclude"||!skip.has(String(x.key).toUpperCase())))])}
+function listedKeys(spec){return new Set(listed(spec).flatMap(([,,its])=>its.map(x=>String(x.key).toUpperCase())))}
+function pick(drawn,v,lit,b){
+  if(drawn.key==="LIVE")return data.live?switchMode(v):act({action:"set",values:{LIVE:v}});
+  const s=settingOf(drawn.key),multi=s.kind==="multi",k=s.key+"|"+v,run=x=>pickNow(s.key,v,lit,x,k);
+  if(!multi&&busyOf&&busyOf.values&&s.key in busyOf.values)lit=false;  // (another value of its being saved: back to the one still drawn lit)
+  if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){tapped.k=k;return run(b)}  // (asked first: never one that waits)
+  if(!b)return run();  // (not by a button)
+  tapOne(k,multi?b.textContent:s.label+"："+b.textContent,b,run)}
+function pickNow(key,v,lit,b,k){const s=settingOf(key);
+  if(s.kind==="multi"){const sel=selected(s);if(lit!==sel.has(v)){renderSettings(true);return}  // (so already: only drawn anew)
+    if(lit){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
+    const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));
+    return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none},was:{[s.key]:s.value}},false,{btn:b,k})}
+  if(lit&&v!==s.value){renderSettings(true);return}  // (1.155.57, its own review: drawn in force, changed elsewhere since — the old value was saved over the new one)
   // (1.155.27, the seventh outside audit B4: a draft typed, a preset picked — saved, the draft and its 未保存 stood beside it)
   const n=(drafts[s.key]||{}).n;
   // (1.155.29, an outside UX audit: the preset in force picked over a draft — nothing to save, and the draft stood with its 未保存: dropped)
   if(v===s.value){if(drafts[s.key]){delete drafts[s.key];renderSettings(true)}return}
-  const body={action:"set",values:{[s.key]:v}},o={onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
+  const body={action:"set",values:{[s.key]:v}},o={btn:b,k,onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
   // 1.155.45: 开盘前预挂's and 规则吃单's 开 started real orders at one tap: asked first. Off (and paper) at once, as before — nothing stands
   // before a stop; no question either where it starts nothing: no real trading here, or the safe mode (the server refuses, and says why)
   if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){const name="开启“"+s.label.split("（")[0]+"”";
@@ -23931,11 +24366,12 @@ function card(s){
   const now=el("span","now");now.append("当前 ",shown,inf?"（"+inf.of+"） ":" ");
   now.append(s.saved||s.overridden?el("span","badge saved","已保存"):el("span","badge",s.env?"环境变量 "+s.env:"默认值"));
   if(MAKER_MODES.has(s.key)&&s.value!=="0"&&(data.settings.find(x=>x.key==="SIM_WAYS")||{}).value==="taker")now.append(" ",el("span","badge warn","挂单没开，不生效"));
+  if(s.key==="SIM_LATE_EDGE_CENTS"&&s.value!=="0"&&settingOf("SIM_LATE_MINUTES").value==="0")now.append(" ",el("span","badge warn","分钟数是 0，不生效"));  // 1.155.57
   t.append(now);c.append(t);
   c.append(hintEl(s));
   const sel=selected(s),o=el("div","opts");
   (s.kind==="number"||s.kind==="text"?s.presets.map(v=>[v,v===""?(s.empty||"清空"):fmt(s,v)+(s.zero&&v==="0"?"（"+s.zero+"）":"")+capOf(s,v)]):s.options).forEach(([v,cap])=>{
-    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v));o.append(b)});
+    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v,sel.has(v),b));o.append(b)});
   c.append(o);
   if(s.kind==="multi"&&s.none){const a=el("div","opts");  // 1.136.0: every card on or off in one click (none = no card, the mode stays on)
     const on=el("button","opt","一键全开");on.disabled=!data.enabled||s.value==="all";on.addEventListener("click",()=>act({action:"set",values:{[s.key]:"all"}}));
@@ -23945,29 +24381,29 @@ function card(s){
     a.append(on,off);c.append(a)}
   const spec=DETAIL[s.key];
   if(spec){const open=!!detailOpen[s.key];const val=((data.settings.find(x=>x.key===spec.key)||{}).value||"");const list=new Set(val?val.split(","):[]);
-    const mk=data.settings.find(x=>x.key==="SIM_MARKETS")||{options:[],value:""};const kinds=selected(mk);
-    const skipv=((data.settings.find(x=>x.key==="SIM_SKIP")||{}).value||"");const skip=new Set(skipv?skipv.split(","):[]);
     const d=el("div","detail");const count=spec.mode==="exclude"?"已排除 "+list.size+" 个":(list.size?"只做 "+list.size+" 个":"全部市场");
     const tg=el("button","lnk",(open?"收起详细选项":"展开详细选项")+"（按市场逐个选，"+count+"）");
     tg.addEventListener("click",()=>{detailOpen[s.key]=!open;try{localStorage.setItem("ctldetail",JSON.stringify(detailOpen))}catch(e){}renderSettings()});d.append(tg);
-    if(open){const save=next=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")}});
-      const groups=mk.options.filter(([k])=>kinds.has(k)&&(!spec.kinds||spec.kinds.includes(k)));
-      const items=k=>(data.catalog||[]).filter(x=>x.kind===k&&(spec.mode==="exclude"||!skip.has(String(x.key).toUpperCase())));
-      const all=new Set(groups.flatMap(([k])=>items(k).map(x=>String(x.key).toUpperCase())));let any=false;
-      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";b.addEventListener("click",()=>{if(list.size)save(new Set())});row.append(b);d.append(row)}
+    if(open){const save=(next,b,K)=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")},was:{[spec.key]:settingOf(spec.key).value}},false,{btn:b,k:spec.key+"|"+K});  // (1.155.57: from the list as it stands, listNow)
+      const tap=(b,K,name,run)=>{b.dataset.k=K;b.addEventListener("click",()=>tapOne(spec.key+"|"+K,name,b,run))};
+      const all=listedKeys(spec);let any=false;
+      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";tap(b,"*","全部市场",x=>{if(listNow(spec.key).size)save(new Set(),x,"*")});row.append(b);d.append(row)}
       const ds=data.settings.find(x=>x.key===spec.key)||{};
       if(ds.overridden&&ds.env){const back=el("button","lnk","恢复环境变量（"+ds.env+"）");back.disabled=!data.enabled;back.addEventListener("click",()=>backAct(spec.key));d.append(back)}
-      groups.forEach(([k,name])=>{const its=items(k);if(!its.length)return;any=true;d.append(el("div","grp",name));const row=el("div","opts");
+      listed(spec).forEach(([k,name,its])=>{if(!its.length)return;any=true;d.append(el("div","grp",name));const row=el("div","opts");
         its.forEach(it=>{const K=String(it.key).toUpperCase();const on=spec.mode==="exclude"?!list.has(K):(!list.size||list.has(K));
           const b=el("button","opt"+(on?" sel":spec.mode==="exclude"?" off":""),it.name+(spec.mode==="exclude"&&!on?"（不做）":""));b.disabled=!data.enabled;b.title=it.key;
-          b.addEventListener("click",()=>{if(spec.mode==="exclude"){const next=new Set(list);if(on)next.add(K);else next.delete(K);save(next);return}
-            const cur=list.size?new Set(list):new Set(all);if(on)cur.delete(K);else cur.add(K);
+          tap(b,K,it.name,x=>{const next=listNow(spec.key);if(spec.mode==="exclude"){if(on)next.add(K);else next.delete(K);save(next,x,K);return}
+            const every=listedKeys(spec),cur=next.size?next:new Set(every);if(on)cur.delete(K);else cur.add(K);
             if(!cur.size){toast("至少保留一个市场；不想用这个模式就把它关掉",false);return}
-            save([...all].every(x=>cur.has(x))?new Set():cur)});row.append(b)});d.append(row)});
+            save([...every].every(y=>cur.has(y))?new Set():cur,x,K)});row.append(b)});d.append(row)});
       const extra=[...list].filter(k=>!all.has(k)).sort();
       if(extra.length){d.append(el("div","grp",spec.mode==="exclude"?"已排除、当前没列出的（点一下恢复）":"已选、当前没列出的（点一下去掉）"));const row=el("div","opts");
         extra.forEach(K=>{const b=el("button","opt"+(spec.mode==="exclude"?" off":" sel"),K+(spec.mode==="exclude"?"（不做）":""));b.disabled=!data.enabled;
-          b.addEventListener("click",()=>{const next=new Set(list);next.delete(K);save(next)});row.append(b)});d.append(row)}
+          tap(b,K,K,x=>{const next=listNow(spec.key);next.delete(K);
+            // (1.155.57, its own review: the last one taken off left the list empty — every market, where one was chosen)
+            if(spec.mode==="include"&&!next.size){toast("至少保留一个市场：要做全部市场就点“全部市场”，不想用这个模式就把它关掉",false);return}
+            save(next,x,K)});row.append(b)});d.append(row)}
       if(!any&&!extra.length)d.append(el("div","mut","所选类型下还没有可列出的市场（等卡片加载后再看）"))}
     c.append(d)}
   const cu=el("div","custom");
@@ -23990,7 +24426,7 @@ function card(s){
 // a row a card (data.card_lines: every card the mode can quote — the ones it quotes now listed, the rest folded below): its settled P&L
 // today (data.preopen.card_day), the line it is held to and whose, today's stop or how far it is from one, and its own line chosen from
 // a list (跟所有卡一样 / 不停这张卡 / a sum) or typed (自定义…), saved at once; cards ticked — or a group at a tap — set together
-let clPick=new Set(),clCustom=new Set(),clMore=false,clBulk={v:"0",t:""};try{clMore=localStorage.getItem("ctlclmore")==="1"}catch(e){}
+let clPick=new Set(),clCustom=new Set(),clMore=false,clKeep=false,clBulk={v:"0",t:""};try{clMore=localStorage.getItem("ctlclmore")==="1"}catch(e){}
 const CL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],CL_KEY="PREOPEN_CARD_MAX_DAILY_LOSS_USD";
 // 1.155.29 (an outside UX audit, 12-17): the note at the screen's bottom (cards ticked) not while the bar that sets them is on the screen —
 // the two said the same, one under the other
@@ -24009,12 +24445,14 @@ function cardLines(s){
   const mineOf=v=>v!=="off"&&Number(v)>0,lineOf=r=>{const v=own(r);return v==="off"?0:mineOf(v)?Number(v):gen};
   // (1.155.27, the seventh outside audit B1: the search box finds the rows by the card's name — every row stood there, the one asked
   // for often in the closed fold)
-  const q=qNorm(setQ),named=q?rows.filter(r=>qNorm(r.name).includes(q)):[],only=named.length?named:rows;
-  const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on);
+  // (1.155.57, its own review: a card ticked stays listed whatever is searched for next — the bulk set goes to every one ticked, and one
+  // ticked in the search before was set unseen)
+  const q=qNorm(setQ),named=q?rows.filter(r=>qNorm(r.name).includes(q)):[],only=named.length?rows.filter(r=>named.includes(r)||clPick.has(r.key)):rows;
+  const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on),also=named.length?only.length-named.length:0,hits=(named.length?named:rows).filter(r=>r.on);
   const box=el("div","cl");box.id="cardlines";
   const head=el("div","cl-head");head.append(el("b","","按市场设置"));
-  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
-  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张，":"")+on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
+  const nOwn=hits.filter(r=>mineOf(own(r))).length,nOff=hits.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
+  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张"+(also?"（勾着的另外 "+also+" 张也列着）":"")+"，":"")+hits.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
   box.append(head);
   box.append(el("div","cl-note","没单独设的卡用上面这条共用的线（"+(gen?cap(gen):"现在不设")+"）。"+(data.enabled?"每张卡可以选：跟所有卡、不停这张卡、一个金额，或“自定义…”自己填——选了马上生效；勾几张卡可以一起设。"
     :"输入控制口令后才能改。")));
@@ -24045,16 +24483,19 @@ function cardLines(s){
     ap.append(bs,bi,go);bk.append(ap);box.append(bk)}
   const list=el("div","cl-list");on.forEach(r=>list.append(row(r)));
   // (1.155.29, an outside UX audit: a search that found only cards not on said 预挂 had none on)
-  if(!on.length)list.append(el("div","cl-empty mut",named.length?"搜到的卡现在都没在挂：在下面“没在挂的卡”里，点亮之后才挂":"预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
+  if(!hits.length)list.prepend(el("div","cl-empty mut",named.length?"搜到的卡现在都没在挂：在下面“没在挂的卡”里，点亮之后才挂":"预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
   box.append(list);
-  if(rest.length){const auto=!!named.length,d=el("details","cl-more");d.open=clMore||auto;
+  // (1.155.57, an outside audit, 12-30: P1-10: open while a card in it is ticked — one ticked in a search's list was folded away with the search
+  // emptied, still ticked, and the bulk set changed it unseen. clKeep, its own review: one was ticked in it — the fold snapped shut with the
+  // last tick taken back, the row gone from under the finger: left open till it is closed by hand, or the page opened anew)
+  if(rest.length){const auto=!!named.length,held=rest.some(r=>clPick.has(r.key)),d=el("details","cl-more");d.open=clMore||auto||held||clKeep;
     // (1.155.29, an outside UX audit: the toggle the line above queues — open set, its event comes after this listener is in — is no one's
     // choice: it wrote the fold open for good, and a search for a card not on left it open on every visit after. Opened by a search, kept
     // as the owner left it)
-    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto))return;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
+    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto||held||clKeep))return;clKeep=false;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
       // (1.155.27, the seventh outside audit B1: a card ticked in the fold, the fold closed — "已勾 1 张", nothing ticked to see, and
-      // the bulk set changed it: unticked with it)
-      if(!d.open&&rest.some(r=>clPick.delete(r.key)))renderSettings(true)});
+      // the bulk set changed it: unticked with it — 1.155.57: every one, not the first alone)
+      if(!d.open&&rest.filter(r=>clPick.delete(r.key)).length)renderSettings(true)});
     d.append(el("summary","","没在挂的卡（"+rest.length+" 张）：点亮之后才挂，这里设的线到时候生效"));
     const l2=el("div","cl-list");rest.forEach(r=>l2.append(row(r)));d.append(l2);box.append(d)}
   // (1.155.27, the seventh outside audit B1: cards ticked down a long list — the bar that sets them up at the top, out of sight.
@@ -24070,7 +24511,7 @@ function cardLines(s){
     const it=el("div","cl-row"+(st?(st.half?" half":" stop"):"")+(mine||v==="off"?" own":"")+(typing?" typing":"")+(data.enabled?" tick":""));it.dataset.key=r.key;
     const nm=el("label","cl-name");
     if(data.enabled){const cb=el("input");cb.type="checkbox";cb.dataset.part="pick";cb.checked=clPick.has(r.key);cb.setAttribute("aria-label","勾选 "+r.name);
-      cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);renderSettings(true);clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
+      cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);if(!r.on)clKeep=true;renderSettings(true);clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
     // (1.155.27, the seventh outside audit C: "英伟达 15 分 / 钟" on a phone — the window's length kept on one line)
     const nmt=el("span"),nmm=/^(.*\S)\s+(\d+\s*(?:分钟|小时))$/.exec(r.name);if(nmm)nmt.append(nmm[1]+" ",el("span","nw",nmm[2]));else nmt.textContent=r.name;
     nm.append(nmt);it.append(nm);
@@ -24187,7 +24628,7 @@ function ladderCard(t){
   ta.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();go.click()}});
   const btns=el("div","opts");btns.append(go,fill,wipe);c.append(ta,pv,btns);show();return c}
 function renderSettings(force){if(!data)return;
-  const box=$("cards"),a=document.activeElement;
+  const box=$("cards"),a=document.activeElement,sm=spotMark();
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
   $("adv").textContent=hintsAll?"收起全部说明":"展开全部说明";
   // 1.154.88: a tab a group (its cards, how many changed here), 已改 (every card changed here), 全部; a search over every card
@@ -24203,7 +24644,7 @@ function renderSettings(force){if(!data)return;
   // keyboard, opened and dismissed) froze every card's figures until a tap elsewhere
   // (1.155.29, an outside UX audit: force — the owner's own tap in the list. Safari, Telegram's browser on iOS keep a field focused through
   // a tap on a button or a box: 在挂的全部, a box ticked, changed what was picked, and nothing showed it)
-  if(!force&&a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS))return;
+  if(!force&&a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS)){spotBack(sm);return}
   setSig=setSigNow();box.replaceChildren();  // (drawn: the poll draws them again when this changes — held above, it was not, and it will)
   const q=qNorm(setQ),many=!!q||setTab==="已改"||setTab==="全部";
   const want=s=>q?qNorm(s.label+" "+s.hint+" "+s.key).includes(q)||s.key===CL_KEY&&(data.card_lines||[]).some(r=>qNorm(r.name).includes(q))  // (1.155.25: a card's name finds its row)
@@ -24218,7 +24659,12 @@ function renderSettings(force){if(!data)return;
     if(document.getElementById("lad-ALL")){const l=el("a","","一次填好整组档位 ↓");l.href="#lad-ALL";l.addEventListener("click",e=>{e.preventDefault();document.getElementById("lad-ALL").scrollIntoView({block:"start"})});j.append(" · ",l)}
     box.prepend(j)}
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"));
-  clWatch()}
+  spotBack(sm);clWatch()}
+// 1.155.57 (an outside audit, 12-30: P2-01): a button tapped leaves the field typed in. Safari, and Telegram's browser on an iPhone, give a button
+// no focus: the field kept it, and the settings stay as drawn while one is typed in (renderSettings) — every chip, a stop's 已停 and the tabs
+// with them, till the keyboard was put away. What was typed is kept, not saved (drafts, ladderDrafts, clBulk). (A list left with the focus the same)
+$("settings").addEventListener("click",e=>{const a=document.activeElement;
+  if(a&&a!==e.target&&$("cards").contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT")&&e.target.closest("button"))a.blur()},true);
 $("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";
   try{localStorage.setItem("ctlsettab",setTab)}catch(e){}renderSettings();if($("settings").getBoundingClientRect().top<0)$("settings").scrollIntoView({block:"start"})});
 $("setq").addEventListener("input",()=>{setQ=$("setq").value.trim();renderSettings()});
@@ -24373,21 +24819,26 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
 const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15",SIM_LATE_EDGE_CENTS:"30"};
-function quickChip(label,on,key,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;b.addEventListener("click",fn);return b}
+// (``by``: the settings a tap on it goes by. 1.155.57, its own review: one of them other than as drawn by the time it is carried out — a save it
+// waited for, or whose answer came with the finger on it — and it is drawn anew, with a word, not carried out from the values before)
+function quickChip(label,on,key,by,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;
+  const of=()=>by.map(k=>String(settingOf(k).value||"")).join("|"),was=of();
+  b.addEventListener("click",()=>tapOne("quick|"+key,label,b,()=>{if(of()!==was){drawSet();toast("“"+label+"”刚刚变过，没有执行：看清现在的状态，再点一次","info");return}fn()}));return b}
 function renderQuick(){const q=$("quickbtns");q.replaceChildren();if(!data||!data.settings)return;const v={};data.settings.forEach(s=>v[s.key]=s.value);
   const ways=v.SIM_WAYS||"taker";
   const setWays=(taker,maker)=>{if(!taker&&!maker){toast("吃单和挂单至少保留一种",false);return}act({action:"set",values:{SIM_WAYS:taker&&maker?"both":taker?"taker":"maker"}})};
-  q.append(quickChip("吃单",ways!=="maker","SIM_WAYS:taker",()=>setWays(ways==="maker",ways!=="taker")));
-  q.append(quickChip("挂单",ways!=="taker","SIM_WAYS:maker",()=>setWays(ways!=="maker",ways==="taker")));
+  q.append(quickChip("吃单",ways!=="maker","SIM_WAYS:taker",["SIM_WAYS"],()=>setWays(ways==="maker",ways!=="taker")));
+  q.append(quickChip("挂单",ways!=="taker","SIM_WAYS:maker",["SIM_WAYS"],()=>setWays(ways!=="maker",ways==="taker")));
   [["SIM_TAKER_SESSION","只在开盘时段吃单"],["SIM_MAKER_SESSION","只在开盘时段挂单"],["SIM_MAKER_POINTS","只挂积分已激活的"]].forEach(([k,lab])=>{
-    const on=v[k]==="on";q.append(quickChip(lab,on,k,()=>act({action:"set",values:{[k]:on?"off":"on"}})))});
+    const on=v[k]==="on";q.append(quickChip(lab,on,k,[k],()=>act({action:"set",values:{[k]:on?"off":"on"}})))});
   [["SIM_TAKER_AFTER_HOURS_CENTS","盘后吃单","¢"],["SIM_MAKER_AFTER_HOURS_CENTS","盘后挂单","¢"],["SIM_MAKER_DEEP_CENTS","低价挂单","¢"],["SIM_LATE_EDGE_CENTS","收盘前门槛","¢"],["SIM_QUIET_MINUTES","结束前不交易","分钟"]].forEach(([k,lab,unit])=>{
     const on=!!v[k]&&v[k]!=="0";let last="";try{last=localStorage.getItem("ctlq_"+k)||""}catch(e){}
     const needsMaker=MAKER_MODES.has(k)&&ways==="taker",needsTaker=k==="SIM_TAKER_AFTER_HOURS_CENTS"&&ways==="maker";  // a mode of a way that is off: say so, turning it on turns the way on too
-    q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
-      else act({action:"set",values:{[k]:last||QUICK_DEFAULT[k],...(needsMaker||needsTaker?{SIM_WAYS:"both"}:{})}})},on&&needsMaker?"挂单没开，不生效":on&&needsTaker?"吃单没开，不生效":""));
+    const noTime=k==="SIM_LATE_EDGE_CENTS"&&v.SIM_LATE_MINUTES==="0";  // 1.155.57 (an outside audit, 12-30: P2-15): its minutes set to 0 — off all the same, and it said 开
+    q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,[k,"SIM_WAYS","SIM_LATE_MINUTES"],()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
+      else act({action:"set",values:{[k]:last||QUICK_DEFAULT[k],...(needsMaker||needsTaker?{SIM_WAYS:"both"}:{}),...(noTime?{SIM_LATE_MINUTES:"60"}:{})}})},on&&needsMaker?"挂单没开，不生效":on&&needsTaker?"吃单没开，不生效":on&&noTime?"分钟数是 0，不生效":""));
     if(k==="SIM_MAKER_DEEP_CENTS"){const o=v.SIM_MAKER_DEEP_ONLY==="on";  // only the deep-bid orders: turning it on turns the mode (and 挂单) on too
-      q.append(quickChip("只挂低价挂单",o,"SIM_MAKER_DEEP_ONLY",()=>act({action:"set",values:{SIM_MAKER_DEEP_ONLY:o?"off":"on",...(!o&&!on?{SIM_MAKER_DEEP_CENTS:last||QUICK_DEFAULT[k]}:{}),...(!o&&ways==="taker"?{SIM_WAYS:"both"}:{})}}),
+      q.append(quickChip("只挂低价挂单",o,"SIM_MAKER_DEEP_ONLY",["SIM_MAKER_DEEP_ONLY",k,"SIM_WAYS"],()=>act({action:"set",values:{SIM_MAKER_DEEP_ONLY:o?"off":"on",...(!o&&!on?{SIM_MAKER_DEEP_CENTS:last||QUICK_DEFAULT[k]}:{}),...(!o&&ways==="taker"?{SIM_WAYS:"both"}:{})}}),
         o&&!on?"低价挂单没开，不生效":o&&ways==="taker"?"挂单没开，不生效":""))}})}
 function renderPresets(){const box=$("presetbtns");box.replaceChildren();if(!data||!data.presets)return;const v={},lab={};(data.settings||[]).forEach(s=>{v[s.key]=s.value;lab[s.key]=s.label});
   let current="";data.presets.forEach(p=>{const keys=Object.keys(p.values),match=keys.every(k=>(v[k]||"")===(p.values[k]||""));if(match)current=p.label;
@@ -24454,8 +24905,8 @@ $("reset").addEventListener("click",resetAsk);
 $("reload").addEventListener("click",()=>{gone=false;if($("key").value.trim()!==key)commitKey();else{keyBad=false;load(true)}});
 // (1.154.89, UI-P0-04: the poll goes on while an action is in flight — one read at a time; a tab shown again reads at once)
 load();setInterval(()=>{if(canPoll()&&document.visibilityState==="visible")load()},5000);setInterval(showStale,1000);
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&canPoll())load(true);showStale()});
-addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();if(canPoll())load(true)}});
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){outHere();if(canPoll())load(true)}showStale()});
+addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();outHere();if(canPoll())load(true)}});
 // 1.155.16: back to the top (the page is long on a phone: the settings alone are six screens)
 addEventListener("scroll",()=>$("totop").classList.toggle("show",scrollY>600),{passive:true});
 $("totop").addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}));
@@ -24566,6 +25017,11 @@ class WebBusy(Exception):
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
 # 1.155.18 (the sixth outside audit, P2-15): the trust mark the request's answer carries (WebServer.control_key_ok: a right key), "" for none
 CONTROL_TRUST_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_trust_give", default="")
+# 1.155.58, a device remembered (WebServer.DEVICE_COOKIE) — CONTROL_DEVICE_GIVE: the Set-Cookie line the request's answer carries (a mark to
+# keep, or one taken away), "" for none; CONTROL_DEVICE_SEEN: the request came with a good mark (the answer says X-Control-Device: 1, and the
+# page lets the key typed go)
+CONTROL_DEVICE_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_device_give", default="")
+CONTROL_DEVICE_SEEN: contextvars.ContextVar[bool] = contextvars.ContextVar("control_device_seen", default=False)
 # 1.155.25, a request's own as WEB_FORCE is — WEB_KEPT: the seconds its review body stays kept (WebServer.cached: asking again before
 # then brings the same one; the answer's X-Kept-Seconds, by which the page times its next read), -1.0 for an answer that is none;
 # WEB_KEPT_FIRST: the body's name when what is kept of it is to be served as it is, the new one being made behind it (warm_for:
@@ -24612,7 +25068,7 @@ class WebServer:
     with journal.json (the list: light rows, the open trades and the last JOURNAL_HISTORY finished ones; ?all=1 every
     trade, ?id=<trade> one whole record, ?full=1 every whole record = the JSON export) and journal.csv, /p/<token>/control
     (the control page) with control.json and the one POST route (control, keyed by WEB_CONTROL_KEY). Everything else is 404, the token is compared in constant
-    time, and responses are no-store with a restrictive CSP. Text bodies are gzip-compressed for a client that accepts it
+    time, and responses are no-store with a restrictive CSP (two pages' HTML excepted: page_tag). Text bodies are gzip-compressed for a client that accepts it
     (the page is ~80 KB, data.json is fetched every 5 seconds by every open tab).
     """
     MAX_HEADER_BYTES = 8192
@@ -24645,6 +25101,11 @@ class WebServer:
     # to, its cancel time, or in its last stretch with an order out (Controller.cancel_soon): seconds of the one event loop then
     # held the cancels that must land before the window starts
     PREOPEN_CLEAR_MS = 15_000
+    # 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅"): ...for a build in one piece. One whose figures are made in slices holds the loop for a tenth
+    # of a second at the most: it keeps out of this much — of every five minutes the fifteen seconds were three times what it needs. And what is
+    # made in tenths of a second altogether (planned: a line's records, 市场涨跌统计, 按市场 and 模型 EV of a filter) the same: a market tapped in those
+    # fifteen seconds stood at 按筛选读取失败 until the page's next refresh
+    PREOPEN_SLICED_MS = 3_000
     PREOPEN_BUSY_TEXT = ("开盘前预挂马上到撤单时间（开场前十几秒），复盘数据这几秒不重算，免得撤单被拖慢；十几秒后自动恢复，"
                          "急着看就稍后再点“强制刷新”")
     CONTROL_BODY_MAX = 16384   # bytes a control request may carry
@@ -24672,6 +25133,19 @@ class WebServer:
     CONTROL_TOLD = {"pause": "暂停开新仓", "resume": "恢复", "stop": "紧急停止", "cancel": "撤单", "release": "释放",
                     "mode": "切换真实交易模式", "test": "挂单测试", "redeem": "领取已结算"}
     CONTROL_LOG_KEEP = 500
+    # 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a device remembered. The key typed lived in its tab alone (sessionStorage —
+    # the control page's not even there unless a box was ticked): a phone's browser loads a page it had put aside anew, a link opened
+    # from Telegram is a new tab, and each asked for the key again. Now the right key, typed with 在这台设备上记住 ticked, is answered with a
+    # mark: a cookie no script reads (HttpOnly), sent to this server's pages alone and by them alone (Path, SameSite=Strict), that stands
+    # for the key in the three pages' requests for DEVICE_SECONDS from its last use (made anew once a day). It is the time it was given, the
+    # device's number and their HMAC under a secret of this server's and the key itself: nothing of the key can be read out of it, and a
+    # new WEB_CONTROL_KEY ends every one. 退出这台设备 ends one device's (its number kept until its last mark has run out), 全部设备退出 all (a
+    # new secret). The owner's private chat is told of each device that comes with a mark for the first time
+    DEVICE_COOKIE = "ctldevice"
+    DEVICE_SECONDS = 30 * 86_400
+    DEVICE_RENEW_SECONDS = 86_400
+    DEVICES_KEEP = 200  # the devices listed, and the numbers signed out, at most: the oldest go
+    DEVICE_ACTIONS = {"device_forget": "退出这台设备", "devices_forget": "全部设备退出"}
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
     STREAM_LIFE_SECONDS = 3600  # then the stream ends; the browser's EventSource reconnects by itself
@@ -24690,7 +25164,8 @@ class WebServer:
         self.stream_by: dict[str, int] = {}  # client -> its event streams open now (STREAM_PER_CLIENT)
         self.conns = 0  # connections open now (CONN_MAX)
         self.server: asyncio.base_events.Server | None = None
-        self.pages = {"page": WEB_PAGE.encode("utf-8"), "journal": JOURNAL_PAGE.encode("utf-8"), "control": CONTROL_PAGE.encode("utf-8")}
+        self.pages = {name: page.replace('<html lang="zh-CN">', f'<html lang="zh-CN" data-v="{VERSION}">', 1).encode("utf-8")  # (data-v, 1.155.58: pageOld)
+                      for name, page in (("page", WEB_PAGE), ("journal", JOURNAL_PAGE), ("control", CONTROL_PAGE))}
         self.control_failures: dict[str, list[float]] = {}  # client -> monotonic times of wrong keys (CONTROL_TRIES in CONTROL_LOCK_SECONDS locks)
         self.control_lock_until: dict[str, float] = {}      # client -> locked until (monotonic); one viewer's guesses lock no one else
         self.control_global_fails: list[float] = []         # every wrong key, whatever the address: CONTROL_GLOBAL_TRIES lock the route for all
@@ -24704,6 +25179,9 @@ class WebServer:
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
         self.gzipped: dict[bytes, bytes] = {body: gzip.compress(body, compresslevel=9) for body in self.pages.values()}
+        # 1.155.58: the odds page's and the review page's HTML is kept by the browser and asked about each time (PAGES_KEPT: page_tag)
+        self.tags = {name: f'W/"{hashlib.sha256(self.pages[name]).hexdigest()[:32]}"' for name in self.PAGES_KEPT}
+        self.keeper: asyncio.Task | None = None  # what keeps the review page's list made (keep_ready), while the server is open
         # 1.154.89 (an outside audit, 11-29: UI-P1-13): a cached body's gzip, kept with it — name -> (body, gzip, or the compression
         # under way) — and gone with it (zips_prune). Every distinct body went into ``gzipped``, wiped whole past eight: data.json and
         # control.json, new every second or five, wiped it again and again, and the review page's journal.json — megabytes — was
@@ -24726,7 +25204,20 @@ class WebServer:
     WARM_POLL_S = 0.1        # ...looking again this often (a request waiting for one: whether it is to go on waiting)
     WARM_KEEP_FACTOR = 20.0
     BUSY_SEEN_S = 0.25       # what busy() said stands this long for a warm-up between its slices (busy_seen)
-    SOFT_MAX_S = 600.0       # a body built no longer ago than this is what a page's first read (soft=1) is shown while the new one is made
+    # 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅"). The mode's tables are added up from sums kept by eight-hour shift (preopen.Ledger.sheet): a body is
+    # made in well under a second where it took three and more. So the page need not wait for one. It opened on a blank page whenever the last
+    # body was over ten minutes old (nearly always: the page is opened now and then), or asked for its data seconds before a pre-open cancel:
+    #   * a request waits a cancel's stretch out with the body being made (WARM_HOLD_S at the most) instead of being told to come back;
+    #   * the page's first read (soft=1) is shown the kept body whatever its age, as long as it is of the same Beijing day (same_day: 今天 is
+    #     another day's figures otherwise) — it says when it was made, and the new one follows in a moment;
+    #   * and there is one: the list is made READY_FIRST_S after a start, every READY_EVERY_S after that and just after midnight (keep_ready),
+    #     in slices, never in the rule taker's stretch or by a pre-open cancel, nor beside another body being made
+    WARM_HOLD_S = 8.0        # a request waits this long at the most for a stretch in which its body is not to be made
+    READY_FIRST_S = 60.0     # the list made this long after a start's end...
+    READY_EVERY_S = 600.0    # ...and when what is kept of it is this old, or another day's
+    READY_RETRY_S = 60.0     # ...tried again no sooner than this
+    READY_POLL_S = 5.0       # ...looked at this often
+    PAGES_KEPT = ("page", "journal")  # the pages whose HTML the browser keeps (page_tag); the control page is never kept
 
     @classmethod
     def soft_asked(cls, query: str) -> bool:
@@ -24743,8 +25234,9 @@ class WebServer:
     async def warm_for(self, path: str, query: str) -> None:
         """Before a request's route (handle): when its answer is a body of the review's data that is due and has heavy figures
         (journal_json's plan), it is made now, a slice at a time (warm) — one warm-up a body, whoever asks meanwhile waiting
-        for the same one; the route then finds it kept. Not in the rule taker's stretch nor by a pre-open cancel (busy): the
-        request goes on at once (cached: what is kept, or the busy answer) while the warm-up waits those out behind it.
+        for the same one; the route then finds it kept. Not in the rule taker's stretch (taker_first): the request goes on at
+        once (cached: what is kept, or the busy answer), a warm-up under way waiting that out behind it. A pre-open cancel's
+        stretch, seconds long, is waited out with it (1.155.58: WARM_HOLD_S).
         Never raises: with no warm-up the build is the route's, in one piece, as it always was."""
         try:
             if self.is_control(path, "samples.csv"):
@@ -24755,25 +25247,60 @@ class WebServer:
             plan: dict = {}
             self.journal_json(query, plan)
             name, parts = plan.get("name"), plan.get("parts")
-            if not name or not parts or not self.due(name) or self.busy():
+            if not name or not self.due(name) or self.taker_first():
+                return
+            until = time.monotonic() + self.WARM_HOLD_S
+            if not parts:  # (made by the route in one piece, tenths of a second: when the cancel's stretch is over)
+                while self.busy_seen() and time.monotonic() < until and not self.taker_first():
+                    await asyncio.sleep(self.WARM_POLL_S)
                 return
             task = self.warming.get(name)
             if task is None:
-                task = self.warming[name] = asyncio.ensure_future(self.warm(name, parts, plan["build"]))
-                task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+                task = self.warm_begin(name, parts, plan["build"])
                 # (its first step: whether there is anything to make ahead at all — a bot without the pre-open mode, or with no
                 # records, has none and the task is over: the build is the route's, at once, in one piece)
                 await asyncio.sleep(0)
-            if (not task.done() and self.soft_asked(query) and not WEB_FORCE.get() and name in self.cache
-                    and time.monotonic() - self.built.get(name, -math.inf) <= self.SOFT_MAX_S):
-                # the page's first read (soft=1): what is kept — not long out of date — at once, the new one made behind it, a
+            if not task.done() and self.soft_asked(query) and not WEB_FORCE.get() and name in self.cache and self.same_day(name):
+                # the page's first read (soft=1): what is kept — of the same day — at once, the new one made behind it, a
                 # slice at a time; the page shows that and reads again (cached: WEB_KEPT_FIRST; the answer's X-Warming)
                 WEB_KEPT_FIRST.set(name)
                 return
-            while not task.done() and not self.busy_seen():
+            while not task.done() and not (self.busy_seen() and (time.monotonic() >= until or self.taker_first())):
                 await asyncio.wait({task}, timeout=self.WARM_POLL_S)
         except Exception as error:
             self.bot.log_limited("web-warm", f"复盘分段预算没做成（这次照旧一次算完）：{clean_error(error) or type(error).__name__}")
+
+    def warm_begin(self, name: str, parts: list[tuple], build: Any) -> asyncio.Task:
+        """The body ``name`` being made in slices (warm), from here on: ``warming`` has it until it is over."""
+        task = self.warming[name] = asyncio.ensure_future(self.warm(name, parts, build))
+        task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+        return task
+
+    async def keep_ready(self) -> None:
+        """The review page's list kept made (1.155.58), for as long as the server is open (start, stop): READY_FIRST_S after a start's
+        end, then whenever what is kept is READY_EVERY_S old or another day's — in slices (warm: a bot with nothing to make ahead has
+        its body built when it is asked for, as ever), and its gzip with it. Never while the start is under way, in the rule taker's
+        stretch, by a pre-open cancel, or beside another body being made: it looks again in a moment."""
+        name, ran, tried = "journal.json", time.monotonic(), -math.inf
+        while True:
+            await asyncio.sleep(self.READY_POLL_S)
+            now = time.monotonic()
+            try:
+                if self.unread() or self.starting():
+                    ran = now
+                    continue
+                if now - ran < self.READY_FIRST_S or now - tried < self.READY_RETRY_S:
+                    continue
+                if (now - self.built.get(name, -math.inf) < self.READY_EVERY_S and self.same_day(name)) or not self.due(name) or self.warming or self.busy(True):
+                    continue
+                tried = now
+                plan: dict = {}
+                self.journal_json("", plan)
+                await asyncio.wait({self.warm_begin(name, plan["parts"], plan["build"])})
+                if (entry := self.cache.get(name)) is not None:
+                    await self.compress(entry[1])
+            except Exception as error:  # (nothing of the bot's rests on it: the body is made when it is asked for)
+                self.bot.log_limited("web-ready", f"复盘数据没能提前算好（打开网页时再算）：{clean_error(error) or type(error).__name__}")
 
     async def warm_samples(self) -> None:
         """samples.csv made before its route (warm_for, 1.155.42) — in slices (Bot.samples_file: the samples read, put in order and
@@ -24783,7 +25310,7 @@ class WebServer:
         stretch, a pre-open cancel: the route then answers as ever, with what is kept or the busy answer); once begun it is
         made to its end, its slices a few ms each. A bot without samples_file (the tests' own): the build is the route's."""
         name, make = "samples.csv", getattr(self.bot, "samples_file", None)
-        if not callable(make) or not self.due(name) or self.busy():
+        if not callable(make) or not self.due(name) or self.busy(True):
             return
         task = self.warming.get(name)
         if task is None:
@@ -24804,15 +25331,16 @@ class WebServer:
         self.keep(name, body, 0.0, spent)
         self.warms[0], self.warms[3] = self.warms[0] + 1, spent
 
-    def warm_gate(self) -> asyncio.Lock:
+    def warm_gate(self, name: str) -> asyncio.Lock:
         """One warm-up at a time (1.155.27, the seventh outside audit): the review page's first read asks for its list, 按市场,
         价格档位 and 模型 EV at once, and each body's warm-up made its own copy of every record's figures — four at once were
         460 MB more where measured, 158 MB of it still held after. They take turns now: their slices were the event loop's in
-        turn all the same, so the last is ready no later than it was, the first sooner, and one copy is ever held."""
-        gate = self.__dict__.get("warm_lock")
-        if gate is None:
-            gate = self.warm_lock = asyncio.Lock()
-        return gate
+        turn all the same, so the last is ready no later than it was, the first sooner, and one copy is ever held.
+        1.155.58: the list has a turn of its own, the bodies of a span of days another — the sums they are added up from are the
+        ledger's, one copy for all, and a day tapped while the list was being made anew waited for the whole of it first."""
+        of = "span" if name.partition("?")[2] not in ("", "all", "full") else "list"
+        gates = self.__dict__.setdefault("warm_locks", {})
+        return gates.get(of) or gates.setdefault(of, asyncio.Lock())
 
     async def warm(self, name: str, parts: list[tuple], build: Any) -> None:
         """The body ``name`` made with its heavy figures in slices (Bot.review_warm), the event loop's turn between any two,
@@ -24820,9 +25348,9 @@ class WebServer:
         wait (WARM_WAIT_S in all, then the warm-up is given up). A second go when something moved under the first (the
         archive's pass, midnight: ReviewWarm.fits) — 1.155.55: and a third, settings are often saved a few in a row (each go is
         made in slices; given up, the build is one piece). Nothing to make ahead — no pre-open mode, no records — and nothing is
-        done: the build is the route's. One at a time (warm_gate): another body's warm-up first, this one waits its turn."""
+        done: the build is the route's. One at a time of its kind (warm_gate): another's warm-up first, this one waits its turn."""
         try:
-            async with self.warm_gate():
+            async with self.warm_gate(name):
                 await self.warm_turn(name, parts, build)
         except WebBusy:
             self.warms[1] += 1
@@ -24836,13 +25364,10 @@ class WebServer:
             return
         make, waited = getattr(self.bot, "review_warm", None), 0.0
         for last in (False, False, True):
-            job = make(parts) if callable(make) else None
-            if job is None:
-                return
+            job, done = None, False
             try:
-                done = False
                 while True:
-                    while self.busy_seen():
+                    while self.busy(True) if done else self.busy_seen():  # (the build at the end asks for itself: cached asks the same, at once)
                         if waited >= self.WARM_WAIT_S:
                             self.warms[1] += 1
                             return
@@ -24850,6 +25375,8 @@ class WebServer:
                         waited += self.WARM_POLL_S
                     if done:
                         break
+                    if job is None and (job := make(parts) if callable(make) else None) is None:
+                        return
                     done = job.step(self.WARM_STEP_S)
                     if not done:
                         await asyncio.sleep(0)  # (the loop's turn: whatever is ready runs before the next slice)
@@ -24860,11 +25387,12 @@ class WebServer:
                         self.warms[0], self.warms[3] = self.warms[0] + 1, job.spent
                     return
             finally:
-                try:  # (what it made let go a lot at a time, the loop's turn between two: 65,000 records' figures freed at once were 46 ms)
-                    while job.drop(some=True):
-                        await asyncio.sleep(0)
-                finally:
-                    job.close()
+                if job is not None:
+                    try:  # (what it made let go a lot at a time, the loop's turn between two: 65,000 records' figures freed at once were 46 ms)
+                        while job.drop(some=True):
+                            await asyncio.sleep(0)
+                    finally:
+                        job.close()
         self.warms[1] += 1
 
     def warm_line(self) -> str:
@@ -24879,32 +25407,34 @@ class WebServer:
                 + (f"、放弃 {gone} 次（规则吃单的优先时段没等到，或数据中途变了；那次用旧数据或照旧一次算完）" if gone else "")
                 + f"；单段最长占主循环 {longest * 1000:.0f} ms" + (f"，上一次各段合计 {spent:.1f} 秒" if made else "")
                 + (f"；⚠️ 有 {misses} 块统计没提前算好、在主循环里现算了" if misses else "")
-                + "（复盘页的数据分成小段算，段与段之间盘口和下单照常；页面开着时一两分钟重算一次）")
+                + "（复盘页的数据分成小段算，段与段之间盘口和下单照常；平时每 10 分钟先算好一份，打开网页就有）")
 
-    def busy(self) -> bool:
-        """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first, or will within HEAVY_CLEAR_S (priority) —
-        or, for a request the owner forced (WEB_FORCE: the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's
-        own seconds (force_wait)."""
-        if WEB_FORCE.get():
-            return self.force_wait() > 0 or self.preopen_soon()
-        return self.priority() or self.preopen_soon()
+    def busy(self, sliced: bool = False) -> bool:
+        """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first (taker_first), or the pre-open mode has a cancel
+        due — ``sliced`` (1.155.58): a body made in slices, or a light one (planned), which keeps out of that cancel's last seconds alone (PREOPEN_SLICED_MS)."""
+        return self.taker_first() or self.preopen_soon(self.PREOPEN_SLICED_MS if sliced else self.PREOPEN_CLEAR_MS)
+
+    def taker_first(self) -> bool:
+        """Whether the rule taker goes first now, or will within HEAVY_CLEAR_S (priority) — or, for a request the owner forced (WEB_FORCE:
+        the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's own seconds (force_wait)."""
+        return self.force_wait() > 0 if WEB_FORCE.get() else self.priority()
 
     def busy_seen(self) -> bool:
-        """busy(), asked at most every BUSY_SEEN_S — for a warm-up, which asks between every two of its slices: the answer walks
+        """busy() of a body made in slices, asked at most every BUSY_SEEN_S — for a warm-up, which asks between every two of its slices: the answer walks
         the pre-open mode's pending quotes (Controller.cancel_soon: 3 ms at 17,000 where measured), and asked at each slice it
-        took as long again as the slices themselves. The build at the end asks busy() itself (cached)."""
+        took as long again as the slices themselves. The build at the end asks busy() itself (warm_turn, cached)."""
         said = self.__dict__.setdefault("busy_said", {})
         forced, now = bool(WEB_FORCE.get()), time.monotonic()
         seen = said.get(forced)
         if seen is None or not 0 <= now - seen[0] < self.BUSY_SEEN_S:
-            seen = said[forced] = (now, self.busy())
+            seen = said[forced] = (now, self.busy(True))
         return seen[1]
 
-    def preopen_soon(self) -> bool:
-        """Whether the pre-open mode has a cancel due within PREOPEN_CLEAR_MS (1.155.18: busy) — False without that mode."""
+    def preopen_soon(self, within_ms: int | None = None) -> bool:
+        """Whether the pre-open mode has a cancel due within ``within_ms`` (PREOPEN_CLEAR_MS; 1.155.18: busy) — False without that mode."""
         soon = getattr(getattr(self.bot, "preopen", None), "cancel_soon", None)
         try:
-            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS))
+            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS if within_ms is None else within_ms))
         except Exception:  # (a mode that cannot say keeps no page waiting)
             return False
 
@@ -24925,11 +25455,13 @@ class WebServer:
         except Exception:
             return 0.0
 
-    def busy_text(self) -> str:
-        """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last."""
+    def busy_text(self, warming: bool = False) -> str:
+        """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last. ``warming``:
+        the body is being made (cached) — with nobody else's stretch on, the cancel it waited for has just gone by: the page asks again
+        in a moment, as in that stretch (its own review, 12-31: it was told of the rule taker's, and waited for its next read)."""
         if WEB_FORCE.get() and (left := self.force_wait()) > 0:
             return self.FORCE_QUIET_TEXT.format(left=max(1, math.ceil(left)))
-        if (WEB_FORCE.get() or not self.priority()) and self.preopen_soon():
+        if (WEB_FORCE.get() or not self.priority()) and (warming or self.preopen_soon()):
             return self.PREOPEN_BUSY_TEXT
         return self.BUSY_TEXT
 
@@ -24939,7 +25471,7 @@ class WebServer:
         if WEB_FORCE.get() and self.priority():
             LOG.info("强制刷新：规则吃单的优先时段里重算了 %s，占了 %.1f 秒", name, time.perf_counter() - began)
 
-    def cached(self, name: str, build: Any, ready: Any = None) -> bytes:
+    def cached(self, name: str, build: Any, ready: Any = None, light: bool = False) -> bytes:
         entry = self.cache.get(name)
         now = time.monotonic()
         heavy = name.partition("?")[0] in self.HEAVY
@@ -24952,9 +25484,9 @@ class WebServer:
             # (1.155.25: ...or its warm-up is under way and waiting such a stretch out — warm_for let this request go on; were
             # the stretch over this very moment, the build here, in one piece, would be the seconds the slices are there to spare)
             warming = ready is None and (task := (self.__dict__.get("warming") or {}).get(name)) is not None and not task.done()
-            if heavy and (warming or self.busy()):
+            if heavy and (warming or self.busy(ready is not None or light)):
                 if entry is None or WEB_FORCE.get():  # (forced, and the taker's own seconds: said, not the old one served unasked)
-                    raise WebBusy(self.busy_text())
+                    raise WebBusy(self.busy_text(bool(warming)))
                 if review:
                     WEB_KEPT.set(0.0)
                 return entry[1]  # (the last one built: it carries its own time)
@@ -24988,6 +25520,15 @@ class WebServer:
         except Exception:
             return 86_400.0
 
+    def same_day(self, name: str) -> bool:
+        """Whether what is kept of ``name`` was made on this Beijing day (1.155.58): its 今天 is today still."""
+        return time.monotonic() - self.built.get(name, -math.inf) < self.day_gone()
+
+    def day_gone(self) -> float:
+        """Seconds since the last Beijing midnight, by the bot's own clock (day_left's other side); a day for a bot that has none."""
+        left = self.day_left()
+        return 86_400.0 - left if left < 86_400.0 else 86_400.0
+
     def keep(self, name: str, body: bytes, took: float, spent: float = 0.0) -> tuple[float, bytes]:
         """A body just made, kept (cached; warm_samples): for its interval (CACHE_SECONDS) — a heavy one's by what it cost: HEAVY_KEEP_FACTOR
         times the seconds its build held the loop (``took``) and WARM_KEEP_FACTOR times its slices' (``spent``), HEAVY_KEEP_MAX_S at
@@ -25012,6 +25553,19 @@ class WebServer:
             with contextlib.suppress(Exception):
                 self.bot.log_limited("web-nan", "网页数据里有非有限数（NaN / Infinity），已按 null 输出（页面照常读取）")
         return body
+
+    def page_tag(self, body: bytes) -> str:
+        """The mark (ETag) of a page's HTML the browser keeps (PAGES_KEPT, 1.155.58), "" for any other answer. A page is the same bytes until the
+        next deploy and holds nothing of the account (its data are answers of their own, never kept): the browser asks each time whether its
+        copy still stands and is told so in a few bytes (304), where every opening read the whole page again — 80 KB, a second and more on a
+        phone's bad line. And a page not marked no-store is shown as it was left when the browser goes back to it. The control page stays no-store."""
+        return next((self.tags[name] for name in self.PAGES_KEPT if body is self.pages[name]), "")
+
+    @staticmethod
+    def tag_known(head: str, tag: str) -> bool:
+        """Whether the request names the copy it has (If-None-Match) and it is ``tag``."""
+        sent = re.search(r"(?im)^if-none-match:[ \t]*([^\r\n]*)", head)
+        return bool(tag and sent and tag.removeprefix("W/") in {x.strip().removeprefix("W/") for x in sent.group(1).split(",")})
 
     GZIP_THREAD_BYTES = 64 * 1024     # 1.154.89 (UI-P1-13): a body at least this long is compressed in a thread of its own (GZIP_POOL)...
     GZIP_FAST_BYTES = 4 * 1024 * 1024  # ...and one this long at GZIP_FAST_LEVEL: a few seconds of CPU fewer for every whole-history read
@@ -25081,6 +25635,7 @@ class WebServer:
         where = {"sock": sock} if sock is not None else {"host": "0.0.0.0", "port": self.port}
         self.server = await asyncio.start_server(self.accept, limit=2 * self.MAX_HEADER_BYTES, **where)
         self.port = self.server.sockets[0].getsockname()[1]
+        self.keeper = asyncio.ensure_future(self.keep_ready())  # (1.155.58)
         return self.port
 
     # (1.155.48: with the reason, as every 503 of this server's: a page takes one without for the proxy's — PAGE_FAILS)
@@ -25110,6 +25665,9 @@ class WebServer:
         await asyncio.wait_for(writer.drain(), self.DRAIN_SECONDS)
 
     async def stop(self, seconds: float | None = None) -> None:
+        if self.keeper is not None:
+            self.keeper.cancel()
+            self.keeper = None
         if self.server:
             self.server.close()
             with contextlib.suppress(Exception):
@@ -25121,7 +25679,7 @@ class WebServer:
     # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages are open from a start's first moment (Bot.web_open). Until its records
     # are read (Bot.start_read: the pre-open ledger, seconds of the event loop) their data says so and is asked again in a moment — a
     # request read that whole file a second time, ahead of the start's own read
-    START_DATA = ("data.json", "events", "control.json", "why.json", *HEAVY)
+    START_DATA = ("data.json", "events", "control.json", "device.json", "why.json", *HEAVY)
     START_STOP_WAIT_S = 10.0  # a stop, a pause or a withdrawal waits this long for those records at the most, then goes ahead without
 
     def unread(self) -> bool:
@@ -25171,7 +25729,7 @@ class WebServer:
                 try:
                     return self.heavy(parts[2], query)
                 except WebBusy as busy:  # 1.154.26: the rule taker goes first — nothing built now (cached)
-                    return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "busy": True, "message": str(busy)})
+                    return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "busy": True, "soon": str(busy) == self.PREOPEN_BUSY_TEXT, "message": str(busy)})
             if parts[2] == "why.json":  # the cards' "为什么挂 / 不挂单": an account's orders, keyed as the review data is (handle)
                 return 200, "application/json; charset=utf-8", self.cached(
                     "why.json", lambda: self.json_body(self.bot.why_payload()))
@@ -25209,11 +25767,11 @@ class WebServer:
 
     def planned(self, plan: dict | None, name: str, parts: list[tuple], build: Any) -> bytes:
         """cached(name, build) — or, asked for the plan alone (journal_json's ``plan``), nothing built: the body's name and the
-        heavy parts of it a stepped build makes ahead (Bot.review_warm) written into it."""
+        heavy parts of it a stepped build makes ahead (Bot.review_warm) written into it. Without any it is light: tenths of a second in one piece."""
         if plan is not None:
             plan.update(name=name, parts=parts, build=build)
             return b""
-        return self.cached(name, build)
+        return self.cached(name, build, light=not parts)
 
     def journal_json(self, query: str, plan: dict | None = None) -> tuple[int, str, bytes]:
         """journal.json: the review page's list (light rows: the open trades and the last JOURNAL_HISTORY finished
@@ -25225,9 +25783,9 @@ class WebServer:
         flag = lambda key: (params.get(key) or [""])[0].strip().lower() not in {"", "0", "false", "off", "no"}
         ctype = "application/json; charset=utf-8"
         tid = (params.get("id") or [""])[0]
-        # (1.155.25: ``plan`` — nothing is built: the body's name in the cache and its heavy parts, for warm_for; the answers
-        # that have none — one record, 市场涨跌统计, a filter's analysis, a line's records — leave it empty)
-        if plan is not None and (tid or (params.get("tally") or [""])[0].strip() or flag("analysis") or flag("rows")):
+        # (1.155.25: ``plan`` — nothing is built: the body's name in the cache and its heavy parts, for warm_for; one record leaves it empty.
+        # 1.155.58: 市场涨跌统计, a line's records and a filter's tables have no such parts, and say so: they are waited for all the same)
+        if plan is not None and tid:
             return 200, ctype, b""
         if tid:
             row = self.bot.journal_trade(tid)
@@ -25246,7 +25804,7 @@ class WebServer:
             def build() -> bytes:
                 got["payload"] = payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
                 return self.json_body(payload)
-            body = self.cached(name, build)
+            body = self.planned(plan, name, [], build)
             if "payload" in got and not got["payload"].get("ready"):
                 self.cache.pop(name, None)
                 self.built.pop(name, None)
@@ -25255,7 +25813,7 @@ class WebServer:
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
             flt = self.filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_analysis(flt)))
+            return 200, ctype, self.planned(plan, name, [("review",)], lambda: self.json_body(self.bot.journal_analysis(flt)))
         arg = lambda key: (params.get(key) or [""])[0].strip()[:10]
         since = (params.get("since") or [""])[0].strip()[:16]  # 1.154.70: from a version's first run (ms), to the minute
         week = journal_week(arg("week"))  # 1.154.80: 按市场 / 模型 EV / a line's records over the weekend's alone, or the weekdays'
@@ -25299,10 +25857,10 @@ class WebServer:
                                                         self.bot.version_starts())
             name = ("journal.json?rows&day=" + day + (f"&from={first}&to={last}" if ranged else "") + (f"&since={since_ms}" if since_ms else "")
                     + ("&lean=1" if lean else "") + (f"&week={week}" if week else "") + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
+            return 200, ctype, self.planned(plan, name, [], lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
-        return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",)], lambda: self.json_body(
+        return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",), ("sides",)], lambda: self.json_body(
             self.bot.journal_payload(full=full, history=0 if full or everything else None)))
 
     def is_control(self, path: str, name: str = "control") -> bool:
@@ -25382,19 +25940,133 @@ class WebServer:
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
+        match = re.search(r"(?im)^x-control-key:[ \t]*(\S+)[ \t]*\r?$", head)
+        key = match.group(1) if match else ""
+        mark = self.device_of(head)
+        if mark:
+            # 1.155.58: a device remembered — nothing guessed, so no lock for wrong keys holds it. A key sent beside its mark is neither needed nor
+            # judged: a password manager that fills in an old one shut the owner's own phone out of the console, the emergency stop
+            # included, and five page loads locked its address; the page lets such a key go (tookKey)
+            self.device_used(mark, client, head)
+            return None
         if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return 429, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试"
         if now < self.control_lock_until.get(client, 0.0):
             return 429, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试"
-        match = re.search(r"(?im)^x-control-key:[ \t]*(\S+)[ \t]*\r?$", head)
-        key = match.group(1) if match else ""
         if not key:
             return 403, "需要控制口令：输入口令后才显示账户、订单、持仓和设置"
         if not key.isascii() or not hmac.compare_digest(key, configured):
             self.control_key_failed(client, now)
             return 403, "口令错误"
         self.control_key_ok(client, now)
+        if re.search(r"(?im)^x-control-remember:[ \t]*1[ \t]*\r?$", head):  # (1.155.58: the page's box ticked)
+            CONTROL_DEVICE_GIVE.set(self.device_cookie(self.device_mark(), head))
         return None
+
+    # --- 1.155.58: a device remembered (DEVICE_COOKIE) ---------------------------------------------------------------------------
+    def device_secret(self, new: bool = False) -> str:
+        """The secret the devices' marks are made under, kept in the store (a restart keeps it); ``new``: another one — no mark holds any more."""
+        secret = "" if new else str(self.bot.store.get("web:device_secret") or "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.bot.store.put("web:device_secret", secret)
+        return secret
+
+    def device_sign(self, body: str) -> str:
+        return hmac.new(self.device_secret().encode(), f"control-device:{self.bot.config.web_control_key}:{body}".encode(), "sha256").hexdigest()
+
+    def device_mark(self, device: str = "") -> str:
+        """A mark given now, for ``device`` (its number: a remembered one's mark made anew) or for a new one."""
+        body = f"{int(time.time())}.{device or secrets.token_hex(8)}"
+        return f"{body}.{self.device_sign(body)}"
+
+    def device_of(self, head: str) -> str:
+        """The good mark a request carries, "" for none: ours by its HMAC, not older than DEVICE_SECONDS, its device not signed out."""
+        if not self.bot.config.web_control_key:
+            return ""
+        for line in re.findall(r"(?im)^cookie:[ \t]*([^\r\n]*)", head):
+            for part in line.split(";")[:100]:
+                name, _, value = part.strip().partition("=")
+                found = re.fullmatch(r"(\d{9,12})\.([0-9a-f]{16})\.([0-9a-f]{64})", value.strip()) if name == self.DEVICE_COOKIE else None
+                if found is None or not -300 <= time.time() - int(found[1]) <= self.DEVICE_SECONDS:
+                    continue
+                if (hmac.compare_digest(found[3], self.device_sign(f"{found[1]}.{found[2]}"))
+                        and found[2] not in (self.bot.store.get("web:device_gone") or {})):
+                    return found[0]
+        return ""
+
+    def device_json(self, head: str, client: str) -> tuple[int, str, bytes]:
+        """GET /p/<token>/device.json: whether this browser sent a good mark — asked by a page once, right after the answer that brought it
+        (keepTrust): it is kept, and the key typed may go. Nothing else is said, and no key is looked at."""
+        if mark := self.device_of(head):
+            self.device_used(mark, client, head)
+        return 200, "application/json; charset=utf-8", self.json_body({"ok": bool(mark)})
+
+    def device_cookie(self, mark: str, head: str) -> str:
+        """The Set-Cookie line that keeps ``mark`` in the browser; "" takes it away. Secure wherever the page came over HTTPS (Railway's proxy
+        says so): a page opened over plain HTTP — a machine of one's own — could not keep it otherwise."""
+        secure = (bool(re.search(r"(?im)^x-forwarded-proto:[ \t]*https\b", head)) or str(getattr(self.bot.config, "web_base", "")).startswith("https://"))
+        return (f"{self.DEVICE_COOKIE}={mark}; Path=/p/{self.token}; Max-Age={self.DEVICE_SECONDS if mark else 0}; HttpOnly; SameSite=Strict"
+                + ("; Secure" if secure else ""))
+
+    def devices(self) -> dict[str, list]:
+        """The devices remembered: number -> [when it was first seen, when its mark was last made anew (s), from which address, under which
+        key] — those whose marks can still hold (a new WEB_CONTROL_KEY ends them all: its own review — they were counted on)."""
+        kept = self.bot.store.get("web:devices")
+        now, under = time.time(), self.device_key()
+        return {k: v for k, v in kept.items() if isinstance(v, list) and len(v) == 4 and v[3] == under
+                and now - float(v[1]) <= self.DEVICE_SECONDS + self.DEVICE_RENEW_SECONDS} if isinstance(kept, dict) else {}
+
+    def device_key(self) -> str:
+        """Which control key the marks are given under now, in two bytes: enough to tell another one, of no use for finding it."""
+        return self.device_sign("key")[:4]
+
+    def device_used(self, mark: str, client: str, head: str) -> None:
+        """A request that came with a good mark: its address trusted as one the key came from (control_trust: its wrong keys stay counted, a
+        mark is no answer to them), the mark made anew once a day, and a device seen for the first time listed and told to the owner — once
+        it comes back with its mark, not when that is given: a browser that keeps no cookies would be told of at every read."""
+        issued, device, _ = mark.split(".")
+        now = time.time()
+        self.control_trust(client, time.monotonic())
+        CONTROL_DEVICE_SEEN.set(True)
+        renew = now - int(issued) > self.DEVICE_RENEW_SECONDS
+        if renew:
+            CONTROL_DEVICE_GIVE.set(self.device_cookie(self.device_mark(device), head))
+        try:
+            known = self.devices()
+            if device in known and not renew:
+                return
+            new = device not in known
+            known[device] = [known[device][0] if not new else now, now, client, self.device_key()]
+            self.bot.store.put("web:devices", dict(sorted(known.items(), key=lambda x: x[1][1])[-self.DEVICES_KEEP:]))
+            if new:
+                at = dt.datetime.fromtimestamp(now, BEIJING).strftime("%m-%d %H:%M:%S")
+                self.bot.key_notice(f"🔑 控制台：有一台设备记住了口令（北京时间 {at}，地址 {client}；现在一共 {len(known)} 台），"
+                                    f"{self.DEVICE_SECONDS // 86_400} 天内打开控制台和复盘页不用再输。不是你自己的设备的话：在控制台最上面点“全部设备退出”，"
+                                    "再到 Railway 把 WEB_CONTROL_KEY 换成新的。")
+        except Exception as error:  # (the list and the notice are beside the request: its answer never waits on them)
+            self.bot.log_limited("web-device", f"记住的设备没记下来：{clean_error(error) or type(error).__name__}")
+
+    def device_forget(self, everyone: bool, mark: str, head: str) -> str:
+        """退出这台设备 / 全部设备退出: what was done, in words. The browser is told to drop its mark as well."""
+        CONTROL_DEVICE_SEEN.set(False)
+        CONTROL_DEVICE_GIVE.set(self.device_cookie("", head))
+        known = self.devices()
+        if everyone:
+            self.device_secret(new=True)
+            self.bot.store.put("web:devices", {})
+            self.bot.store.put("web:device_gone", {})
+            return f"已让所有设备退出（{len(known)} 台）：每台设备都要重新输入口令"
+        if not mark:
+            return "这台设备没有记住口令，不用退出"
+        device, now = mark.split(".")[1], time.time()
+        gone = self.bot.store.get("web:device_gone") or {}
+        gone = {k: v for k, v in gone.items() if now - float(v) <= self.DEVICE_SECONDS}
+        gone[device] = now
+        self.bot.store.put("web:device_gone", dict(sorted(gone.items(), key=lambda x: x[1])[-self.DEVICES_KEEP:]))
+        known.pop(device, None)
+        self.bot.store.put("web:devices", known)
+        return "这台设备已退出：下次打开要重新输入口令"
 
     def journal_refused(self, head: str, client: str) -> tuple[int, str, bytes] | None:
         """The refusal of a keyed read whose key does not check (key_check: counted there), or None."""
@@ -25477,6 +26149,10 @@ class WebServer:
         """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on — and the answer
         carries the trust mark (X-Control-Trust, 1.155.18: the browser's own, whatever its address later)."""
         self.control_failures.pop(client, None)
+        self.control_trust(client, now)
+
+    def control_trust(self, client: str, now: float) -> None:
+        """An address the right key — or a device's mark (1.155.58) — came from (control_trusted)."""
         self.control_known[client] = now
         CONTROL_TRUST_GIVE.set(self.control_trust_mark())
         if len(self.control_known) > 64:  # (only the right key adds one: the owner's few addresses; the oldest go)
@@ -25575,7 +26251,7 @@ class WebServer:
         answer = lambda status, message: (status, "application/json; charset=utf-8",
                                           self.json_body({"ok": False, "locked": True, "message": message}))
         full = lambda: (200, "application/json; charset=utf-8", self.cached(
-            "control.json", lambda: self.json_body(self.with_start(self.bot.control_payload()))))
+            "control.json", lambda: self.json_body({**self.with_start(self.bot.control_payload()), "devices": len(self.devices())})))
         if not self.bot.config.web_control_key and not self.account_private():
             return full()  # no key configured and no real account behind it: the page is view-only and says so
         if failed := self.key_check(head, client):
@@ -25585,9 +26261,10 @@ class WebServer:
     async def control(self, reader: asyncio.StreamReader, head: str, client: str = "-") -> tuple[int, str, bytes]:
         """POST /p/<token>/control: a JSON body with the control key and an action. The key is compared in constant
         time; CONTROL_TRIES wrong keys lock the route for CONTROL_LOCK_SECONDS (CONTROL_GLOBAL_TRIES from every address
-        together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"}."""
-        answer = lambda status, ok, message: (status, "application/json; charset=utf-8",
-                                              self.json_body({"ok": ok, "message": message}))
+        together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"} — a save's
+        with "inforce" too (1.155.58: Bot.control_in_force)."""
+        answer = lambda status, ok, message, **more: (status, "application/json; charset=utf-8",
+                                                      self.json_body({"ok": ok, "message": message, **more}))
         match = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
         length = int(match.group(1)) if match else 0
         if length > self.CONTROL_BODY_MAX:
@@ -25612,21 +26289,31 @@ class WebServer:
                 or (site and site.group(1).strip().lower() not in {"same-origin", "none"})):
             return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
-            return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
-        if now < self.control_lock_until.get(client, 0.0):
-            return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
-        key = str(data.get("key") or "")
-        if not key.isascii() or not hmac.compare_digest(key, configured):
-            self.control_key_failed(client, now)
-            return answer(403, False, "口令错误")
-        self.control_key_ok(client, now)
+        key, mark = str(data.get("key") or ""), self.device_of(head)
+        if mark:  # 1.155.58: a device remembered, a key beside its mark not looked at (key_check says why). The request is the page's own: checked
+            self.device_used(mark, client, head)  # just above, and the mark is sent by this server's own pages alone (SameSite=Strict)
+        else:
+            if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
+                return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
+            if now < self.control_lock_until.get(client, 0.0):
+                return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
+            if not key:  # (no guess: a device whose mark has run out or was signed out — not counted, the owner not told of a wrong key)
+                return answer(403, False, "需要控制口令：这台设备没有记住口令，或者已经退出、过期")
+            if not key.isascii() or not hmac.compare_digest(key, configured):
+                self.control_key_failed(client, now)
+                return answer(403, False, "口令错误")
+            self.control_key_ok(client, now)
         stopping = getattr(self.bot, "stopping", None)
         held = stopping is not None and stopping.is_set()
         if held and str(data.get("action") or "") not in self.CONTROL_WHILE_STOPPING:
             # 1.155.10 (outside audits, 12-04: B P1-11): nothing is changed while the bot stops (a redeploy, a restart) — an action taken
             # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
             return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
+        if (act := str(data.get("action") or "")) in self.DEVICE_ACTIONS:  # 1.155.58: this server's own matter, not the bot's
+            said = self.device_forget(act == "devices_forget", mark, head)
+            self.control_logged(act, client, said)
+            self.cache.pop("control.json", None)
+            return answer(200, True, said)
         if doing := self.starting():
             # 1.155.48: the page is open while the bot still starts: what takes risk off is done now as ever (once the records are read, a
             # moment — START_STOP_WAIT_S at the most), anything else once it runs: an order test, a redeem or a switch of the mode ran
@@ -25643,12 +26330,16 @@ class WebServer:
             result = {**result, "message": f"{result.get('message') or ''}\n（机器人正在重新部署或重启：暂停在重新启动后仍然有效）"}
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
         self.cache.pop("live.json", None)
-        return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""))
+        return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""),
+                      **({"inforce": result["inforce"]} if "inforce" in result else {}))  # (1.155.58: a save's — control_action)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
+        CONTROL_DEVICE_GIVE.set("")  # (...and these two, 1.155.58: a device remembered)
+        CONTROL_DEVICE_SEEN.set(False)
         WEB_KEPT.set(-1.0)          # (...and these two, 1.155.25: its review body's — cached, warm_for)
         WEB_KEPT_FIRST.set("")
+        rest = ""
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > self.MAX_HEADER_BYTES:
@@ -25672,6 +26363,8 @@ class WebServer:
                 status, ctype, body = await self.control(reader, rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.is_control(path, "control.json"):
                 status, ctype, body = self.control_json(rest, self.client_of(rest, writer))
+            elif method.upper() in {"GET", "HEAD"} and self.is_control(path, "device.json"):
+                status, ctype, body = self.device_json(rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.journal_locked() and (self.is_control(path, "journal.json") or self.is_control(path, "journal.csv")
                                                                                  or self.is_control(path, "summary.csv") or self.is_control(path, "why.json")):
                 status, ctype, body = await self.journal_keyed_warm(path, query, rest, self.client_of(rest, writer))
@@ -25692,24 +26385,29 @@ class WebServer:
         except Exception as error:  # Never let a page request touch the bot's loops.
             self.bot.log_limited("web", f"web request failed: {clean_error(error) or type(error).__name__}")
             status, ctype, body, method, gzip_ok = 500, "text/plain; charset=utf-8", b"error", "GET", False
-        encoding = ""
+        encoding, tag = "", self.page_tag(body) if status == 200 else ""  # (1.155.58: a page's HTML, kept by the browser)
+        if self.tag_known(rest, tag):
+            status, body = 304, b""
         if gzip_ok and status == 200 and len(body) >= self.GZIP_MIN_BYTES:
             try:
                 body, encoding = await self.compress(body), "Content-Encoding: gzip\r\n"
             except Exception as error:  # (never seen: the plain body then)
                 self.bot.log_limited("web", f"web gzip failed: {clean_error(error) or type(error).__name__}")
-        reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+        reason = {200: "OK", 304: "Not Modified", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
         trust = CONTROL_TRUST_GIVE.get()
         # 1.155.25: a review body's answer says how long it stays kept (the page reads again when a newer one can be had, not
         # before), and — the kept one served first, the new one being made — that it is to read again at once
         kept = WEB_KEPT.get() if status == 200 else -1.0
-        headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
+        caching = f"private, no-cache\r\nETag: {tag}" if tag else "no-store"
+        headers = (f"HTTP/1.1 {status} {reason}\r\n" + (f"Content-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}" if status != 304 else "")
                    + (f"X-Control-Trust: {trust}\r\n" if trust else "")
+                   + (f"Set-Cookie: {cookie}\r\n" if (cookie := CONTROL_DEVICE_GIVE.get()) else "")
+                   + ("X-Control-Device: 1\r\n" if CONTROL_DEVICE_SEEN.get() else "")
                    + (f"X-Kept-Seconds: {math.ceil(kept)}\r\n" if kept >= 0 else "")
                    + ("X-Warming: 1\r\n" if kept >= 0 and WEB_KEPT_FIRST.get() else "") +
-                   "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                   "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
+                   f"Vary: Accept-Encoding\r\nCache-Control: {caching}\r\n"
+                   "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
                    # (1.155.34, the ninth outside audit, S-14: the pages' own scripts by their hashes, not any inline script; HTTPS kept)
                    f"script-src {PAGE_SCRIPTS}; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'\r\n"
@@ -30143,9 +30841,11 @@ class Bot:
     def measure_snapshots(self) -> None:
         """The cards' σ factors (VolBook.calib) and the stock cards' clocks from the snapshots on disk, each card's read once for both
         (1.155.26; 1.154.69: the stock cards' too). One that does not read: the estimates alone, until the next outcome measures again."""
-        with contextlib.suppress(Exception):
+        try:
             stocks, self.clocks = self.stock_measures()
             self.vols.calib = self.sigma_calibs(stocks=stocks)
+        except Exception as error:  # 1.155.57 (an outside audit, 12-30: P2-09): said — the cards were priced without their factors, and nothing told why
+            LOG.warning("校准快照没读成，涨跌卡先只用估算的 σ，下次有收盘结果时再量：%s", clean_error(error) or type(error).__name__)
 
     CALIB_ALL = frozenset({"all", "全部", "full"})
     CALIB_TEXT = frozenset({"text", "文字", "消息"})
@@ -35525,7 +36225,7 @@ class Bot:
                 "groups": sim_groups(values), "sources": sim_sources(values), "blocks": sim_blocks_marked(self.sim_blocks(), values),
                 "versions": self.version_starts(),  # 1.154.70: the review page's ranges 从某个版本更新起
                 "summary": self.summary_rows(values, marks),  # per day the records were opened on, per kind and way under each, and 累计 (the pre-open quotes counted in)
-                "analysis": self.sim_analysis(values, marks),  # per underlying, per edge / fair bucket, per session part, the makers, the refused buys
+                "analysis": self.sim_analysis(values, marks) if full else self.page_analysis(self.sim_analysis(values, marks)),  # per underlying, per edge / fair bucket, per session part, the makers, the refused buys
                 "unrealized": totals["unrealized"], "marked": totals["marked"],  # the open positions at the fresh books' middles
                 **({"real": self.journal_part(real, marks, real_figs),
                     "paper": self.journal_part([t for t in values if not isinstance(t.get("live"), dict)], marks,
@@ -35533,6 +36233,18 @@ class Bot:
                    if real else {}),  # 1.154.82: the tiles' real orders apart from the paper records
                 "real_more": self.real_more(now_ms),  # 1.155.2: the tiles' real money beside the model trader's (预挂, 规则吃单's real windows)
                 "group_cap": self.config.sim_group_usd, "history": limit, "more": len(trades) - len(shown), "trades": shown}
+
+    PAGE_ELSEWHERE = ("hours", "levels", "weekly")
+
+    @classmethod
+    def page_analysis(cls, analysis: dict) -> dict:
+        """The analysis as the page is sent it (1.155.58): the pre-open review without the rows by start hour, by price level and
+        of the weekends — the page has its own tables of them under 按市场 and 周末数据, over the days picked there, and drew
+        nothing of these; a sixth of what a phone reads at every refresh. The JSON export (``full``) and the texts have them all."""
+        po = analysis.get("preopen")
+        if not isinstance(po, Mapping):
+            return analysis
+        return {**analysis, "preopen": {k: v for k, v in po.items() if k not in cls.PAGE_ELSEWHERE}}
 
     def review_part(self, key: tuple, make: Any, of: tuple = (), stepped: bool = False) -> Any:
         """One figure of a build of the review's data (1.155.25) — made as asked here. The live bot keeps it for the build under
@@ -35851,7 +36563,7 @@ class Bot:
         """Once an hour (sim_step): the last EV_WINDOW_DAYS days' settled bets against the model's claim; when their P&L has
         fallen EV_FLAG_Z σ short on EV_MIN_BETS bets or more, one notice a day (EV_NOTICE_SECONDS, kept in the store) to the
         subscribed chats — the model is overclaiming, the thing to stop before the stop line does it. The text sent, or ""."""
-        if time.monotonic() - self.sim_ev_checked < self.SIM_EV_CHECK_SECONDS:
+        if time.monotonic() - self.sim_ev_checked < self.SIM_EV_CHECK_SECONDS or self.sim_ev_waits():
             return ""
         self.sim_ev_checked = time.monotonic()
         ev = self.sim_ev()
@@ -35868,6 +36580,10 @@ class Bot:
                 f"先看复盘页“模型 EV 对实际盈亏”按策略、按市场是哪一组在亏，再考虑调高那一组的门槛或停掉它。")
         self.sim_notify(text)
         return text
+
+    def sim_ev_waits(self) -> bool:
+        """Whether the check's figures will cost next to nothing in a moment (LiveBot: the review's sums being made after a start)."""
+        return False
 
     def sim_ev_line(self) -> str:
         """/sim's line on the model's claim against the market's answer over the last EV_WINDOW_DAYS days (sim_ev); "" with
@@ -37871,8 +38587,7 @@ class Bot:
         now_ms = self.market.now_ms()
         saved = self.store.get("control:env") or {}
         totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
-        in_force = preopen_own_in_force(self.config.preopen, lambda value: f"{value:.10g}")  # 1.155.6: a card's own left at 0 / empty — what holds for it
-        in_force.update(preopen_own_loss_in_force(self.config, lambda value: f"{value:.10g}"))  # 1.155.24: ...its daily loss line too
+        in_force = self.control_in_force()
         # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards picked to have settings of their own (PREOPEN_OWN_MARKETS) — theirs
         # are shown, each card's in a group of its own (own_groups: [group, title, tab], in the table's order); a card not picked, none
         picked = self.config.preopen.own_picked
@@ -37904,13 +38619,22 @@ class Bot:
                 # every record ("sim", as before), and (1.154.89, C05) the real orders' and the paper records' apart (control_totals)
                 "sim": totals["sim"], "real": totals["real"], "paper": totals["paper"]}
 
+    def control_in_force(self) -> dict[str, dict]:
+        """1.155.6: what holds for each card's own pre-open setting left at 0 / empty, and whose it is — {setting: {"value", "of"}}
+        (preopen_own_in_force; 1.155.24: its daily loss line too): the page's settings carry it, and (1.155.58) the answer to a save."""
+        plain = lambda value: f"{value:.10g}"
+        return {**preopen_own_in_force(self.config.preopen, plain), **preopen_own_loss_in_force(self.config, plain)}
+
     async def control_action(self, data: dict) -> dict:
-        """One request from the control page (its key already checked): {"ok", "message"}."""
+        """One request from the control page (its key already checked): {"ok", "message"} (1.155.58: a save's with "inforce", control_in_force)."""
         action = str(data.get("action") or "")
         if self.config.safe and action in {"set", "reset", "preset"}:
             return {"ok": False, "message": SAFE_NO_SAVE}  # 1.155.44
         if action == "set":
-            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
+            if why := self.control_moved(data):
+                return {"ok": False, "message": why}
+            result = await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
+            return {**result, "inforce": self.control_in_force()} if result.get("ok") else result
         if action == "reset":
             before, after = self.control_values(), Config.from_env(self.config.env)
             if why := self.control_unasked(data, after):
@@ -37940,6 +38664,22 @@ class Bot:
             text = clean_error(error) or type(error).__name__
             self.log_limited("control", f"control action {action} failed: {text}")
             return {"ok": False, "message": f"操作失败：{text}"}
+
+    def control_moved(self, data: dict) -> str:
+        """1.155.57 (an outside audit, 12-30: P2-01): why a list the page sends whole is not saved, "" when it may be. A tap on one card sends
+        the whole list (挂哪些卡; a market list), worked out from the one the page had: changed elsewhere meanwhile — another device, a
+        page left open over night, a command — that change was undone with it: cards switched off were on again, their orders with them.
+        The page brings the list its tap started from (``was``: {key: value}); one that is not the list in force saves nothing. A page of
+        before this version brings none: as before."""
+        was, values = data.get("was"), data.get("values")
+        if not isinstance(was, dict) or not isinstance(values, dict):
+            return ""
+        now = self.control_values()
+        for key, label, _ in CONTROL_KEYS:
+            if (key in was and key in values and CONTROL_FORMS.get(key, {}).get("kind") in {"multi", "detail"}
+                    and control_list(key, was[key]) != control_list(key, now.get(key, ""))):
+                return f"没有执行：“{label}”刚在别处改过，和页面上的不一样了。页面正在重新读取，请看清现在的设置，再点一次。"
+        return ""
 
     CONTROL_KEPT_S = 3.0  # a setting's save waits this long for the database to have it before the page is told it has not
 
@@ -40515,6 +41255,29 @@ LEAVE: Any = None  # how the process ends once the bot has stopped (run_out): os
 LEAVE_TASKS_S = 2.0  # the tasks still there at that moment are cancelled and have this long to unwind
 
 
+def stop_now(*_: Any) -> None:
+    """SIGTERM while there is no loop yet to hear it (main): the same as Ctrl-C — what is open is closed, and the program is over."""
+    raise KeyboardInterrupt
+
+
+def stop_at_start(bot: Bot) -> list:
+    """SIGTERM and SIGINT heard from the run's first step on: the start under way is cancelled, as Ctrl-C always did. [] until one came.
+    1.155.57 (an outside audit, 12-30: P2-04): the handlers came with the loops (Bot.run), up to a minute and more of reading records and
+    signing in later. A container's first process ignores a signal it has no handler for: the one Railway sends at a deploy was lost, the
+    bot went on into its loops and placed orders until it was killed 45 s later, the next one waiting for its volume all that time."""
+    asked, run = [], asyncio.current_task()
+
+    def stop() -> None:
+        if not asked:
+            asked.append(time.monotonic())
+            bot.stopping.set()
+            run.cancel()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):  # (no signals here: not the main thread)
+            asyncio.get_running_loop().add_signal_handler(sig, stop)
+    return asked
+
+
 async def run_out(bot: Bot, over: Any) -> int:
     """The bot's run to its end, and with it the process's (``over``, 1.155.50). By then everything is done — the orders on their way
     answered, the modes stopped, the store's writes committed — and yet the process stayed: asyncio.run waits for every request
@@ -40522,7 +41285,15 @@ async def run_out(bot: Bot, over: Any) -> int:
     runs, and nothing else does: the data volume is this process's, the next one starts when it is gone. (A demo on live-sized
     records: 11 to 19 s after "Stopped safely"; a thread that never came back would have held it until Railway's kill, 45 s.)
     A run that ends by an error goes the interpreter's way, as before."""
-    code = await bot.run()
+    asked = stop_at_start(bot)
+    try:
+        code = await bot.run()
+    except asyncio.CancelledError:
+        if not asked:
+            raise
+        code = 0  # (stopped while it started: what it had begun was ended on the way here — live.LiveBot.run)
+        bot.start_kept(end=int(time.time() * 1000), code=code)
+        LOG.info("Stopped safely while starting (exit 0; the stop took %.1f s)", time.monotonic() - asked[0])
     if LEAVE is not None:
         rest = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
         for task in rest:
@@ -40574,6 +41345,8 @@ def main() -> int:
                 raise ValueError("请先设置 PREDICT_PRIVATE_KEY（和可选的 PREDICT_ACCOUNT、PREDICT_API_KEY）")
             import live
             return asyncio.run(live.live_approve(config) if args.approve else live.live_check(config))
+        with contextlib.suppress(ValueError):  # (not the main thread: a test's)
+            signal.signal(signal.SIGTERM, stop_now)  # 1.155.57: until the run hears it itself (stop_at_start)
         marks.append(["载入程序", round(time.monotonic() - PROCESS_BEGAN, 1)])  # 1.155.49: the start's steps before there is a bot to keep them (Bot.start_step)
         port = early_port(config.web_port)  # 1.155.48: held before the database is read (Bot.web_open answers on it)
         private_state(config.db_path, config.preopen.db)  # (1.155.14: the files made before the umask above, before they are opened)
@@ -40603,6 +41376,8 @@ def main() -> int:
             LEAVE(code)
         return asyncio.run(run_out(bot, over))
     except KeyboardInterrupt:
+        if marks:  # (stop_now; a one-off run's Ctrl-C says nothing, as before)
+            LOG.info("Stopped safely while starting (exit 0)")
         return 0
     except Exception as error:
         LOG.error("启动失败：%s", safe_veil(clean_error(error), *(str(v) for v in os.environ.values() if len(v) >= 32)))  # (1.155.44: a key pasted into another variable's row)

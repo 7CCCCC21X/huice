@@ -18,6 +18,9 @@
   first pass's removals the whole of what waits for them, a list after them waited for twelve seconds, a pass over it cut at forty-five.
   And a lock on the pre-open ledger gone within seconds is no pause that "没写进数据库", nor a stop that failed.
 
+- 1.155.57, the outside audit of 12-30 (P1-01): not signed in is what a sign-in says as the command asks, not what the last one this process
+  made said: with LIVE=off there was none, and one that failed at the start is made again a minute later.
+
 Offline. Run: python tests/test_cancel_account.py
 """
 import asyncio
@@ -220,11 +223,17 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
                                "账户挂单列表没读到（HTTP 503: unavailable）：" + NOT_LOOKED + "，再发一次 /live cancel account\n恒生指数 挂涨", "the list said once")
 
     # --- not signed in --------------------------------------------------------------------------------------------------------
+    def refused(self, bot, error: Exception) -> None:
+        """Not signed in, and a sign-in fails with ``error`` now."""
+        async def ensure_auth(patient=False):
+            raise error
+        self.api.ensure_auth, bot.live.ready_error = ensure_auth, "尚未登录 Predict"
+        self.assertFalse(bot.live.signed_in)
+
     async def test_not_signed_in_the_records_are_tried_and_the_rest_is_said(self):
         bot = await self.bot(preopen=True)
         self.api.open["778"] = stray("778")
-        bot.live.ready_error = "Predict 登录失败：HTTP 401"
-        self.assertFalse(bot.live.signed_in)
+        self.refused(bot, m.RemoteError("Predict 登录失败：HTTP 401"))
         log = wire(self.api)
         text = await bot.live_cancel_command(["account"], NOW + 1_000)
         self.assertEqual(sorted(self.api.open), ["778"])
@@ -237,9 +246,37 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
 
     async def test_not_signed_in_with_no_order_of_its_own(self):
         bot = await self.bot(order=False)
-        bot.live.ready_error = "Predict 登录失败：HTTP 401"
+        self.refused(bot, m.RemoteError("Predict 登录失败：HTTP 401"))
         text = await bot.live_cancel_command(["account"], NOW + 1_000)
         self.assertEqual(text, "❌ 本地记录里没有原策略的挂单；没登录上 Predict（Predict 登录失败：HTTP 401）：" + NOT_LOOKED + "，登录上后再发一次 /live cancel account")
+
+    async def test_a_sign_in_that_works_now_is_enough(self):
+        """The mark is the last sign-in this process made for its steps: none with LIVE=off, or one that failed a moment ago."""
+        for env, own in (({}, True), ({"LIVE": "off"}, False)):
+            bot = await self.bot(order=own, **env)
+            self.api.open["778"] = stray("778")
+            bot.live.ready_error = "尚未登录 Predict"
+            asked, real = [], self.api.ensure_auth
+
+            async def ensure_auth(patient=False):
+                asked.append(patient)
+                return await real()
+            self.api.ensure_auth = ensure_auth
+            text = await bot.live_cancel_command(["account"], NOW + 1_000)
+            self.assertEqual((self.api.open, asked.count(True)), ({}, 0), "a sign-in somebody waits for")
+            self.assertTrue(asked)
+            self.assertTrue(text.startswith(("✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔；" if own else "✅ ") + "账户上无记录的挂单 1 张：Predict 确认撤掉 1 张"), text)
+
+    async def test_a_sign_in_that_hangs_is_waited_for_so_long(self):
+        bot = await self.bot(order=False)
+        self.api.open["778"] = stray("778")
+        self.refused(bot, m.RemoteError("x"))
+        self.api.ensure_auth = lambda patient=False: asyncio.sleep(30)
+        bot.LIVE_CANCEL_SIGN_IN_S, began = 0.05, time.monotonic()
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(text, "❌ 本地记录里没有原策略的挂单；没登录上 Predict（没等到应答）：" + NOT_LOOKED + "，登录上后再发一次 /live cancel account")
+        self.assertEqual(sorted(self.api.open), ["778"])
 
     async def test_signed_in_alone_is_enough(self):
         """The on-chain check of the account not done (a BNB node that times out): no new orders — the open list and the removals go

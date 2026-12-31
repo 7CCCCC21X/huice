@@ -478,4 +478,5 @@ async def main() -> None:
     print("CARD_LINES_OK")
 
 
-asyncio.run(main())
+if __name__ == "__main__":  # (test_page_taps uses its live bot)
+    asyncio.run(main())

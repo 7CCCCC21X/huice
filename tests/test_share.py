@@ -624,7 +624,7 @@ async def the_real_trader(folder) -> None:
                 got = bot.preopen_review()
                 assert got["archive_note"] == NOTE(1410, NOT_READ) and seen["n"] == 0 and bot.preopen_share is None
                 # ...nor an archive of a size nobody can say
-                bot.preopen = types.SimpleNamespace(ledger=types.SimpleNamespace(conn=led.conn, path=led.path, rows=led.rows, archived=led.archived))
+                bot.preopen = types.SimpleNamespace(ledger=types.SimpleNamespace(conn=led.conn, path=led.path, rows=led.rows, archived=led.archived, sheet=led.sheet))
                 got = bot.preopen_review()
                 assert got["archive_note"].startswith("归档的旧记录（都是没成交、已撤的挂单）" + NOT_READ + "：") and seen["n"] == 0
             finally:
@@ -823,7 +823,7 @@ async def one_review_for_an_export(folder) -> None:
     assert bot.preopen_review() is not a and bot.review_held() is None, "nothing kept outside a build"
     with bot.review_scope():
         b = bot.preopen_review()
-        assert bot.preopen_review() is b and bot.review_held() == {"preopen": b}
+        assert bot.preopen_review() is b and bot.review_held()["preopen"] is b
     assert bot.review_held() is None
     others: list = []
 
@@ -851,7 +851,7 @@ async def one_review_for_an_export(folder) -> None:
         await asyncio.sleep(0)
         with bot.review_scope():
             assert bot.preopen_review() is c
-        assert bot.preopen_review() is c and bot.review_held() == {"preopen": c} and getattr(bot, "review_kept", None) is None
+        assert bot.preopen_review() is c and bot.review_held()["preopen"] is c and getattr(bot, "review_kept", None) is None
     finally:
         shared[0] = None  # (as /export 全部 leaves it)
         m.REVIEW_SHARED.reset(token)
@@ -859,7 +859,7 @@ async def one_review_for_an_export(folder) -> None:
     assert bot.review_held() is None and bot.preopen_review() is not c
     go.set()
     await child
-    assert late[0] == {"preopen": c} and late[1] is None and late[2] is not c, "what outlives the command found its review still kept"
+    assert late[0]["preopen"] is c and late[1] is None and late[2] is not c, "what outlives the command found its review still kept"
     led.close()
     print("ONE_REVIEW_FOR_AN_EXPORT_OK")
 

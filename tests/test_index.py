@@ -480,8 +480,13 @@ def the_ledgers_fills_and_unverified() -> None:
     rows = lambda: list(ledger.rows.values())
     agree = lambda why: (P.fills_by_outcome(ledger.filled_rows(), NOW, 30) == P.fills_by_outcome(rows(), NOW, 30)
                          and list(P.fills_by_outcome(ledger.filled_rows(), NOW, 30).items()) == list(P.fills_by_outcome(rows(), NOW, 30).items())
-                         and P.unverified_outcomes(ledger.unsure_rows(), NOW) == P.unverified_outcomes(rows(), NOW)) or why
-    assert agree("loaded") is True and 0 < len(ledger.filled) < 1500 and 0 < len(ledger.unsure) < 1500
+                         and P.unverified_outcomes(ledger.unsure_rows(), NOW) == P.unverified_outcomes(rows(), NOW)
+                         and all(one(mid) == [(k, v) for k, v in P.fills_by_outcome(rows(), NOW, 30).items() if k[0] == mid] for mid in markets)) or why
+    # 1.155.58: ...and of one market alone, as the model trader asks for each record of its own it looks for (Controller.filled_in): the
+    # whole's entries of that market, in their order; a market it never traded, none
+    markets = [*(str(100 + i) for i in range(40)), "999"]
+    one = lambda mid: list(P.fills_by_outcome(ledger.filled_rows({mid}), NOW, 30).items())
+    assert agree("loaded") is True and 0 < len(ledger.filled) < 1500 and 0 < len(ledger.unsure) < 1500 and one("999") == [] and any(len(one(mid)) == 2 for mid in markets)
     for i in rnd.sample(range(1500), 400):  # read, filled, verified, removed — and saved, as the mode does
         row = ledger.rows.get(f"w{i}")
         if row is None:

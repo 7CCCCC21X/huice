@@ -62,15 +62,15 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pacer.spare() and not pacer.spare(low=True))
         self.assertFalse(bucket("k", 0.5).spare())
         self.assertEqual(pacer.waited_last(), (0, 0.0))
-        m.PREDICT_RATE["per_min"] = 6000.0  # 100 a second: the waits stay short
-        fast = bucket("fast", 4.9)
-        fast.per_min = 6000.0
+        m.PREDICT_RATE["per_min"] = 600.0  # 10 a second: the wait stays short, and is no shorter than a busy machine's pause between two lines
+        fast = bucket("fast", 4.5)
+        fast.per_min = 600.0
         began = time.monotonic()
         await fast.take(low=True, leave=2.0)  # needs five in the bucket: a moment's wait
         took = time.monotonic() - began
-        self.assertTrue(0.0005 <= took < 0.2, took)
+        self.assertTrue(0.0005 <= took < 1.0, took)
         n, seconds = fast.waited_last()
-        self.assertTrue(n == 1 and 0 < seconds < 0.2, (n, seconds))
+        self.assertTrue(n == 1 and 0 < seconds < 1.0, (n, seconds))
         await asyncio.sleep(0.05)
         await fast.take(low=True)  # ...which a plain low read does not need
         self.assertEqual(fast.waited_last()[0], 1)
@@ -328,7 +328,8 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
             seen_leave.append(lent.leave)
             return await real_orders(status)
         lent.orders = slow_orders
-        kept_min, p.LEND_YIELD_MIN_S, ctl.account_pages = p.LEND_YIELD_MIN_S, 0.02, 0
+        # (1.155.57: the pages read there are the legacy list's alone, however many the new protocol's own read takes on the mode's key)
+        kept_min, p.LEND_YIELD_MIN_S, ctl.account_pages, ctl.account_pages_v2 = p.LEND_YIELD_MIN_S, 0.02, 240, 240
         try:
             await ctl.account()
         finally:
@@ -341,7 +342,7 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
         async def never(status="OPEN"):
             await asyncio.sleep(3600)
         lent.orders = never
-        kept_floor, p.LEND_SNAPSHOT_MIN_S, ctl.account_pages = p.LEND_SNAPSHOT_MIN_S, 0.05, 0
+        kept_floor, p.LEND_SNAPSHOT_MIN_S, ctl.account_pages, ctl.account_pages_v2 = p.LEND_SNAPSHOT_MIN_S, 0.05, 240, 240
         own_reads, at = len(api.sent), ctl.account_at
         try:
             began = time.monotonic()

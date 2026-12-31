@@ -236,7 +236,7 @@ async def browser_check(async_playwright, chrome, port, token):
         await page.locator(".kdlg .kbox").wait_for()
         assert await page.get_attribute(".kdlg input.kin", "type") == "password" and "需要控制口令" in await page.inner_text(".kdlg")
         await page.fill(".kdlg input.kin", "secret-123")
-        await page.check(".kdlg label input[type=checkbox]")
+        await page.check(".kdlg .krow input[type=checkbox]")  # (1.155.58: beside 在这台设备上记住)
         assert await page.get_attribute(".kdlg input.kin", "type") == "text", "显示: the key as typed, on request"
         await page.click(".kdlg button[type=submit]")
         assert await page.evaluate("window.kd") == "secret-123" and await page.locator(".kdlg").count() == 0
@@ -374,7 +374,8 @@ async def run():
     web = m.WebServer(bot, 0, token); port = await web.start()
     st, head, body = await request(port, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"); assert st == 200 and body == b"ok"
     st, head, body = await request(port, f"GET /p/{token} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-    assert st == 200 and b"<title>" in body and "text/html" in head and "Cache-Control: no-store" in head and "Referrer-Policy: no-referrer" in head
+    # (1.155.58: the page's HTML is the browser's to keep, asked about each time — tests/test_review_smooth.py)
+    assert st == 200 and b"<title>" in body and "text/html" in head and "Cache-Control: private, no-cache" in head and "Referrer-Policy: no-referrer" in head
     st, head, body = await request(port, f"GET /p/{token}/data.json?x=1 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
     assert st == 200 and json.loads(body)["items"][0]["name"] == "上证指数" and "application/json" in head
     assert "Content-Encoding" not in head and "Vary: Accept-Encoding" in head  # no Accept-Encoding: plain
@@ -399,7 +400,7 @@ async def run():
     # gzip for a client that accepts it (the page on every open, data.json every 10 seconds per tab); plain when it does not; a HEAD carries the headers only
     st, head, body = await request(port, f"GET /p/{token} HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n".encode())
     assert st == 200 and "Content-Encoding: gzip" in head and f"Content-Length: {len(body)}" in head and "text/html" in head, head
-    assert len(body) < len(m.WEB_PAGE.encode()) / 2 and gzip.decompress(body) == m.WEB_PAGE.encode()
+    assert len(body) < len(m.WEB_PAGE.encode()) / 2 and gzip.decompress(body) == m.WEB_PAGE.replace('<html lang="zh-CN">', f'<html lang="zh-CN" data-v="{m.VERSION}">').encode()
     st, head, body = await request(port, f"GET /p/{token}/data.json HTTP/1.1\r\nHost: x\r\naccept-encoding: identity;q=1, gzip;q=0.5\r\n\r\n".encode())
     assert st == 200 and "Content-Encoding: gzip" in head and json.loads(gzip.decompress(body))["items"][0]["name"] == "上证指数"
     st, head, body = await request(port, f"GET /p/{token}/data.json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip;q=0\r\n\r\n".encode())

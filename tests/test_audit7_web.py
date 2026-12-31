@@ -183,7 +183,7 @@ def private_state() -> None:
         db, ledger = os.path.join(folder, "bot.sqlite3"), os.path.join(folder, "bot.preopen.sqlite3")
         made = (db, db + "-wal", db + "-shm", ledger, ledger + "-wal")  # (no -shm of the ledger: nothing to do for it)
         for name in made:
-            pathlib.Path(name).write_bytes(b"x")
+            pathlib.Path(name).write_bytes(b"SQLite format 3\x00")  # (1.155.57: one that is none is told by its first bytes — main.state_other)
             os.chmod(name, 0o644)
         os.chmod(ledger + "-wal", 0o640)
         m.private_state(db, ledger, ":memory:", "")

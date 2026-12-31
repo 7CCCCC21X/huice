@@ -453,6 +453,7 @@ async function keys(browser, out) {
   await page.goto(url);
   await page.waitForFunction(() => document.body.classList.contains('locked'), null, { timeout: 8000 });
   const r = { errors: s.errors };
+  await page.uncheck('#remember');  // (1.155.58: the key itself with every request — remembered, the device's mark goes in its place: tests/test_device.py)
   await page.click('#key');
   await page.keyboard.type('wrong-key-xyz9', { delay: 430 });  // six seconds of typing: a poll falls inside it
   r.typing = s.reads.map(x => x.key);

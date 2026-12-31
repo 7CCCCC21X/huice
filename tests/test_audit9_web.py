@@ -1,6 +1,6 @@
 """1.155.27 — the seventh outside audit (12-16): the web server's part.
 
-- The review's warm-ups take turns (WebServer.warm_gate): the page's first read asks for its list, 按市场, 价格档位 and 模型 EV at once,
+- The review's warm-ups take turns (WebServer.warm_gate; 1.155.58: the list one turn, the bodies of a span another): the page's first read asks for its list, 按市场, 价格档位 and 模型 EV at once,
   and each body's warm-up made its own copy of every record's figures — four at once were 460 MB more where measured. One job alive at a
   time now, each one's slices together, every body kept after; a body made meanwhile (its turn come, not due) is not made again.
 - live.json's streams compare the cards' figures as a card shows them (WebServer.live_shown, LIVE_SHOWN): the time left moves every
@@ -78,7 +78,7 @@ async def the_gate() -> None:
     web, made = server(Bot()), []
 
     def cached(name, build, ready=None):
-        assert ready is not None and Job.alive == 1, (name, Job.alive)  # (made with its own job alone alive)
+        assert ready is not None and Job.alive <= 2, (name, Job.alive)  # (the list's own job and one span's at the most)
         web.cache[name] = (time.monotonic() + 60, build())
         web.built[name] = time.monotonic()
         made.append(name)
@@ -86,15 +86,17 @@ async def the_gate() -> None:
     web.cached = cached
     names = ["journal.json", "journal.json?cards&range=today", "journal.json?levels&range=today", "journal.json?ev&range=today"]
     await asyncio.gather(*(web.warm(n, [(k,)], lambda n=n: n.encode()) for n, k in zip(names, "abcd")))
-    assert Job.peak == 1 and Job.alive == 0 and Job.made == 4, (Job.peak, Job.alive, Job.made)
-    assert log == list("aaabbbcccddd"), log  # (each one's slices together: in turn, not interleaved)
-    assert made == names and web.warms[0] == 4 and web.warms[1] == 0, (made, web.warms)
+    assert Job.peak == 2 and Job.alive == 0 and Job.made == 4, (Job.peak, Job.alive, Job.made)
+    assert [x for x in log if x != "a"] == list("bbbcccddd"), log  # (each span's slices together: in turn, not interleaved)
+    assert log[:4] in (list("abab"), list("baba")), log  # (1.155.58: the list beside the first of them — a day tapped does not wait for it)
+    assert sorted(made[:2]) == sorted(names[:2]) and made[2:] == names[2:] and web.warms[0] == 4 and web.warms[1] == 0, (made, web.warms)
     assert all(web.cache[n][1] == n.encode() for n in names)
     # its turn come, a body made meanwhile is not made again (warm_turn: due)
     await web.warm(names[0], [("e",)], lambda: b"again")
     assert Job.made == 4 and web.cache[names[0]][1] == names[0].encode(), Job.made
-    # one gate for the server, made once
-    assert web.warm_gate() is web.warm_gate()
+    # two gates for the server, each made once: the list's (whole, all, full) and the spans'
+    assert web.warm_gate(names[0]) is web.warm_gate("journal.json?all") is web.warm_gate("journal.json?full")
+    assert web.warm_gate(names[1]) is web.warm_gate(names[2]) is web.warm_gate("journal.json?weekend&span=4w") is not web.warm_gate(names[0])
     print("gate ok")
 
 
