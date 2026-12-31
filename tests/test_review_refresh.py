@@ -621,9 +621,18 @@ async def over_http() -> None:
             hold["on"] = False
             status, heads, _ = await forced
             assert status == 200 and "x-warming" not in heads
-            # a body kept longer ago than SOFT_MAX_S is not shown first
+            # however old it is, while it is of the same day (1.155.58; before, ten minutes at the most)
+            old = expire()
+            web.built["journal.json"] = time.monotonic() - web.day_gone() + 60  # (a minute after the last midnight)
+            hold["on"] = True
+            status, heads, body = await get(port, target + "?soft=1")
+            assert status == 200 and body == old and heads.get("x-warming") == "1" and heads["x-kept-seconds"] == "0", heads
+            hold["on"] = False
+            status, heads, _ = await get(port, target)
+            assert status == 200 and "x-warming" not in heads
+            # another day's is not shown first: its 今天 is not today
             expire()
-            web.built["journal.json"] = time.monotonic() - web.SOFT_MAX_S - 5
+            web.built["journal.json"] = time.monotonic() - web.day_gone() - 60
             hold["on"] = True
             stale = asyncio.ensure_future(get(port, target + "?soft=1"))
             await asyncio.sleep(0.05)
@@ -796,7 +805,7 @@ async def over_http() -> None:
             # --- busy(), asked between every two slices, is asked once every BUSY_SEEN_S ---------------------------------------------
             asks: list = []
             plain_busy = web.busy
-            web.busy = lambda: asks.append(bool(m.WEB_FORCE.get())) or False
+            web.busy = lambda sliced=False: asks.append(bool(m.WEB_FORCE.get())) or not sliced
             web.BUSY_SEEN_S = 30.0
             web.__dict__.pop("busy_said", None)
             assert [web.busy_seen() for _ in range(50)] == [False] * 50 and asks == [False]

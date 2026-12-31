@@ -24882,7 +24882,7 @@ class WebServer:
     with journal.json (the list: light rows, the open trades and the last JOURNAL_HISTORY finished ones; ?all=1 every
     trade, ?id=<trade> one whole record, ?full=1 every whole record = the JSON export) and journal.csv, /p/<token>/control
     (the control page) with control.json and the one POST route (control, keyed by WEB_CONTROL_KEY). Everything else is 404, the token is compared in constant
-    time, and responses are no-store with a restrictive CSP. Text bodies are gzip-compressed for a client that accepts it
+    time, and responses are no-store with a restrictive CSP (two pages' HTML excepted: page_tag). Text bodies are gzip-compressed for a client that accepts it
     (the page is ~80 KB, data.json is fetched every 5 seconds by every open tab).
     """
     MAX_HEADER_BYTES = 8192
@@ -24915,6 +24915,9 @@ class WebServer:
     # to, its cancel time, or in its last stretch with an order out (Controller.cancel_soon): seconds of the one event loop then
     # held the cancels that must land before the window starts
     PREOPEN_CLEAR_MS = 15_000
+    # 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅"): ...for a build in one piece. One whose figures are made in slices holds the loop for a tenth
+    # of a second at the most: it keeps out of this much — of every five minutes the fifteen seconds were three times what it needs
+    PREOPEN_SLICED_MS = 3_000
     PREOPEN_BUSY_TEXT = ("开盘前预挂马上到撤单时间（开场前十几秒），复盘数据这几秒不重算，免得撤单被拖慢；十几秒后自动恢复，"
                          "急着看就稍后再点“强制刷新”")
     CONTROL_BODY_MAX = 16384   # bytes a control request may carry
@@ -24987,6 +24990,9 @@ class WebServer:
         self.cache: dict[str, tuple[float, bytes]] = {}  # name -> (expires, body): the JSON is built once per interval
         self.built: dict[str, float] = {}  # name -> when (monotonic) its cached body was built: a forced request's FORCE_FRESH_S (1.154.78)
         self.gzipped: dict[bytes, bytes] = {body: gzip.compress(body, compresslevel=9) for body in self.pages.values()}
+        # 1.155.58: the odds page's and the review page's HTML is kept by the browser and asked about each time (PAGES_KEPT: page_tag)
+        self.tags = {name: f'W/"{hashlib.sha256(self.pages[name]).hexdigest()[:32]}"' for name in self.PAGES_KEPT}
+        self.keeper: asyncio.Task | None = None  # what keeps the review page's list made (keep_ready), while the server is open
         # 1.154.89 (an outside audit, 11-29: UI-P1-13): a cached body's gzip, kept with it — name -> (body, gzip, or the compression
         # under way) — and gone with it (zips_prune). Every distinct body went into ``gzipped``, wiped whole past eight: data.json and
         # control.json, new every second or five, wiped it again and again, and the review page's journal.json — megabytes — was
@@ -25009,7 +25015,20 @@ class WebServer:
     WARM_POLL_S = 0.1        # ...looking again this often (a request waiting for one: whether it is to go on waiting)
     WARM_KEEP_FACTOR = 20.0
     BUSY_SEEN_S = 0.25       # what busy() said stands this long for a warm-up between its slices (busy_seen)
-    SOFT_MAX_S = 600.0       # a body built no longer ago than this is what a page's first read (soft=1) is shown while the new one is made
+    # 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅"). The mode's tables are added up from sums kept by eight-hour shift (preopen.Ledger.sheet): a body is
+    # made in well under a second where it took three and more. So the page need not wait for one. It opened on a blank page whenever the last
+    # body was over ten minutes old (nearly always: the page is opened now and then), or asked for its data seconds before a pre-open cancel:
+    #   * a request waits a cancel's stretch out with the body being made (WARM_HOLD_S at the most) instead of being told to come back;
+    #   * the page's first read (soft=1) is shown the kept body whatever its age, as long as it is of the same Beijing day (same_day: 今天 is
+    #     another day's figures otherwise) — it says when it was made, and the new one follows in a moment;
+    #   * and there is one: the list is made READY_FIRST_S after a start, every READY_EVERY_S after that and just after midnight (keep_ready),
+    #     in slices, never in the rule taker's stretch or by a pre-open cancel, nor beside another body being made
+    WARM_HOLD_S = 8.0        # a request waits this long at the most for a stretch in which its body is not to be made
+    READY_FIRST_S = 60.0     # the list made this long after a start's end...
+    READY_EVERY_S = 600.0    # ...and when what is kept of it is this old, or another day's
+    READY_RETRY_S = 60.0     # ...tried again no sooner than this
+    READY_POLL_S = 5.0       # ...looked at this often
+    PAGES_KEPT = ("page", "journal")  # the pages whose HTML the browser keeps (page_tag); the control page is never kept
 
     @classmethod
     def soft_asked(cls, query: str) -> bool:
@@ -25026,8 +25045,9 @@ class WebServer:
     async def warm_for(self, path: str, query: str) -> None:
         """Before a request's route (handle): when its answer is a body of the review's data that is due and has heavy figures
         (journal_json's plan), it is made now, a slice at a time (warm) — one warm-up a body, whoever asks meanwhile waiting
-        for the same one; the route then finds it kept. Not in the rule taker's stretch nor by a pre-open cancel (busy): the
-        request goes on at once (cached: what is kept, or the busy answer) while the warm-up waits those out behind it.
+        for the same one; the route then finds it kept. Not in the rule taker's stretch (taker_first): the request goes on at
+        once (cached: what is kept, or the busy answer), a warm-up under way waiting that out behind it. A pre-open cancel's
+        stretch, seconds long, is waited out with it (1.155.58: WARM_HOLD_S).
         Never raises: with no warm-up the build is the route's, in one piece, as it always was."""
         try:
             if self.is_control(path, "samples.csv"):
@@ -25038,25 +25058,56 @@ class WebServer:
             plan: dict = {}
             self.journal_json(query, plan)
             name, parts = plan.get("name"), plan.get("parts")
-            if not name or not parts or not self.due(name) or self.busy():
+            if not name or not parts or not self.due(name) or self.taker_first():
                 return
             task = self.warming.get(name)
             if task is None:
-                task = self.warming[name] = asyncio.ensure_future(self.warm(name, parts, plan["build"]))
-                task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+                task = self.warm_begin(name, parts, plan["build"])
                 # (its first step: whether there is anything to make ahead at all — a bot without the pre-open mode, or with no
                 # records, has none and the task is over: the build is the route's, at once, in one piece)
                 await asyncio.sleep(0)
-            if (not task.done() and self.soft_asked(query) and not WEB_FORCE.get() and name in self.cache
-                    and time.monotonic() - self.built.get(name, -math.inf) <= self.SOFT_MAX_S):
-                # the page's first read (soft=1): what is kept — not long out of date — at once, the new one made behind it, a
+            if not task.done() and self.soft_asked(query) and not WEB_FORCE.get() and name in self.cache and self.same_day(name):
+                # the page's first read (soft=1): what is kept — of the same day — at once, the new one made behind it, a
                 # slice at a time; the page shows that and reads again (cached: WEB_KEPT_FIRST; the answer's X-Warming)
                 WEB_KEPT_FIRST.set(name)
                 return
-            while not task.done() and not self.busy_seen():
+            until = time.monotonic() + self.WARM_HOLD_S
+            while not task.done() and not (self.busy_seen() and (time.monotonic() >= until or self.taker_first())):
                 await asyncio.wait({task}, timeout=self.WARM_POLL_S)
         except Exception as error:
             self.bot.log_limited("web-warm", f"复盘分段预算没做成（这次照旧一次算完）：{clean_error(error) or type(error).__name__}")
+
+    def warm_begin(self, name: str, parts: list[tuple], build: Any) -> asyncio.Task:
+        """The body ``name`` being made in slices (warm), from here on: ``warming`` has it until it is over."""
+        task = self.warming[name] = asyncio.ensure_future(self.warm(name, parts, build))
+        task.add_done_callback(lambda _, name=name: self.warming.pop(name, None))
+        return task
+
+    async def keep_ready(self) -> None:
+        """The review page's list kept made (1.155.58), for as long as the server is open (start, stop): READY_FIRST_S after a start's
+        end, then whenever what is kept is READY_EVERY_S old or another day's — in slices (warm: a bot with nothing to make ahead has
+        its body built when it is asked for, as ever), and its gzip with it. Never while the start is under way, in the rule taker's
+        stretch, by a pre-open cancel, or beside another body being made: it looks again in a moment."""
+        name, ran, tried = "journal.json", time.monotonic(), -math.inf
+        while True:
+            await asyncio.sleep(self.READY_POLL_S)
+            now = time.monotonic()
+            try:
+                if self.unread() or self.starting():
+                    ran = now
+                    continue
+                if now - ran < self.READY_FIRST_S or now - tried < self.READY_RETRY_S:
+                    continue
+                if (now - self.built.get(name, -math.inf) < self.READY_EVERY_S and self.same_day(name)) or self.warming or self.busy(True):
+                    continue
+                tried = now
+                plan: dict = {}
+                self.journal_json("", plan)
+                await asyncio.wait({self.warm_begin(name, plan["parts"], plan["build"])})
+                if (entry := self.cache.get(name)) is not None:
+                    await self.compress(entry[1])
+            except Exception as error:  # (nothing of the bot's rests on it: the body is made when it is asked for)
+                self.bot.log_limited("web-ready", f"复盘数据没能提前算好（打开网页时再算）：{clean_error(error) or type(error).__name__}")
 
     async def warm_samples(self) -> None:
         """samples.csv made before its route (warm_for, 1.155.42) — in slices (Bot.samples_file: the samples read, put in order and
@@ -25066,7 +25117,7 @@ class WebServer:
         stretch, a pre-open cancel: the route then answers as ever, with what is kept or the busy answer); once begun it is
         made to its end, its slices a few ms each. A bot without samples_file (the tests' own): the build is the route's."""
         name, make = "samples.csv", getattr(self.bot, "samples_file", None)
-        if not callable(make) or not self.due(name) or self.busy():
+        if not callable(make) or not self.due(name) or self.busy(True):
             return
         task = self.warming.get(name)
         if task is None:
@@ -25087,15 +25138,16 @@ class WebServer:
         self.keep(name, body, 0.0, spent)
         self.warms[0], self.warms[3] = self.warms[0] + 1, spent
 
-    def warm_gate(self) -> asyncio.Lock:
+    def warm_gate(self, name: str) -> asyncio.Lock:
         """One warm-up at a time (1.155.27, the seventh outside audit): the review page's first read asks for its list, 按市场,
         价格档位 and 模型 EV at once, and each body's warm-up made its own copy of every record's figures — four at once were
         460 MB more where measured, 158 MB of it still held after. They take turns now: their slices were the event loop's in
-        turn all the same, so the last is ready no later than it was, the first sooner, and one copy is ever held."""
-        gate = self.__dict__.get("warm_lock")
-        if gate is None:
-            gate = self.warm_lock = asyncio.Lock()
-        return gate
+        turn all the same, so the last is ready no later than it was, the first sooner, and one copy is ever held.
+        1.155.58: the list has a turn of its own, the bodies of a span of days another — the sums they are added up from are the
+        ledger's, one copy for all, and a day tapped while the list was being made anew waited for the whole of it first."""
+        of = "span" if name.partition("?")[2] not in ("", "all", "full") else "list"
+        gates = self.__dict__.setdefault("warm_locks", {})
+        return gates.get(of) or gates.setdefault(of, asyncio.Lock())
 
     async def warm(self, name: str, parts: list[tuple], build: Any) -> None:
         """The body ``name`` made with its heavy figures in slices (Bot.review_warm), the event loop's turn between any two,
@@ -25103,9 +25155,9 @@ class WebServer:
         wait (WARM_WAIT_S in all, then the warm-up is given up). A second go when something moved under the first (the
         archive's pass, midnight: ReviewWarm.fits) — 1.155.55: and a third, settings are often saved a few in a row (each go is
         made in slices; given up, the build is one piece). Nothing to make ahead — no pre-open mode, no records — and nothing is
-        done: the build is the route's. One at a time (warm_gate): another body's warm-up first, this one waits its turn."""
+        done: the build is the route's. One at a time of its kind (warm_gate): another's warm-up first, this one waits its turn."""
         try:
-            async with self.warm_gate():
+            async with self.warm_gate(name):
                 await self.warm_turn(name, parts, build)
         except WebBusy:
             self.warms[1] += 1
@@ -25119,13 +25171,10 @@ class WebServer:
             return
         make, waited = getattr(self.bot, "review_warm", None), 0.0
         for last in (False, False, True):
-            job = make(parts) if callable(make) else None
-            if job is None:
-                return
+            job, done = None, False
             try:
-                done = False
                 while True:
-                    while self.busy_seen():
+                    while self.busy(True) if done else self.busy_seen():  # (the build at the end asks for itself: cached asks the same, at once)
                         if waited >= self.WARM_WAIT_S:
                             self.warms[1] += 1
                             return
@@ -25133,6 +25182,8 @@ class WebServer:
                         waited += self.WARM_POLL_S
                     if done:
                         break
+                    if job is None and (job := make(parts) if callable(make) else None) is None:
+                        return
                     done = job.step(self.WARM_STEP_S)
                     if not done:
                         await asyncio.sleep(0)  # (the loop's turn: whatever is ready runs before the next slice)
@@ -25143,11 +25194,12 @@ class WebServer:
                         self.warms[0], self.warms[3] = self.warms[0] + 1, job.spent
                     return
             finally:
-                try:  # (what it made let go a lot at a time, the loop's turn between two: 65,000 records' figures freed at once were 46 ms)
-                    while job.drop(some=True):
-                        await asyncio.sleep(0)
-                finally:
-                    job.close()
+                if job is not None:
+                    try:  # (what it made let go a lot at a time, the loop's turn between two: 65,000 records' figures freed at once were 46 ms)
+                        while job.drop(some=True):
+                            await asyncio.sleep(0)
+                    finally:
+                        job.close()
         self.warms[1] += 1
 
     def warm_line(self) -> str:
@@ -25162,32 +25214,34 @@ class WebServer:
                 + (f"、放弃 {gone} 次（规则吃单的优先时段没等到，或数据中途变了；那次用旧数据或照旧一次算完）" if gone else "")
                 + f"；单段最长占主循环 {longest * 1000:.0f} ms" + (f"，上一次各段合计 {spent:.1f} 秒" if made else "")
                 + (f"；⚠️ 有 {misses} 块统计没提前算好、在主循环里现算了" if misses else "")
-                + "（复盘页的数据分成小段算，段与段之间盘口和下单照常；页面开着时一两分钟重算一次）")
+                + "（复盘页的数据分成小段算，段与段之间盘口和下单照常；平时每 10 分钟先算好一份，打开网页就有）")
 
-    def busy(self) -> bool:
-        """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first, or will within HEAVY_CLEAR_S (priority) —
-        or, for a request the owner forced (WEB_FORCE: the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's
-        own seconds (force_wait)."""
-        if WEB_FORCE.get():
-            return self.force_wait() > 0 or self.preopen_soon()
-        return self.priority() or self.preopen_soon()
+    def busy(self, sliced: bool = False) -> bool:
+        """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first (taker_first), or the pre-open mode has a cancel
+        due — ``sliced`` (1.155.58): a body made in slices, which keeps out of that cancel's last seconds alone (PREOPEN_SLICED_MS)."""
+        return self.taker_first() or self.preopen_soon(self.PREOPEN_SLICED_MS if sliced else self.PREOPEN_CLEAR_MS)
+
+    def taker_first(self) -> bool:
+        """Whether the rule taker goes first now, or will within HEAVY_CLEAR_S (priority) — or, for a request the owner forced (WEB_FORCE:
+        the review page's 强制刷新, /export … 强制, 1.154.78), only in that taker's own seconds (force_wait)."""
+        return self.force_wait() > 0 if WEB_FORCE.get() else self.priority()
 
     def busy_seen(self) -> bool:
-        """busy(), asked at most every BUSY_SEEN_S — for a warm-up, which asks between every two of its slices: the answer walks
+        """busy() of a body made in slices, asked at most every BUSY_SEEN_S — for a warm-up, which asks between every two of its slices: the answer walks
         the pre-open mode's pending quotes (Controller.cancel_soon: 3 ms at 17,000 where measured), and asked at each slice it
-        took as long again as the slices themselves. The build at the end asks busy() itself (cached)."""
+        took as long again as the slices themselves. The build at the end asks busy() itself (warm_turn, cached)."""
         said = self.__dict__.setdefault("busy_said", {})
         forced, now = bool(WEB_FORCE.get()), time.monotonic()
         seen = said.get(forced)
         if seen is None or not 0 <= now - seen[0] < self.BUSY_SEEN_S:
-            seen = said[forced] = (now, self.busy())
+            seen = said[forced] = (now, self.busy(True))
         return seen[1]
 
-    def preopen_soon(self) -> bool:
-        """Whether the pre-open mode has a cancel due within PREOPEN_CLEAR_MS (1.155.18: busy) — False without that mode."""
+    def preopen_soon(self, within_ms: int | None = None) -> bool:
+        """Whether the pre-open mode has a cancel due within ``within_ms`` (PREOPEN_CLEAR_MS; 1.155.18: busy) — False without that mode."""
         soon = getattr(getattr(self.bot, "preopen", None), "cancel_soon", None)
         try:
-            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS))
+            return bool(callable(soon) and soon(self.PREOPEN_CLEAR_MS if within_ms is None else within_ms))
         except Exception:  # (a mode that cannot say keeps no page waiting)
             return False
 
@@ -25235,7 +25289,7 @@ class WebServer:
             # (1.155.25: ...or its warm-up is under way and waiting such a stretch out — warm_for let this request go on; were
             # the stretch over this very moment, the build here, in one piece, would be the seconds the slices are there to spare)
             warming = ready is None and (task := (self.__dict__.get("warming") or {}).get(name)) is not None and not task.done()
-            if heavy and (warming or self.busy()):
+            if heavy and (warming or self.busy(ready is not None)):
                 if entry is None or WEB_FORCE.get():  # (forced, and the taker's own seconds: said, not the old one served unasked)
                     raise WebBusy(self.busy_text())
                 if review:
@@ -25271,6 +25325,15 @@ class WebServer:
         except Exception:
             return 86_400.0
 
+    def same_day(self, name: str) -> bool:
+        """Whether what is kept of ``name`` was made on this Beijing day (1.155.58): its 今天 is today still."""
+        return time.monotonic() - self.built.get(name, -math.inf) < self.day_gone()
+
+    def day_gone(self) -> float:
+        """Seconds since the last Beijing midnight, by the bot's own clock (day_left's other side); a day for a bot that has none."""
+        left = self.day_left()
+        return 86_400.0 - left if left < 86_400.0 else 86_400.0
+
     def keep(self, name: str, body: bytes, took: float, spent: float = 0.0) -> tuple[float, bytes]:
         """A body just made, kept (cached; warm_samples): for its interval (CACHE_SECONDS) — a heavy one's by what it cost: HEAVY_KEEP_FACTOR
         times the seconds its build held the loop (``took``) and WARM_KEEP_FACTOR times its slices' (``spent``), HEAVY_KEEP_MAX_S at
@@ -25295,6 +25358,19 @@ class WebServer:
             with contextlib.suppress(Exception):
                 self.bot.log_limited("web-nan", "网页数据里有非有限数（NaN / Infinity），已按 null 输出（页面照常读取）")
         return body
+
+    def page_tag(self, body: bytes) -> str:
+        """The mark (ETag) of a page's HTML the browser keeps (PAGES_KEPT, 1.155.58), "" for any other answer. A page is the same bytes until the
+        next deploy and holds nothing of the account (its data are answers of their own, never kept): the browser asks each time whether its
+        copy still stands and is told so in a few bytes (304), where every opening read the whole page again — 80 KB, a second and more on a
+        phone's bad line. And a page not marked no-store is shown as it was left when the browser goes back to it. The control page stays no-store."""
+        return next((self.tags[name] for name in self.PAGES_KEPT if body is self.pages[name]), "")
+
+    @staticmethod
+    def tag_known(head: str, tag: str) -> bool:
+        """Whether the request names the copy it has (If-None-Match) and it is ``tag``."""
+        sent = re.search(r"(?im)^if-none-match:[ \t]*([^\r\n]*)", head)
+        return bool(tag and sent and tag.removeprefix("W/") in {x.strip().removeprefix("W/") for x in sent.group(1).split(",")})
 
     GZIP_THREAD_BYTES = 64 * 1024     # 1.154.89 (UI-P1-13): a body at least this long is compressed in a thread of its own (GZIP_POOL)...
     GZIP_FAST_BYTES = 4 * 1024 * 1024  # ...and one this long at GZIP_FAST_LEVEL: a few seconds of CPU fewer for every whole-history read
@@ -25364,6 +25440,7 @@ class WebServer:
         where = {"sock": sock} if sock is not None else {"host": "0.0.0.0", "port": self.port}
         self.server = await asyncio.start_server(self.accept, limit=2 * self.MAX_HEADER_BYTES, **where)
         self.port = self.server.sockets[0].getsockname()[1]
+        self.keeper = asyncio.ensure_future(self.keep_ready())  # (1.155.58)
         return self.port
 
     # (1.155.48: with the reason, as every 503 of this server's: a page takes one without for the proxy's — PAGE_FAILS)
@@ -25393,6 +25470,9 @@ class WebServer:
         await asyncio.wait_for(writer.drain(), self.DRAIN_SECONDS)
 
     async def stop(self, seconds: float | None = None) -> None:
+        if self.keeper is not None:
+            self.keeper.cancel()
+            self.keeper = None
         if self.server:
             self.server.close()
             with contextlib.suppress(Exception):
@@ -26052,6 +26132,7 @@ class WebServer:
         CONTROL_DEVICE_SEEN.set(False)
         WEB_KEPT.set(-1.0)          # (...and these two, 1.155.25: its review body's — cached, warm_for)
         WEB_KEPT_FIRST.set("")
+        rest = ""
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(head) > self.MAX_HEADER_BYTES:
@@ -26095,26 +26176,29 @@ class WebServer:
         except Exception as error:  # Never let a page request touch the bot's loops.
             self.bot.log_limited("web", f"web request failed: {clean_error(error) or type(error).__name__}")
             status, ctype, body, method, gzip_ok = 500, "text/plain; charset=utf-8", b"error", "GET", False
-        encoding = ""
+        encoding, tag = "", self.page_tag(body) if status == 200 else ""  # (1.155.58: a page's HTML, kept by the browser)
+        if self.tag_known(rest, tag):
+            status, body = 304, b""
         if gzip_ok and status == 200 and len(body) >= self.GZIP_MIN_BYTES:
             try:
                 body, encoding = await self.compress(body), "Content-Encoding: gzip\r\n"
             except Exception as error:  # (never seen: the plain body then)
                 self.bot.log_limited("web", f"web gzip failed: {clean_error(error) or type(error).__name__}")
-        reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+        reason = {200: "OK", 304: "Not Modified", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
                   429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}[status]
         trust = CONTROL_TRUST_GIVE.get()
         # 1.155.25: a review body's answer says how long it stays kept (the page reads again when a newer one can be had, not
         # before), and — the kept one served first, the new one being made — that it is to read again at once
         kept = WEB_KEPT.get() if status == 200 else -1.0
-        headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
+        caching = f"private, no-cache\r\nETag: {tag}" if tag else "no-store"
+        headers = (f"HTTP/1.1 {status} {reason}\r\n" + (f"Content-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}" if status != 304 else "")
                    + (f"X-Control-Trust: {trust}\r\n" if trust else "")
                    + (f"Set-Cookie: {cookie}\r\n" if (cookie := CONTROL_DEVICE_GIVE.get()) else "")
                    + ("X-Control-Device: 1\r\n" if CONTROL_DEVICE_SEEN.get() else "")
                    + (f"X-Kept-Seconds: {math.ceil(kept)}\r\n" if kept >= 0 else "")
                    + ("X-Warming: 1\r\n" if kept >= 0 and WEB_KEPT_FIRST.get() else "") +
-                   "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                   "X-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
+                   f"Vary: Accept-Encoding\r\nCache-Control: {caching}\r\n"
+                   "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Robots-Tag: noindex\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; "
                    # (1.155.10, outside audits, 12-04: B P2-06 — base-uri, form-action, object-src: none of the pages has any)
                    # (1.155.34, the ninth outside audit, S-14: the pages' own scripts by their hashes, not any inline script; HTTPS kept)
                    f"script-src {PAGE_SCRIPTS}; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'\r\n"
