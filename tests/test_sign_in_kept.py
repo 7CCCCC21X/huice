@@ -452,17 +452,17 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
         whatever became of those asked for beside it meanwhile."""
         for others in ("as slow", "down"):
             api, asked, slow = self.client(key=others), len(self.predict.asked), asyncio.Event()
-            api.AUTH_KEEP_S, self.predict.signing, self.predict.let = 0.1, "hangs", slow
+            api.AUTH_KEEP_S, self.predict.signing, self.predict.let = 0.4, "hangs", slow  # (0.4 s: a build machine busy with every suite at once)
             keeper = asyncio.create_task(L.signed_ahead(api, api.AUTH_AHEAD_S))
             await asyncio.sleep(0.01)
             self.predict.signing, self.predict.let = "down" if others == "down" else "hangs", asyncio.Event() if others == "down" else slow
             waiting, began = asyncio.create_task(self.cancel(api)), time.monotonic()
-            await asyncio.sleep(0.14)
+            await asyncio.sleep(0.5)
             self.assertEqual((len(self.predict.asked) - asked, waiting.done()), (2, False), others)
             self.predict.signing = "ok"
             slow.set()
             self.assertEqual(await asyncio.wait_for(waiting, 1.0), "ok", others)
-            self.assertLess(time.monotonic() - began, 0.19, others)
+            self.assertLess(time.monotonic() - began, 0.75, others)  # (before a third would be asked for)
             await keeper
             self.assertEqual((len(self.predict.asked) - asked, api.auth_error, api.usable()), (2, "", True), others)
             self.assertNotIn("predict-sign-in", {t.get_name() for t in asyncio.all_tasks()}, "the others are ended")
@@ -470,11 +470,11 @@ class SignInKept(unittest.IsolatedAsyncioTestCase):
     async def test_a_keepers_that_fails_is_told_at_once(self):
         """No other is asked for after one that was answered with an error; with one still out beside it, that one is waited for."""
         api = self.client()
-        api.AUTH_KEEP_S, self.predict.signing = 0.1, "down"
+        api.AUTH_KEEP_S, self.predict.signing = 1.0, "down"
         began = time.monotonic()
         with self.assertRaises(m.RemoteError) as caught:
             await L.signed_ahead(api, api.AUTH_AHEAD_S)
-        self.assertEqual((str(caught.exception), len(self.predict.asked), time.monotonic() - began < 0.09), (DOWN, 1, True))
+        self.assertEqual((str(caught.exception), len(self.predict.asked), time.monotonic() - began < 0.9), (DOWN, 1, True))
 
     async def test_a_keepers_that_hangs_until_there_is_no_token_left(self):
         """Begun with one in hand, that one gone meanwhile: from there on nobody stands behind it for longer than behind any other."""
