@@ -168,8 +168,13 @@ async def the_page() -> None:
                 await page.wait_for_selector("#cards .set", timeout=20000)
                 return ctx, page, sent
             chip = lambda key, v: f'#cards .set[data-key="{key}"] .opts button.opt[data-v="{v}"]'
-            answered = lambda page: cl.until(lambda: page.evaluate("!busy"))
             idle = lambda page: cl.until(lambda: page.evaluate("!busy&&!loading"))
+
+            async def again(page) -> None:
+                """Read once more, afresh (not the server's copy of a moment ago)."""
+                web.cache.clear()
+                await page.evaluate("load(true)")
+                await idle(page)
 
             async def tap(page, sent, where) -> None:
                 """A tap that saves, up to its answer (the read that follows it still under way)."""
@@ -200,7 +205,7 @@ async def the_page() -> None:
                 await cl.until(lambda: page.evaluate("!!document.querySelector('#cards .set[data-key=\"LIVE_MAX_DAILY_LOSS_USD\"]')"))
                 await ctx.close()
                 # ...and the read after the save slow to come: what the save was answered for stands at once
-                bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "10"})
+                bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "15"})
                 ctx, page, sent = await opened(slow=2.0)
                 began = time.monotonic()
                 await tap(page, sent, chip("PREOPEN_MARKETS", "eth"))
@@ -219,11 +224,26 @@ async def the_page() -> None:
                 await tap(page, sent, chip("SIM_EDGE_CENTS", new))
                 await tap(page, sent, chip("SIM_EDGE_CENTS", old))
                 assert [x["values"] for x in sent[-2:]] == [{"SIM_EDGE_CENTS": new}, {"SIM_EDGE_CENTS": old}] and value("SIM_EDGE_CENTS") == old, sent[-2:]
+                # 恢复环境变量: the environment's value at once (none given: the default)
+                shown = lambda key: page.text_content(f'#cards .set[data-key="{key}"] .now b')
+                assert await shown("SIM_EDGE_CENTS") == f"{old}¢" != f"{m.Config.sim_edge * 100:g}¢"
+                await tap(page, sent, '#cards .set[data-key="SIM_EDGE_CENTS"] .custom button.lnk')
+                assert sent[-1]["values"] == {"SIM_EDGE_CENTS": None} and await shown("SIM_EDGE_CENTS") == f"{m.Config.sim_edge * 100:g}¢", await shown("SIM_EDGE_CENTS")
+                # a quick switch tapped twice: on, and off again; 一键搭配's 当前 goes with the first of its settings changed
+                bot.control_set({k: v or None for k, v in next(p[3] for p in m.CONTROL_PRESETS if p[0] == "balanced").items()})
+                await again(page)
+                now_is = lambda: page.eval_on_selector_all("#presetbtns button", "els => els.filter(e => e.textContent.includes('当前')).length")
+                assert await now_is() == 1
+                was, n = value("SIM_MAKER_POINTS"), len(sent)
+                await tap(page, sent, '#quickbtns button[data-q="SIM_MAKER_POINTS"]')
+                await tap(page, sent, '#quickbtns button[data-q="SIM_MAKER_POINTS"]')
+                assert [x["values"] for x in sent[n:]] == [{"SIM_MAKER_POINTS": "off" if was == "on" else "on"}, {"SIM_MAKER_POINTS": was}], sent[n:]
+                await tap(page, sent, chip("SIM_EDGE_CENTS", next(v for v, _ in edges if v != value("SIM_EDGE_CENTS"))))
+                assert await now_is() == 0
                 # a market list under a card: two of them left out, one after the other
                 bot.control_set({"SIM_SKIP": ""})
                 bot.sim_catalog = lambda now_ms: [{"key": k, "name": k, "kind": "close"} for k in ("HSI", "SSE", "KOSPI")]
-                await page.evaluate("load(true)")
-                await idle(page)
+                await again(page)
                 await page.evaluate("detailOpen.SIM_MARKETS=true;renderSettings(true)")
                 market = lambda k: f'#cards .set[data-key="SIM_MARKETS"] .detail button.opt[title="{k}"]'
                 n = len(sent)
@@ -234,8 +254,7 @@ async def the_page() -> None:
                 assert value("SIM_SKIP") == "SSE", value("SIM_SKIP")
                 # ...and one that names the markets a mode is for: none = all of them
                 bot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": ""})
-                await page.evaluate("load(true)")
-                await idle(page)
+                await again(page)
                 await page.evaluate("detailOpen.SIM_MAKER_DEEP_CENTS=true;renderSettings(true)")
                 deep = lambda k: f'#cards .set[data-key="SIM_MAKER_DEEP_CENTS"] .detail button.opt[title="{k}"]'
                 n = len(sent)
@@ -258,6 +277,49 @@ async def the_page() -> None:
                 await cl.until(lambda: page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => !e.classList.contains('sel')"))
                 await tap(page, sent, chip("PREOPEN_MARKETS", "eth5"))
                 assert value("PREOPEN_MARKETS") == "btc,btc5,eth5", value("PREOPEN_MARKETS")
+                await ctx.close()
+                # ...and read since, but the settings still drawn as before (a number being typed): the tap goes by what stands now
+                bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_SKIP": "HSI", "SIM_MAKER_DEEP_MARKETS": "HSI"})
+                ctx, page, sent = await opened()
+
+                async def elsewhere(field: str, **values: str) -> None:
+                    """Changed on another device, read here, the settings not drawn anew: a number is being typed in ``field``."""
+                    await page.fill(f'#cards input[data-key="{field}"]', "77")
+                    bot.control_set(values)
+                    await again(page)
+                await elsewhere("PREOPEN_MAX_OPEN_USD", PREOPEN_MARKETS="btc,btc5")
+                n = len(sent)
+                assert await page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => e.classList.contains('sel')")
+                await page.click(chip("PREOPEN_MARKETS", "bnb"))  # lit as drawn, off already: nothing to save, and drawn as it is
+                await cl.until(lambda: page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => !e.classList.contains('sel')"))
+                assert len(sent) == n and value("PREOPEN_MARKETS") == "btc,btc5"
+                await elsewhere("PREOPEN_MAX_OPEN_USD", PREOPEN_MARKETS="btc,btc5,xau")
+                await tap(page, sent, chip("PREOPEN_MARKETS", "btc"))
+                assert set(value("PREOPEN_MARKETS").split(",")) == {"btc5", "xau"} and set(sent[-1]["was"]["PREOPEN_MARKETS"].split(",")) == {"btc", "btc5", "xau"}, sent[-1]
+                # (a market list the same: one left out, one put back, all of them again)
+                await page.evaluate("setTab='策略';detailOpen={SIM_MARKETS:true,SIM_MAKER_DEEP_CENTS:true};renderSettings(true)")
+                await elsewhere("SIM_EDGE_CENTS", SIM_SKIP="HSI,KOSPI")
+                await tap(page, sent, market("SSE"))
+                assert value("SIM_SKIP") == "HSI,KOSPI,SSE", value("SIM_SKIP")
+                await elsewhere("SIM_EDGE_CENTS", SIM_SKIP="KOSPI,OLD1,SSE")
+                await tap(page, sent, market("SSE"))
+                assert value("SIM_SKIP") == "KOSPI,OLD1", value("SIM_SKIP")
+                await elsewhere("SIM_EDGE_CENTS", SIM_SKIP="OLD1,OLD2")
+                await page.evaluate("renderSettings(true)")
+                await elsewhere("SIM_EDGE_CENTS", SIM_SKIP="HSI,OLD1,OLD2")
+                await tap(page, sent, '#cards .set[data-key="SIM_MARKETS"] .detail button.opt.off >> text=OLD1')
+                assert value("SIM_SKIP") == "HSI,OLD2", value("SIM_SKIP")
+                bot.control_set({"SIM_SKIP": ""})
+                await elsewhere("SIM_EDGE_CENTS", SIM_MAKER_DEEP_MARKETS="")
+                await page.evaluate("renderSettings(true)")
+                await elsewhere("SIM_EDGE_CENTS", SIM_MAKER_DEEP_MARKETS="HSI,SSE")
+                await tap(page, sent, deep("HSI"))
+                assert value("SIM_MAKER_DEEP_MARKETS") == "SSE", value("SIM_MAKER_DEEP_MARKETS")
+                bot.control_set({"SIM_MAKER_DEEP_MARKETS": ""})
+                await again(page)
+                await elsewhere("SIM_EDGE_CENTS", SIM_MAKER_DEEP_MARKETS="KOSPI")
+                await tap(page, sent, deep("all"))
+                assert value("SIM_MAKER_DEEP_MARKETS") == "", value("SIM_MAKER_DEEP_MARKETS")
                 await ctx.close()
 
                 # --- ticked, and not to be seen (P1-10) --------------------------------------------------------------------------------
