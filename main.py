@@ -23016,16 +23016,19 @@ const HOLDS=!!(window.CSS&&CSS.supports&&CSS.supports("overflow-anchor","auto"))
 function inView(){const at=[];for(let e=document.querySelector(".wrap"),go=true;go&&at.length<14;){go=false;
   for(const c of e.children){const r=c.getBoundingClientRect();if(r.height&&r.bottom>0){at.unshift([c,r.top]);e=c;go=r.top<0&&c.childElementCount>0;break}}}return at}
 // (tapped: gives what was tapped — that keeps its place, in every browser alike, the browser's own holding off meanwhile: it may hold what stands
-// below. And as long as the page has not been moved since, what comes for it — the filter's tables, a record — is drawn around it too)
+// below. And as long as the page has not been moved since, what comes for it — the filter's tables, a record — is drawn around it too. Where
+// too little is left under it for the page to be scrolled that far — a chip with one trade, the last one closed — room is given at its end)
 function steady(fn,tapped){const root=document.documentElement,top=e=>e&&e.isConnected?e.getBoundingClientRect().top:null;
   const seen=e=>{const r=e&&e.getBoundingClientRect();return r&&r.bottom>0&&r.top<innerHeight?r.top:null};  // (tapped by a script, out of sight: nothing to keep)
   if(tapped)steady.tap={of:tapped,y:scrollY};else if(steady.tap&&Math.abs(scrollY-steady.tap.y)<1)tapped=steady.tap.of;
   let was=tapped?seen(tapped()):null;
   if(was!==null)root.classList.add("still");
   else{tapped=null;if((steady.off===undefined?HOLDS&&!root.classList.contains("still"):steady.off)||scrollY<=0)return fn();was=inView()}
+  const wrap=document.querySelector(".wrap");if(tapped)wrap.style.minHeight="";
   try{return fn()}finally{let d=0;if(tapped){const now=top(tapped());if(now!==null)d=now-was}else{const w=was.find(x=>x[0].isConnected);if(w)d=top(w[0])-w[1]}
     if(Math.abs(d)>=1)scrollBy({top:d,behavior:"instant"});
-    if(tapped){steady.tap.y=scrollY;const n=steady.n=(steady.n||0)+1;requestAnimationFrame(()=>requestAnimationFrame(()=>{if(steady.n===n)root.classList.remove("still")}))}}}
+    if(tapped){const e=top(tapped()),lack=e===null?0:Math.ceil(e-was);if(lack>1){wrap.style.minHeight=wrap.offsetHeight+lack+"px";scrollBy({top:lack,behavior:"instant"})}
+      steady.tap.y=scrollY;const n=steady.n=(steady.n||0)+1;requestAnimationFrame(()=>requestAnimationFrame(()=>{if(steady.n===n)root.classList.remove("still")}))}}}
 const railed=fn=>steady(fn,()=>document.getElementById("filters"));  // (a chip's tap)
 // ...and the page's own read is not drawn under a moving finger, nor while the page still glides: once it has rested a moment, three seconds
 // at the most (刷新 asked for meanwhile: at once)

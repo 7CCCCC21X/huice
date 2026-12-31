@@ -212,6 +212,15 @@ async def in_its_place(phone: Phone) -> None:
             if sel != "#fclear":
                 assert await phone.js(down) < stood - 100, ("the page did change above it", stood, await phone.js(down))
         assert not await phone.js("document.documentElement.classList.contains('still')"), "the browser's own holding is on again"
+        # next to nothing left under it, the page too short to be scrolled as far: room at its end, gone with the next tap
+        room = "document.querySelector('.wrap').style.minHeight"
+        for hidden in (True, False):
+            await phone.js(f"steady(()=>{{['list','more','foot'].forEach(x=>document.getElementById(x).style.display={json.dumps('none' if hidden else '')})}},()=>document.getElementById('filters'))")
+            await phone.js(settle)
+            assert abs(await top("#filters") - at) <= 1.5 and bool(await phone.js(room)) == hidden, (own, hidden, at, await top("#filters"), await phone.js(room))
+            if hidden:  # (what comes for it, drawn around it: the same)
+                await phone.js("steady(()=>{})")
+                assert abs(await top("#filters") - at) <= 1.5 and await phone.js(room), (own, at, await top("#filters"))
         # a trade below the open one: that one closes above it
         rows = "#list .tr:nth-of-type(%d)"
         await phone.js("[...document.querySelectorAll('#list .tr')].forEach((e,i)=>e.id='r'+i)")
