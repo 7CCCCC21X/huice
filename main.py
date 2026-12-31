@@ -21866,6 +21866,7 @@ a{color:var(--best)}.mut{color:var(--muted)}.small{font-size:12.5px}.warn{color:
 .tile:has(>.v.ok){background:linear-gradient(180deg,color-mix(in srgb,var(--best-bg) 80%,var(--card)),var(--card) 50px) var(--card)}.tile:has(>.v.bad){background:linear-gradient(180deg,color-mix(in srgb,var(--hot-bg) 80%,var(--card)),var(--card) 50px) var(--card)}
 .tile .k{font-size:12px;color:var(--muted)}.tile .v{font-size:20px;font-weight:750;letter-spacing:-.01em;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.3}
 .tile .s{font-size:12px;color:var(--muted);margin-top:2px}.tile .s .sg{display:inline-block}b.ok,b.bad{white-space:nowrap}  /* (1.155.16: "−" ended a line and "$207.60" began the next) */
+@media(max-width:560px){.tile .rebate .sg{display:block}.tile .rebate .dot{display:none}}  /* (1.155.58: two lines on a phone — the dot between them stood on a line of its own) */
 .box{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);margin:10px 0;padding:0 14px}
 .box .hd{display:flex;align-items:center;gap:10px;padding:10px 0;cursor:pointer;user-select:none}
 .box .hd .sum{flex:1 1 auto;min-width:0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -22917,7 +22918,7 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   // 1.155.20 (the owner, of 今天 · 真实: "返佣在复盘那边看当天盈亏显示"): the pre-open fills' maker rebate — 25% of the takers' fee, paid in
   // the fill's own transaction (preopen.maker_rebate) — under the parts, with the two together; beside the P&L, never in it
   const reb=r=>{if(!r||!(Math.round(r.rebate*100)))return "";const s=$("div","s rebate"),a=$("span","sg"),b=$("span","sg");
-    a.append("预挂返佣预估 ",pn(r.rebate));b.append("盈亏 + 返佣 ",pn(r.pnl+r.rebate));s.append(a," · ",b);s.title="Predict 给挂单方的返佣：涨跌类市场是吃单方手续费的 25%，成交那一刻发；按成交时的价值估，不算在上面的盈亏里";return s};
+    a.append("预挂返佣预估 ",pn(r.rebate));b.append("盈亏 + 返佣 ",pn(r.pnl+r.rebate));s.append(a,$("span","dot"," · "),b);s.title="Predict 给挂单方的返佣：涨跌类市场是吃单方手续费的 25%，成交那一刻发；按成交时的价值估，不算在上面的盈亏里";return s};
   const rc=n=>(data.recent||[]).find(r=>r.name===n);
   const parts=V?V.parts:[{name:"",today:rc("今天"),week:rc("近 7 天"),total:data.total,open:data.total.open,open_cost:data.total.open_cost,resting:data.total.resting}];
   const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
