@@ -57,15 +57,16 @@ ROWS = [
     rec(NINE, 30, 0, "up", 0.49), rec(NINE, 30, 0, "up", 0.47, "#470x30"),
     # 09:05: the first level both sides (a pair: +0.60), the second lost (−14.10) — a round lost, though it has a level that made money
     rec(NINE + 300_000, 30, 30, "down", 0.49), rec(NINE + 300_000, 30, 0, "down", 0.47, "#470x30"),
-    # 09:10: one level settled (+15.90), the other's result not in yet
-    rec(NINE + 600_000, 30, 0, "up", 0.47), {**rec(NINE + 600_000, 30, 0, "", 0.46, "#460x30"), "accounted": False, "phase": "closing"},
-    # 09:15: both sides at 50¢: nothing made
-    rec(NINE + 900_000, 30, 30, "up", 0.50),
+    # 09:10: one level settled (+15.90), two others' result not in yet
+    rec(NINE + 600_000, 30, 0, "up", 0.47), *({**rec(NINE + 600_000, 30, 0, "", price, tag), "accounted": False, "phase": "closing"} for price, tag in ((0.46, "#460x30"), (0.45, "#450x30"))),
+    # 09:15: both sides at 50¢, quoted again and both filled again: nothing made
+    rec(NINE + 900_000, 30, 30, "up", 0.50), rec(NINE + 900_000, 10, 10, "up", 0.50, "@1", attempt=1),
     # 15:00, not begun: two levels resting
     *({**rec(at(2027, 12, 31, 15), 0, 0, "", price, tag), "accounted": False, "phase": "active", "orders": {
         side: {"id": side + tag, "hash": f"0x{side}{tag}", "state": "open", "filled": 0.0} for side in ("up", "down")}} for price, tag in ((0.49, ""), (0.47, "#470x30"))),
+    rec(at(2026, 12, 30, 9), 0, 30, "up", 0.46, "#460x30"),  # 12-30 of last year, two levels lost: −13.80
     rec(at(2027, 12, 30, 9), 30, 0, "up"),    # 12-30 of this year: +15.90
-    rec(at(2026, 12, 30, 9), 0, 30, "up"),    # ...and of the last: −14.10
+    rec(at(2026, 12, 30, 9), 0, 30, "up"),    # ...and of the last, the first level: −14.10
     rec(at(2027, 8, 2, 9), 0, 0, ""), rec(at(2026, 12, 30, 10), 0, 0, ""),  # withdrawn without a fill
 ]
 
@@ -75,31 +76,38 @@ def the_rounds(bot) -> None:
     r = bot.preopen_review()
     t = r["total"]
     assert {k: t[k] for k in ("records", "windows", "resting", "filled_windows", "pending", "settled", "wins", "losses", "ties", "withdrawn")} == {
-        "records": 13, "windows": 9, "resting": 2, "filled_windows": 9, "pending": 1, "settled": 8, "wins": 5, "losses": 2, "ties": 1, "withdrawn": 2}, t
+        "records": 16, "windows": 9, "resting": 2, "filled_windows": 12, "pending": 2, "settled": 10, "wins": 5, "losses": 3, "ties": 2, "withdrawn": 2}, t
     assert {k: t[k] for k in t if k.startswith("windows_")} == {"windows_filled": 6, "windows_resting": 1, "windows_pending": 1, "windows_settled": 6, "windows_won": 3,
                                                                "windows_lost": 2, "windows_tied": 1}, t
-    assert t["pnl"] == 35.4, t
+    assert t["pnl"] == 21.6, t
+    # ...and however the records are added up: all at once, as quotes, by the kept sums
+    qs = [P.quote_of(x) for x in ROWS]
+    figures = lambda line: {k: v for k, v in P.summary_row("", line).items() if k != "name"}
+    assert figures(P.line_terms(qs)) == figures(P.CardShift.of(qs).total) == {k: t[k] for k in figures(P.LineSum())}, (P.line_terms(qs), P.CardShift.of(qs).total)
+    small = P.review_summary("", [P.quote_of(x) for x in (rec(NINE, 1, 0, "up", 0.9), rec(NINE + 300_000, 1, 0, "down", 0.1), rec(NINE + 600_000, 0, 1, "down", 0.9), rec(NINE + 900_000, 1, 0, "down", 0.2))])
+    assert [small[k] for k in ("windows_settled", "windows_won", "windows_lost", "windows_tied")] == [4, 2, 2, 0], small  # (ten cents won or lost: not nothing)
     # a level's line: its own rounds; a card's, an hour's
     level = {x["name"]: x for x in r["levels"]}
+    assert (level["50¢×30"]["windows_settled"], level["50¢×30"]["settled"], level["50¢×30"]["windows_tied"]) == (1, 2, 1), level
     assert [(level[k]["windows_settled"], level[k]["windows_won"], level[k]["windows_lost"], level[k]["windows_resting"]) for k in ("49¢×30", "47¢×30")] == [(2, 2, 0, 1), (5, 3, 2, 1)], level
     hour = {x["name"]: x for x in r["hours"]}
-    assert (hour["09 时开始"]["windows_settled"], hour["09 时开始"]["settled"], hour["15 时开始"]["windows_resting"], hour["15 时开始"]["resting"]) == (6, 8, 1, 2), hour
+    assert (hour["09 时开始"]["windows_settled"], hour["09 时开始"]["settled"], hour["15 时开始"]["windows_resting"], hour["15 时开始"]["resting"]) == (6, 10, 1, 2), hour
     # the daily summary's lines are as they were (its own words say 笔)
-    assert "windows_settled" not in r["daily"]["total"] and r["daily"]["total"]["settled"] == 8
+    assert "windows_settled" not in r["daily"]["total"] and r["daily"]["total"]["settled"] == 10
 
     # the file: the records' columns where they were, the rounds' after them
     rows = list(csv.reader(io.StringIO(bot.preopen_summary_csv(r).decode("utf-8-sig"))))
     head, lines = rows[0], [dict(zip(rows[0], x)) for x in rows[1:]]
     assert head == list(bot.PREOPEN_SUMMARY_COLUMNS) and head[-7:] == ["还挂着场次", "有成交场次", "待结算场次", "已结算场次", "赢的场次", "输的场次", "平的场次"]
     total = next(x for x in lines if x["表"] == "合计")
-    assert [total[k] for k in ("挂出记录", "场次", "已结算记录", "赢", "输", "平", *head[-7:])] == ["13", "9", "8", "5", "2", "1", "1", "6", "1", "6", "3", "2", "1"], total
+    assert [total[k] for k in ("挂出记录", "场次", "已结算记录", "赢", "输", "平", *head[-7:])] == ["16", "9", "10", "5", "3", "2", "1", "6", "1", "6", "3", "2", "1"], total
     print("rounds ok")
 
 
 def the_days(bot) -> None:
     r = bot.preopen_review()
     days = [(x["name"], x["date"], x["windows"], x["pnl"]) for x in r["days"]]
-    assert days == [("12-31", "2027-12-31", 5, 33.6), ("12-30", "2027-12-30", 1, 15.9), ("08-02", "2027-08-02", 1, 0.0), ("2026-12-30", "2026-12-30", 2, -14.1)], days
+    assert days == [("12-31", "2027-12-31", 5, 33.6), ("12-30", "2027-12-30", 1, 15.9), ("08-02", "2027-08-02", 1, 0.0), ("2026-12-30", "2026-12-30", 2, -27.9)], days
     assert {k: v["pnl"] for k, v in r["daily"]["days"].items()} == {d: pnl for _, d, _, pnl in days}
     rows = list(csv.reader(io.StringIO(bot.preopen_summary_csv(r).decode("utf-8-sig"))))
     assert [(x[1], x[14]) for x in rows if x[0] == "按天"] == [(d, f"{pnl}") for _, d, _, pnl in days] and rows[0][14] == "盈亏", rows
@@ -134,6 +142,7 @@ def the_archives_days() -> None:
 
 # --- the page ------------------------------------------------------------------------------------------------------------------------
 PICK = "[...document.querySelectorAll('#filters button.chip')].find(b=>b.dataset.f==='%s').click()"
+TAP = "(()=>{document.getElementById('%s').click();return document.getElementById('exports').open})()"
 LINK = "document.getElementById('%s').getAttribute('href').replace(/^.*\\/p\\/[^/]*\\//,'')"
 SOON = json.dumps({"message": "复盘数据正在分步重算，几秒后自动再读", "soon": True})
 
@@ -167,19 +176,31 @@ async def the_files(phone: Phone) -> None:
         await phone.js(PICK % "taker")
         await phone.js("document.getElementById('exports').open=true")
         await until(lambda: phone.js("document.getElementById('csvwhat').textContent.includes('吃单')"), why="the menu's words")
-        await phone.js(f"document.getElementById('{name}').click()")
+        assert not await phone.js(TAP % name), "asked for: the menu closed, the second time too"
         await until(lambda: asyncio.sleep(0, len(files) == 1 and len(asked) == 3), 8.0, "the second filter's file, and the first's asked for again")
+        assert await page.text_content("#exports>summary") == "下载准备中…", "one is still on its way"
+        # the one that has come may be asked for again
+        await phone.js("document.getElementById('exports').open=true")
+        assert not await phone.js(TAP % name)
+        await phone.js("document.getElementById('exports').open=true")
+        await until(lambda: asyncio.sleep(0, len(files) == 2), 8.0, "the second filter's once more")
+        await asyncio.sleep(0.1)
+        assert await phone.js("document.getElementById('exports').open"), "opened again for another file: the one that comes leaves it open"
         # tapped again, its file on its way: nothing more
         await phone.js(PICK % "maker")
         await phone.js("document.getElementById('exports').open=true")
         await phone.js(f"document.getElementById('{name}').click()")
         await asyncio.sleep(0.2)
-        assert sorted(asked) == [file + "?way=maker"] * 2 + [file + "?way=taker"], asked
+        assert sorted(asked) == [file + "?way=maker"] * 2 + [file + "?way=taker"] * 2, asked
+        # ...and it comes with another filter picked: named as it was asked for
+        await phone.js(PICK % "taker")
+        await phone.js("document.getElementById('exports').open=true")
+        await until(lambda: phone.js(f"document.getElementById('{name}').download.includes('吃单')"), why="the link's name")
         late.set()
-        await until(lambda: asyncio.sleep(0, len(files) == 2), 8.0, "the first filter's file")
-        assert [f.suggested_filename for f in files] == [title + "_吃单.csv", title + "_挂单.csv"], [f.suggested_filename for f in files]
+        await until(lambda: asyncio.sleep(0, len(files) == 3), 8.0, "the first filter's file")
+        assert [f.suggested_filename for f in files] == [title + "_吃单.csv"] * 2 + [title + "_挂单.csv"], [f.suggested_filename for f in files]
         if name == "csv":
-            took, gave = [rows(await f.path()) for f in files]
+            took, _, gave = [rows(await f.path()) for f in files]
             assert {r["挂/吃"] for r in took} == {"吃单"} and {r["挂/吃"] for r in gave} == {"挂单"} and (len(took), len(gave)) == (361, 60), (len(took), len(gave))
         assert await page.text_content("#exports>summary") == "导出 ▾"
     # no filter: every record, the names as they were
@@ -219,9 +240,12 @@ async def an_older_market(phone: Phone) -> None:
     await until(lambda: phone.js(f"!!ana&&!!ana.ok&&document.getElementById('sumfilt').innerText.includes('{OLD}')"), why="its tables")
     got = await phone.js(LOOK)
     assert got["card"] == OLD and "c:" + OLD in got["on"] and got["rows"] == 0 and got["list"].startswith("最近 300 笔里没有符合条件的，正在载入更早的 121 笔") and not got["all"], got
+    await phone.js("loadMore()")
     gate.set()
     await until(lambda: phone.js("allLoaded&&document.querySelectorAll('#list .tr').length===50"), why="the whole list")
     await phone.quiet()
+    await phone.js("loadMore()")
+    assert len(asked) == 1 and not await phone.js("!!load.more||!!load.busy"), "once is enough, and none is read when there is no more"
     links = "[...['csv','scsv'].map(i=>decodeURIComponent(document.getElementById(i).href.split('?')[1]||''))]"
     for turn in ("drawn", "read again"):
         got = await phone.js(LOOK)
@@ -229,9 +253,18 @@ async def an_older_market(phone: Phone) -> None:
         await phone.js("document.getElementById('exports').open=true")
         await until(lambda: phone.js(f"document.getElementById('csvwhat').textContent==='按筛选：{OLD}，一笔一行'"), why="the menu's words")
         assert await phone.js(links) == ["card=" + OLD] * 2, await phone.js(links)
+        assert await phone.js("['csv','scsv'].map(i=>document.getElementById(i).download)") == ["交易日记_恒生指数_12_20.csv", "复盘汇总_恒生指数_12_20.csv"]
         await phone.js("document.getElementById('exports').open=false")
         await phone.refresh()
     assert await phone.js("listAll().length") == 121
+    # (a name's marks at its end leave none; a way, a kind, the market picked that the list's latest hold none of, or nothing else: each chip there, on)
+    assert await phone.js("(()=>{const was=cardF;cardF='智谱（日）';exportNotes();const n=document.getElementById('csv').download;cardF=was;exportNotes();return n})()") == "交易日记_智谱_日.csv"
+    got = await phone.js("(()=>{const was=[data.trades,data.more,cardF];data.trades=was[0].filter(t=>!t.maker&&t.card!==was[2]);data.more=9;allLoaded=false;wayF='maker';kindF='updown';cardF=data.trades[0].card;"
+                         "const on=()=>{chipsLeft();filters();return [...document.querySelectorAll('#filters .chip.on')].map(b=>b.dataset.f+' '+b.querySelector('.n').textContent)},a=on();kindF='close';const b=on();"
+                         "[data.trades,data.more,cardF]=was;allLoaded=true;wayF=kindF='all';render();return [a,b]})()")
+    assert got == [["all 240", "maker 0", f"k:{k}", f"c:{NEW} 240"] for k in ("updown 0", "close 240")], got
+    got = await phone.js(LOOK)
+    assert got["card"] == OLD and got["rows"] == 50, got
     # let go: all of it together
     await phone.js("document.getElementById('fclear').click()")
     await phone.quiet()
@@ -322,8 +355,28 @@ async def the_later_answer(phone: Phone, bot) -> None:
         await until(lambda: phone.js(f"!!ana&&!!ana.ok&&ana.key.includes('maker')&&ana.n>{len(seen)}"), why="an answer")
         await asyncio.sleep(0.3)
         seen.append(await say())
+        if len(seen) == 1:  # (asked for once more while the later one is out: it is on its way already)
+            await phone.js("!!loadAna()")
+            await asyncio.sleep(0.3)
+            assert len(n) == 2, n
     bot.store.put(key, was)
     assert seen[0] != seen[1] and all("挂单" in s for s in seen), seen
+    await phone.ctx.close()
+    # the only one out fails: said — beside the figures there were, or where there are none yet
+    await (await phone.new()).open()
+    fail = [False]
+    await phone.page.route(lambda u: "analysis=1" in u, lambda route: route.fulfill(status=500, body="no") if fail[0] else route.continue_())
+    await phone.js(PICK % "maker")
+    await until(lambda: phone.js("!!ana&&!!ana.ok&&ana.key.includes('maker')&&!loadAna.busy"), why="its figures")
+    await asyncio.sleep(0.2)
+    shown, fail[0] = await say(), True
+    assert "挂单" in shown and "盈亏" in shown, shown
+    await phone.refresh()
+    await until(lambda: phone.js("!!ana.error&&document.getElementById('sumfilt').innerText.includes('HTTP 500')"), why="said")
+    assert await say() == shown and await phone.js("!!ana.ok"), (shown, await say())
+    await phone.js(PICK % "taker")
+    await until(lambda: phone.js("document.getElementById('sumbody').innerText.includes('HTTP 500')"), why="said")
+    assert not await phone.js("ana.ok")
     await phone.ctx.close()
     print("the later answer ok")
 
@@ -342,6 +395,10 @@ async def the_older_again(phone: Phone) -> None:
             return await route.fulfill(status=500, body="no")
         await route.continue_()
     await page.route(lambda u: u.partition("?")[0].endswith("/journal.json"), lambda route: asyncio.create_task(answers(route)))
+    await phone.js("(()=>{const q=document.getElementById('q');q.value='上证';q.dispatchEvent(new Event('input',{bubbles:true}))})()")
+    await until(lambda: phone.js("document.getElementById('qn').textContent==='匹配 300 笔（更早的 121 笔还没载入，点下面“载入更早的”）'"), why="the search's words")
+    await phone.js("(()=>{const q=document.getElementById('q');q.value='';q.dispatchEvent(new Event('input',{bubbles:true}))})()")
+    await until(lambda: phone.js("!qF&&document.getElementById('qn').textContent===''"), why="the search let go")
     await phone.js("shown=9999;renderList()")
     more = lambda: phone.js("document.getElementById('more').innerText")
     assert await more() == "载入更早的 121 笔"
@@ -349,7 +406,8 @@ async def the_older_again(phone: Phone) -> None:
     await until(lambda: asyncio.sleep(0, "" in seen), why="a plain read")
     await page.tap("#more button")
     assert (await more()).startswith("载入中") and await phone.js("[allLoaded,!!load.busy]") == [False, True], await more()
-    assert await phone.js("document.querySelector('#more button').disabled"), "one read of it is enough"
+    await phone.js("renderList()")  # (drawn anew meanwhile: still on its way)
+    assert await phone.js("[document.querySelector('#more button').disabled,document.querySelector('#more button').textContent]") == [True, "载入中…"], "one read of it is enough"
     gate.set()
     await until(lambda: asyncio.sleep(0, "?all=1" in seen), why="...then the whole list")
     await until(lambda: phone.js("!load.busy&&document.getElementById('more').innerText.includes('载入失败')"), why="said")
@@ -362,6 +420,25 @@ async def the_older_again(phone: Phone) -> None:
     await until(lambda: phone.js("allLoaded&&data.trades.length===421"), why="the whole list")
     await phone.quiet()
     assert await more() == "" and await phone.js("document.querySelectorAll('#list .tr').length") == 421
+    await phone.ctx.close()
+
+    # the plain read on its way fails: the whole list is read after it all the same
+    await (await phone.new()).open()
+    gate, seen, fail = asyncio.Event(), [], [False]
+
+    async def fails(route) -> None:
+        seen.append(route.request.url.partition("/journal.json")[2])
+        if seen[-1] == "":
+            await gate.wait()
+            return await route.fulfill(status=500, body="no")
+        await route.continue_()
+    await phone.page.route(lambda u: u.partition("?")[0].endswith("/journal.json"), lambda route: asyncio.create_task(fails(route)))
+    await phone.js("shown=9999;renderList()")
+    await phone.js("!!load()")
+    await until(lambda: asyncio.sleep(0, "" in seen), why="a plain read")
+    await phone.page.tap("#more button")
+    gate.set()
+    await until(lambda: phone.js("allLoaded&&data.trades.length===421"), why="the whole list")
     await phone.ctx.close()
 
     # a link to an older trade, the page's plain read on its way: looked for in the whole list
@@ -386,17 +463,28 @@ async def what_it_says(phone: Phone) -> None:
     await phone.js("openAnaFold('preopen')")
     await until(lambda: phone.js("!!document.querySelector('#a-preopen dl')"), why="its part")
     say = (await phone.js("document.querySelector('#a-preopen dl').innerText")).replace("\n", "|").replace("\t", "|")
-    for want in ("场次|9（记录 13 条，挂着 1 场、", "没成交撤掉 2 条）", "有成交|6 场 · 330 份", "待结算 1 场", "已结算|6 场（赢 3 输 2 平 1）盈亏 +$35.40 · 平均每场 +$5.90"):
+    for want in ("场次|9（记录 16 条，挂着 1 场、", "没成交撤掉 2 条）", "有成交|6 场 · 410 份", "待结算 1 场", "已结算|6 场（赢 3 输 2 平 1）盈亏 +$21.60 · 平均每场 +$3.60"):
         assert want in say, (want, say)
     text = await phone.js("document.getElementById('a-preopen').textContent")
-    assert "有成交的记录（最近 9 条，一档一条，新的在前）" in text and "每一档的涨、跌各是一张单，这里按张数算" in text and "有成交的场次" not in text, text[:900]
+    assert "有成交的记录（最近 12 条，一档一条，新的在前）" in text and "每一档的涨、跌各是一张单，这里按张数算" in text and "有成交的场次" not in text, text[:900]
     days = await phone.js("[...document.querySelectorAll('#a-preopen table')].map(t=>[...t.querySelectorAll('tr')].map(r=>[...r.children].map(c=>c.textContent.replace(/[▲▼↑↓\\s]+$/,'').trim()))).find(t=>t.some(r=>r[0]==='2026-12-30'))")
     assert days, "a table of days"
     head = {h: i for i, h in enumerate(days[0])}
     cell = lambda name, col: next(r for r in days if r[0] == name)[head[col]]
     assert [r[0] for r in days[1:]] == ["12-31", "12-30", "08-02", "2026-12-30"], days
-    assert [cell(d, "盈亏") for d in ("12-31", "12-30", "2026-12-30")] == ["+$33.60", "+$15.90", "−$14.10"], days
-    assert [cell("12-31", c) for c in ("记录", "场次", "挂着（场）", "有成交（场）", "待结算（场）", "已结算（场）")] == ["9", "5", "1", "4", "1", "4（赢 2 输 1 平 1）"], days
+    assert [cell(d, "盈亏") for d in ("12-31", "12-30", "2026-12-30")] == ["+$33.60", "+$15.90", "−$27.90"], days
+    assert [cell("12-31", c) for c in ("记录", "场次", "挂着（场）", "有成交（场）", "待结算（场）", "已结算（场）")] == ["11", "5", "1", "4", "1", "4（赢 2 输 1 平 1）"], days
+    assert [cell("2026-12-30", c) for c in ("记录", "已结算（场）")] == ["3", "1（赢 0 输 1）"], days
+    # 按价格档 of 按市场, the card's line opened: rounds too — 50¢ quoted twice in one
+    await phone.js("document.querySelector(\"#cbar .tq[data-r='all']\").click()")
+    await phone.quiet()
+    await phone.js("[...document.querySelectorAll('#s-cards .rowbtn')].find(b=>b.innerText.includes('开盘前预挂')).click()")
+    grid = "[...document.querySelectorAll('#s-detail table')].map(t=>[...t.querySelectorAll('tr')].map(r=>[...r.children].map(c=>c.textContent.replace(/[▲▼↑↓\\s]+$/,'').trim()))).find(t=>t[0][0]==='档位')"
+    await until(lambda: phone.js(f"!!({grid})"), why="its levels")
+    levels = await phone.js(grid)
+    lhead = {h: i for i, h in enumerate(levels[0])}
+    got = {r[0]: (r[lhead["有成交 / 场次"]], r[lhead["已结算（场）"]]) for r in levels[1:]}
+    assert got == {"50¢": ("1 / 1", "1"), "49¢": ("2 / 3", "2"), "47¢": ("4 / 6", "4"), "46¢": ("1 / 1", "—"), "45¢": ("1 / 1", "—")}, levels  # (全部: the last year)
     # sorted by a tap on the head: by the whole date
     await phone.js("(()=>{const t=[...document.querySelectorAll('#a-preopen table')].find(t=>[...t.querySelectorAll('tr')].some(r=>r.children[0]&&r.children[0].textContent==='2026-12-30'));window.dt=t;"
                    "const h=[...t.querySelectorAll('th')].find(h=>h.textContent.includes('分组'));(h.querySelector('button')||h).click()})()")

@@ -23295,16 +23295,18 @@ async function load(){  // the list: light rows, the open trades and the last fe
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
 // 1.155.57 (its own review): the file has come — the button's own words back, and the next one asked for at once (a second within eight seconds of
-// the first, other filters picked meanwhile, was dropped without a word); one still being made (up to a minute) goes on saying so
-function expDone(a){if(a.due&&a.due.size)return;clearTimeout(a.expT);delete a.dataset.busy;const m=document.getElementById("exports");
+// the first, other filters picked meanwhile, was dropped without a word); one still being made (up to a minute) goes on saying so (1.155.59: busy is then
+// that one's link — the one that has come may be asked for again)
+function expDone(a){const on=a.due?[...a.due]:[];if(on.length){a.dataset.busy=on[on.length-1];return}clearTimeout(a.expT);delete a.dataset.busy;const m=document.getElementById("exports");
   if(!m.querySelector("a[data-busy]"))m.querySelector("summary").textContent="导出 ▾"}
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{if(!ctlKey()&&!keepTrust.dev)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
   // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three. 1.155.59 (an outside check, 12-31): one a filter (due: the
   // links on their way), each asked for as it was tapped — told to come back in a moment, it was asked for by the filter picked meanwhile
-  const url=a.href,name=a.getAttribute("download"),due=a.due||(a.due=new Set());if(a.dataset.busy===url||due.has(url))return;due.add(url);
+  const url=a.href,name=a.getAttribute("download"),due=a.due||(a.due=new Set());if(due.has(url))return;due.add(url);
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await patient(()=>fetchTimed(url,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true)));
-    const t=document.createElement("a");t.href=u;t.download=name;document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
+    const t=document.createElement("a");t.href=u;t.download=name;t.addEventListener("click",e=>e.stopPropagation());document.body.append(t);t.click();t.remove();  // (1.155.59: this click is no tap elsewhere — it closed the menu, opened again for the next file)
+    setTimeout(()=>URL.revokeObjectURL(u),5000)}
   catch(err){delete a.dataset.busy;toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
     if(err.busy)showForce()}finally{due.delete(url);expDone(a)}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
