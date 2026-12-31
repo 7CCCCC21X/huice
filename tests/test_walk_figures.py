@@ -1190,13 +1190,14 @@ async def preopen_counts() -> None:
     ctl.move = lambda aside: None
     for key in (rows[0]["slug"], rows[1]["slug"], rows[0]["slug"]):
         assert P.window_of(ctl.ledger.rows[key]) == slugs[0]
-        ctl.enqueue(tp.market(at=start, mid=700), slugs[0], [(key, 0, P.D("0.48"), P.D("20"))], {}, {"found": 0})
+        level = int(key.partition("#")[2] or 0)
+        ctl.enqueue(tp.market(at=start, mid=700), slugs[0], [(key, level, *ctl.settings.levels_for("BTC-15M")[level])], {}, {"found": 0})
     assert "重新报价 1 场 3 档" in ctl.status(), ctl.status()
     ctl.move = moved
     # ...one quoted for the first time is none
     fresh = f"btc-updown-15m-{(start + 3 * 900_000) // 1000}"
     ctl.requoted_windows, ctl.requoted = set(), 0
-    ctl.enqueue(tp.market(at=start + 3 * 900_000, mid=703), fresh, [(fresh, 0, P.D("0.48"), P.D("20"))], {}, {"found": 0})
+    ctl.enqueue(tp.market(at=start + 3 * 900_000, mid=703), fresh, [(fresh, 0, *ctl.settings.levels_for("BTC-15M")[0])], {}, {"found": 0})
     assert fresh in ctl.queued and (ctl.requoted, ctl.requoted_windows) == (0, set()) and "重新报价" not in ctl.status(), ctl.status()
     while not ctl.queue.empty():
         ctl.queue.get_nowait()

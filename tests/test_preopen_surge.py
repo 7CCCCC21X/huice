@@ -67,9 +67,11 @@ async def book(rounds: int = 2, db: str = "", before_s: int = 600, **env):
     api.batches = []
     removing = api.remove_orders
 
-    async def remove_orders(ids):  # (each request, and the moment it went out)
+    async def remove_orders(ids):  # (each request, and the moment it went out; one off the book already is nothing to remove: "noop", in Predict's own words)
         api.batches.append((clock.ms, list(ids)))
-        return await removing(ids)
+        gone = {r["id"] for r in api.rows.values() if r["status"] != "OPEN"}
+        said = await removing([i for i in ids if i not in gone])
+        return {"removed": said["removed"], "noop": [*said["noop"], *(i for i in ids if i in gone)]}
     api.remove_orders = remove_orders
     return ctl, api, clock
 
@@ -577,6 +579,29 @@ async def said_gone_and_still_there() -> None:
     assert [(at, sorted(wanted, key=int)) for at, wanted in api.batches[1:]] == [(clock.ms, sorted(up + down, key=int))], api.batches
     assert all(x["orders"]["up"]["gone_ms"] == START - 50 * S for x in pairs(ctl)), "...which moves nothing that was known"
     assert [p.pulled_words(x) for x in pairs(ctl)] == ["开场前 50 秒撤涨（+0.30%）"] * 3
+    # 1.155.57 (the outside audit of 12-30, P1-07): ...and Predict removes one of them only now ("removed", where one that is gone is a "noop"): it was on the
+    # book until this moment, its last word due a minute from now. With the pair's other side filled whole it was read by the first word's
+    # moment, at once: a match of its last seconds, shown a little later, was booked nowhere
+    for x in pairs(ctl):
+        x["orders"]["down"]["state"] = "open"
+    first, other = pairs(ctl)[0], pairs(ctl)[1]
+    order, down_side = first["orders"]["up"], first["orders"]["down"]
+    api.rows[order["hash"]]["status"] = "OPEN"
+    api.rows[down_side["hash"]].update(status="FILLED", amountFilled=api.rows[down_side["hash"]]["amount"])
+    down_side.update(state="final", filled=p.pair_quote(first)[1])
+    clock.ms = START - 2 * S
+    await ctl.remove_pairs(pairs(ctl), patient=False)
+    assert (order["state"], order["gone_ms"], other["orders"]["up"]["gone_ms"]) == ("removed", START - 2 * S, START - 50 * S), (order, other["orders"]["up"])
+    assert [p.pulled_words(x) for x in pairs(ctl)] == ["开场前 50 秒要撤涨，没撤到（+0.30%）"] + ["开场前 50 秒撤涨（+0.30%）"] * 2
+    assert ctl.finals_wait(first) == START + 58 * S
+    clock.ms = START + 12 * S  # (a minute on from the first word)
+    assert first not in ctl.due(clock.ms), "not read for the last time before the matching has had its minute"
+    api.rows[order["hash"]]["amountFilled"] = str(L.to_wei(4))
+    clock.ms = START + 59 * S
+    assert first in ctl.due(clock.ms)
+    await ctl.cancel_many([first], "到时撤单或真实交易暂停", free=True, patient=False)
+    await drain(ctl)
+    assert (order["state"], order["filled"]) == ("final", 4.0), order
     # their last word read: nothing left to ask for
     for x in pairs(ctl):
         x["orders"]["up"]["state"] = "final"

@@ -521,6 +521,63 @@ async def lifted_on_its_way() -> None:
     await finish(ctl)
 
 
+# --- 1.155.57 (the outside audit of 12-30, P2-02): ...while a round's details are being read: quoted as its card is then. The half was queued with no
+# word of it on the record, and rested at half its shares for good ------------------------------------------------------------------------------------
+async def changed_while_it_is_read() -> None:
+    for known in (False, True):
+        for lifted, last in ((True, "49¢×30"), (False, "49¢×15")):
+            ctl, api, clock, notes = controller(markets(EVENING), now=E, **{**HALF, "PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"})
+            api.unlisted, name = {slug("btc", EVENING[3])}, slug("btc", EVENING[3])
+            await quote_all(ctl)
+            if lifted:
+                lose(ctl, clock)
+                await minutes(ctl, clock, 3)
+            api.unlisted, ctl.account_at, ctl.full_scan_ms = set(), clock.ms, 0
+            if known:  # (one of the known rounds, read again — not found at its listing)
+                ctl.listed_by_card["BTC-15M"] = EVENING[3]
+            reading, asked = P.category_market, []
+
+            async def read(client, window):
+                got = await reading(client, window)
+                if window == name and not asked:
+                    asked.append(window)
+                    if lifted:
+                        set_lines(ctl, 60)
+                        ctl.check_card_stops(clock.ms)
+                    else:
+                        lose(ctl, clock)
+                return got
+            P.category_market = read
+            try:
+                await ctl.discover()
+            finally:
+                P.category_market = reading
+            assert asked == [name] and ctl.cards_halved() == ([] if lifted else ["BTC 15 分钟"])
+            queued = {c["slug"]: c for _, _, c in list(ctl.queue._queue)}
+            got = queued[name]
+            assert (got["shares"], got.get("half"), bool(got.get("trip")), got["fresh"]) == (("30", None, False, not known) if lifted else ("15", "30", True, not known)), got
+            await quote_all(ctl)
+            assert rests(ctl, api, EVENING[3]) == last, rests(ctl, api, EVENING[3])
+            await minutes(ctl, clock, 3)
+            assert [rests(ctl, api, at) for at in EVENING[1:]] == [last] * 3 and ctl.unplaced()[1] == 0, [rests(ctl, api, at) for at in EVENING[1:]]
+            await finish(ctl)
+    # ...of a ladder: the levels its card goes on with, all of them and no other
+    ctl, api, clock, notes = controller(markets(EVENING), now=E, **HALF)
+    name, st = slug("btc", EVENING[3]), {"found": 0, "pending": 0}
+    wanted = ctl.wanted_levels(name, EVENING[3], {}, st, "BTC-15M")
+    assert [level for _, level, _, _ in wanted] == [0, 1, 2, 3, 4]
+    lose(ctl, clock)
+    ctl.enqueue({**tp.market(at=EVENING[3], mid=900), "_from": "category"}, name, wanted, {}, st)
+    assert sorted(c["slug"] for _, _, c in list(ctl.queue._queue)) == rounds("btc", EVENING[3:], KEPT) and all(c["trip"] and "half" not in c for _, _, c in list(ctl.queue._queue))
+    # ...and its card stopped: nothing at all
+    ctl, api, clock, notes = controller(markets(EVENING), now=E, **{**HALF, "PREOPEN_HALVE_MARKETS": "none"})
+    lose(ctl, clock)
+    assert ctl.cards_stopped() == ["BTC 15 分钟"]
+    ctl.enqueue({**tp.market(at=EVENING[3], mid=900), "_from": "category"}, name, wanted, {}, st)
+    assert ctl.queue.empty() and not ctl.queued
+    await finish(ctl)
+
+
 async def a_round_at_once() -> None:
     evening = markets(EVENING)
     for batch, first in ((1, 2), (2, 2), (3, 4), (4, 4), (99, 8)):
@@ -1085,6 +1142,31 @@ async def quoted_on_half_and_kept() -> None:
         await finish(ctl)
 
 
+    # 1.155.57 (the outside audit of 12-30, P1-06): ...one quoted while its card was on half that is no other ladder's — all it has is in the new one — goes
+    # by the new one's half, with PREOPEN_KEEP_PLACED as without: the mark of its halving, read off its records, kept its 30 shares where that half has 15
+    for keep in ("on", "off"):
+        with tempfile.TemporaryDirectory() as folder:
+            db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+            own = {"PREOPEN_SHARES": "30", "PREOPEN_DEEP_AHEAD_MINUTES": "30", "PREOPEN_KEEP_PLACED": keep}
+            ctl, api, clock, notes = controller(markets(EVENING), now=E, **{**HALF, **own, "PREOPEN_LEVELS": "46x120,45x20,43x120,38x40"}, **db)
+            api.unlisted = {slug("btc", at) for at in EVENING[2:]}
+            await quote_all(ctl)
+            lose(ctl, clock)
+            await minutes(ctl, clock, 3)
+            api.unlisted, ctl.full_scan_ms = set(), 0
+            await minutes(ctl, clock, 1)
+            assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×30、45¢×20、43¢×120", "49¢×30", "49¢×30"], [rests(ctl, api, at) for at in EVENING[1:]]
+            assert ctl.ledger.rows[slug("btc", EVENING[3])]["trip"] == ctl.card_half["BTC-15M"][2]
+            await finish(ctl)
+            ctl, api, clock, notes = next_start(api, clock, db, rows=markets(EVENING), **own, PREOPEN_LEVELS="46x40,45x20,43x120")
+            ctl.check_card_stops(clock.ms)
+            assert P.ladder_words(ctl.half_levels("BTC-15M")) == "49¢×15、46¢×20、45¢×10、43¢×60" and not ctl.frozen_window(slug("btc", EVENING[3]))
+            await minutes(ctl, clock, 3)
+            assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×15"] * 2, (keep, [rests(ctl, api, at) for at in EVENING[1:]])
+            assert ctl.due(clock.ms) == [] and ctl.unplaced()[1] == 0
+            await finish(ctl)
+
+
 # --- ...some of what a halved round kept taken off by another hand: the round stays its own ladder's while anything of it stands ------------------------
 async def kept_in_part() -> None:
     evening = markets(EVENING)
@@ -1323,6 +1405,31 @@ async def changed_the_same_day() -> None:
         assert list(ctl.half_levels("BTC-15M")) == [0, 3, 5] == sorted({int(ctl.ledger.rows[s]["level"]) for s in btc(active(ctl))})
         assert btc(await minutes(ctl, clock, 2)) == [] and rests(ctl, api, EVENING[2]) == "49¢×10、46¢×20、44¢×20"
         assert set(ids(ctl, btc(active(ctl)))) <= set(kept)
+        await finish(ctl)
+    # 1.155.57 (the outside audit of 12-30, P2-03): ...put in on top of them all, the deeper levels quoted near the start alone: the first of the half is the
+    # one a round farther off rests with. None is, it had no order at all until it came near
+    with tempfile.TemporaryDirectory() as folder:
+        db, deep = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_DEEP_AHEAD_MINUTES": "30"}
+        ctl, api, clock, notes = controller(evening, now=E, **{**HALF, **deep, "PREOPEN_PRICE_CENTS": "48", "PREOPEN_LEVELS": "47x10,46x10,45x10"}, **db)
+        await quote_all(ctl)
+        lose(ctl, clock)
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["48¢×10、46¢×10", "48¢×10", "48¢×10"], [rests(ctl, api, at) for at in EVENING[1:]]
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, **deep, PREOPEN_PRICE_CENTS="49", PREOPEN_LEVELS="48x10,47x10,46x10,45x10")
+        ctl.check_card_stops(clock.ms)
+        assert P.ladder_words(ctl.half_levels("BTC-15M")) == "48¢×10、46¢×10" and list(ctl.half_levels("BTC-15M")) == [1, 3]
+        await minutes(ctl, clock, 3)
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["48¢×10"] * 2 and ctl.unplaced()[1] == 0, [rests(ctl, api, at) for at in EVENING[1:]]
+        assert rests(ctl, api, EVENING[2], "eth") == "49¢×10", "the first of a whole ladder, as ever"
+        while EVENING[2] - clock.ms > 20 * 60_000:
+            await minutes(ctl, clock, 1)
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["48¢×10、46¢×10", "48¢×10"], [rests(ctl, api, at) for at in EVENING[2:]]
+        # let back: the ladder's first in both, the deeper ones where the start is near
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        await minutes(ctl, clock, 2)
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×10、48¢×10、47¢×10、46¢×10、45¢×10", "49¢×10、48¢×10"], [rests(ctl, api, at) for at in EVENING[2:]]
         await finish(ctl)
     # every level at half its shares, and one put in: the others rest on, the new one is quoted at half as well — and none beside its own fill,
     # filled at half of its level's shares or before its card went on half
@@ -1676,6 +1783,7 @@ async def main() -> None:
     await found_since()
     await on_its_way()
     await lifted_on_its_way()
+    await changed_while_it_is_read()
     await a_round_at_once()
     await a_fill_stays()
     await a_single_level()

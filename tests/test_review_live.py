@@ -101,6 +101,56 @@ class ReviewLive(unittest.IsolatedAsyncioTestCase):
         await bot.live_sync_orders({}, NOW + 130_000)
         return notices
 
+    async def test_a_stray_one_beside_a_whole_legacy_list(self):
+        """1.155.57 (the outside audit of 12-30, P1-02): this strategy's own read of the account is /v1's. Whole — few enough legacy orders resting —
+        it was taken for all there is: an order of the new protocol no record explains was never told of, nor taken off the bot's own market."""
+        bot, fake, log = await stray_bot()
+        notices, rows = [], bot.preopen.account_rows
+        bot.live_notify = lambda text, **k: notices.append(text)
+        fake.orders_complete = True
+        await bot.live_sync_orders({}, NOW)
+        self.assertEqual(sorted(u["id"] for u in bot.live_unknown_open), sorted(["778", V2_ID]), "each once, the legacy one off this read")
+        self.assertIn("⚠️ Predict 账户上有 2 张本机器人没有记录的挂单", notices[0])
+        self.assertEqual(removals(log), [])
+        # the snapshot not to be had for a while (its read failed: account_at 0): as last seen, not told of again once it is back
+        for at, seen in ((NOW + 5_000, 0), (NOW + 10_000, NOW + 9_000)):
+            bot.preopen.account_at = seen
+            await bot.live_sync_orders({}, at)
+            self.assertEqual((sorted(u["id"] for u in bot.live_unknown_open), len(notices)), (sorted(["778", V2_ID]), 1))
+        # two minutes on: each withdrawn where it lives, said in one notice
+        bot.preopen.account_at = NOW + 130_000
+        await bot.live_sync_orders({}, NOW + 130_000)
+        self.assertEqual(removals(log), [("/v1/orders/remove", ["778"]), ("/v2/orders/remove", [V2_ID])])
+        self.assertEqual((fake.open, fake.v2_open, bot.live_unknown_open), ({}, {}, []))
+        self.assertTrue(notices[-1].startswith("🧹 撤掉 2 张"), notices[-1])
+        # one the pre-open mode's records explain is none — its rows looked through once a snapshot; nor one with that protocol not read any more
+        asked = []
+        bot.preopen.account_rows, bot.preopen.unmanaged_rows = [*rows, P.v2_row({**STATE, "id": "9", "hash": "0x" + "cd" * 32})], (
+            lambda listed: asked.append(len(listed)) or [r for r in listed if r["id"] == "9"])
+        for at in (NOW + 131_000, NOW + 132_000):
+            await bot.live_sync_orders({}, at)
+        self.assertEqual(([u["id"] for u in bot.live_unknown_open], asked.count(2)), (["9"], 1), asked)
+        bot.preopen.account_v2 = False
+        await bot.live_sync_orders({}, NOW + 133_000)
+        self.assertEqual((bot.live_unknown_open, bot.__dict__.get("live_v2_held")), ([], None))
+        # ...and with no pre-open mode at all: this read's alone
+        bot.preopen.account_v2 = True
+        await bot.live_sync_orders({}, NOW + 134_000)
+        self.assertEqual([u["id"] for u in bot.live_unknown_open], ["9"])
+        bot.preopen = None
+        await bot.live_sync_orders({}, NOW + 135_000)
+        self.assertEqual((bot.live_unknown_open, bot.__dict__.get("live_v2_held")), ([], None))
+
+    async def test_its_market_by_what_it_names(self):
+        """...a row with no market id is known by the outcome it bids on: the records keep a new-protocol order's positionId as they keep a legacy one's token."""
+        bot, fake, log = await stray_bot(legacy=False)
+        row = {k: v for k, v in P.v2_row(dict(STATE)).items() if k != "marketId"}
+        names = ({}, {STATE["positionId"]: "BTC 15 分钟", "77": "ETH 15 分钟"})
+        self.assertEqual(bot.live_market_of(row, names), "BTC 15 分钟")
+        self.assertEqual(bot.live_market_of({**row, "positionId": "78"}, names), "")
+        self.assertEqual(bot.live_market_of({"id": "1", "order": {"tokenId": "77"}}, names), "ETH 15 分钟")
+        self.assertEqual(bot.live_market_of({**row, "marketId": int(MARKET)}, ({MARKET: "BTC 15 分钟"}, {})), "BTC 15 分钟")
+
     async def test_the_orphan_sweep_withdraws_each_order_where_it_lives(self):
         """Two orders nobody here recorded on one of the bot's markets, one of each protocol, seen for two minutes: the legacy one
         asked of /v1, the new one of /v2 — both gone, said in one notice. Sent to /v1 together (as until 1.155.40), Predict refuses

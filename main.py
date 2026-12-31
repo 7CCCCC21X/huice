@@ -4443,8 +4443,11 @@ class JumpGuard:
         of one more request, some 0.2 s;
       - while another source's quote, stamped no earlier than the print in doubt, still stands at the old price: not at all — until
         the two agree, or the first is back;
-      - with no other source to ask: by itself, once the source has printed there anew and ALONE_S has passed. OLDER_S after it was
-        first seen where the other's print is older than its own, and after the other's last word where that one did contradict it.
+      - with no other source to ask: by itself, once the source has printed there anew and ALONE_S has passed; OLDER_S after it was first
+        seen though nothing newer was printed (1.155.57: this was not said here — an outside audit, 12-30, P1-04, took it for a slip. A
+        wrong print that stands still is taken then too; but so stands the last trade before a halt or of a night session that ended
+        on a jump, and to wait for a newer one would keep its card from trading for hours);
+      - OLDER_S as well where the other's print is older than its own, and after the other's last word where that one did contradict it.
     Meanwhile the price in hand stays and the card sends nothing new (Bot.odds_items); what rests on it is withdrawn too unless the
     second source settles it within SOON_S (an order pulled and placed again a moment later has lost its place for nothing). So it
     stands until the next word of its source, however long that takes (stands): the last one was that the price in hand is wrong.

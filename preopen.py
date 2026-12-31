@@ -5033,6 +5033,7 @@ class Controller:
         self.sniff_tasks: set[asyncio.Task] = set()
         self.open_looks: dict[str, asyncio.Task] = {}  # 1.154.91: ...and as its matching is first seen on (look_open)
         self.account_pages = 1  # pages the last open-order snapshot took: its pace and staleness follow (ACCOUNT_PAGE_S)
+        self.account_pages_v2 = 0  # ...those of Predict's new protocol among them (GET /v2/orders: always read on the mode's own key)
         self.account_page_rows = 0  # the rows Predict put on a full page of it (1.154.7): what LIVE_ORDERS_PAGE really got; 0 = no full page seen yet
         self.pages_near = 0  # 1.155.50: the pages one read takes, while the open orders fill PAGES_NEAR of them and more; 0 = room enough
         self.account_started_ms = 0  # when the snapshot read under way began (1.154.8: the hold says how far the first has come)
@@ -6168,6 +6169,17 @@ class Controller:
             return {}
         return self.own_left(window)[1] if self.frozen and self.frozen_window(window) else self.levels_now(key, start_ms)
 
+    def levels_due(self, window: str, key: str, start_ms: int, now: int) -> dict[int, tuple[D, D]]:
+        """...those due by ``now``: the first of them, which keeps its queue position, and with the round within PREOPEN_DEEP_AHEAD_MINUTES of its
+        start the deeper ones. 1.155.57 (an outside audit, 12-30: P2-03): the first that is quoted. A level put in on top while the card is on
+        half its size leaves that half to the levels below (half_ladder: ``stay``) — by their places all of them deep ones, and a round farther off
+        rested with no order at all. In a round as placed under another ladder what comes back (own_left) goes by its place, as ever."""
+        levels = self.round_levels(window, key, start_ms)
+        if start_ms - now <= self.settings.deep_ahead_minutes * 60_000:
+            return levels
+        first = 0 if self.frozen and self.frozen_window(window) else min(levels, default=0)
+        return {level: quote for level, quote in levels.items() if level <= first}
+
     def own_left(self, window: str) -> tuple[bool, dict[int, tuple[D, D]]]:
         """Of a round the halving has been at while it rested as placed under another ladder (``halved``'s ``own``): whether it is still that
         ladder's, and the levels of it to be quoted now — those the halving withdrew, at half their shares while the card is on half (those with
@@ -6249,9 +6261,13 @@ class Controller:
 
     def to_halve(self, pair: dict) -> bool:
         """Whether a resting pair is withdrawn now for its card's half: past it — and its round, where that rests as placed under another
-        ladder, not halved since the card went on half (halved_rounds)."""
+        ladder, not halved since the card went on half (halved_rounds). 1.155.57 (an outside audit, 12-30: P1-06): that mark is read off the
+        records at a start (halved_before), whatever ladder the round goes by: one of the settings' own, its levels changed on the control page
+        since with PREOPEN_KEEP_PLACED on, kept shares of before the change that its new half has not."""
         until, _, since = self.card_half.get(str(pair.get("key") or ""), (0, None, 0))
-        return int(pair["start_ms"]) < until and self.halved_rounds.get(window_of(pair)) != since and self.over_half(pair)
+        if int(pair["start_ms"]) >= until or self.halved_rounds.get(window := window_of(pair)) == since and self.frozen and self.frozen_window(window):
+            return False
+        return self.over_half(pair)
 
     def half_over(self, pair: dict) -> bool:
         """Whether a pair (or a candidate for one) quoted at half its level's shares is to make room for the whole: its card is on half no
@@ -6508,7 +6524,8 @@ class Controller:
                 return f"账户快照上次读取失败（{self.account_failed}），正在重读"
             # 1.154.8: how far the first read has come — 8,000 open orders are some 80 pages; the status re-reads and the known windows'
             # re-reads wait for it (first_snapshot_pending), the listing probes go on (what they find waits here, ahead of the backlog)
-            pages = int((getattr(self.snapshot_client(), "__dict__", {}).get("paging") or {}).get("/orders", 0) or 0)
+            paging = getattr(self.snapshot_client(), "__dict__", {}).get("paging") or {}
+            pages = sum(int(paging.get(path) or 0) for path in ("/orders", "/v2/orders"))
             since = (self.now() - self.account_started_ms) // 1000 if self.account_started_ms else 0
             return "账户快照还没有读到（启动后第一次读取中" + (f"：已 {since} 秒、读了 {pages} 页挂单" if since or pages else "") + "）"
         if self.now() - self.account_at > self.account_stale_ms():
@@ -6850,7 +6867,7 @@ class Controller:
         within LEND_OFF_S of one given up there as too slow (account); and none while the others' requests on that key in
         the last minute — all it let through, less this mode's own — pass LEND_SNAPSHOT_OTHERS of its pace."""
         own = self.snapshot_client()
-        if self.borrow_why(int(self.account_pages * LEND_PAGE_S * 1000) + 60_000):
+        if self.borrow_why(int(self.lent_pages() * LEND_PAGE_S * 1000) + 60_000):
             self.snapshot_where = ""
             return own
         lent = self.lent_snap_api if self.lent_api is self.lent_made and self.lent_snap_api is not None else self.lent_api
@@ -6920,6 +6937,10 @@ class Controller:
         """How often the account snapshot is read: the poll, or ACCOUNT_PAGE_S a page when the open orders fill more pages
         than that allows (1.134.1: 23 pages every five seconds was most of the request volume)."""
         return max(float(self.settings.poll), self.account_pages * self.account_page_s())
+
+    def lent_pages(self) -> int:
+        """The pages of a snapshot that may be read on the borrowed key: the legacy list's (account)."""
+        return self.account_pages - self.account_pages_v2
 
     def account_stale_ms(self) -> int:
         """How old a snapshot may be before nothing new is placed on it: twice its pace, the last read's own duration (the
@@ -7284,14 +7305,14 @@ class Controller:
             # most: a backlog's placements borrowing without end must not keep the snapshot from ever finishing)
             yielding, lent = None, client if client is not self.snapshot_client() else None
             if lent is not None and getattr(lent, "leave", 0.0):
-                yielding = asyncio.get_running_loop().call_later(max(LEND_YIELD_MIN_S, self.account_pages * self.account_page_s() / 2), lambda: setattr(lent, "leave", 0.0))
+                yielding = asyncio.get_running_loop().call_later(max(LEND_YIELD_MIN_S, self.lent_pages() * self.account_page_s() / 2), lambda: setattr(lent, "leave", 0.0))
             try:
                 if lent is None:
                     rows = await client.orders("OPEN")
                 else:
                     # 1.154.48: on the borrowed key for half the snapshot's own pace at the most — its pages wait there behind
                     # everyone else's, and a read that does not end leaves every placement held
-                    rows = await asyncio.wait_for(client.orders("OPEN"), max(LEND_SNAPSHOT_MIN_S, self.account_pages * self.account_page_s() / 2))
+                    rows = await asyncio.wait_for(client.orders("OPEN"), max(LEND_SNAPSHOT_MIN_S, self.lent_pages() * self.account_page_s() / 2))
             except asyncio.TimeoutError:
                 if lent is None:
                     raise
@@ -7320,8 +7341,8 @@ class Controller:
             pages_read = asked or -(-len(rows) // page)
             if not client.orders_complete:
                 raise core.RemoteError(self.pages_cut(client, len(rows), pages_read))
-            self.account_pages = max(1, pages_read)
             self.pages_watch(client, len(rows), pages_read)
+            pages_v2 = 0
             if v2 := self.v2_reads():
                 # 1.155.38: Predict's new protocol lists its open orders apart (GET /v2/orders; /v1's list has none of them) — read on the
                 # mode's own key, whole or not at all, each in /v1's shape (v2_row): its bids among the money reserved, its rows matched
@@ -7333,6 +7354,10 @@ class Controller:
                     raise core.RemoteError(self.pages_cut(own, len(listed), pages_v2, "新协议的"))
                 self.pages_watch(own, len(listed), pages_v2, "新协议的")
                 rows = [*rows, *(v2_row(r) for r in listed if isinstance(r, dict))]
+            # 1.155.57 (an outside audit, 12-30: P1-03): both protocols' pages — the read takes them all. With the orders on the new one this counted
+            # the legacy list's one page: 200 pages were read over and over, a second between, and the snapshot dated from each read's start was
+            # past its time before the next was in: nothing new placed for more than half of it (账户快照过期)
+            self.account_pages, self.account_pages_v2 = max(1, pages_read) + pages_v2, pages_v2
             await self.give_way()  # 1.154.23: the digest below holds the loop a tenth of a second and more — after the rule taker's seconds
             other = self.unmanaged_rows(rows)
             known_core = {str(t.get("live", {}).get("order_id")) for t in self.owner.sim_trades().values() if isinstance(t.get("live"), dict)} if other else set()
@@ -7990,10 +8015,8 @@ class Controller:
         rows = None  # (the window's records: read once, when a level is about to be wanted)
         # (round_levels: nothing for a card its own loss line stopped today (1.155.24: check_card_stops), nor for a window holding pairs kept as
         # placed under another ladder (1.155.4: PREOPEN_KEEP_PLACED) — as it is until they are gone; 1.155.54: half of them for a card on
-        # half its size, and of a window as placed what that halving took of it)
-        for level, (price, shares) in self.round_levels(slug, card, start).items():
-            if level and start - self.now() > self.settings.deep_ahead_minutes * 60_000:
-                break  # the deeper levels wait for the window to come near (PREOPEN_DEEP_AHEAD_MINUTES); the first keeps its queue position
+        # half its size, and of a window as placed what that halving took of it; levels_due: the deeper ones only near the start)
+        for level, (price, shares) in self.levels_due(slug, card, start, self.now()).items():
             key = slug if level == 0 else f"{slug}#{level}"  # sorts after the first level's key, before the next's
             if key in self.queued or strikes.get(key, 0) >= MAX_ATTEMPTS:
                 continue
@@ -8475,13 +8498,19 @@ class Controller:
                 self.note_skipped(slug, why)
             return
         self.skipped.pop(slug, None)  # 1.155.51: hung after all (when it was last asked, skipped_at, stays): the status named it for days
+        card, start = str(c.get("key") or ""), int(c.get("start_ms") or 0)
+        # 1.155.57 (an outside audit, 12-30: P2-02): the levels were judged before the round's details were read. Its card's loss line raised in
+        # that moment took it off half, and the half was quoted with no word of it on the record: never made whole again (half_over)
+        now_levels = self.round_levels(slug, card, start)
+        if any(now_levels.get(level) != (price, shares) for _, level, price, shares in wanted):
+            wanted = self.wanted_levels(slug, start, self.ledger.strikes(), st, card)
         # the withdrawn pairs' records step aside: their levels are quoted again (place_pair: a new salt) — the record and the
         # attempt: one key each. 1.154.42: a window's levels in one transaction (Ledger.rename_many), not a commit a level
         aside = [(key, f"{key}@{int(self.ledger.rows[key].get('attempt') or 0)}") for key, _, _, _ in wanted if key in self.ledger.rows]
         # 1.155.54: ...and what their records are to say of a halving, read before those step aside: its card on half (``trip``: since when), the
         # level's whole shares for one quoted at half of them (``half``), its round quoted by a ladder of its own (``own``: own_left)
-        card, own = str(c.get("key") or ""), bool(self.frozen) and self.frozen_window(slug)
-        trip = self.card_half[card][2] if self.half_of(card, int(c.get("start_ms") or 0)) is not None else 0
+        own = bool(self.frozen) and self.frozen_window(slug)
+        trip = self.card_half[card][2] if self.half_of(card, start) is not None else 0
         whole = {key: self.whole_shares(slug, card, level, D(str(price)), D(str(shares))) for key, level, price, shares in wanted if trip}
         self.move(aside)
         self.requoted += len(aside)
@@ -9811,7 +9840,10 @@ class Controller:
             for oid in removed:
                 if oid in by_id:
                     pair, order = by_id[oid]
-                    if order["state"] in TERMINAL:
+                    # 1.155.57 (an outside audit, 12-30: P1-07): one let go of alone (check_surge) that is removed only now was on the book until
+                    # now, whatever Predict said of it then: gone from this moment (noop: it was gone). Left at the first word, its last read
+                    # was due at once with the pair's other side filled already: a match of its last seconds shown later was booked nowhere
+                    if order["state"] in TERMINAL and not (order["state"] == "removed" and order.get("pulled")):
                         continue  # (1.155.44: another withdrawal of it, or a read of its record, was answered first)
                     self.off_book(order)
                     pair.setdefault("cancel_done_ms", self.now())
@@ -11278,9 +11310,7 @@ class Controller:
                 continue  # ...nor one passed over for what its market says: a fee, a question of another time, not open to orders (skipped_line says it)
             stood = None  # (1.155.56: the prices of the round with a pair resting or filled, read once, for a level with none on its place)
             # (round_levels: 1.155.4, one kept as placed under another ladder (PREOPEN_KEEP_PLACED) has nothing more to be placed in it)
-            for level, (price, shares) in self.round_levels(slug, rolling.key, start).items():
-                if level and start - now > self.settings.deep_ahead_minutes * 60_000:
-                    break
+            for level, (price, shares) in self.levels_due(slug, rolling.key, start, now).items():
                 key = slug if level == 0 else f"{slug}#{level}"
                 if key in active or strikes.get(key, 0) >= MAX_ATTEMPTS:
                     continue

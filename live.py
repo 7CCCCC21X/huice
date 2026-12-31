@@ -6097,7 +6097,8 @@ class LiveBot(core.Bot):
             if view is not None:
                 self.live_readopt(full_rows, view["by_id"], view["by_hash"], now_ms, full_at)
         if full_rows is not None:  # 1.138.1: only a whole view says which orders are unrecorded — a cut list emptied it, and an order
-            self.live_note_unknown(full_rows, now_ms)  # of unknown state could be released over the stray order that may be it
+            # of unknown state could be released over the stray order that may be it (1.155.57: this read's own is /v1's alone — live_v2_strays)
+            self.live_note_unknown(full_rows, now_ms, self.live_v2_strays(now_ms) if full_rows is open_rows else [])
         self.live_synced_at = self.live_list_at_ms = now_ms
         markets: dict[str, core.SimMarket] = {}
         with contextlib.suppress(Exception):  # the records' own cards alone (1.112.1: every card used to be priced for this, each step)
@@ -6373,6 +6374,23 @@ class LiveBot(core.Bot):
                                                           "ids": set(by_id), "hashes": set(by_hash), "unmanaged": None}
         return held
 
+    def live_v2_strays(self, now_ms: int) -> list[dict]:
+        """1.155.57 (an outside audit, 12-30: P1-02): the new protocol's open orders that no record of the pre-open mode explains, by its last
+        snapshot of the account — nothing else lists them to this strategy: its own read is of /v1. They were noted (told of; on this bot's
+        markets withdrawn after the grace) only while that read was cut short and the snapshot stood for it: with few enough legacy
+        orders resting it is whole, and one was never heard of. No snapshot to be had just now — its read failed, the mode begins
+        afresh — leaves them as last seen, as a cut read leaves the others. The rows looked through once a snapshot."""
+        preopen, new = getattr(self, "preopen", None), core.PREDICT_PROTOCOL
+        if preopen is not None and not self.live_snapshot_fresh(now_ms):
+            return [r for r in self.live_unrecorded_rows.values() if r.get("protocol") == new]
+        if preopen is None or not getattr(preopen, "account_v2", False):
+            self.__dict__.pop("live_v2_held", None)
+            return []
+        rows, held = preopen.account_rows, self.__dict__.get("live_v2_held")
+        if held is None or held[0] is not rows:
+            held = self.__dict__["live_v2_held"] = rows, preopen.unmanaged_rows([r for r in rows if r.get("protocol") == new])
+        return held[1]
+
     def live_snapshot_fresh(self, now_ms: int) -> bool:
         """Whether the pre-open mode's last complete account snapshot is young enough to stand for the whole account."""
         preopen = getattr(self, "preopen", None)
@@ -6431,10 +6449,11 @@ class LiveBot(core.Bot):
 
     def live_market_of(self, row: dict, known: tuple[dict, dict] | None = None) -> str:
         """Which of this bot's markets an open order is on ("" when none): by the market id the row carries, or by the
-        outcome token the order names. An order on a market neither strategy ever touched is somebody's manual order."""
+        outcome token the order names (1.155.57: the new protocol's row, its positionId — the records keep either: preopen.order_token).
+        An order on a market neither strategy ever touched is somebody's manual order."""
         market = row.get("market") if isinstance(row.get("market"), dict) else {}
         order = row.get("order") if isinstance(row.get("order"), dict) else {}
-        mid, token = str(market.get("id") or row.get("marketId") or ""), str(order.get("tokenId") or "")
+        mid, token = str(market.get("id") or row.get("marketId") or ""), str(order.get("tokenId") or row.get("positionId") or "")
         ids, tokens = known or self.live_known_markets()
         return ids.get(mid, "") if mid and mid in ids else tokens.get(token, "") if token else ""
 
@@ -7400,10 +7419,10 @@ class LiveBot(core.Bot):
         if self.live_fill_tasks:
             await asyncio.gather(*list(self.live_fill_tasks), return_exceptions=True)
 
-    def live_note_unknown(self, open_rows: list[dict], now_ms: int) -> None:
+    def live_note_unknown(self, open_rows: list[dict], now_ms: int, beside: list[dict] | None = None) -> None:
         """Open orders on the account that no record here placed (a manual order, a lost record, another bot): kept
         for /live and the page, announced once each. They are not this strategy's to manage; /live cancel account
-        withdraws them with everything else."""
+        withdraws them with everything else. ``beside`` (1.155.57): those of the new protocol, where the list is /v1's own (live_v2_strays)."""
         if getattr(self, "preopen", None) is not None:
             # 1.154.20: of that mode's own snapshot, once a snapshot (live_snapshot_view) — its records hold an order's hash before
             # the order is sent and lose it only once the order is long over (archived two days on; deleted when never sent), so
@@ -7416,6 +7435,7 @@ class LiveBot(core.Bot):
                 open_rows = held["unmanaged"]
             else:
                 open_rows = self.preopen.unmanaged_rows(open_rows)
+        open_rows = [*open_rows, *beside] if beside else open_rows
         # 1.154.22: the orders the records hold, from their index (TradeIndex.by_order / by_hash: every record's order id and
         # hash, kept as the records are saved) — two sets were built at every step by passing every record twice
         trades = self.sim_trades()
