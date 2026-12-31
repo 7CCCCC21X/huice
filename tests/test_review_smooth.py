@@ -200,8 +200,9 @@ async def the_stretch() -> None:
     expire(web)
     bot.cancel_in = 2_000
     waits = asked(web)
-    await asyncio.sleep(0.05)
-    assert not waits.done() and bot.jobs[-1].n == 5 and len(bot.pieces) == 4, "every slice made, the build held"
+    assert await until(lambda: bot.jobs[-1].n == 5), "every slice made"
+    await asyncio.sleep(0.03)
+    assert not waits.done() and len(bot.pieces) == 4, "the build held"
     bot.cancel_in = None
     status, body, _ = await asyncio.wait_for(waits, 5)
     assert status == 200 and len(bot.pieces) == 5 and bot.jobs[-1].closed
@@ -295,8 +296,11 @@ async def the_kept_first() -> None:
         expire(web, age=hours * 3600)
         assert web.same_day("journal.json") is shown, hours
         first = asked(web, "soft=1")
-        await asyncio.sleep(0.03)
-        assert first.done() is shown, (hours, "shown at once" if shown else "another day's is not shown")
+        if shown:
+            assert await until(first.done), (hours, "shown at once")
+        else:
+            await asyncio.sleep(0.03)
+            assert not first.done(), (hours, "another day's is not shown")
         plain = asked(web)
         await asyncio.sleep(0.02)
         assert not plain.done(), "a plain read waits for the new one"
@@ -360,7 +364,7 @@ async def kept_made() -> None:
         assert built() == 3
         # ...but one made a moment before it stands its time first (cached: due): slices made for it were made for nothing, over and over
         bot.now += 24 * HOUR
-        web.cache["journal.json"] = (time.monotonic() + 0.08, web.cache["journal.json"][1])
+        web.cache["journal.json"] = (time.monotonic() + 0.5, web.cache["journal.json"][1])
         web.built["journal.json"] = time.monotonic() - 5
         # (nor is a go counted that made nothing: the next one would come READY_RETRY_S later — a minute)
         n, gone, plain = len(bot.jobs), [], web.journal_json
@@ -396,7 +400,7 @@ async def kept_made() -> None:
         assert await until(lambda: web.warms[1] >= given + 2) and built() == n and not web.keeper.done()
         assert any(key == "web-warm" and "no figures today" in text for key, text in bot.said), bot.said
         # ...READY_RETRY_S after the last go, not at every look
-        web.READY_RETRY_S = 0.3
+        web.READY_RETRY_S = 1.0
         await asyncio.sleep(0.02)
         given = web.warms[1]
         await asyncio.sleep(0.12)

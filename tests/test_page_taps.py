@@ -403,30 +403,24 @@ async def the_page() -> None:
                 # --- a card's line raised: 已停 gone with the stop -------------------------------------------------------------------------
                 bot.control_set({"PREOPEN_MARKETS": "btc,eth,btc5", "PREOPEN_HALVE_MARKETS": "none", LINE("ETH15"): "250"})
 
-                async def stopped(names: list) -> bool:  # (a save begins the mode anew on it: the controller in force)
-                    return bot.preopen is not None and bot.preopen.cards_stopped() == names
+                async def stopped(names: list) -> bool:  # (other cards: the mode begins anew on them — the one in force)
+                    return bot.preopen is not None and bot.preopen.settings == bot.config.preopen and bot.preopen.cards_stopped() == names
                 await cl.until(lambda: stopped(["ETH 15 分钟"]))
                 ctx, page, sent = await opened(safari=True)
                 row = f'#cardlines .cl-row[data-key="{LINE("ETH15")}"]'
                 assert "已停 " in await page.text_content(row + " .cl-now")
                 await page.select_option(row + " select[data-part=sel]", "custom")
                 await page.fill(row + " input[data-part=in]", "5000")
-                # (the mode looks again once told to; the page's reads every five seconds are off, and the one more it makes a second after the
-                # save is kept here, let go after that look)
-                look, begin = asyncio.Event(), bot.preopen_apply
-
-                async def told() -> None:
-                    await look.wait()
-                    await begin()
-                bot.preopen_apply = told
+                # (the mode's next look, half a second on at the most, is held back here; the page's reads every five seconds are off, and the
+                # one more it makes a second after the save is kept, let go after that look)
+                look, type(ctl).check_card_stops = type(ctl).check_card_stops, lambda self, now: None
                 await page.evaluate("{const read = load, real = setTimeout; window.load = asked => asked === true ? read(true) : Promise.resolve();"
                                     "window.setTimeout = (f, ms, ...more) => ms === 1200 ? (window.second = f, 0) : real(f, ms, ...more)}")
                 await tap(page, sent, row + " button[data-part=go]")
                 await idle(page)
                 assert "已停 " in await page.text_content(row + " .cl-now"), "the read after the save comes before the mode's next look"
-                look.set()
+                type(ctl).check_card_stops = look
                 await cl.until(lambda: stopped([]))
-                del bot.preopen_apply
                 assert m.WebServer.CACHE_SECONDS["control.json"] < 1.2
                 web.cache.clear()  # (the server's copy is older than that by then)
                 await page.evaluate("window.second && second()")
