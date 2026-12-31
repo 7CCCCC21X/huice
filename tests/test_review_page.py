@@ -14,7 +14,8 @@ an empty page. Now:
     where the key is not to be kept;
   * the numbers of the curve's points are made when they are asked for; the page's own body leaves out what the page asks for by itself;
   * (its own review) a filter whose records are gone is let go before anything is drawn; a filter's tables that say the same stand; what a table
-    could not be read for says so in its heading; no answer of any part is drawn under a finger; one asked for before 退出 is not shown.
+    could not be read for says so in its heading; no answer of any part is drawn under a finger; one asked for before 退出 is not shown;
+  * (measured again, 12-31) the page gliding by itself to a line's records: drawn on the way, they do not wait for its end.
 
 Offline; the page's part runs in Chromium when Playwright is there. Run: python tests/test_review_page.py
 """
@@ -319,6 +320,37 @@ async def under_a_finger(phone: Phone, bot) -> None:
     assert time.monotonic() - began > 1.0, "...and not much sooner"
     await phone.ctx.close()
     print("under a finger ok")
+
+
+async def gliding_there(phone: Phone) -> None:
+    """A line opened: the page glides down to its records, which are drawn on the way, not once it has come to rest (0.7 s more). A finger put on
+    the page meanwhile: its own way again, they wait for it."""
+    await (await phone.new()).open()
+    drawn = "!document.getElementById('s-detail').hidden&&!/读取中/.test(document.getElementById('s-detail').innerText)&&document.getElementById('s-detail').innerText.length>10"
+    # (the whole table between the line and its records, as with the owner's 68 cards; a glide without an end; when the answer came, when it was drawn)
+    await phone.js(f"""document.querySelector('#s-cards table').style.marginBottom='1500px';window.moving=setInterval(()=>dispatchEvent(new Event('scroll')),20);window.seen={{}};
+        {{const plain=fetch;window.fetch=(...a)=>plain(...a).then(r=>{{if(/rows=1/.test(String(a[0])))seen.came=performance.now();return r}});
+        new MutationObserver(()=>{{if(seen.came&&!seen.drawn&&{drawn})seen.drawn=performance.now()}}).observe(document.getElementById('s-detail'),{{childList:true,subtree:true}})}};0""")
+    await phone.slow(0.4, "rows=1")  # (they come while it glides)
+    line = phone.page.locator("#s-cards .rowbtn").first
+    for finger in (False, True):
+        await phone.js("window.seen={};for(const k in rowsCache)delete rowsCache[k];0")
+        await line.tap()
+        if finger:
+            await phone.js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+            await phone.js(f"({FINGER})('touchstart');({FINGER})('touchend');0")
+        await until(lambda: phone.js("!!seen.came"), why="its records have come")
+        if finger:
+            await asyncio.sleep(0.6)
+            assert await phone.js(f"!({drawn})"), "the finger's own glide: they wait"
+            await phone.js("clearInterval(moving)")
+        await until(lambda: phone.js(drawn), 6, "drawn")
+        took = await phone.js("seen.drawn-seen.came")
+        assert finger or took < 1500, f"the page's own glide held its records back: {took:.0f} ms (three seconds at the most, had it been waited for)"
+        await line.tap()  # (closed again)
+        await until(lambda: phone.js("document.getElementById('s-detail').hidden"), why="closed")
+    await phone.ctx.close()
+    print("gliding there ok")
 
 
 async def the_next_read(phone: Phone) -> None:
@@ -716,7 +748,7 @@ async def the_pages(bot, now) -> None:
             phone = lambda: Phone(browser, base, errors, int(now() - time.time() * 1000))
             only = os.environ.get("PARTS", "").split()
             for name, part in (("stands", lambda: what_stands(phone(), bot)), ("picked", lambda: a_day_picked(phone())), ("place", lambda: in_its_place(phone())),
-                               ("finger", lambda: under_a_finger(phone(), bot)), ("next", lambda: the_next_read(phone())), ("last", lambda: the_tabs_last(phone())), ("soon", lambda: told_to_come_back(phone())),
+                               ("finger", lambda: under_a_finger(phone(), bot)), ("glide", lambda: gliding_there(phone())), ("next", lambda: the_next_read(phone())), ("last", lambda: the_tabs_last(phone())), ("soon", lambda: told_to_come_back(phone())),
                                ("points", lambda: the_points(phone())), ("gone", lambda: a_filter_gone(phone(), bot)), ("tables", lambda: the_filters_tables(phone(), bot)), ("unread", lambda: not_read(phone())),
                                ("parts", lambda: no_part_under_a_finger(phone())), ("out", lambda: signed_out_meanwhile(phone()))):
                 if not only or name in only:

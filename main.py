@@ -22381,7 +22381,7 @@ let rowFocus="";document.addEventListener("focusin",e=>{const t=e.target;rowFocu
 // tapped: off a laptop's screen, as if the tap did nothing. Brought into view (when it is not); its 收起 goes back to the line
 const smooth=()=>matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth";
 function reveal(id){requestAnimationFrame(()=>{const el=document.getElementById(id);if(!el||el.hidden)return;const r=el.getBoundingClientRect();
-  if(r.top>innerHeight-140||r.top<0)el.scrollIntoView({block:"start",behavior:smooth()})})}
+  if(r.top>innerHeight-140||r.top<0){ours=true;el.scrollIntoView({block:"start",behavior:smooth()})}})}
 function backTo(key){requestAnimationFrame(()=>{const b=document.querySelector('button.rowbtn[data-k="'+CSS.escape(key)+'"]');
   if(b){const r=b.getBoundingClientRect();if(r.top<0||r.bottom>innerHeight)b.scrollIntoView({block:"center"})}})}
 function rowBtn(td,on,key,pick){const b=$("button","rowbtn",td.textContent);b.type="button";b.setAttribute(pick?"aria-pressed":"aria-expanded",on?"true":"false");
@@ -22649,7 +22649,7 @@ async function loadRows(q){const at=okAt;if(rowsBusy.has(q))return;rowsBusy.add(
   let same=false;try{const d=await askJ(base+"/journal.json?"+q),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
   catch(e){rowsCache[q]={at,error:e.message||"读取失败",rows:(rowsCache[q]||{}).rows}}  // a failed re-read keeps what was shown
   finally{rowsBusy.delete(q);capCache(rowsCache,q)}
-  if(!same){await calm();steady(summary)}}
+  if(!same){await calm(true);steady(summary)}}
 function anaTable(rows,extra){  // one summary table: records, fills, the settled P&L against the model's expectation, the hit rate against the mean fair price, open, unrealized — plus a table's own columns
   // (1.155.10, B P2-11: extra.ord — the groups are buckets, sorted by their place: <10¢ … ≥30¢, 剩 ≥12 分 … 剩 <3 分, a setting's values as they
   // came; 持仓中 by the positions, then the resting orders — 挂单 N went last; extra.key — the table's own name, sortable)
@@ -23054,11 +23054,13 @@ function steady(fn,tapped){const root=document.documentElement,top=e=>e&&e.isCon
       steady.tap.y=scrollY;const n=steady.n=(steady.n||0)+1;requestAnimationFrame(()=>requestAnimationFrame(()=>{if(steady.n===n)root.classList.remove("still")}))}}}
 const railed=fn=>steady(fn,()=>document.getElementById("filters"));  // (a chip's tap)
 // ...and the page's own read is not drawn under a moving finger, nor while the page still glides: once it has rested a moment, three seconds
-// at the most (刷新 asked for meanwhile: at once)
-let fingers=0,movedAt=0;
-["touchstart","touchend","touchcancel"].forEach(k=>addEventListener(k,e=>{fingers=e.touches.length;movedAt=Date.now()},{passive:true,capture:true}));
+// at the most (刷新 asked for meanwhile: at once). ours: the page glides by itself, to what was just opened — its records (to) are drawn on the way,
+// under where it goes: they waited for its end, 0.7 s more
+let fingers=0,movedAt=0,ours=false;
+["touchstart","touchend","touchcancel"].forEach(k=>addEventListener(k,e=>{fingers=e.touches.length;movedAt=Date.now();ours=false},{passive:true,capture:true}));
+["wheel","keydown"].forEach(k=>addEventListener(k,()=>{ours=false},{passive:true,capture:true}));
 addEventListener("scroll",()=>{movedAt=Date.now()},{passive:true});
-async function calm(){for(const end=Date.now()+3000;(fingers||Date.now()-movedAt<180)&&Date.now()<end&&!load.asked&&!load.again;)await new Promise(r=>setTimeout(r,60))}
+async function calm(to){for(const end=Date.now()+3000;(fingers||!(to&&ours)&&Date.now()-movedAt<180)&&Date.now()<end&&!load.asked&&!load.again;)await new Promise(r=>setTimeout(r,60))}
 // a new body is drawn a part at a time, what is at the top first, the browser's turn in between (a tap answered, a frame shown): the whole of
 // it at once held a phone for a third of a second. (By a message, not a timer: timers of a page out of sight wait for a second each)
 const turn=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)});
@@ -23457,7 +23459,7 @@ async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);let
   try{const d=await askJ(base+"/journal.json?"+q),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){wkCache[q]={at,error:e.message||"读取失败",data:(wkCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{wkBusy.delete(q);capCache(wkCache,q)}
-  if(!same){await calm();steady(wkView)}}
+  if(!same){await calm(true);steady(wkView)}}
 function wkTable(rows,head,denom,opt){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones (1.155.10: opt.key, opt.ord as anaTable's)
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
@@ -23580,7 +23582,7 @@ document.addEventListener("keydown",e=>{const a=document.activeElement,typing=a&
   ["wheel","touchmove","keydown","pointerdown"].forEach(k=>addEventListener(k,()=>{to=null},{passive:true}));  // (the jump's own tap sets it after)
   nav.addEventListener("click",e=>{const a=e.target.closest("a");if(!a)return;const t=document.getElementById(a.hash.slice(1));if(!t)return;e.preventDefault();
     const up=t.closest(".body");if(up&&up.hidden)up.parentElement.querySelector(":scope>.hd").click();  // 1.155.57 (an outside audit, 12-30: P2-13): 价格档位 / 开始小时 stand in 按市场 — folded, the tap did nothing
-    const body=t.querySelector(":scope>.body"),hd=t.querySelector(":scope>.hd");if(body&&body.hidden&&hd)hd.click();t.scrollIntoView({block:"start",behavior:smooth()});to=t;until=Date.now()+4000})})();
+    const body=t.querySelector(":scope>.body"),hd=t.querySelector(":scope>.hd");if(body&&body.hidden&&hd)hd.click();ours=true;t.scrollIntoView({block:"start",behavior:smooth()});to=t;until=Date.now()+4000})})();
 // ...the date bar stuck at the top of a wide screen: its note folded, a shade under it; the room it takes kept for the jumps (--rbh)
 (()=>{const rb=document.getElementById("rangebar"),s=document.getElementById("rbsent");if(!rb||!s)return;
   const room=()=>document.documentElement.style.setProperty("--rbh",rb.offsetHeight+"px");room();addEventListener("resize",room);
