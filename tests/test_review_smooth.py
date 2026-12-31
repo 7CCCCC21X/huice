@@ -97,6 +97,10 @@ class Bot:
     def journal_rows(self, flt, *what):
         return {"rows": len(self.pieces)}
 
+    def journal_trade(self, tid):
+        self.pieces.append("a record")
+        return {"id": tid}
+
     def version_starts(self):
         return []
 
@@ -257,6 +261,11 @@ async def the_light_ones() -> None:
         assert (await asyncio.wait_for(waits, 1))[0] == 503, query
         for task in list(web.warming.values()):
             task.cancel()
+    # one record (?id=): no plan and no wait, whatever the moment — and read once
+    bot = Bot()
+    web = server(bot)
+    bot.cancel_in, bot.clear = 1_000, False
+    assert (await asyncio.wait_for(asked(web, "id=x"), 1))[:2] == (200, {"version": m.VERSION, "trade": {"id": "x"}}) and bot.pieces == ["a record"], bot.pieces
     # a tally not ready yet is not kept, however it was asked for
     bot = Bot()
     web = server(bot)
@@ -360,7 +369,13 @@ async def kept_made() -> None:
         expire(web, age=31)
         assert await until(lambda: web.warms[1] >= given + 2) and built() == n and not web.keeper.done()
         assert any(key == "web-warm" and "no figures today" in text for key, text in bot.said), bot.said
-        bot.broken = False
+        # ...READY_RETRY_S after the last go, not at every look
+        web.READY_RETRY_S = 0.3
+        await asyncio.sleep(0.02)
+        given = web.warms[1]
+        await asyncio.sleep(0.12)
+        assert web.warms[1] == given and web.due("journal.json"), (given, web.warms)
+        web.READY_RETRY_S, bot.broken = 0.01, False
         assert await until(lambda: built() == n + 1)
         web.journal_json, plain = (lambda query, plan=None: 1 / 0), web.journal_json
         expire(web, age=31)

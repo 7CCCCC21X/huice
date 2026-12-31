@@ -106,7 +106,7 @@ STAND = ("({rows:was.rows.filter(([e])=>e.isConnected).length,of:was.rows.length
 async def what_stands(phone: Phone, bot) -> None:
     """The same figures again: every row, table and curve the element it was; one record settled: its line alone."""
     await (await phone.new()).open()
-    await phone.js(MARK)
+    await phone.js(MARK + ";was.quotes=[...document.querySelectorAll('#p-levels table,#p-hours table')]")
     n = await phone.js("was.rows.length")
     assert n == 50, n
     said = await phone.js("data.generated_at")
@@ -121,10 +121,15 @@ async def what_stands(phone: Phone, bot) -> None:
     await phone.refresh()
     got = await phone.js(STAND)
     assert (got["rows"], got["lines"], got["changed"]) == (50, 49, ["row-7|up|吃"]) and 0 < got["tables"] < got["all"], got
+    assert await phone.js("was.quotes.map(e=>e.isConnected)") == [True, True], "预挂's tables: none of their figures moved"
     bot.store.put(key, rec)
     await phone.refresh()
     got = await phone.js(STAND)
     assert (got["rows"], got["changed"]) == (50, []), got
+    # a box emptied by another road is drawn again, its figures the same or not
+    await phone.js("document.getElementById('s-cards').replaceChildren()")
+    await phone.refresh()
+    assert await phone.js("document.querySelectorAll('#s-cards tr').length") >= 3
     # a trade opened: under its row, the row the same; its record read again and the same: what is open stands
     await phone.js("[...document.querySelectorAll('#list .tr')][2].querySelector('.row').click()")
     row = "[...document.querySelectorAll('#list .tr')][2]"
@@ -234,6 +239,28 @@ async def in_its_place(phone: Phone) -> None:
             await phone.js(f"steady(()=>{{{change}}})")
             await phone.js(settle)
             assert abs(await top("#r5") - at) <= 1.5, (own, change, at, await top("#r5"))
+        # what comes for what was tapped is drawn around that, though more of the page is in view above it...
+        await phone.js("grown.style.height='260px';steady(()=>{},()=>document.getElementById('r5'))")
+        await phone.js(settle)
+        for change in ("document.getElementById('r5').before(grown)", "grown.remove()"):
+            await phone.js(f"steady(()=>{{{change}}})")
+            await phone.js(settle)
+            assert abs(await top("#r5") - at) <= 1.5, (own, "tapped", change, at, await top("#r5"))
+        # ...and once the page has been moved, around what is read
+        await phone.js("scrollBy(0,-60)")
+        await phone.js(settle)
+        read = await phone.js("[...document.querySelectorAll('#list .tr')].find(e=>e.getBoundingClientRect().bottom>0).id")
+        assert read != "r5", read
+        at = await top("#" + read)
+        for change in ("document.getElementById('r5').before(grown)", "grown.remove()"):
+            await phone.js(f"steady(()=>{{{change}}})")
+            await phone.js(settle)
+            assert abs(await top("#" + read) - at) <= 1.5, (own, "moved since", change, at, await top("#" + read))
+        # a read of the page's own, drawn in turns: the curve's block above comes out taller
+        await phone.js("{const plain=curve;curve=function(){plain();document.querySelector('.wrap').prepend(grown)};0}")
+        await phone.refresh()
+        await phone.js(settle)
+        assert await phone.js("grown.isConnected") and abs(await top("#" + read) - at) <= 1.5, (own, "a read", at, await top("#" + read))
         await phone.ctx.close()
     print("in its place ok")
 
@@ -392,6 +419,47 @@ async def the_tabs_last(phone: Phone) -> None:
             await phone.js("localStorage.setItem('ctlkeep','1')")
             gate.set()
             await phone.open()
+    # ten past midnight: what was kept at five to is another day's — at noon, as old, it is shown
+    await phone.js("localStorage.removeItem('jrnout')")
+    late = await Phone(phone.browser, phone.base, phone.errors, phone.ahead + 12 * 3_600_000 + 600_000).new()
+    for one, shown in ((phone, 50), (late, 0)):
+        gate.set()
+        await one.open()
+        await one.page.goto(one.base + "/control")
+        await one.js(edit + f"((h,b)=>{{h[1]-=15*60000;return {put}}})")
+        if one is late:
+            await one.page.route(lambda u: "/journal.json" in u, lambda route: asyncio.create_task(held(route)))
+        gate.clear()
+        await one.open(quiet=False)
+        await asyncio.sleep(0.25)
+        assert (await one.js(look))["rows"] == shown, (shown, await one.js(look))
+    gate.set()
+    await late.ctx.close()
+    await phone.quiet()
+    # the key refused, and no other typed: what was put away goes
+    assert await phone.js(kept) is not None
+    await page.unroute_all()
+    await page.route(lambda u: "/journal.json" in u, lambda route: asyncio.create_task(route.fulfill(status=403, content_type="application/json", body=json.dumps({"ok": False, "key": True, "message": "控制口令不对"}))))
+    await phone.js("!!load()")
+    await until(lambda: phone.js("!!document.querySelector('.kdlg')"), why="the key asked for")
+    await phone.js("[...document.querySelectorAll('.kdlg button')].find(b=>b.textContent==='取消').click()")
+    await until(lambda: phone.js("!load.busy&&!!load.keyBad"), why="the key refused")
+    assert await phone.js(kept) is None
+    await page.unroute_all()
+    await page.goto(phone.base + "/control")
+    await phone.js(f"sessionStorage.setItem('ctlkey',{json.dumps(KEY)})")
+    await page.route(lambda u: "/journal.json" in u, lambda route: asyncio.create_task(held(route)))
+    # two million characters at the most are put away: a tab's storage holds five
+    await page.goto(phone.base + "/control")
+    await phone.js("sessionStorage.removeItem('jrnlast')")
+    gate.set()
+    await phone.open()
+    await phone.js("load.txt='x'.repeat(2000001);lastKeep()")
+    assert await phone.js(kept) is None
+    await phone.js("load.txt='x'.repeat(2000000);lastKeep()")
+    assert len(await phone.js(kept)) > 2_000_000
+    await phone.js("sessionStorage.removeItem('jrnlast')")
+    await phone.open()
     # the figures are the tab's: another tab has none
     await page.goto(phone.base + "/control")
     assert await phone.js(kept) is not None

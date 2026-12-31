@@ -8,7 +8,8 @@ to the next (Ledger.sheet, touch). A figure kept a moment too long would be a wr
     renamed, archived): every table of the kept sums is the one of the records summed from nothing, to the last digit;
   * each way of changing a record, by itself, makes its eight hours be summed anew — and only those;
   * a build made in slices stands for the records as they were listed, and one that ends late does not put its sums over a newer build's;
-  * records that are no ledger's (a test's, an export's) are summed for the call.
+  * records that are no ledger's (a test's, an export's) are summed for the call;
+  * and seven records summed by hand: the figures themselves, which the comparisons above — the same sums twice — would not see go wrong.
 
 Offline. Run: python tests/test_review_sums.py
 """
@@ -307,6 +308,18 @@ def in_slices() -> None:
         # ...and what a sheet was asked once it answers again, though its shift has moved on since
         ledger.save(another("%4"))
         assert text(newer) == right != text(ledger.sheet())
+        # a shift whose sums stood as an older build gathered the others' records, and were a newer one's before it came to that one: its
+        # records as the older build listed them
+        text(ledger.sheet())
+        ledger.save(another("%5"))
+        older = ledger.sheet()
+        want = text(copy.deepcopy(older.rows))
+        older.cards(number)
+        early = next(r for r in older.rows if r.get("start_ms") and r["start_ms"] // P.SHIFT_MS != number and ledger.shifts[r["start_ms"] // P.SHIFT_MS][1])
+        assert early["start_ms"] // P.SHIFT_MS not in older.lots
+        ledger.save({**copy.deepcopy(early), "slug": early["slug"] + "%6", "orders": {"up": {"id": "%6", "hash": "0x%6", "state": "open", "filled": 0.0}}})
+        new = text(ledger.sheet())
+        assert text(older) == want != new
         ledger.close()
     print("in slices ok")
 
@@ -334,7 +347,49 @@ def any_records() -> None:
     print("any records ok")
 
 
+def by_hand() -> None:
+    """Two rounds of one card and a third of another, seven records: every figure of the tables worked out by hand."""
+    BJ = lambda d, h: int(dt.datetime(2026, 12, d, h, 0, tzinfo=core.BEIJING).timestamp() * 1000)
+    names = {"BTC-15M": "BTC 15分涨跌", "ETH-15M": "ETH 15分涨跌"}
+
+    def pair(key: str, at: int, level: int, price: float, shares: float, phase: str, up: tuple, down: tuple, **more) -> dict:
+        orders = {side: {"id": f"{at}{level}{side}", "hash": f"0x{at}{level}{side}", "state": state, "filled": filled} for side, (state, filled) in (("up", up), ("down", down))}
+        return {"slug": f"{key.lower()}-{at}" + (f"#{level}" if level else ""), "key": key, "name": f"{names[key]} x", "start_ms": at, "price": price, "shares": shares, "phase": phase,
+                "accounted": phase == "closed", "orders": orders, **more}
+    ten, eleven, late = BJ(30, 10), BJ(30, 11), BJ(30, 23)
+    rows = [pair("BTC-15M", ten, 0, .49, 50.0, "closed", ("final", 50.0), ("final", 0.0), result="up", pnl=25.5),        # won: 50 × 51¢
+            pair("BTC-15M", ten, 1, .47, 30.0, "closed", ("final", 0.0), ("final", 30.0), result="up", pnl=-14.1),       # lost: 30 × 47¢
+            pair("BTC-15M", ten, 2, .47, 120.0, "closed", ("final", 0.0), ("final", 0.0)),                               # withdrawn
+            pair("BTC-15M", eleven, 0, .49, 50.0, "active", ("open", 0.0), ("open", 0.0)),                               # rests: 49.00 of the two sides
+            pair("BTC-15M", eleven, 1, .47, 30.0, "active", ("open", 10.0), ("open", 0.0)),                              # rests, a third of one side filled: 28.20
+            pair("BTC-15M", eleven, 2, .47, 120.0, "active", ("open", 0.0), ("rejected", 0.0)),                          # one side alone was taken: 56.40
+            pair("ETH-15M", late, 0, .49, 10.0, "closing", ("final", 10.0), ("final", 10.0))]                            # both sides, its result not known yet
+    for lot in (rows, rows[::-1]):
+        r = P.review(lot, NOW)
+        got = r["total"]
+        want = {"records": 7, "windows": 3, "resting": 3, "filled_windows": 4, "windows_filled": 3, "filled": 110.0, "volume": 53.1, "withdrawn": 1, "pending": 2, "settled": 2, "wins": 1,
+                "losses": 1, "ties": 0, "pnl": 11.4}
+        assert {k: got[k] for k in want} == want, got
+        assert r["resting_usd"] == 133.6 and r["ev"]["ev"] == 1.4, (r["resting_usd"], r["ev"])  # (toss prices: 50 × 1¢ + 30 × 3¢)
+        assert [(x["name"], x["records"], x["windows"], x["filled"], x["resting"], x["withdrawn"]) for x in r["levels"]] == [
+            ("49¢×50", 2, 2, 50.0, 1, 0), ("49¢×10", 1, 1, 20.0, 0, 0), ("47¢×120", 2, 2, 0.0, 1, 1), ("47¢×30", 2, 2, 40.0, 1, 0)], r["levels"]
+        assert [(x["name"], x["records"], x["windows"], x["pnl"]) for x in r["hours"]] == [("BTC 15分涨跌 10 时开始", 3, 1, 11.4), ("BTC 15分涨跌 11 时开始", 3, 1, 0.0), ("ETH 15分涨跌 23 时开始", 1, 1, 0.0)], r["hours"]
+        assert [(x["name"], x["records"], x["filled_windows"], x["filled"], x["wins"], x["losses"], x["pnl"]) for x in r["sides"]] == [
+            ("涨", 7, 3, 70.0, 1, 0, 25.5), ("跌", 6, 2, 40.0, 0, 1, -14.1)], r["sides"]
+        assert [(x["name"], x["date"]) for x in r["days"]] == [("12-30", "2026-12-30")] and [x["name"] for x in r["cards"]] == ["BTC 15分涨跌", "ETH 15分涨跌"]
+        # the newest first; of one window's the one listed first
+        shown = [(x["start_ms"], x["price"]) for x in r["recent"]]
+        assert shown == [(late, .49), (eleven, .47), *[(ten, x["price"]) for x in lot if x["start_ms"] == ten and x["shares"] < 100]], shown
+        btc = next(x for x in P.cards_between(lot, "2026-12-30", "2026-12-30") if x["card"] == "BTC 15分涨跌")
+        # a price quoted in two sizes: one line of the two, the windows that hold both counted once
+        assert [(x["name"], x["records"], x["windows"], x["filled"], x["resting"], x["withdrawn"]) for x in btc["diag"]["levels"]] == [
+            ("49¢", 2, 2, 50.0, 1, 0), ("47¢", 4, 2, 40.0, 2, 1)], btc["diag"]["levels"]
+        assert (btc["diag"]["windows"], btc["diag"]["one"]["windows"], btc["diag"]["both"]["windows"], btc["expected"], btc["pnl"]) == (2, 1, 1, 1.4, 11.4), btc
+    print("by hand ok")
+
+
 def run() -> None:
+    by_hand()
     random_ledgers(range(int(os.environ.get("SEED", 1)), 10_000), float(os.environ.get("SECONDS", 6)))
     every_change()
     in_slices()

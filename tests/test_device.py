@@ -101,6 +101,10 @@ async def the_server() -> None:
             st, lines, _ = await ask(port, path, by(first))
             assert st == 200 and value(lines, "X-Control-Device") == "1", (path, st, lines)
         assert len(told) == 1, "told once"
+        put, wrote = bot.store.put, []
+        bot.store.put = lambda k, v: (wrote.append(k), put(k, v))[1]
+        assert (await ask(port, "journal.json?tally=1", by(first)))[0] == 200 and wrote == [], ("a read writes nothing", wrote)
+        bot.store.put = put
         saved = lambda: bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"]
         act = {"key": "", "action": "set", "values": {"PREOPEN_MAX_DAILY_LOSS_USD": "700"}}
         # ...but not from another web page: the page's own requests alone, as with the key
@@ -129,6 +133,7 @@ async def the_server() -> None:
             st, _, said = await ask(port, "control.json", by(first, **{"X-Control-Key": "wrong-key-000000"}))
             assert st == 403 and said["message"] == "口令错误", (i, st, said)
             assert (await ask(port, "control.json", by(first)))[0] == 200, "a mark's request between them does not forget them"
+        assert (await ask(port, "control", by(first), {**act, "key": "wrong-key-000000"}))[0] == 429 and saved() == "700", "an action's key as well"
         st, _, said = await ask(port, "control.json", keyed)
         assert st == 429 and "秒后再试" in said["message"], "the address is locked for keys typed, the right one too, as ever"
         assert (await ask(port, "control.json", by(first)))[0] == 200 and (await ask(port, "control", by(first), act))[0] == 200
@@ -138,6 +143,10 @@ async def the_server() -> None:
         assert (await ask(port, "control.json", keyed))[0] == 429 and (await ask(port, "control.json", by(first)))[0] == 200, "nor by the lock for all"
         web.control_global_lock_until = 0.0
         web.control_failures.clear()
+        st, _, said = await ask(port, "control", by(first), {**act, "key": "wrong-key-000000"})
+        assert (st, said["message"], list(map(len, web.control_failures.values()))) == (403, "口令错误", [1]), "a key typed is judged, the mark beside it or not"
+        st, lines, _ = await ask(port, "control", by(first), {**act, "key": KEY})
+        assert st == 200 and value(lines, "X-Control-Device") == "1" and web.control_failures == {}, "the right one beside a mark: the device is known as such"
 
         # --- made anew once a day, the same device
         told.clear()
@@ -148,17 +157,22 @@ async def the_server() -> None:
             if anew:
                 assert mark.split(".")[1] == device and time.time() - int(mark.split(".")[0]) < 60 and (await ask(port, "control.json", by(mark)))[0] == 200
         assert told == [] and list(web.devices()) == [device], "no new device"
+        seen, renewed, _ = web.devices()[device]
+        assert seen < renewed and time.time() - renewed < 60, "first seen when it was"
         st, lines, _ = await ask(port, "control", by(made(time.time() - 2 * DAY)), act)
         assert st == 200 and mark_in(lines), "an action's answer renews it as well"
 
         # --- signed out: this device alone, then all
         second = mark_in((await ask(port, "journal.json", asked))[1])
-        assert (await ask(port, "control.json", by(second)))[0] == 200 and len(web.devices()) == 2 and "现在一共 2 台" in told[-1], told
+        web.cache.clear()
+        st, _, said = await ask(port, "control.json", by(second))
+        assert st == 200 and said["devices"] == len(web.devices()) == 2 and "现在一共 2 台" in told[-1], told
         st, lines, said = await ask(port, "control", by(first), {"key": "", "action": "device_forget"})
         assert st == 200 and said == {"ok": True, "message": "这台设备已退出：下次打开要重新输入口令"} and value(lines, "X-Control-Device") == "", (st, said, lines)
         assert value(lines, "Set-Cookie").startswith(f"ctldevice=; Path=/p/{TOKEN}; Max-Age=0; "), lines
         assert (await ask(port, "control.json", by(first)))[0] == 403 and (await ask(port, "control.json", by(made(time.time()))))[0] == 403, "every mark of its"
-        assert (await ask(port, "control.json", by(second)))[0] == 200 and list(web.devices()) == [second.split(".")[1]]
+        st, _, said = await ask(port, "control.json", by(second))
+        assert st == 200 and said["devices"] == 1 and list(web.devices()) == [second.split(".")[1]], "the page's count at once, not a kept one"
         st, lines, said = await ask(port, "control", keyed, {"key": KEY, "action": "device_forget"})
         assert st == 200 and "没有记住口令" in said["message"] and len(web.devices()) == 1
         third = mark_in((await ask(port, "control.json", asked))[1])
@@ -170,11 +184,25 @@ async def the_server() -> None:
         fourth = mark_in((await ask(port, "control.json", asked))[1])
         assert (await ask(port, "control.json", by(fourth)))[0] == 200, "remembered again after it"
 
+        # --- the lists stay short: a device not seen for 31 days is none, two hundred at the most, a number signed out is forgotten with its marks
+        now = time.time()
+        bot.store.put("web:devices", {**web.devices(), "gone-for-long": [now - 90 * DAY, now - 31.1 * DAY, "x"], "not-yet": [now - 90 * DAY, now - 30.9 * DAY, "x"]})
+        assert list(web.devices()) == [fourth.split(".")[1], "not-yet"]
+        bot.store.put("web:devices", {f"{i:016x}": [now - DAY, now - DAY + i, "x"] for i in range(200)})
+        bot.store.put("web:device_gone", {"long-ago": now - 30.1 * DAY, "lately": now - 29.9 * DAY})
+        assert (await ask(port, "control.json", by(fourth)))[0] == 200
+        assert len(web.devices()) == web.DEVICES_KEEP == 200 and f"{0:016x}" not in web.devices() and fourth.split(".")[1] in web.devices(), "the one longest not seen goes"
+        spare = mark_in((await ask(port, "control.json", asked))[1])
+        assert (await ask(port, "control", by(spare), {"key": "", "action": "device_forget"}))[0] == 200
+        assert list(bot.store.get("web:device_gone")) == ["lately", spare.split(".")[1]], bot.store.get("web:device_gone")
+
         # --- a restart keeps them; another key ends them; what the list or the notice fails at never holds an answer up
         again = m.WebServer(bot, 0, TOKEN)
         assert again.key_check(f"Cookie: ctldevice={fourth}\r\n\r\n", "-") is None
         bot.config = m.dataclasses.replace(bot.config, web_control_key="another-key-9876")
         assert (await ask(port, "control.json", by(fourth)))[0] == 403
+        bot.config = m.dataclasses.replace(bot.config, web_control_key="")
+        assert web.device_of(f"Cookie: ctldevice={made(time.time())}\r\n") == "", "no key set: no mark stands for it"
         bot.config = m.dataclasses.replace(bot.config, web_control_key=KEY)
         fifth = mark_in((await ask(port, "control.json", asked))[1])
 
@@ -257,9 +285,9 @@ async def the_pages() -> None:
             for x in (review, odds):
                 assert await x.query_selector(".kdlg") is None and all(k == "" for _, k, _ in x.sent), x.sent
             # ...the review page's files too: fetched as with the key, not opened as a page
-            async with review.expect_download() as got:
+            async with review.expect_download() as got, review.expect_request(lambda r: "journal.csv" in r.url) as sent:
                 await review.evaluate("document.getElementById('csv').click()")
-            assert (await got.value).suggested_filename.endswith(".csv")
+            assert (await got.value).suggested_filename.endswith(".csv") and (await sent.value).resource_type == "fetch"
             # ...and what is done on the page
             assert await other.evaluate("act({action:'set',values:{PREOPEN_MAX_DAILY_LOSS_USD:'650'}})") is True and bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"] == "650"
             assert json.loads([p for m_, _, p in other.sent if m_ == "POST"][-1])["key"] == ""
@@ -271,10 +299,20 @@ async def the_pages() -> None:
             bot.store.put("web:device_secret", "0" * 64)
             assert await gone.evaluate("act({action:'set',values:{PREOPEN_MAX_DAILY_LOSS_USD:'1'}})") is False
             assert "需要控制口令" in await gone.inner_text("#toast") and "没有执行" in await gone.inner_text("#toast") and bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"] == "650"
+            assert await gone.evaluate("[keyBad,canPoll()]") == [False, True], "no key was refused: the page goes on asking by itself"
             await gone.evaluate("load(true)")
             await gone.wait_for_selector("body.locked #key", state="visible")
             assert web.control_failures == {}, web.control_failures
+            # ...the next one opened does not say 已记住 before its first answer
+            gate = asyncio.Event()
+            late = await tab(ctx, "/control", gate)
+            assert await late.is_visible("#key") and not await late.is_visible("#keysaid")
+            gate.set()
+            await late.wait_for_selector("body.locked #key", state="visible")
+            await late.close()
             bot.store.put("web:device_secret", token)
+            await gone.evaluate("load(true)")
+            await gone.wait_for_selector("#keycard.keyok.device")  # (good again: as before)
             await gone.close()
 
             # --- signed out: asked first, then every tab wants the key
@@ -282,7 +320,16 @@ async def the_pages() -> None:
             await page.click("#keyout")
             await page.wait_for_selector(".dlg")
             assert "都要重新输入口令" in await page.inner_text(".dlg")
+            gate = asyncio.Event()
+
+            async def held(route) -> None:
+                await gate.wait()
+                await route.continue_()
+            await page.route(lambda u: "control.json" in u, held)
             await page.click(".dlg button.pri")
+            await page.wait_for_function("() => localStorage.getItem('jrnout')")
+            assert await page.evaluate("[device,localStorage.getItem('ctldev')]") == [False, "0"], "known at once, not with the next read"
+            gate.set()
             await page.wait_for_selector("body.locked #key", state="visible")
             assert not await page.is_visible("#keyout") and "这台设备已退出" in await page.inner_text("#toast")
             assert await page.evaluate("[sessionStorage.getItem('jrnlast'),Math.abs(Date.now()-Number(localStorage.getItem('jrnout')))<20000]") == [None, True]

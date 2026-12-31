@@ -23943,7 +23943,8 @@ async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lo
     $("meta").textContent=(failSoft?"⏳ ":"加载失败：")+failMsg+(okAt?"｜下面显示的是 "+okAt+" 的数据":"");showStale();return false}
   finally{clearTimeout(timer);if(ctlRead===ctl)ctlRead=null}}
 function lockFor(msg){const s=/(\d+)\s*秒后再试/.exec(msg||"");lockUntil=Date.now()+(s?Number(s[1]):60)*1000;lockMsg=(msg||"").split("，")[0]||"口令错误次数过多"}
-function refused(st,msg,k){data=null;if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
+function refused(st,msg,k){data=null;try{localStorage.setItem("ctldev","0")}catch(e){}  // (1.155.58: a mark that ended — the card is not to open as 已记住 next time)
+  if(st===429)lockFor(msg);else if(k)keyBad=true;  // a key refused: not sent again until one is submitted
   $("meta").textContent=(msg||("HTTP "+st))+"｜账户、订单与设置只在口令正确时显示"+(k&&st===403?"｜改一下口令再按回车，或点“刷新”再试":"");
   lockView(true);$("authnote").textContent=st===429?"":(msg||"")+(k&&st===403?"：输入正确的口令后按回车（错 5 次会锁 10 分钟）":"");showStale()}
 // 1.155.10 (outside audits, 12-04: B P2-13): the console's times in Beijing time, as the review page's (they were the device's)
