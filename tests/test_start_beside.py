@@ -1318,7 +1318,7 @@ class MainTests(Folder):
     def test_a_deploy_before_there_is_a_run_to_hear_it(self):
         """SIGTERM while the database is opened: what is open is closed, exit 0, no bot made. (It was ignored, and never sent again.)"""
         self.store().put("a:1", 1)
-        seen, before = [], signal.getsignal(signal.SIGTERM)
+        seen, said, before = [], [], signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGTERM, before)
         opened, closed = m.Store.__init__, m.Store.close
 
@@ -1332,13 +1332,15 @@ class MainTests(Folder):
         port = SP.free()
         env = {**SP.ENV, **SP.QUIET, "WEB_PORT": str(port), "STATE_DB": self.path, "PREOPEN_DB": self.ledger}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(m.Store, "__init__", store), mock.patch.object(L.LiveBot, "__init__", side_effect=AssertionError("a bot")), \
-                mock.patch.object(sys, "argv", ["main.py"]), mock.patch.object(os, "umask"):
+                mock.patch.object(sys, "argv", ["main.py"]), mock.patch.object(os, "umask"), \
+                mock.patch.object(m.LOG, "info", lambda text, *a: said.append(text % a if a else text)):
             try:
                 self.assertEqual(m.main(), 0)
             finally:
                 closed(m.Store.last)
                 del m.Store.last
         self.assertEqual(seen, ["database"])
+        self.assertEqual([l for l in said if "Stopped" in l], ["Stopped safely while starting (exit 0)"], said)
         self.assertIsNotNone(sock := m.early_port(port), "and the port is free again")
         sock.close()
 

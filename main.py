@@ -40749,6 +40749,8 @@ def main() -> int:
             LEAVE(code)
         return asyncio.run(run_out(bot, over))
     except KeyboardInterrupt:
+        if marks:  # (stop_now; a one-off run's Ctrl-C says nothing, as before)
+            LOG.info("Stopped safely while starting (exit 0)")
         return 0
     except Exception as error:
         LOG.error("启动失败：%s", safe_veil(clean_error(error), *(str(v) for v in os.environ.values() if len(v) >= 32)))  # (1.155.44: a key pasted into another variable's row)
