@@ -2223,7 +2223,7 @@ def fills_by_outcome(rows: list[dict], now_ms: int, days: int = 3) -> dict[tuple
     mode's state (1.131.2: read off the ledger file while it is off)."""
     since = now_ms - days * core.DAY_MS
     out: dict[tuple[str, int], float] = {}
-    for pair in rows:
+    for pair in core.paced(rows):
         if int(pair.get("start_ms") or 0) < since or not pair.get("market_id"):
             continue
         for order in (pair.get("orders") or {}).values():
@@ -2240,7 +2240,7 @@ def unverified_outcomes(rows: list[dict], now_ms: int, days: int = 3) -> set[tup
     positions check booked such a fill onto its own order on the same side)."""
     since = now_ms - days * core.DAY_MS
     out: set[tuple[str, int]] = set()
-    for pair in rows:
+    for pair in core.paced(rows):
         if int(pair.get("start_ms") or 0) < since or not pair.get("market_id"):
             continue
         for order in (pair.get("orders") or {}).values():

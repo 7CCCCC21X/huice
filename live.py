@@ -8192,7 +8192,12 @@ class LiveBot(core.Bot):
         page listed "$20M / No" without saying which market), linked to its page on Predict, with what the excess is worth now
         (the row's valueUsd, pro rata) and the outcome's result once there is one. Predict's positions carry no average
         price: ``price`` stays None unless a row states one, and the page leaves the column out then."""
-        rows, _ = self.live_positions
+        # 1.155.58: the pre-open mode's part — a walk of every record that filled something, two thirds of what a warmed build of the page
+        # still held the event loop for — is made in the slices before it (review_thunk's "sides"). In this order the page never lists a
+        # holding for a fill booked under them: the positions as they were when the slices began, then the outcomes whose fills are not
+        # known yet, then the recorded shares (a fill known at the second is in the third; one booked since only adds to it)
+        rows, _ = self.review_part(("positions",), lambda: self.live_positions, stepped=True)
+        busy = self.side_unverified()
         recorded = self.live_recorded_by_outcome()
         for note in self.live_unlisted_apart(rows).values():  # (1.155.51: the records of these explain no listed ones)
             k = (note["market_id"], note["index_set"])
@@ -8222,7 +8227,6 @@ class LiveBot(core.Bot):
             if status:
                 h["status"] = status
         out = []
-        busy = self.side_unverified()
         for k, h in held.items():
             if (self.store.get(at := f"live:redeemed:{k[0]}:{k[1]}") or {}).get("lost"):
                 continue  # resolved against it (live_redeem): worth nothing, no holding to explain
@@ -13271,6 +13275,13 @@ class LiveBot(core.Bot):
             _, _, values, _, marks = self.journal_inputs()
             self.review_part(("model-pruned",), lambda: self.sim_pruned(None), (values, marks))
             return lambda: self.journal_model(values, marks)
+        if kind == "sides":  # 1.155.58: what the mode's orders filled by outcome, for the holdings beyond the records (live_unrecorded_positions)
+            self.review_part(("positions",), lambda: self.live_positions, stepped=True)
+
+            def sides() -> None:
+                self.preopen_unverified()
+                self.preopen_filled()
+            return sides
         if kind == "review":
             from preopen import review
             now_ms = self.market.now_ms()
@@ -13348,7 +13359,9 @@ class LiveBot(core.Bot):
         from preopen import unverified_outcomes
         own = getattr(self.preopen, "unverified_outcomes", None)
         if callable(own):
-            return own()  # 1.154.22: the controller's, from its ledger's index — not a walk of every record's orders, once a minute
+            # 1.154.22: the controller's, from its ledger's index — not a walk of every record's orders, once a minute (1.155.58: in a stepped
+            # build of the review page made by its slices)
+            return self.review_part(("unverified",), own, stepped=True)
         if self.preopen is None:
             with contextlib.suppress(Exception):  # (not read: none known, as preopen_rows' [] says)
                 return set(self.preopen_file_sides()[1])
@@ -13441,7 +13454,7 @@ class LiveBot(core.Bot):
         from preopen import fills_by_outcome
         self.preopen_fills_why = ""
         if self.preopen is not None:
-            return dict(self.preopen.filled_by_outcome(days))  # its ledger, running or stopped
+            return dict(self.review_part(("filled", days), lambda: self.preopen.filled_by_outcome(days), stepped=True))  # its ledger, running or stopped
         try:
             if days == 30:
                 return dict(self.preopen_file_sides()[0])

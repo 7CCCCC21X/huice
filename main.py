@@ -19287,6 +19287,18 @@ class EvSpread:
             held[0] += spread
             held[1] += 1
 
+    def join(self, other: "EvSpread") -> None:
+        """...and what another one added up: the same as its bets added here (1.155.58)."""
+        self.alone += other.alone
+        self.alone_n += other.alone_n
+        for key, held in other.events.items():
+            mine = self.events.get(key)
+            if mine is None:
+                self.events[key] = [*held]
+            else:
+                mine[0] += held[0]
+                mine[1] += held[1]
+
     @property
     def var(self) -> float:
         return self.alone + sum(e[2] if e[1] == 1 else e[0] * e[0] for e in self.events.values())
@@ -19296,107 +19308,84 @@ class EvSpread:
         return self.alone_n + len(self.events)
 
 
-def ev_shared(bets: Iterable[dict]) -> set[str]:
-    """The events more than one of the bets are on: their spreads add up (EvSpread)."""
-    seen: set[str] = set()
-    twice: set[str] = set()
-    for b in paced(bets):
-        if event := b.get("event"):
-            (twice if event in seen else seen).add(event)
-    return twice
-
-
 class EvSum:
-    """Bets added up for a group's figures (ev_figures). 1.155.58: a bet alone on its event — nearly every one: a window's levels are one
-    bet — is one sample and adds its own variance, as EvSpread counts it; only those on an event more of them are on (``shared``:
-    ev_shared, over the bets of every group looked at) go through it. So the days, the strategies and the cards are sums of one
-    walk's (sim_ev_timeline: it went through every bet again for each of them, 0.3 s at 24,000)."""
-    __slots__ = ("bets", "ev", "pnl", "var", "shares", "cost", "several")
+    """Bets added up for a group's figures (ev_figures). 1.155.58: the review's groups — a day's, a strategy's, a card's — are sums of one
+    walk's (sim_ev_timeline: it went through every bet again for each of them, 0.3 s of the event loop at 24,000)."""
+    __slots__ = ("bets", "ev", "pnl", "shares", "cost", "spread")
 
     def __init__(self) -> None:
-        self.bets, self.ev, self.pnl, self.var, self.shares, self.cost = 0, 0.0, 0.0, 0.0, 0.0, 0.0
-        self.several: list[dict] = []
+        self.bets, self.ev, self.pnl, self.shares, self.cost, self.spread = 0, 0.0, 0.0, 0.0, 0.0, EvSpread()
 
-    def add(self, b: dict, shared: set[str]) -> None:
+    def add(self, b: dict) -> None:
+        shares = float(b.get("shares") or 0)
         self.bets += 1
         self.ev += b["ev"]
         self.pnl += b["pnl"]
-        shares = float(b.get("shares") or 0)
         self.shares += shares
         self.cost += shares * float(b.get("price") or 0)
-        if b.get("event") in shared:
-            self.several.append(b)
-        else:
-            self.var += b["var"]
+        self.spread.add(b)
+
+    def join(self, other: "EvSum") -> None:
+        self.bets += other.bets
+        self.ev += other.ev
+        self.pnl += other.pnl
+        self.shares += other.shares
+        self.cost += other.cost
+        self.spread.join(other.spread)
 
 
 def ev_group(name: str, bets: list[dict]) -> dict:
     """One group's figures over its bets (ev_figures)."""
-    total, shared = EvSum(), ev_shared(bets)
+    every = EvSum()
     for b in paced(bets):
-        total.add(b, shared)
-    return ev_figures(name, [total])
+        every.add(b)
+    return ev_figures(name, every)
 
 
-def ev_figures(name: str, sums: Iterable[EvSum]) -> dict:
+def ev_figures(name: str, of: EvSum) -> dict:
     """One group's figures: the bets, their EV and P&L summed, σ = the root of the summed variance, z = (P&L − EV) / σ, and
     the verdict — 样本不足 under EV_MIN_BETS bets; beyond EV_FLAG_Z σ 激进 (the model claimed more than the market paid) or
     保守 (less); else 相符. ``flag``: 激进 on enough bets — the model is overclaiming, which is what the hourly check announces."""
-    spread = EvSpread()
-    bets, ev, pnl, shares, cost = 0, 0.0, 0.0, 0.0, 0.0
-    for s in sums:
-        bets, ev, pnl, shares, cost = bets + s.bets, ev + s.ev, pnl + s.pnl, shares + s.shares, cost + s.cost
-        spread.alone, spread.alone_n = spread.alone + s.var, spread.alone_n + s.bets - len(s.several)
-        for b in s.several:
-            spread.add(b)
-    var = spread.var
+    var, samples = of.spread.var, of.spread.samples
     sigma = math.sqrt(var) if var > 0 else 0.0
-    z = (pnl - ev) / sigma if sigma > 0 else 0.0
-    enough = spread.samples >= EV_MIN_BETS  # 1.154.73: independent samples — the events (EvSpread), not the bets
+    z = (of.pnl - of.ev) / sigma if sigma > 0 else 0.0
+    enough = samples >= EV_MIN_BETS  # 1.154.73: independent samples — the events (EvSpread), not the bets
     verdict = "样本不足" if not enough else "激进" if z <= -EV_FLAG_Z else "保守" if z >= EV_FLAG_Z else "相符"
     # 1.155.0 (the owner's screenshot of another review, "复盘可以参考这种 优化下"): the shares bought and what they cost, beside
     # the windows (events) they were bought in — the table's 成交场次 / 份数 / 成本
-    return {"name": name, "bets": bets, "events": spread.samples, "ev": ev, "pnl": pnl, "sigma": sigma, "z": z, "verdict": verdict,
-            "flag": enough and z <= -EV_FLAG_Z, "shares": round(shares, 4), "cost": round(cost, 4)}
+    return {"name": name, "bets": of.bets, "events": samples, "ev": of.ev, "pnl": of.pnl, "sigma": sigma, "z": z, "verdict": verdict,
+            "flag": enough and z <= -EV_FLAG_Z, "shares": round(of.shares, 4), "cost": round(of.cost, 4)}
 
 
-def ev_points(bets: list[dict], limit: int = EV_POINTS_MAX, shared: set[str] | None = None) -> list[dict]:
+def ev_points(bets: list[dict], limit: int = EV_POINTS_MAX) -> list[dict]:
     """The 模型 EV 对实际盈亏 curve (1.155.0): the running EV, P&L and σ (EvSpread's, kept as it goes — its var is a sum over
     every event, read once a moment it would be quadratic in the bets) at each moment a bet belongs to (a window's start, a
     record's order) — the bets of one moment one point — thinned to ``limit`` points evenly, the first and the last always kept. ``bets``
-    sorted by their moment. Before, the page drew a point a day: a day's windows (today's, the owner's question) were one dot.
-    ``shared``: ev_shared of the bets, where it is known."""
-    shared = ev_shared(bets) if shared is None else shared
-    points: list[tuple] = []
-    events: dict[str, list] = {}  # event -> [signed spread summed, bets, the first bet's variance] (EvSpread's)
-    at, var, cum_ev, cum_pnl, n = None, 0.0, 0.0, 0.0, 0
-    for b in paced(bets):
-        moment = int(b["at"])
-        if moment != at:
-            if at is not None:
-                points.append((at, cum_ev, cum_pnl, var, n))
-            at = moment
-        cum_ev, cum_pnl, n = cum_ev + b["ev"], cum_pnl + b["pnl"], n + 1
-        key = b.get("event")
-        if key not in shared:
-            var += b["var"]
-            continue
-        spread = (-1.0 if b.get("dir", 1) < 0 else 1.0) * math.sqrt(max(float(b["var"]), 0.0))
-        held = events.get(key)
-        if held is None:
-            events[key] = [spread, 1, float(b["var"])]
-            var += float(b["var"])
-        else:
-            before = held[2] if held[1] == 1 else held[0] * held[0]
-            held[0] += spread
-            held[1] += 1
-            var += held[0] * held[0] - before
-    if at is not None:
-        points.append((at, cum_ev, cum_pnl, var, n))
-    if len(points) > limit > 1:  # (evenly by count, the first and the last kept)
-        points = [points[round(i * (len(points) - 1) / (limit - 1))] for i in range(limit)]
-    return [{"t": at, "ev": round(ev, 4), "pnl": round(pnl, 4), "sigma": round(math.sqrt(var), 4) if var > 0 else 0.0, "bets": n}
-            for at, ev, pnl, var, n in points]
+    sorted by their moment. Before, the page drew a point a day: a day's windows (today's, the owner's question) were one dot."""
+    out: list[dict] = []
+    alone, events, total, cum_ev, cum_pnl, n = 0.0, {}, 0.0, 0.0, 0.0, 0
+    for at, group in itertools.groupby(paced(bets), key=lambda b: int(b["at"])):
+        for b in group:
+            cum_ev, cum_pnl, n = cum_ev + b["ev"], cum_pnl + b["pnl"], n + 1
+            key = b.get("event")
+            if not key:
+                alone += b["var"]
+                continue
+            spread = (-1.0 if b.get("dir", 1) < 0 else 1.0) * math.sqrt(max(float(b["var"]), 0.0))
+            held = events.get(key)
+            if held is None:
+                events[key] = [spread, 1, float(b["var"])]
+                total += float(b["var"])
+            else:
+                before = held[2] if held[1] == 1 else held[0] * held[0]
+                held[0] += spread
+                held[1] += 1
+                total += held[0] * held[0] - before
+        var = alone + total
+        out.append({"t": at, "ev": round(cum_ev, 4), "pnl": round(cum_pnl, 4), "sigma": round(math.sqrt(var), 4) if var > 0 else 0.0, "bets": n})
+    if len(out) > limit > 1:  # (evenly by count, the first and the last kept)
+        out = [out[round(i * (len(out) - 1) / (limit - 1))] for i in range(limit)]
+    return out
 
 
 def luck_of(bets: list[dict]) -> dict:
@@ -19420,44 +19409,49 @@ def sim_ev_timeline(bets: list[dict], now_ms: int, days: int = EV_DAYS, first: s
     else:
         days = (dt.date.fromisoformat(last) - dt.date.fromisoformat(first)).days + 1
     kept = sorted([b for b in paced(bets) if first <= b["day"] <= last and int(b["at"]) >= since_ms], key=lambda b: b["at"])
-    shared = ev_shared(kept)
     cells: dict[tuple[str, str, str], EvSum] = {}  # (its day, strategy, card) -> their bets: every group below is some of these (1.155.58)
     for b in paced(kept):
         key = (b["day"], b["strategy"], b["card"])
         held = cells.get(key)
         if held is None:
             held = cells[key] = EvSum()
-        held.add(b, shared)
+        held.add(b)
 
-    def groups(place: int) -> dict[str, list[EvSum]]:
-        by: dict[str, list[EvSum]] = {}
+    def total(of: Any = None) -> EvSum:
+        out = EvSum()
         for key, held in cells.items():
-            by.setdefault(key[place], []).append(held)
-        return by
+            if of is None or of(key):
+                out.join(held)
+        pause()
+        return out
+
+    def groups(place: int) -> dict[str, EvSum]:
+        out: dict[str, EvSum] = {}
+        for key, held in cells.items():
+            out.setdefault(key[place], EvSum()).join(held)
+        pause()
+        return out
     by_day, by_strategy, by_card = groups(0), groups(1), groups(2)
     rows, cum_ev, cum_pnl, running = [], 0.0, 0.0, EvSpread()
     for day in sorted(by_day):
         g = ev_figures(day, by_day[day])
         cum_ev, cum_pnl = cum_ev + g["ev"], cum_pnl + g["pnl"]
-        for held in by_day[day]:
-            running.alone += held.var
-            for b in held.several:
-                running.add(b)  # 1.154.73: an event's bets of several days are one spread (EvSpread)
+        running.join(by_day[day].spread)  # 1.154.73: an event's bets of several days are one spread (EvSpread)
         cum_var = running.var
         sigma = math.sqrt(cum_var) if cum_var > 0 else 0.0
         d = dt.date.fromisoformat(day)
         rows.append({"day": day, "label": f"{d:%m-%d} {WEEKDAYS[d.weekday()]}", "bets": g["bets"], "events": g["events"], "ev": g["ev"], "pnl": g["pnl"],
                      "cum_ev": cum_ev, "cum_pnl": cum_pnl, "sigma": sigma, "z": (cum_pnl - cum_ev) / sigma if sigma > 0 else 0.0})
+        pause()
     since = (dt.date.fromisoformat(last) - dt.timedelta(days=EV_WINDOW_DAYS - 1)).isoformat()
     # 1.155.0: the windows / records of the span with a fill the result has not priced yet — not in the figures, said beside them
     waiting = {str(p.get("event") or p.get("at")) for p in pending or () if first <= p["day"] <= last and int(p["at"]) >= since_ms}
     names = [n for n in EV_STRATEGIES if n in by_strategy] + sorted(by_strategy.keys() - set(EV_STRATEGIES))
-    return {"days": rows, "total": ev_figures("全部", cells.values()),
-            "recent": ev_figures(f"近 {EV_WINDOW_DAYS} 天", [held for (day, _, _), held in cells.items() if day >= since]),
+    return {"days": rows, "total": ev_figures("全部", total()), "recent": ev_figures(f"近 {EV_WINDOW_DAYS} 天", total(lambda key: key[0] >= since)),
             "strategies": [ev_figures(name, by_strategy[name]) for name in names],
-            "cards": sorted([ev_figures(name, by_card[name]) for name in by_card], key=lambda g: (-g["bets"], g["name"])),
+            "cards": sorted([ev_figures(name, of) for name, of in by_card.items()], key=lambda g: (-g["bets"], g["name"])),
             "days_span": days, "window_days": EV_WINDOW_DAYS, "min_bets": EV_MIN_BETS, "flag_z": EV_FLAG_Z, "label": label,
-            "points": ev_points(kept, shared=shared), "points_max": EV_POINTS_MAX, "pending": len(waiting), "first": first, "last": last}
+            "points": ev_points(kept), "points_max": EV_POINTS_MAX, "pending": len(waiting), "first": first, "last": last}
 
 
 # --- the review page's 按设置版本 (1.107.0): the records split by every setting that changed among them -------------------------
@@ -25591,7 +25585,7 @@ class WebServer:
             return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
-        return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",)], lambda: self.json_body(
+        return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",), ("sides",)], lambda: self.json_body(
             self.bot.journal_payload(full=full, history=0 if full or everything else None)))
 
     def is_control(self, path: str, name: str = "control") -> bool:
