@@ -241,7 +241,7 @@ async def run():
     jrows = list(csv.reader(io.StringIO(body.decode("utf-8")[1:])))
     assert status == 200 and jrows[0] == list(m.Bot.JOURNAL_COLUMNS) and {r[0] for r in jrows[1:]} == {tid for tid, t in bot.sim_trades().items() if m.card_of(t) == "恒生指数"} and len(jrows) == 3
     assert len(list(csv.reader(io.StringIO(web.route("GET", f"/p/{TOKEN}/journal.csv")[2].decode("utf-8")[1:])))) == 7  # every record without one
-    assert 'document.getElementById("csv").href=base+"/journal.csv"+(fk?"?"+fk:"")' in m.JOURNAL_PAGE
+    assert '["csv","journal.csv","交易日记"],["scsv","summary.csv","复盘汇总"]' in m.JOURNAL_PAGE and 'a.href=base+"/"+file+(fk?"?"+fk:"")' in m.JOURNAL_PAGE
     web.cache = {f"x{i}": (0.0, b"") for i in range(70)}  # the cache drops what expired once it holds many (the filtered analyses: one a filter)
     web.cached("journal.json?analysis&card=y", lambda: b"{}")
     assert len(web.cache) == 1
@@ -893,7 +893,7 @@ async def browser_check(bot, data):
                      "47¢×30", "+3.0¢ → +3.0¢", "+$3.60", "1/2（50%，保本 47%）", "43¢×80", "+7.0¢ → −43.0¢", "+$5.60", "−$34.40", "−$40.00（−1.0σ）", "0/1（0%，保本 43%）"):
             assert want in ltxt, (want, ltxt)
         heads = await page.locator("#plbox .tbl th").all_inner_texts()
-        assert heads == ["档位", "实际", "实际 − 预期（偏离）", "返佣预估", "预期", "每份：预期 → 实际", "已结算", "已结算份数", "有成交 / 场次", "两边都成交",
+        assert heads == ["档位", "实际", "实际 − 预期（偏离）", "返佣预估", "预期", "每份：预期 → 实际", "已结算（场）", "已结算份数", "有成交 / 场次", "两边都成交",
                          "只成交一边：那边赢"], heads  # (1.155.3; 1.155.20: 返佣预估 among the first)
         assert await page.evaluate("!!(document.getElementById('s-cards').compareDocumentPosition(document.getElementById('plbox'))&Node.DOCUMENT_POSITION_FOLLOWING)")
         assert await page.evaluate("!!(document.getElementById('plbox').compareDocumentPosition(document.getElementById('anabody'))&Node.DOCUMENT_POSITION_FOLLOWING)"), "above 复盘分析"

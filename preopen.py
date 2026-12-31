@@ -3386,7 +3386,11 @@ def review_summary(name: str, qs: list[dict]) -> dict:
     """A line of the review's tables over the records ``qs`` (quote_of). ``filled_windows`` counts the records with a fill (a
     level of a window a record: the name is older than the levels); ``windows_filled`` (1.154.82) the windows with one — what
     a fill rate over ``windows`` wants: 周末数据's went past 100% (an outside audit, 11-28: three levels of one window filled,
-    three)."""
+    three).
+    1.155.59 (an outside check, 12-31): so with the others — ``resting``, ``pending``, ``settled``, ``wins``, ``losses``, ``ties`` count records;
+    ``windows_resting``, ``_pending``, ``_settled`` the windows that have one such, ``_won``, ``_lost``, ``_tied`` the settled ones by what all of
+    a window's settled records made together. The page said the records' as 场: two levels of a window filled, 已结算 2 场, and 平均每场
+    halved."""
     return summary_row(name, line_terms(qs))
 
 
@@ -3395,12 +3399,14 @@ def line_terms(qs: Iterable[dict]) -> LineSum:
     pause()
     records = resting = with_fill = pending = settled = wins = losses = ties = withdrawn = 0
     filled = volume = pnl = rebate = pending_cost = 0.0
-    windows, got = set(), set()
+    windows, got, rest, wait = set(), set(), set(), set()
     nets: dict[str, dict] = {}
     for q in paced(qs):
         records += 1
         windows.add(q["window"])
-        resting += q["active"]
+        if q["active"]:
+            resting += 1
+            rest.add(q["window"])
         if q["filled"] <= 0:
             withdrawn += q["accounted"]
             continue
@@ -3411,6 +3417,7 @@ def line_terms(qs: Iterable[dict]) -> LineSum:
         if q["pending"]:
             pending += 1
             pending_cost += q["volume"]
+            wait.add(q["window"])
         if not q["settled"]:
             continue
         x, price = q["pnl"], q["price"]
@@ -3431,8 +3438,11 @@ def line_terms(qs: Iterable[dict]) -> LineSum:
         w["pnl"] += x
         w["result"] = w["result"] or q["result"]
     shares = ev = var = hedged = excess = 0.0
-    both = one = won = 0
+    both = one = won = gained = lost = even = 0
     for w in nets.values():
+        gained += w["pnl"] > 1e-9
+        lost += w["pnl"] < -1e-9
+        even += abs(w["pnl"]) <= 1e-9
         window_split(w)
         shares += w["up"] + w["down"]
         ev += w["ev"]
@@ -3445,7 +3455,7 @@ def line_terms(qs: Iterable[dict]) -> LineSum:
             won += w["result"] == w["heavy"]
             excess += w["excess_pnl"]
     return LineSum(records, len(windows), resting, with_fill, len(got), filled, volume, pending, settled, wins, losses, ties, pnl, rebate, pending_cost, withdrawn,
-                   shares, ev, var, both, hedged, one, won, excess)
+                   shares, ev, var, both, hedged, one, won, excess, len(rest), len(wait), len(nets), gained, lost, even)
 
 
 def summary_row(name: str, line: LineSum) -> dict:
@@ -3453,7 +3463,9 @@ def summary_row(name: str, line: LineSum) -> dict:
     return {"name": name, "records": line.records, "windows": line.windows, "resting": line.resting, "filled_windows": line.filled_windows,
             "windows_filled": line.windows_filled, "filled": round(line.filled, 4), "volume": round(line.volume, 4), "pending": line.pending,
             "settled": line.settled, "wins": line.wins, "losses": line.losses, "ties": line.ties, "pnl": round(line.pnl, 4), "rebate": round(line.rebate, 4),
-            "pending_cost": round(line.pending_cost, 4), "withdrawn": line.withdrawn}
+            "pending_cost": round(line.pending_cost, 4), "withdrawn": line.withdrawn,
+            "windows_resting": line.windows_resting, "windows_pending": line.windows_pending, "windows_settled": line.windows_settled,
+            "windows_won": line.windows_won, "windows_lost": line.windows_lost, "windows_tied": line.windows_tied}
 
 
 def summary_shape(r: dict) -> dict:
@@ -3625,6 +3637,14 @@ def waits_of(quoted: Iterable[tuple[dict, dict]]) -> list[dict]:
     return list(out.values())
 
 
+def day_names(dates: Iterable[str], today: str) -> list[tuple[str, str]]:
+    """The review's days (ISO dates), the latest first, each with its name: MM-DD — and the year before it for those of another year than
+    ``today``'s, once the days reach over a year (1.155.59): 12-30 may then be any of two."""
+    days = sorted(dates, reverse=True)
+    long = bool(days) and (dt.date.fromisoformat(days[0]) - dt.date.fromisoformat(days[-1])).days >= 365
+    return [(day, day if long and day[:4] != today[:4] else day[5:]) for day in days]
+
+
 def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -> dict:
     """The review page's 开盘前预挂 section (journal.json analysis.preopen): what this mode's quotes made — the totals, by the
     window's day, card, start hour (Beijing) and side, and the windows that filled, newest first. A record is a pair
@@ -3635,12 +3655,10 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
     sheet = sheet_of(rows)
     spanned = sheet.span()
     today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).date().isoformat()  # the daily summary takes today's and earlier windows: tomorrow's resting pairs are no day yet
-    days: dict[str, list[CardShift]] = {}
     dates: dict[str, list[CardShift]] = {}
     cards: dict[str, list[CardShift]] = {}
     weeks: dict[bool, list[CardShift]] = {True: [], False: []}
     for shift, card in spanned:
-        days.setdefault(shift.day, []).append(card)
         dates.setdefault(shift.date, []).append(card)
         cards.setdefault(card.card, []).append(card)
         weeks[shift.weekend].append(card)
@@ -3649,7 +3667,7 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
     many = len(cards.keys() | set(old.lines["card"] if old is not None else ())) > 1
     hours = gathered(LineSum, [{(card.card if many else "", hour): line for hour, line in card.hours.items()} for _, card in spanned])
     if old is not None:  # the lines only archived records are on: no record of ``rows``, the archive's counts alone
-        for kind, lines in (("day", days), ("date", dates), ("card", cards)):
+        for kind, lines in (("date", dates), ("card", cards)):
             for key in old.lines[kind]:
                 lines.setdefault(key, [])
         for key in old.lines["level"]:
@@ -3657,7 +3675,7 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
         for card, hour in old.lines["hour"]:
             hours.setdefault((card if many else "", hour), LineSum())
     only = "" if many else next(iter(cards), "")  # the one card there is, whose hours stand without its name
-    both = sheet.both(spanned, old, ("all", "date", "day", "card", "level", "hour", "week"))
+    both = sheet.both(spanned, old, ("all", "date", "card", "level", "hour", "week"))
 
     def summary(name: str, line: LineSum, kind: str, key: Any) -> dict:
         r = summary_row(name, line)
@@ -3670,12 +3688,6 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
         r = side_row(name, folded(SideSum, [card.sides[i] for _, card in spanned]))
         return old.sided(r, side) if old is not None else r
 
-    def latest(day: str) -> int:  # the day's latest window (an archived one too)
-        starts = [card.latest for card in days[day]]
-        if old is not None and day in old.lines["day"]:
-            starts.append(old.lines["day"][day].latest)
-        return max(starts)
-
     def size(card: str) -> int:  # the card's records (the archived ones too)
         return sum(held.total.records for held in cards[card]) + (old.lines["card"][card].records if old is not None and card in old.lines["card"] else 0)
     every = total_of([card for _, card in spanned])
@@ -3687,8 +3699,9 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
             "daily": {"days": {date: summary_shape(summary(date, total_of(dates[date]), "date", date)) for date in sorted(dates) if date <= today},
                       "total": summary_shape(summary("全部", total_of([card for shift, card in spanned if shift.date <= today]), "all", ""))},  # the daily summary's share (core.merge_preopen_summary)
             "resting_usd": round(sum(card.usd for _, card in spanned), 4),
-            # 1.155.55: each with its whole date (the page's table sorts by it: MM-DD alone puts 01-01 before 12-31 of the year before)
-            "days": [{**summary(day, total_of(days[day]), "day", day), "date": core.beijing_day(latest(day) / 1000)} for day in sorted(days, key=latest, reverse=True)],
+            # 1.155.55: each with its whole date (the page's table sorts by it: MM-DD alone puts 01-01 before 12-31 of the year before). 1.155.59 (an
+            # outside check, 12-31): ...and a line a date — 12-30 of two years was one line, a loss of the one laid against a gain of the other
+            "days": [{**summary(name, total_of(dates[date]), "date", date), "date": date} for date, name in day_names(dates, today)],
             "cards": [summary(card, total_of(cards[card]), "card", card) for card in sorted(cards, key=lambda c: (-size(c), c))],
             "levels": [level(k) for k in sorted(levels, reverse=True)],  # the highest bid first
             "hours": [summary(f"{card} {hour:02d} 时开始".strip(), hours[(card, hour)], "hour", (card if many else only, hour)) for card, hour in sorted(hours)],
@@ -4010,6 +4023,8 @@ def slot_table(quotes: Iterable[dict], first: str, last: str, now_ms: int, old: 
 
 
 REVIEW_KINDS = ("all", "date", "day", "card", "level", "hour", "week", "cdate", "ldate")  # the review's tables (and 按市场's card by date, 1.151.0; a level by date, 1.154.35), as ArchiveShare keeps the archive's lines of each
+# (1.155.59: no table goes by "day", MM-DD, any more — it goes on being counted: counts kept in the file for other kinds than these are thrown away, and
+# with them those of the archived records deleted since, purge_archive)
 
 
 def review_lines(q: dict) -> tuple:
@@ -4079,6 +4094,12 @@ class LineSum(NamedTuple):
     one: int = 0
     won: int = 0
     excess_pnl: float = 0.0
+    windows_resting: int = 0     # 1.155.59: windows, not records (review_summary)
+    windows_pending: int = 0
+    windows_settled: int = 0
+    windows_won: int = 0
+    windows_lost: int = 0
+    windows_tied: int = 0
 
 
 class SideSum(NamedTuple):
@@ -4175,13 +4196,13 @@ class CardShift:
     A record without a fill — nineteen of twenty of a day's, and nearly all of the shifts that still change — adds a record, its
     window, and whether it rests or was withdrawn: it is counted without its figures being made (count)."""
     MADE = ("total", "levels", "prices", "hours", "sides", "diag", "cancel", "bets", "waits", "filled")
-    __slots__ = ("card", "key", "latest", "usd", "wins", "idle_levels", "idle_hours", "sent", "quotes", *MADE)
+    __slots__ = ("card", "key", "usd", "wins", "rest", "idle_levels", "idle_hours", "sent", "quotes", *MADE)
 
     def __init__(self, card: str = "", key: str = "") -> None:
         self.card, self.key = card, key     # the review's name of the card, and its key (level_card)
-        self.latest = 0                     # its latest window's start
         self.usd = 0.0                      # what its resting orders bid
         self.wins: dict[str, tuple] = {}    # window -> (its Beijing hour, the levels of its records)
+        self.rest: dict[str, dict] = {}     # ...of those with a record resting: window -> the levels of these (1.155.59)
         self.idle_levels: dict[tuple, list] = {}  # (price, shares) -> [records, resting, withdrawn] of the records without a fill
         self.idle_hours: dict[int, list] = {}     # ...and by the hour
         self.sent = [0, 0]                  # ...their orders sent, up and down
@@ -4194,14 +4215,14 @@ class CardShift:
         setattr(self, name, value)
         return value
 
-    def seen(self, window: str, hour: int, level: tuple, start_ms: int) -> None:
-        """A record's window and level noted."""
+    def seen(self, window: str, hour: int, level: tuple, active: bool) -> None:
+        """A record's window and level noted, and that it rests."""
         held = self.wins.get(window)
         if held is None:
             held = self.wins[window] = (hour, {})
-            if start_ms > self.latest:
-                self.latest = start_ms
         held[1][level] = None
+        if active:
+            self.rest.setdefault(window, {})[level] = None
 
     def count(self, hour: int, level: tuple, active: bool, accounted: bool, up: bool, down: bool) -> None:
         """A record without a fill."""
@@ -4229,7 +4250,7 @@ class CardShift:
         out = cls()
         for at, q in enumerate(paced(qs)):
             level = (q["price"], q["shares"])
-            out.seen(q["window"], q["hour"], level, q["start_ms"])
+            out.seen(q["window"], q["hour"], level, q["active"])
             if q["filled"] > 0:
                 out.take(at, None, q)
             else:
@@ -4241,15 +4262,15 @@ class CardShift:
         for name in CardShift.MADE:
             getattr(self, name)
             pause()
-        self.quotes, self.idle_levels, self.idle_hours = [], {}, {}
+        self.quotes, self.rest, self.idle_levels, self.idle_hours = [], {}, {}, {}
         self.wins = {window: (hour, tuple(levels)) for window, (hour, levels) in self.wins.items()}
         return self
 
-    def line(self, qs: list[dict], idle: list | None, windows: int) -> LineSum:
-        """The sum of a group: its records with a fill (``qs``), those without one (``idle``), its windows."""
+    def line(self, qs: list[dict], idle: list | None, windows: int, rest: int) -> LineSum:
+        """The sum of a group: its records with a fill (``qs``), those without one (``idle``), its windows, those with one resting (``rest``)."""
         got = line_terms(qs) if qs else LineSum()
         n, resting, withdrawn = idle or (0, 0, 0)
-        return got._replace(records=got.records + n, windows=windows, resting=got.resting + resting, withdrawn=got.withdrawn + withdrawn)
+        return got._replace(records=got.records + n, windows=windows, resting=got.resting + resting, withdrawn=got.withdrawn + withdrawn, windows_resting=rest)
 
     def grouped(self, of: Any) -> dict:
         """The figures of the records with a fill, by ``of``."""
@@ -4260,12 +4281,13 @@ class CardShift:
 
     def make_total(self) -> LineSum:
         idle = [sum(c) for c in zip(*self.idle_hours.values())]
-        return self.line([q for _, _, q in self.quotes], idle, len(self.wins))
+        return self.line([q for _, _, q in self.quotes], idle, len(self.wins), len(self.rest))
 
     def make_levels(self) -> dict[tuple, LineSum]:
         windows = collections.Counter(level for _, levels in self.wins.values() for level in levels)
+        rest = collections.Counter(level for levels in self.rest.values() for level in levels)
         qs = self.grouped(lambda q: (q["price"], q["shares"]))
-        return {level: self.line(qs.get(level, []), self.idle_levels.get(level), n) for level, n in windows.items()}
+        return {level: self.line(qs.get(level, []), self.idle_levels.get(level), n, rest[level]) for level, n in windows.items()}
 
     def make_prices(self) -> dict[float, LineSum]:
         """...by the price alone: a level's own sum, but for a price quoted in more than one size, whose windows may hold both."""
@@ -4279,13 +4301,15 @@ class CardShift:
                 continue
             idle = [sum(c) for c in zip(*(self.idle_levels[level] for level in levels if level in self.idle_levels))]
             out[price] = self.line([q for _, _, q in self.quotes if q["price"] == price], idle,
-                                   sum(1 for _, held in self.wins.values() if any(level in held for level in levels)))
+                                   sum(1 for _, held in self.wins.values() if any(level in held for level in levels)),
+                                   sum(1 for held in self.rest.values() if any(level in held for level in levels)))
         return out
 
     def make_hours(self) -> dict[int, LineSum]:
         windows = collections.Counter(hour for hour, _ in self.wins.values())
+        rest = collections.Counter(self.wins[window][0] for window in self.rest)
         qs = self.grouped(lambda q: q["hour"])
-        return {hour: self.line(qs.get(hour, []), self.idle_hours.get(hour), n) for hour, n in windows.items()}
+        return {hour: self.line(qs.get(hour, []), self.idle_hours.get(hour), n, rest[hour]) for hour, n in windows.items()}
 
     def make_sides(self) -> tuple[SideSum, SideSum]:
         qs = [q for _, _, q in self.quotes]
@@ -4332,12 +4356,13 @@ def card_shifts(rows: Iterable[dict]) -> dict[tuple[str, str], CardShift]:
         price, shares = pair.get("price"), pair.get("shares")
         level = (float(price), float(shares)) if price and shares else pair_quote(pair)
         level = levels.setdefault(level, level)
-        held.seen(window_of(pair), hour, level, start)
+        active = pair.get("phase") == "active"
+        held.seen(window_of(pair), hour, level, active)
         if has_fill(pair):
             held.take(at, pair, quote_made(pair))
             pause()
         else:
-            held.count(hour, level, pair.get("phase") == "active", bool(pair.get("accounted")), sent_up, sent_down)
+            held.count(hour, level, active, bool(pair.get("accounted")), sent_up, sent_down)
     return out
 
 

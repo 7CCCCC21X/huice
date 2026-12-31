@@ -314,7 +314,7 @@ async def review_desk(browser, url: str, jbot) -> None:
     await page.evaluate("document.querySelector('#mcsv').addEventListener('click', e => e.preventDefault())")  # (nothing downloaded here)
     await page.click("#mcsv")
     r = await page.evaluate("[document.getElementById('exports').open, document.querySelector('#exports > summary').textContent, document.getElementById('mcsv').dataset.busy]")
-    assert r == [False, "下载准备中…", "1"], r
+    assert r[:2] == [False, "下载准备中…"] and r[2].endswith("/samples.csv"), r  # (1.155.59: the link on its way, not a mere mark)
     r = await page.evaluate("(() => { const e = new MouseEvent('click', {cancelable: true, bubbles: true}); document.getElementById('mcsv').dispatchEvent(e); return e.defaultPrevented })()")
     assert r is True
     gate.set()
