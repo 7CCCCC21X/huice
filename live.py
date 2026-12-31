@@ -5053,7 +5053,8 @@ class LiveBot(core.Bot):
     def live_taker_recheck(self, trade: dict, now_ms: int) -> tuple[str, bool]:
         """(why, wait) for a taker decided a while ago — held by a cooldown or a sign-in, up to LIVE_DECISION_MAX_MS —
         priced again before it is sent (1.83.0: such an order went out at a limit set on a book up to 90 s old). Its
-        decision is void when its limit is over the cap the fair price allows now or the card holds its suggestion;
+        decision is void when its limit is over the cap the fair price allows now, the card holds its suggestion, or no buy is
+        decided on it just now (its underlying closed, the minutes round an open, against the day's move: 1.155.57);
         it waits (``wait``) when it cannot be judged now — no fresh book, the market not priced, its pricing failing:
         1.83.0 failed it then, and its side sat out LIVE_RETRY_SECONDS for a book a second past PREDICT_STALE_MS.
         ("", False) to send; a decision of this very second (the step's own, the express lane's) is sent as made."""
@@ -5087,11 +5088,16 @@ class LiveBot(core.Bot):
                 if edge < bar - 1e-9:
                     why = f"收盘前 {self.config.sim_late_minutes} 分钟只挂净优势 ≥ {core.cents(bar)} 的，现 {core.cents(edge)}"
             return (f"盘口变了：{why}，{age // 1000} 秒前的挂单决定作废", False) if why else ("", False)
+        side = str(trade.get("side") or "up")
+        if why := self.sim_taker_closed(mk) or self.sim_open_quiet(mk, now_ms) or self.sim_against_move(mk, side, taker=True):
+            # 1.155.57 (an outside audit, 12-30: P2-06): what a buy is decided by is asked of one that waited too (sim_take, sim_taker_pick) — held
+            # back by Predict's limit at 11:59:58, it was sent four seconds into the lunch break, where none is decided
+            return f"{why}，{age // 1000} 秒前的吃单决定作废", False
         bps = mk.book.fee_bps if mk.book.fee_bps is not None else self.config.predict_fee_bps
         # 1.138.0: with the resting rest's slack — a chance right at the bar was voided by a fair price a tenth of a cent lower. 1.155.48: none in
         # the last stretch before the close (sim_late): one decided at 30¢ and held back five seconds went out at 28.4¢
         slack = 0.0 if self.sim_late(mk) else self.LIVE_TAKER_REST_SLACK
-        cap, limit = self.sim_taker_cap(mk, str(trade.get("side") or "up"), bps, slack=slack), self.live_unit_cap(trade)
+        cap, limit = self.sim_taker_cap(mk, side, bps, slack=slack), self.live_unit_cap(trade)
         if cap <= 0 or limit > cap + 1e-9:
             return f"公平价变了：限价 {core.cents(limit)} 已高于现在的封顶价 {core.cents(cap)}，{age // 1000} 秒前的吃单决定作废", False
         return "", False

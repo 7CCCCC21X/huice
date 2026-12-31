@@ -3,7 +3,7 @@ offline). R02 a confirmed cancel's lagging fills read, R03 the stop and /live ca
 the rule taker's orders in /live cancel account and the orphan sweep, R05 a taker's price inside the request slot, R06 a maker
 that would cross inside it, R08 list and order answers that say nothing, R10 Predict's merge of the two sides, R12 /live test's
 lost answer, R16 the orphan sweep's unanswered removals."""
-import asyncio, copy, json, pathlib, sys, threading, time
+import asyncio, copy, dataclasses, datetime as dt, json, pathlib, sys, threading, time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
@@ -276,6 +276,54 @@ async def r05_taker_priced_in_slot():
     print("R05_TAKER_PRICED_IN_SLOT_OK")
 
 
+async def p206_taker_decided_before_the_break():
+    """1.155.57 (the outside audit of 12-30, P2-06): a buy held back by Predict's limit is asked again what a buy is decided by: its underlying closed,
+    the minutes round an open, against the day's move. Decided at 11:59:58, refused with a 429, it went out four seconds into the lunch
+    break, where none is decided. It is let go — never one more order, and the sizes, limits and prices of those that go are what they were."""
+    at = lambda h, mi, s=0: int(dt.datetime(2026, 10, 5, h, mi, s, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp() * 1000)
+    open_, lunch, closed = {"in_session": True}, {"in_session": False, "lunch": True}, {"in_session": False}
+    against = {"SIM_AGAINST_MOVE_SIGMAS": "1", "SIM_AGAINST_MOVE_INDEX": "on"}
+    cases = [  # (decided at, as the market then was, sent at, as it is by then, settings, why it is let go: "" = it is sent)
+        (at(11, 59, 58), open_, at(12, 0, 4), lunch, {}, "标的午休，不吃单"),
+        (at(15, 59, 58), open_, at(16, 0, 4), closed, {"SIM_TAKER_SESSION": "on", "SIM_TAKER_AFTER_HOURS_CENTS": "0"}, "标的未开盘，不吃单"),
+        (at(12, 56, 58), closed, at(12, 57, 4), closed, {"SIM_TAKER_AFTER_HOURS_CENTS": "0"}, "午后开盘前 3 分钟内不开新单，挂单撤掉（SIM_OPEN_QUIET_MINUTES）"),
+        (at(10, 0), {**open_, "move": -0.004, "sigma_day": 0.01}, at(10, 0, 6), {**open_, "move": -0.012, "sigma_day": 0.01}, against,
+         "今日已跌 1.2%、1.2 个日 σ，不买涨、挂着的撤掉（SIM_AGAINST_MOVE_SIGMAS）"),
+        (at(10, 0), {**open_, "move": -0.004, "sigma_day": 0.01}, at(10, 0, 6), {**open_, "move": -0.012, "sigma_day": 0.01}, {**against, "SIM_AGAINST_MOVE_TAKER_SESSION": "on"},
+         "今日已跌 1.2%、1.20 个日 σ，盘中不吃涨（SIM_AGAINST_MOVE_SIGMAS，只管盘中吃单）"),
+        # ...and nothing of the kind: sent, at the limit it was decided at
+        (at(11, 0), open_, at(11, 0, 6), open_, {}, ""),
+        (at(10, 0), {**open_, "move": 0.004, "sigma_day": 0.01}, at(10, 0, 6), {**open_, "move": 0.012, "sigma_day": 0.01}, against, ""),
+        (at(9, 0), closed, at(9, 0, 6), closed, {"SIM_TAKER_AFTER_HOURS_CENTS": "0"}, "")]
+    for decided, was, sent, by_then, env, why in cases:
+        bot = make_bot(SIM_WAYS="taker", **env)
+        bot.market.now = decided
+        await bot.live_prepare()
+        fake, plain, asked = bot.live.api, bot.live.api.create_order, []
+
+        async def limited(body):
+            asked.append(bot.market.now)
+            if len(asked) == 1:
+                raise m.RemoteError("HTTP 429: too many requests", 5)
+            return await plain(body)
+        fake.create_order = limited
+        await bot.live_prefetch(decided)
+        await step(bot, decided, dataclasses.replace(market(decided), **was))
+        t = bot.sim_trades()[TAKER]
+        assert asked == [decided] and t["live"]["state"] == "pending", (why, asked, t["live"])
+        want = dict(t["live"]["want"])
+        await step(bot, sent, dataclasses.replace(market(sent), **by_then))
+        records = [v for v in bot.sim_trades().values() if v["market"] == HSI_SLUG]
+        if not why:
+            assert asked == [decided, sent] and len(records) == 1 and records[0]["live"]["want"] == want and records[0]["live"].get("order_id"), (decided, asked, records)
+            continue
+        assert asked == [decided], (why, asked)
+        assert len(records) == 1 and (t["status"], t["live"]["state"]) == ("cancelled", "done"), records
+        assert t["live"]["events"][-1]["what"] == f"未下单：{why}，6 秒前的吃单决定作废", t["live"]["events"][-1]
+        assert bot.live_exposure(bot.sim_trades()) == 0, "nothing held for it"
+    print("P206_TAKER_BEFORE_THE_BREAK_OK")
+
+
 async def r06_maker_crossing_in_slot():
     """R06 (the partial fix): a resting order whose ask came down to its price while it waited for its request slot is not sent —
     it would have taken the book at the taker's fee on a price chosen for a maker. A void decision: no backoff, no alert (the next
@@ -505,6 +553,7 @@ async def main():
     await r03_stop_takes_orders_on_their_way_out()
     await cr09_rule_orders_are_own()
     await r05_taker_priced_in_slot()
+    await p206_taker_decided_before_the_break()
     await r06_maker_crossing_in_slot()
     await r08_answers_that_say_nothing()
     await r10_merge_is_no_fee()
