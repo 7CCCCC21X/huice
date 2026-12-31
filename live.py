@@ -10427,7 +10427,10 @@ class LiveBot(core.Bot):
         (control_action clears the copy)."""
         held = self.__dict__.get("preopen_page_held")
         now = time.monotonic()
-        if held is None or held[0] is not self.preopen or now - held[1] >= self.PREOPEN_PAGE_SECONDS:
+        # 1.155.57 (the walk through the outside audit of 12-30): a stop tripped or lifted since is shown at the next poll: a line raised is judged
+        # at the mode's next look, after the read that follows the save — the page said 已停 for up to 20 s more, and it looked as if it had not worked
+        stops = mark() if callable(mark := getattr(self.preopen, "stops_mark", None)) else None
+        if held is None or held[0] is not self.preopen or now - held[1] >= self.PREOPEN_PAGE_SECONDS or held[3] != stops:
             # 1.155.27 (the seventh outside audit, backend 2): the mode's state in a few cheap words (Controller.health), not status():
             # the page never showed that text, and it read every record — 0.1 to 0.25 s on the event loop every 15 s at 65,000
             health = getattr(self.preopen, "health", None)
@@ -10440,7 +10443,7 @@ class LiveBot(core.Bot):
                 block["card_halves"] = names  # 1.155.54: ...and those on half their size since (the same)
             if callable(day := getattr(self.preopen, "card_day", None)):
                 block["card_day"] = day()  # 1.155.25: each card's settled P&L today and its stop, for the table under every card's line
-            held = self.__dict__["preopen_page_held"] = (self.preopen, now, block)
+            held = self.__dict__["preopen_page_held"] = (self.preopen, now, block, stops)
         return dict(held[2])
 
     async def control_action(self, data: dict) -> dict:

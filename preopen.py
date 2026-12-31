@@ -6409,6 +6409,13 @@ class Controller:
         day = self.beijing_day()
         return [card_name(key) for key, rec in sorted(self.card_stops.items()) if rec.get("day") == day and not rec.get("half")]
 
+    def stops_mark(self) -> tuple:
+        """1.155.57: what tells whether a loss stop — the mode's own, a card's, a card on half its size — has been tripped or lifted since
+        (LiveBot.preopen_page: the control page's copy of this mode's state goes by it)."""
+        rec = self.loss_today() or {}
+        return (self.beijing_day(), rec.get("at"), rec.get("line"),
+                tuple((key, r.get("day"), r.get("at"), r.get("line"), bool(r.get("half"))) for key, r in sorted(self.card_stops.items())))
+
     def cards_halved(self) -> list[str]:
         """1.155.54: ...and those that go on today with half their size (PREOPEN_HALVE_MARKETS) — not one at the smallest order already."""
         day = self.beijing_day()

@@ -17408,6 +17408,16 @@ def control_named(text: str) -> str:
     return text + (f"（{'，'.join(f'{k} 就是“{CONTROL_NAMES[k]}”' for k in keys[:3])}）" if keys else "")
 
 
+def control_list(key: str, value: Any) -> frozenset:
+    """1.155.57: the cards or markets a list setting's value names, whatever their order, case and spacing; a ``multi`` one's all and its
+    word for none read as what they stand for (Bot.control_moved compares two of them)."""
+    form = CONTROL_FORMS.get(key, {})
+    names = frozenset(x.strip().lower() for x in str(value or "").split(",") if x.strip())
+    if form.get("kind") != "multi":
+        return names
+    return frozenset(o[0] for o in form["options"]) if names == {"all"} else names - {str(form.get("none") or "")}
+
+
 CONTROL_CLEARABLE = (frozenset(k for k, form in CONTROL_FORMS.items() if form.get("kind") == "detail") | {"SOURCES_OFF"}
                      # 1.155.10 (outside audits, 12-04: B P1-15): ...and the pre-open ladders whose empty button means something of its own —
                      # 只挂第一档, 跟所有卡一样, 不用: it removed the saved value, and the environment's ladder (a longer one) came back
@@ -23716,7 +23726,8 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
     else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
     else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次",false);  // (1.155.48: turned away at the door — never sent again by itself)
-    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&o.onOk)o.onOk();toast(j.message||("HTTP "+r.status),ok)}
+    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&body.action==="set")took(body.values);if(ok&&o.onOk)o.onOk();if(ok&&body.action==="set")drawSet();
+      toast(j.message||("HTTP "+r.status),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
   finally{clearTimeout(timer);if(urgent)stopping=false;else busy="";if(btn){btn.classList.remove("doing");btn.removeAttribute("aria-busy");btn.disabled=false}}
@@ -23725,8 +23736,15 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
     // 1.155.10 (outside audits, 12-04: B P2-14): the state read shows the values saved — the draft goes as a saved one's does (it stayed 未保存 beside 已保存)
     if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();renderSettings()}
     toast(verify(body,name,fresh,was),false)}
-  else if(reload)load(true);
+  else if(reload){load(true);
+    // (1.155.57: a loss line raised lifts its stop at the bot's next look, within half a second: read once more after it — the page said 已停 for up to 20 s)
+    if(ok&&Object.keys(body.values||{}).some(k=>k.endsWith("_LOSS_USD")))setTimeout(()=>{if(canPoll())load(true)},1200)}
   return ok}
+// 1.155.57 (an outside audit, 12-30: P1-02): the values a save was answered 已保存 for put into the page's data, and the settings drawn with them,
+// before the read that follows: until it came (a second on a phone) the next tap went by the values before, and a preset tapped back was taken
+// for the one in force. The read brings the server's own writing of them, and what follows from them
+function took(values){Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(s)s.value=v===null?backTo(s):String(v)})}
+function drawSet(){if(!data)return;const m=focusMark();renderSettings();renderQuick();renderPresets();focusBack(m)}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
   if(a!==""&&c!==""&&!isNaN(Number(a))&&!isNaN(Number(c)))return Number(a)===Number(c);
@@ -23889,10 +23907,20 @@ function capOf(s,v){return s.captions&&s.captions[v]?"（"+s.captions[v]+"）":"
 function sayValue(s,v){return s.kind==="number"?fmt(s,v)+capOf(s,v):s.none&&v===s.none?(s.nonecap||"无（一键全关）"):v===""?(s.empty||"空"):v==="none"&&(s.captions||{}).none||v+capOf(s,v)}
 function askValue(s,v){return s.zero&&v==="0"?fmt(s,v)+"（"+s.zero+"）":s.kind==="cardline"&&v!=="off"?fmt(s,v):sayValue(s,v)}  // in a question: a zero with what it means, as the preset buttons say it — $0（不设）
 function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.map(o=>o[0]):s.value.split(",")):[s.value])}
-function pick(s,v){
-  if(s.key==="LIVE")return data.live?switchMode(v):act({action:"set",values:{LIVE:v}});
-  if(s.kind==="multi"){const sel=selected(s);if(sel.has(v)){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
-    const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none}})}
+// 1.155.57 (an outside audit, 12-30: P1-02): a list of cards or markets is saved whole. The list a card was drawn with stood in its taps: a
+// second chip tapped before the page was drawn again (the read after the first save under way; or, on Safari and in Telegram's browser on an
+// iPhone, for as long as a number field above kept the focus) sent the list without the first one's change — ETH switched off, then BNB:
+// ETH was on again, its orders with it. A tap now goes by the list as it stands (settingOf; listNow for a market list) and changes the one
+// chip it was made on — lit: off, not lit: on (``lit``: as it was drawn) — and brings the list it started from (``was``), which the server
+// compares with its own (control_moved): one changed elsewhere meanwhile is not overwritten
+function listNow(key){const v=String(settingOf(key).value||"");return new Set(v?v.split(","):[])}
+function pick(drawn,v,lit){
+  if(drawn.key==="LIVE")return data.live?switchMode(v):act({action:"set",values:{LIVE:v}});
+  const s=settingOf(drawn.key);
+  if(s.kind==="multi"){const sel=selected(s);if(lit!==sel.has(v)){renderSettings(true);return}  // (so already: only drawn anew)
+    if(lit){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
+    const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));
+    return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none},was:{[s.key]:s.value}})}
   // (1.155.27, the seventh outside audit B4: a draft typed, a preset picked — saved, the draft and its 未保存 stood beside it)
   const n=(drafts[s.key]||{}).n;
   // (1.155.29, an outside UX audit: the preset in force picked over a draft — nothing to save, and the draft stood with its 未保存: dropped)
@@ -23931,11 +23959,12 @@ function card(s){
   const now=el("span","now");now.append("当前 ",shown,inf?"（"+inf.of+"） ":" ");
   now.append(s.saved||s.overridden?el("span","badge saved","已保存"):el("span","badge",s.env?"环境变量 "+s.env:"默认值"));
   if(MAKER_MODES.has(s.key)&&s.value!=="0"&&(data.settings.find(x=>x.key==="SIM_WAYS")||{}).value==="taker")now.append(" ",el("span","badge warn","挂单没开，不生效"));
+  if(s.key==="SIM_LATE_EDGE_CENTS"&&s.value!=="0"&&settingOf("SIM_LATE_MINUTES").value==="0")now.append(" ",el("span","badge warn","分钟数是 0，不生效"));  // 1.155.57
   t.append(now);c.append(t);
   c.append(hintEl(s));
   const sel=selected(s),o=el("div","opts");
   (s.kind==="number"||s.kind==="text"?s.presets.map(v=>[v,v===""?(s.empty||"清空"):fmt(s,v)+(s.zero&&v==="0"?"（"+s.zero+"）":"")+capOf(s,v)]):s.options).forEach(([v,cap])=>{
-    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v));o.append(b)});
+    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v,sel.has(v)));o.append(b)});
   c.append(o);
   if(s.kind==="multi"&&s.none){const a=el("div","opts");  // 1.136.0: every card on or off in one click (none = no card, the mode stays on)
     const on=el("button","opt","一键全开");on.disabled=!data.enabled||s.value==="all";on.addEventListener("click",()=>act({action:"set",values:{[s.key]:"all"}}));
@@ -23950,24 +23979,24 @@ function card(s){
     const d=el("div","detail");const count=spec.mode==="exclude"?"已排除 "+list.size+" 个":(list.size?"只做 "+list.size+" 个":"全部市场");
     const tg=el("button","lnk",(open?"收起详细选项":"展开详细选项")+"（按市场逐个选，"+count+"）");
     tg.addEventListener("click",()=>{detailOpen[s.key]=!open;try{localStorage.setItem("ctldetail",JSON.stringify(detailOpen))}catch(e){}renderSettings()});d.append(tg);
-    if(open){const save=next=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")}});
+    if(open){const save=next=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")},was:{[spec.key]:settingOf(spec.key).value}});  // (1.155.57: from the list as it stands, listNow)
       const groups=mk.options.filter(([k])=>kinds.has(k)&&(!spec.kinds||spec.kinds.includes(k)));
       const items=k=>(data.catalog||[]).filter(x=>x.kind===k&&(spec.mode==="exclude"||!skip.has(String(x.key).toUpperCase())));
       const all=new Set(groups.flatMap(([k])=>items(k).map(x=>String(x.key).toUpperCase())));let any=false;
-      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";b.addEventListener("click",()=>{if(list.size)save(new Set())});row.append(b);d.append(row)}
+      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";b.addEventListener("click",()=>{if(listNow(spec.key).size)save(new Set())});row.append(b);d.append(row)}
       const ds=data.settings.find(x=>x.key===spec.key)||{};
       if(ds.overridden&&ds.env){const back=el("button","lnk","恢复环境变量（"+ds.env+"）");back.disabled=!data.enabled;back.addEventListener("click",()=>backAct(spec.key));d.append(back)}
       groups.forEach(([k,name])=>{const its=items(k);if(!its.length)return;any=true;d.append(el("div","grp",name));const row=el("div","opts");
         its.forEach(it=>{const K=String(it.key).toUpperCase();const on=spec.mode==="exclude"?!list.has(K):(!list.size||list.has(K));
           const b=el("button","opt"+(on?" sel":spec.mode==="exclude"?" off":""),it.name+(spec.mode==="exclude"&&!on?"（不做）":""));b.disabled=!data.enabled;b.title=it.key;
-          b.addEventListener("click",()=>{if(spec.mode==="exclude"){const next=new Set(list);if(on)next.add(K);else next.delete(K);save(next);return}
-            const cur=list.size?new Set(list):new Set(all);if(on)cur.delete(K);else cur.add(K);
+          b.addEventListener("click",()=>{const next=listNow(spec.key);if(spec.mode==="exclude"){if(on)next.add(K);else next.delete(K);save(next);return}
+            const cur=next.size?next:new Set(all);if(on)cur.delete(K);else cur.add(K);
             if(!cur.size){toast("至少保留一个市场；不想用这个模式就把它关掉",false);return}
             save([...all].every(x=>cur.has(x))?new Set():cur)});row.append(b)});d.append(row)});
       const extra=[...list].filter(k=>!all.has(k)).sort();
       if(extra.length){d.append(el("div","grp",spec.mode==="exclude"?"已排除、当前没列出的（点一下恢复）":"已选、当前没列出的（点一下去掉）"));const row=el("div","opts");
         extra.forEach(K=>{const b=el("button","opt"+(spec.mode==="exclude"?" off":" sel"),K+(spec.mode==="exclude"?"（不做）":""));b.disabled=!data.enabled;
-          b.addEventListener("click",()=>{const next=new Set(list);next.delete(K);save(next)});row.append(b)});d.append(row)}
+          b.addEventListener("click",()=>{const next=listNow(spec.key);next.delete(K);save(next)});row.append(b)});d.append(row)}
       if(!any&&!extra.length)d.append(el("div","mut","所选类型下还没有可列出的市场（等卡片加载后再看）"))}
     c.append(d)}
   const cu=el("div","custom");
@@ -24047,14 +24076,16 @@ function cardLines(s){
   // (1.155.29, an outside UX audit: a search that found only cards not on said 预挂 had none on)
   if(!on.length)list.append(el("div","cl-empty mut",named.length?"搜到的卡现在都没在挂：在下面“没在挂的卡”里，点亮之后才挂":"预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
   box.append(list);
-  if(rest.length){const auto=!!named.length,d=el("details","cl-more");d.open=clMore||auto;
+  // (1.155.57, an outside audit, 12-30: P1-10: open while a card in it is ticked — one ticked in a search's list was folded away with the search
+  // emptied, still ticked, and the bulk set changed it unseen)
+  if(rest.length){const auto=!!named.length,held=rest.some(r=>clPick.has(r.key)),d=el("details","cl-more");d.open=clMore||auto||held;
     // (1.155.29, an outside UX audit: the toggle the line above queues — open set, its event comes after this listener is in — is no one's
     // choice: it wrote the fold open for good, and a search for a card not on left it open on every visit after. Opened by a search, kept
     // as the owner left it)
-    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto))return;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
+    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto||held))return;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
       // (1.155.27, the seventh outside audit B1: a card ticked in the fold, the fold closed — "已勾 1 张", nothing ticked to see, and
-      // the bulk set changed it: unticked with it)
-      if(!d.open&&rest.some(r=>clPick.delete(r.key)))renderSettings(true)});
+      // the bulk set changed it: unticked with it — 1.155.57: every one, not the first alone)
+      if(!d.open&&rest.filter(r=>clPick.delete(r.key)).length)renderSettings(true)});
     d.append(el("summary","","没在挂的卡（"+rest.length+" 张）：点亮之后才挂，这里设的线到时候生效"));
     const l2=el("div","cl-list");rest.forEach(r=>l2.append(row(r)));d.append(l2);box.append(d)}
   // (1.155.27, the seventh outside audit B1: cards ticked down a long list — the bar that sets them up at the top, out of sight.
@@ -24219,6 +24250,11 @@ function renderSettings(force){if(!data)return;
     box.prepend(j)}
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"));
   clWatch()}
+// 1.155.57 (an outside audit, 12-30: P1-02): a button tapped leaves the field typed in. Safari, and Telegram's browser on an iPhone, give a button
+// no focus: the field kept it, and the settings stay as drawn while one is typed in (renderSettings) — every chip, a stop's 已停 and the tabs
+// with them, till the keyboard was put away. What was typed is kept, not saved (drafts, ladderDrafts, clBulk)
+$("settings").addEventListener("click",e=>{const a=document.activeElement;
+  if(a&&a!==e.target&&$("cards").contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA")&&e.target.closest("button"))a.blur()},true);
 $("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";
   try{localStorage.setItem("ctlsettab",setTab)}catch(e){}renderSettings();if($("settings").getBoundingClientRect().top<0)$("settings").scrollIntoView({block:"start"})});
 $("setq").addEventListener("input",()=>{setQ=$("setq").value.trim();renderSettings()});
@@ -24384,8 +24420,9 @@ function renderQuick(){const q=$("quickbtns");q.replaceChildren();if(!data||!dat
   [["SIM_TAKER_AFTER_HOURS_CENTS","盘后吃单","¢"],["SIM_MAKER_AFTER_HOURS_CENTS","盘后挂单","¢"],["SIM_MAKER_DEEP_CENTS","低价挂单","¢"],["SIM_LATE_EDGE_CENTS","收盘前门槛","¢"],["SIM_QUIET_MINUTES","结束前不交易","分钟"]].forEach(([k,lab,unit])=>{
     const on=!!v[k]&&v[k]!=="0";let last="";try{last=localStorage.getItem("ctlq_"+k)||""}catch(e){}
     const needsMaker=MAKER_MODES.has(k)&&ways==="taker",needsTaker=k==="SIM_TAKER_AFTER_HOURS_CENTS"&&ways==="maker";  // a mode of a way that is off: say so, turning it on turns the way on too
+    const noTime=k==="SIM_LATE_EDGE_CENTS"&&v.SIM_LATE_MINUTES==="0";  // 1.155.57 (an outside audit, 12-30: P2-15): its minutes set to 0 — off all the same, and it said 开
     q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
-      else act({action:"set",values:{[k]:last||QUICK_DEFAULT[k],...(needsMaker||needsTaker?{SIM_WAYS:"both"}:{})}})},on&&needsMaker?"挂单没开，不生效":on&&needsTaker?"吃单没开，不生效":""));
+      else act({action:"set",values:{[k]:last||QUICK_DEFAULT[k],...(needsMaker||needsTaker?{SIM_WAYS:"both"}:{}),...(noTime?{SIM_LATE_MINUTES:"60"}:{})}})},on&&needsMaker?"挂单没开，不生效":on&&needsTaker?"吃单没开，不生效":on&&noTime?"分钟数是 0，不生效":""));
     if(k==="SIM_MAKER_DEEP_CENTS"){const o=v.SIM_MAKER_DEEP_ONLY==="on";  // only the deep-bid orders: turning it on turns the mode (and 挂单) on too
       q.append(quickChip("只挂低价挂单",o,"SIM_MAKER_DEEP_ONLY",()=>act({action:"set",values:{SIM_MAKER_DEEP_ONLY:o?"off":"on",...(!o&&!on?{SIM_MAKER_DEEP_CENTS:last||QUICK_DEFAULT[k]}:{}),...(!o&&ways==="taker"?{SIM_WAYS:"both"}:{})}}),
         o&&!on?"低价挂单没开，不生效":o&&ways==="taker"?"挂单没开，不生效":""))}})}
@@ -37910,6 +37947,8 @@ class Bot:
         if self.config.safe and action in {"set", "reset", "preset"}:
             return {"ok": False, "message": SAFE_NO_SAVE}  # 1.155.44
         if action == "set":
+            if why := self.control_moved(data):
+                return {"ok": False, "message": why}
             return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
         if action == "reset":
             before, after = self.control_values(), Config.from_env(self.config.env)
@@ -37940,6 +37979,22 @@ class Bot:
             text = clean_error(error) or type(error).__name__
             self.log_limited("control", f"control action {action} failed: {text}")
             return {"ok": False, "message": f"操作失败：{text}"}
+
+    def control_moved(self, data: dict) -> str:
+        """1.155.57 (an outside audit, 12-30: P1-02): why a list the page sends whole is not saved, "" when it may be. A tap on one card sends
+        the whole list (挂哪些卡; a market list), worked out from the one the page had: changed elsewhere meanwhile — another device, a
+        page left open over night, a command — that change was undone with it: cards switched off were on again, their orders with them.
+        The page brings the list its tap started from (``was``: {key: value}); one that is not the list in force saves nothing. A page of
+        before this version brings none: as before."""
+        was, values = data.get("was"), data.get("values")
+        if not isinstance(was, dict) or not isinstance(values, dict):
+            return ""
+        now = self.control_values()
+        for key, label, _ in CONTROL_KEYS:
+            if (key in was and key in values and CONTROL_FORMS.get(key, {}).get("kind") in {"multi", "detail"}
+                    and control_list(key, was[key]) != control_list(key, now.get(key, ""))):
+                return f"没有执行：“{label}”刚在别处改过，和页面上的不一样了。页面正在重新读取，请看清现在的设置，再点一次。"
+        return ""
 
     CONTROL_KEPT_S = 3.0  # a setting's save waits this long for the database to have it before the page is told it has not
 

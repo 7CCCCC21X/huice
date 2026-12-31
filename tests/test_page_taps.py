@@ -1,0 +1,341 @@
+"""1.155.57, the control page: four things of an outside audit (12-30) that held when checked.
+
+- Two cards tapped one after the other under 预挂哪几张卡: the second save undid the first (P1-02). A list is saved whole, and the tap went by the
+  list its card was drawn with — the read after the first save still under way, or (Safari, Telegram's browser on an iPhone: a button tapped
+  takes no focus) a number field above keeping the settings as they were drawn. ETH switched off, then BNB: ETH was on again. The same for a
+  market list under a card, and a preset tapped back at once was taken for the one in force.
+- One changed elsewhere meanwhile (another device, a page left open, a command) is not overwritten: the save brings the list its tap started
+  from, and the server refuses one that is not the list in force.
+- Cards ticked under 每张卡的当日止损线 and folded away (P1-10) were set with the ones seen.
+- 收盘前门槛 said 开 with its minutes set to 0 (P2-15), which leaves nothing of it.
+- A card's line raised: the page went on saying 已停 for up to 20 s after the stop was lifted.
+
+Offline. The page's part runs in Chromium when Playwright is there.
+
+Run: python tests/test_page_taps.py
+"""
+import asyncio
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+import offline  # noqa: F401,E402  (blocks real HTTP)
+import main as m  # noqa: E402
+import test_card_lines as cl  # noqa: E402  (its live bot: a real pre-open controller, ETH 15-minute at its line today)
+
+TOKEN, KEY, LINE = cl.TOKEN, cl.KEY, cl.LINE
+CARDS = "btc,eth,bnb,btc5,eth5,btc1h"
+
+
+def paper_bot(**env: str) -> m.Bot:
+    return m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "STATE_DB": ":memory:", **env}),
+                 m.Store(":memory:"), cl.Clock(1_795_000_000_000), None)
+
+
+# --- the save: a list goes with the one it was made from ---------------------------------------------------------------------------------
+async def the_save() -> None:
+    both = m.control_list
+    assert both("PREOPEN_MARKETS", " ETH5, btc ") == both("PREOPEN_MARKETS", "btc,eth5") == {"btc", "eth5"}
+    every = [o[0] for o in m.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]]
+    assert both("PREOPEN_MARKETS", "all") == both("PREOPEN_MARKETS", ",".join(reversed(every))) == set(every)
+    assert both("PREOPEN_MARKETS", "none") == both("PREOPEN_MARKETS", "") == both("SIM_SKIP", "") == frozenset()
+    assert both("SIM_SKIP", "all") == {"all"} and both("SIM_SKIP", "HSI,sse") == {"hsi", "sse"}  # (no word for all in a market list)
+
+    bot = paper_bot(PREOPEN_MARKETS=CARDS)
+    cards = lambda: bot.control_values()["PREOPEN_MARKETS"]
+
+    async def save(values: dict, **more) -> dict:
+        return await bot.control_action({"action": "set", "values": values, **more})
+    # ETH off, from the list in force: saved
+    got = await save({"PREOPEN_MARKETS": "btc,bnb,btc5,eth5,btc1h"}, was={"PREOPEN_MARKETS": CARDS})
+    assert got["ok"] and cards() == "btc,bnb,btc5,eth5,btc1h", got
+    # BNB off, from the list before that: ETH would be on again — nothing saved, and why
+    got = await save({"PREOPEN_MARKETS": "btc,eth,btc5,eth5,btc1h"}, was={"PREOPEN_MARKETS": CARDS})
+    assert not got["ok"] and cards() == "btc,bnb,btc5,eth5,btc1h", got
+    assert got["message"] == "没有执行：“预挂哪几张卡”刚在别处改过，和页面上的不一样了。页面正在重新读取，请看清现在的设置，再点一次。", got
+    # ...one of its values alone is enough: nothing of the request is saved
+    got = await save({"PREOPEN_MARKETS": "btc", "SIM_EDGE_CENTS": "12"}, was={"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "9"})
+    assert not got["ok"] and bot.control_values()["SIM_EDGE_CENTS"] != "12", got
+    # the same list written another way is the same list
+    got = await save({"PREOPEN_MARKETS": "btc,bnb,btc5,eth5"}, was={"PREOPEN_MARKETS": " BTC1H,eth5,btc5,BNB,btc"})
+    assert got["ok"] and cards() == "btc,bnb,btc5,eth5", got
+    assert (await save({"PREOPEN_MARKETS": "all"}))["ok"] and cards() == "all"  # a page of before this version names none: saved as before
+    less = [k for k in every if k != "eth"]
+    got = await save({"PREOPEN_MARKETS": ",".join(less)}, was={"PREOPEN_MARKETS": "all"})
+    assert got["ok"] and set(cards().split(",")) == set(less), got
+    assert (await save({"PREOPEN_MARKETS": "none"}, was={"PREOPEN_MARKETS": ",".join(less)}))["ok"] and cards() == "none"
+    assert (await save({"PREOPEN_MARKETS": "btc5"}, was={"PREOPEN_MARKETS": "none"}))["ok"] and cards() == "btc5"
+    # a market list the same; a number is no list: what the request says of it is not looked at; nonsense for ``was``: as if it named none
+    assert (await save({"SIM_SKIP": "HSI"}, was={"SIM_SKIP": bot.control_values()["SIM_SKIP"]}))["ok"]
+    got = await save({"SIM_SKIP": "KOSPI"}, was={"SIM_SKIP": ""})
+    assert not got["ok"] and "刚在别处改过" in got["message"] and bot.control_values()["SIM_SKIP"] == "HSI", got
+    assert (await save({"SIM_SKIP": "HSI,KOSPI"}, was={"SIM_SKIP": "hsi"}))["ok"] and bot.control_values()["SIM_SKIP"] == "HSI,KOSPI"
+    assert (await save({"SIM_EDGE_CENTS": "13"}, was={"SIM_EDGE_CENTS": "9"}))["ok"] and bot.control_values()["SIM_EDGE_CENTS"] == "13"
+    for odd in (None, "x", ["PREOPEN_MARKETS"], {"SIM_WAYS": "x"}, {}):
+        assert (await save({"PREOPEN_MARKETS": "btc5,eth5"}, was=odd))["ok"] and cards() == "btc5,eth5", odd
+        assert (await save({"PREOPEN_MARKETS": "btc5"}, was=odd))["ok"], odd
+    assert not (await bot.control_action({"action": "set", "values": "x", "was": {"PREOPEN_MARKETS": "all"}})).get("message", "").startswith("没有执行")
+    bot.store.close()
+    print("save ok")
+
+
+# --- the page's copy of the pre-open mode's state: anew once a stop is tripped or lifted ------------------------------------------------
+async def the_copy() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        bot, ctl, now = await cl.live_bot(tmp)
+        eth = lambda: "ETH-15M" in bot.control_payload()["preopen"]["card_day"]["stops"]
+        assert eth() and bot.control_payload()["preopen"]["card_stops"] == ["ETH 15 分钟"]
+        got = await bot.control_action({"action": "set", "values": {LINE("ETH15"): "5000"}})
+        assert got["ok"], got
+        assert eth(), "the read right after the save: the mode has not looked again yet"
+        copy = bot.preopen_page_held
+        assert bot.control_payload() and bot.preopen_page_held is copy, "nothing tripped or lifted since: the copy stands (15 s)"
+        ctl.check_card_stops(now)  # (the cancellation loop's next pass, half a second on)
+        block = bot.control_payload()["preopen"]
+        assert not eth() and "card_stops" not in block and bot.preopen_page_held is not copy, block
+        # ...and one tripped shows as soon: ETH 15-minute's line back at $100
+        got = await bot.control_action({"action": "set", "values": {LINE("ETH15"): "100"}})
+        assert got["ok"] and not eth(), got
+        ctl.check_card_stops(now)
+        assert eth() and bot.control_payload()["preopen"]["card_stops"] == ["ETH 15 分钟"]
+        # the mode's own line likewise, and a card that goes on with half its size
+        got = await bot.control_action({"action": "set", "values": {"PREOPEN_MAX_DAILY_LOSS_USD": "2000", "PREOPEN_HALVE_MARKETS": "eth"}})
+        assert got["ok"] and "loss_stop" not in bot.control_payload()["preopen"], got
+        ctl.ledger.save({**cl.settled("late", "BTC-5M", now - 600_000, -900.0), "accounted_day": ctl.beijing_day()})
+        ctl.check_loss_stop(now)
+        assert bot.control_payload()["preopen"]["loss_stop"].startswith("预挂止损"), bot.control_payload()["preopen"]
+        got = await bot.control_action({"action": "set", "values": {"PREOPEN_MAX_DAILY_LOSS_USD": "0", LINE("BTC5"): "off"}})
+        assert got["ok"] and bot.control_payload()["preopen"].get("card_halves") is None, got
+        ctl.check_loss_stop(now)
+        ctl.check_card_stops(now)
+        block = bot.control_payload()["preopen"]
+        assert "loss_stop" not in block and "card_stops" not in block and block["card_halves"] == ["ETH 15 分钟"], block
+        ctl.ledger.close()
+        bot.store.close()
+    print("copy ok")
+
+
+# --- the page ---------------------------------------------------------------------------------------------------------------------------
+# Safari, and Telegram's browser on an iPhone: a button or a summary tapped takes no focus, and the field typed in keeps it
+SAFARI = "addEventListener('mousedown',e=>{if(e.target.closest&&e.target.closest('button,summary,label,a'))e.preventDefault()},true);"
+
+
+async def the_page() -> None:
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        async_playwright = None
+    chrome = next((p for p in [os.environ.get("CHROMIUM_PATH", ""), "/opt/pw-browsers/chromium-1194/chrome-linux/chrome"] if p and os.path.exists(p)), "")
+    if async_playwright is None or not (chrome or os.environ.get("PLAYWRIGHT_BROWSERS_PATH")):
+        print("browser check skipped (no Playwright/Chromium)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        bot, ctl, now = await cl.live_bot(tmp)
+        web = m.WebServer(bot, 0, TOKEN)
+        bot.web = web
+        port = await web.start()
+        url = f"http://127.0.0.1:{port}/p/{TOKEN}/control"
+        errors: list = []
+        value = lambda key: bot.control_values()[key]
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
+
+            async def opened(safari: bool = False, tab: str = "预挂", slow: float = 0.0):
+                """A phone's page, its requests to save collected; ``slow``: each read after the first answered so many seconds later."""
+                web.cache.clear()
+                ctx = await browser.new_context(viewport={"width": 390, "height": 844})
+                page, sent, reads = await ctx.new_page(), [], []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("request", lambda r: sent.append(json.loads(r.post_data)) if r.method == "POST" and r.url.endswith("/control") else None)
+
+                async def late(route) -> None:
+                    reads.append(time.monotonic())
+                    await asyncio.sleep(slow if len(reads) > 1 else 0)
+                    try:
+                        await route.continue_()
+                    except Exception:
+                        pass  # (the page closed meanwhile)
+                if slow:
+                    await page.route(lambda u: "control.json" in u, lambda route: asyncio.create_task(late(route)))
+                await page.add_init_script((SAFARI if safari else "") + f"sessionStorage.setItem('ctlkey','{KEY}');localStorage.setItem('ctlsettab','{tab}')")
+                await page.goto(url)
+                await page.wait_for_selector("#cards .set", timeout=20000)
+                return ctx, page, sent
+            chip = lambda key, v: f'#cards .set[data-key="{key}"] .opts button.opt[data-v="{v}"]'
+            answered = lambda page: cl.until(lambda: page.evaluate("!busy"))
+            idle = lambda page: cl.until(lambda: page.evaluate("!busy&&!loading"))
+
+            async def tap(page, sent, where) -> None:
+                """A tap that saves, up to its answer (the read that follows it still under way)."""
+                n = len(sent)
+                await page.click(where)
+
+                async def gone() -> bool:
+                    return len(sent) > n and await page.evaluate("!busy")
+                await cl.until(gone)
+            try:
+                # two cards off, one after the other: a number typed above and not saved, a button that takes no focus (an iPhone)...
+                bot.control_set({"PREOPEN_MARKETS": CARDS})
+                ctx, page, sent = await opened(safari=True)
+                await page.fill('#cards input[data-key="PREOPEN_MAX_OPEN_USD"]', "900")
+                await tap(page, sent, chip("PREOPEN_MARKETS", "eth"))
+                await idle(page)
+                lit = await page.eval_on_selector(chip("PREOPEN_MARKETS", "eth"), "e => e.classList.contains('sel')")
+                assert not lit, "the card is drawn as saved, the number typed above or not"
+                await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))
+                assert [x["values"]["PREOPEN_MARKETS"] for x in sent] == ["btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h"], sent
+                assert value("PREOPEN_MARKETS") == "btc,btc5,eth5,btc1h"
+                assert await page.input_value('#cards input[data-key="PREOPEN_MAX_OPEN_USD"]') == "900", "what was typed is kept, not saved"
+                assert value("PREOPEN_MAX_OPEN_USD") != "900"
+                await idle(page)
+                # ...a tab tapped with the field in use shows its settings
+                await page.fill('#cards input[data-key="PREOPEN_MAX_OPEN_USD"]', "901")
+                await page.click('.gtab[data-tab="风控"]')
+                await cl.until(lambda: page.evaluate("!!document.querySelector('#cards .set[data-key=\"LIVE_MAX_DAILY_LOSS_USD\"]')"))
+                await ctx.close()
+                # ...and the read after the save slow to come: what the save was answered for stands at once
+                bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "10"})
+                ctx, page, sent = await opened(slow=2.0)
+                began = time.monotonic()
+                await tap(page, sent, chip("PREOPEN_MARKETS", "eth"))
+                await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))
+                assert not await page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => e.classList.contains('sel')")
+                await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))  # (on again: the chip as it is drawn says what the tap means)
+                assert time.monotonic() - began < 2.0, "all three before the first read came back"
+                assert [x["values"]["PREOPEN_MARKETS"] for x in sent] == ["btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h", "btc,bnb,btc5,eth5,btc1h"], sent
+                assert [x["was"]["PREOPEN_MARKETS"] for x in sent] == [CARDS, "btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h"], sent
+                assert value("PREOPEN_MARKETS") == "btc,bnb,btc5,eth5,btc1h"
+                # a preset, and back to the one before at once
+                await page.evaluate("setTab='策略';renderSettings(true)")
+                edges = await page.eval_on_selector_all('#cards .set[data-key="SIM_EDGE_CENTS"] .opts button.opt[data-v]', "els => els.map(e => [e.dataset.v, e.classList.contains('sel')])")
+                old = next(v for v, on in edges if on)
+                new = next(v for v, on in edges if not on)
+                await tap(page, sent, chip("SIM_EDGE_CENTS", new))
+                await tap(page, sent, chip("SIM_EDGE_CENTS", old))
+                assert [x["values"] for x in sent[-2:]] == [{"SIM_EDGE_CENTS": new}, {"SIM_EDGE_CENTS": old}] and value("SIM_EDGE_CENTS") == old, sent[-2:]
+                # a market list under a card: two of them left out, one after the other
+                bot.control_set({"SIM_SKIP": ""})
+                bot.sim_catalog = lambda now_ms: [{"key": k, "name": k, "kind": "close"} for k in ("HSI", "SSE", "KOSPI")]
+                await page.evaluate("load(true)")
+                await idle(page)
+                await page.evaluate("detailOpen.SIM_MARKETS=true;renderSettings(true)")
+                market = lambda k: f'#cards .set[data-key="SIM_MARKETS"] .detail button.opt[title="{k}"]'
+                n = len(sent)
+                await tap(page, sent, market("HSI"))
+                await tap(page, sent, market("SSE"))
+                assert [x["values"]["SIM_SKIP"] for x in sent[n:]] == ["HSI", "HSI,SSE"] and [x["was"]["SIM_SKIP"] for x in sent[n:]] == ["", "HSI"], sent[n:]
+                await tap(page, sent, market("HSI"))
+                assert value("SIM_SKIP") == "SSE", value("SIM_SKIP")
+                # ...and one that names the markets a mode is for: none = all of them
+                bot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": ""})
+                await page.evaluate("load(true)")
+                await idle(page)
+                await page.evaluate("detailOpen.SIM_MAKER_DEEP_CENTS=true;renderSettings(true)")
+                deep = lambda k: f'#cards .set[data-key="SIM_MAKER_DEEP_CENTS"] .detail button.opt[title="{k}"]'
+                n = len(sent)
+                await tap(page, sent, deep("HSI"))
+                await tap(page, sent, deep("SSE"))
+                assert [x["values"]["SIM_MAKER_DEEP_MARKETS"] for x in sent[n:]] == ["KOSPI,SSE", "KOSPI"], sent[n:]
+                await tap(page, sent, deep("all"))
+                assert value("SIM_MAKER_DEEP_MARKETS") == ""
+                await ctx.close()
+                # changed elsewhere since the page read it: not overwritten — said, read again, and the next tap goes by what stands
+                bot.control_set({"PREOPEN_MARKETS": CARDS})
+                ctx, page, sent = await opened()
+                await page.evaluate("canPoll=()=>false")  # (the page left lying: no read of its own meanwhile)
+                await idle(page)
+                bot.control_set({"PREOPEN_MARKETS": "btc,btc5"})
+                await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))
+                assert value("PREOPEN_MARKETS") == "btc,btc5", "the four cards switched off elsewhere stay off"
+                said = await page.evaluate("[document.getElementById('toast').className, document.querySelector('#toast .msg').textContent]")
+                assert said[0] == "bad" and said[1].startswith("没有执行：“预挂哪几张卡”刚在别处改过"), said
+                await cl.until(lambda: page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => !e.classList.contains('sel')"))
+                await tap(page, sent, chip("PREOPEN_MARKETS", "eth5"))
+                assert value("PREOPEN_MARKETS") == "btc,btc5,eth5", value("PREOPEN_MARKETS")
+                await ctx.close()
+
+                # --- ticked, and not to be seen (P1-10) --------------------------------------------------------------------------------
+                bot.control_set({"PREOPEN_MARKETS": "btc,btc5"})
+                ctx, page, sent = await opened()
+                fold = """() => ({ticked: clPick.size, open: document.querySelector('#cardlines .cl-more').open, kept: localStorage.getItem('ctlclmore'),
+                  seen: [...document.querySelectorAll('#cardlines input[data-part=pick]:checked')].filter(x => x.offsetParent).length})"""
+                inside = lambda: page.eval_on_selector_all("#cardlines .cl-more .cl-row", "els => els.slice(0, 3).map(e => e.dataset.key)")
+                pick = lambda key: page.click(f'#cardlines .cl-row[data-key="{key}"] input[data-part=pick]')
+                await page.click("#cardlines .cl-more summary")
+                for key in await inside():
+                    await pick(key)
+                assert (await page.evaluate(fold))["seen"] == 3
+                await page.click("#cardlines .cl-more summary")  # folded by hand: every one of the three unticked with it, not the first alone
+                await cl.until(lambda: page.evaluate("clPick.size===0"))
+                assert await page.evaluate(fold) == {"ticked": 0, "open": False, "kept": "0", "seen": 0}
+                await page.fill("#setq", "ETH")  # found by a search, ticked, the search emptied: the fold stays open while they are
+                await cl.until(lambda: page.evaluate("document.querySelector('#cardlines .cl-more').open"))
+                for key in (await inside())[:2]:
+                    await pick(key)
+                await page.fill("#setq", "")
+                await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-more .cl-row').length>20"))
+                assert await page.evaluate(fold) == {"ticked": 2, "open": True, "kept": "0", "seen": 2}
+                await page.click("#cardlines .cl-more summary")
+                await cl.until(lambda: page.evaluate("clPick.size===0&&!document.querySelector('#cardlines .cl-more').open"))
+                await ctx.close()
+
+                # --- 收盘前门槛 with its minutes at 0 (P2-15) -----------------------------------------------------------------------------
+                bot.control_set({"SIM_LATE_EDGE_CENTS": "25", "SIM_LATE_MINUTES": "0"})
+                ctx, page, sent = await opened(tab="策略")
+                quick = '#quickbtns button[data-q="SIM_LATE_EDGE_CENTS"]'
+                look = lambda: page.eval_on_selector(quick, "e => [e.textContent, e.classList.contains('warn'), e.classList.contains('on')]")
+                assert await look() == ["收盘前门槛 25¢ · 开（分钟数是 0，不生效）", True, False], await look()
+                badge = '#cards .set[data-key="SIM_LATE_EDGE_CENTS"] .badge.warn'
+                assert await page.text_content(badge) == "分钟数是 0，不生效"
+                await tap(page, sent, quick)
+                assert await look() == ["收盘前门槛 · 关", False, False] and value("SIM_LATE_EDGE_CENTS") == "0", await look()
+                await tap(page, sent, quick)  # on again: with the minutes it needs
+                assert (value("SIM_LATE_EDGE_CENTS"), value("SIM_LATE_MINUTES")) == ("25", "60"), sent[-1]
+                assert await look() == ["收盘前门槛 25¢ · 开", False, True] and await page.query_selector(badge) is None, await look()
+                n = len(sent)
+                await tap(page, sent, quick)
+                await tap(page, sent, quick)
+                assert [x["values"] for x in sent[n:]] == [{"SIM_LATE_EDGE_CENTS": "0"}, {"SIM_LATE_EDGE_CENTS": "25"}], "its own minutes are left as they are"
+                await ctx.close()
+
+                # --- a card's line raised: 已停 gone with the stop -------------------------------------------------------------------------
+                bot.control_set({"PREOPEN_MARKETS": "btc,eth,btc5", "PREOPEN_HALVE_MARKETS": "none", LINE("ETH15"): "250"})
+                ctl.check_card_stops(now)
+                assert ctl.cards_stopped() == ["ETH 15 分钟"]
+                ctx, page, sent = await opened(safari=True)
+                row = f'#cardlines .cl-row[data-key="{LINE("ETH15")}"]'
+                assert "已停 " in await page.text_content(row + " .cl-now")
+                await page.select_option(row + " select[data-part=sel]", "custom")
+                await page.fill(row + " input[data-part=in]", "5000")
+                await tap(page, sent, row + " button[data-part=go]")
+                saved = time.monotonic()
+                await asyncio.sleep(0.5)
+                ctl.check_card_stops(now)  # (the mode's next look)
+                await cl.until(lambda: page.evaluate(f"!document.querySelector('{row} .cl-now').textContent.includes('已停')"), 4)
+                assert time.monotonic() - saved < 3.5, "read once more a second after the save, not at the poll after next"
+                assert await page.text_content(row + " .cl-line b") == "$5,000"
+                await ctx.close()
+                assert not errors, errors
+            finally:
+                await browser.close()
+                await web.stop()
+                ctl.ledger.close()
+                bot.store.close()
+    print("page ok")
+
+
+async def main() -> None:
+    await the_save()
+    await the_copy()
+    await the_page()
+    print("PAGE_TAPS_OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
