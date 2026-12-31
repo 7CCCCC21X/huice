@@ -323,32 +323,52 @@ async def under_a_finger(phone: Phone, bot) -> None:
 
 
 async def gliding_there(phone: Phone) -> None:
-    """A line opened: the page glides down to its records, which are drawn on the way, not once it has come to rest (0.7 s more). A finger put on
-    the page meanwhile: its own way again, they wait for it."""
+    """A line opened, 周末数据 gone to by its link: the page glides down to what it has just opened, which is drawn on the way, not once the page has come
+    to rest (0.7 s more). The page moved by a finger, the wheel or a key meanwhile: the owner's again, it waits for it."""
     await (await phone.new()).open()
-    drawn = "!document.getElementById('s-detail').hidden&&!/读取中/.test(document.getElementById('s-detail').innerText)&&document.getElementById('s-detail').innerText.length>10"
-    # (the whole table between the line and its records, as with the owner's 68 cards; a glide without an end; when the answer came, when it was drawn)
-    await phone.js(f"""document.querySelector('#s-cards table').style.marginBottom='1500px';window.moving=setInterval(()=>dispatchEvent(new Event('scroll')),20);window.seen={{}};
-        {{const plain=fetch;window.fetch=(...a)=>plain(...a).then(r=>{{if(/rows=1/.test(String(a[0])))seen.came=performance.now();return r}});
-        new MutationObserver(()=>{{if(seen.came&&!seen.drawn&&{drawn})seen.drawn=performance.now()}}).observe(document.getElementById('s-detail'),{{childList:true,subtree:true}})}};0""")
-    await phone.slow(0.4, "rows=1")  # (they come while it glides)
-    line = phone.page.locator("#s-cards .rowbtn").first
-    for finger in (False, True):
-        await phone.js("window.seen={};for(const k in rowsCache)delete rowsCache[k];0")
-        await line.tap()
-        if finger:
+    line, week = "document.getElementById('s-detail')", "document.getElementById('wk')"
+    drawn = {"line": f"!{line}.hidden&&!/读取中/.test({line}.innerText)&&{line}.innerText.length>10", "week": f"{week}.querySelectorAll('tr').length>1"}
+    # (the whole table between the line and its records, as with the owner's 68 cards; when an answer came, when it was drawn)
+    await phone.js(f"""document.querySelector('#s-cards table').style.marginBottom='1500px';window.seen={{}};
+        {{const plain=fetch;window.fetch=(...a)=>plain(...a).then(r=>{{if(/rows=1|weekend=1/.test(String(a[0])))seen.came=performance.now();return r}});
+        new MutationObserver(()=>{{if(seen.came&&!seen.drawn&&(seen.what==='line'?{drawn["line"]}:{drawn["week"]}))seen.drawn=performance.now()}}).observe(document.body,{{childList:true,subtree:true}})}};0""")
+    await phone.slow(0.4, "rows=1", "weekend=1")  # (they come while it glides)
+    moves = {"finger": f"({FINGER})('touchstart');({FINGER})('touchend');0", "wheel": "dispatchEvent(new WheelEvent('wheel'));0",
+             "key": "dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));0"}
+    for what, by in (("line", ""), ("line", "finger"), ("line", "wheel"), ("line", "key"), ("week", ""), ("week", "finger")):
+        # (a glide without an end)
+        await phone.js(f"window.seen={{what:'{what}'}};for(const c of [rowsCache,wkCache])for(const k in c)delete c[k];{week}.replaceChildren();window.moving=setInterval(()=>dispatchEvent(new Event('scroll')),20);0")
+        if what == "line":
+            await phone.page.locator("#s-cards .rowbtn").first.tap()
+        else:
+            await phone.js("document.querySelector('.jump a[href=\"#wkbox\"],nav a[href=\"#wkbox\"]').click()")
+        if by:
             await phone.js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
-            await phone.js(f"({FINGER})('touchstart');({FINGER})('touchend');0")
-        await until(lambda: phone.js("!!seen.came"), why="its records have come")
-        if finger:
+            await phone.js(moves[by])
+        await until(lambda: phone.js("!!seen.came"), why="its answer has come")
+        if by:
             await asyncio.sleep(0.6)
-            assert await phone.js(f"!({drawn})"), "the finger's own glide: they wait"
+            assert await phone.js(f"!({drawn[what]})"), (what, by, "moved by the owner: it waits")
             await phone.js("clearInterval(moving)")
-        await until(lambda: phone.js(drawn), 6, "drawn")
+        await until(lambda: phone.js(drawn[what]), 6, "drawn")
         took = await phone.js("seen.drawn-seen.came")
-        assert finger or took < 1500, f"the page's own glide held its records back: {took:.0f} ms (three seconds at the most, had it been waited for)"
-        await line.tap()  # (closed again)
-        await until(lambda: phone.js("document.getElementById('s-detail').hidden"), why="closed")
+        assert by or took < 1500, f"{what}: held back by the page's own glide, {took:.0f} ms (three seconds at the most, had it been waited for)"
+        await phone.js("clearInterval(moving)")
+        if what == "line":
+            await phone.page.locator("#s-cards .rowbtn").first.tap()  # (closed again)
+            await until(lambda: phone.js(f"{line}.hidden"), why="closed")
+        else:
+            await phone.js("wkFold(false)")
+    # ...a whole new body is not what it glides to (its parts above would move, the glide end halfway): it waits for the rest, as before
+    await asyncio.sleep(1.05)  # (its clock is in seconds)
+    said = "document.getElementById('meta').firstChild.textContent"
+    old, n = await phone.js(said), len(phone.asked)
+    await phone.js("ours=true;window.moving=setInterval(()=>dispatchEvent(new Event('scroll')),20);!!load()")
+    await until(lambda: asyncio.sleep(0, len(phone.asked) > n), why="asked")
+    await asyncio.sleep(0.6)
+    assert await phone.js(said) == old and await phone.js("!!load.busy&&!load.ctl"), "its answer has come, nothing is drawn on the way"
+    await phone.js("clearInterval(moving)")
+    await until(lambda: phone.js(f"{said}!=={json.dumps(old)}&&!load.busy"), 3, "drawn once it rests")
     await phone.ctx.close()
     print("gliding there ok")
 
