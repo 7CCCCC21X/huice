@@ -1261,6 +1261,7 @@ class PredictApi:
     AUTH_HOLD_S = 2.0      # no token to use and the sign-in failed: what can wait (ensure_auth: patient) asks for no other this long, doubling...
     AUTH_HOLD_MAX_S = 30.0  # ...up to this
     AUTH_KEEP_S = 4.0      # a keeper's sign-in (sign_ahead) while there is no token to use: given up after this — a request that needs one now waits for it
+    AUTH_LOOK_S = 0.25     # ...and how often one on its way looks whether there still is one (1.155.57)
     RENEWALS: ClassVar[set] = set()  # every client's renewal under way (renew_beside): ended with the process's other loose tasks (LiveBot.loose_tasks)
 
     def __init__(self, base: str, api_key: str, wallet: Wallet | None):
@@ -1484,18 +1485,32 @@ class PredictApi:
         """For whoever keeps this client's sign-in (signed_ahead, renew_beside): a token with ``ahead`` seconds to go — asked for now,
         and waited for, unless the one in hand has them. Raises when that fails; the one in hand is used until it runs out
         (usable). 1.155.47. With none to use a request that comes meanwhile waits behind this (auth_lock): one that hangs is given up
-        after AUTH_KEEP_S, and the request signs in itself — a withdrawal at its cancel time stood behind it for the client's twelve."""
+        after AUTH_KEEP_S, and the request signs in itself — a withdrawal at its cancel time stood behind it for the client's twelve.
+        1.155.57 (an outside audit, 12-30: P2-08): counted from when there is none, not only for one begun without: the token in hand ran out,
+        or was refused (a 401), while its renewal hung — and the withdrawal stood behind it as before, up to 24 s."""
         if self.lasts(ahead):
             return
         async with self.auth_lock:
             if self.lasts(ahead):
                 return  # (signed in meanwhile, by the one ahead in the queue)
+            asking, since = asyncio.create_task(self._sign_in(), name="predict-sign-in"), None
             try:
-                await asyncio.wait_for(self._sign_in(), None if self.usable() else self.AUTH_KEEP_S)
-            except asyncio.TimeoutError:
-                error = core.RemoteError(f"登录 {self.AUTH_KEEP_S:g} 秒没有应答")
-                self.sign_in_failed(error)
-                raise error from None
+                while not asking.done():
+                    if since is None and not self.usable():
+                        since = time.monotonic()
+                    left = self.AUTH_LOOK_S if since is None else since + self.AUTH_KEEP_S - time.monotonic()
+                    if left <= 0:
+                        break
+                    await asyncio.wait({asking}, timeout=left)
+            finally:
+                asking.cancel()  # (nothing, once it is done)
+                await asyncio.gather(asking, return_exceptions=True)
+            if not asking.cancelled():
+                asking.result()  # (what it raised, raised here)
+                return
+            error = core.RemoteError(f"登录 {self.AUTH_KEEP_S:g} 秒没有应答")
+            self.sign_in_failed(error)
+            raise error
 
     def renew_beside(self, ahead: float) -> None:
         """The token in hand with less than ``ahead`` seconds to go: its successor asked for in a task beside the requests, once every
@@ -10811,7 +10826,7 @@ class LiveBot(core.Bot):
             text = core.clean_error(error) or type(error).__name__
             limited = isinstance(error, core.RemoteError) and (http_status(error) == 429 or (error.retry_after and http_status(error) == 0))
             duplicate = http_status(error) == 409 or any(w in text.lower() for w in ("already exist", "already placed", "duplicate", "exists"))
-            if limited or ((isinstance(error, OrderRejected) or refused_status(http_status(error))) and not duplicate):
+            if limited or ((isinstance(error, (OrderRejected, SendRefused)) or refused_status(http_status(error))) and not duplicate):  # 1.155.57 (P3-07): a shut gate's — never sent
                 # Predict said no, or the request never left (a cooldown, a 429): nothing was placed
                 lines.append(f"1/4 下单失败：{text}")
                 shown = {**body["data"], "order": {k: v for k, v in body["data"]["order"].items() if k != "signature"}}
@@ -11001,7 +11016,7 @@ class LiveBot(core.Bot):
             text = core.clean_error(error) or type(error).__name__
             limited = isinstance(error, core.RemoteError) and (http_status(error) == 429 or (error.retry_after and http_status(error) == 0))
             duplicate = http_status(error) == 409 or "duplicate" in text.lower()
-            if limited or ((isinstance(error, OrderRejected) or refused_status(http_status(error))) and not duplicate):
+            if limited or ((isinstance(error, (OrderRejected, SendRefused)) or refused_status(http_status(error))) and not duplicate):  # 1.155.57 (P3-07): a shut gate's — never sent
                 lines.append(f"1/4 下单失败：{text}")
                 lines.append("请求体（不含签名）：" + json.dumps({**body, "order": {k: v for k, v in body["order"].items() if k != "signature"}}, ensure_ascii=False))
                 return self.live_test_done(test, lines, ok=False)
@@ -11666,7 +11681,10 @@ class LiveBot(core.Bot):
         two lists is waited for (1.155.46: Predict hangs — None: for as long as it takes, twenty pages of one are read whole).
         {"n": how many there were, "text": what became of them, "missed": how many were not withdrawn, "problem": what could not be
         looked at ("" when all was), "read": whether the account's list — either protocol's — was}. Not a list that cannot be read, nor a
-        sign-in not there yet, raises: what was withdrawn by the records stands, and the reply says so (1.155.44)."""
+        sign-in not there yet, raises: what was withdrawn by the records stands, and the reply says so (1.155.44).
+        1.155.57 (an outside audit, 12-30: P1-01): not signed in is what a sign-in says now, not what the last one this process made for its
+        steps said (LiveTrader.signed_in). LIVE=off makes none, and one that failed at the start is made again a minute later: until then
+        the command withdrew the bot's own orders — their removals sign in by themselves — and left the rest unlooked at."""
         preopen = getattr(self, "preopen", None)
         cut: list[str] = []  # 1.154.26: why the account's list is not known whole (1.155.46: either protocol's; none when both are)
         older: set[str] = set()  # ...the ids the pre-open mode's snapshot alone names (not this command's own read: they may be gone by now)
@@ -11674,8 +11692,15 @@ class LiveBot(core.Bot):
         out = {"n": 0, "text": "", "missed": 0, "problem": "", "read": True}
         again = "再发一次 /live cancel account"
         if not self.live.signed_in:  # (the list and the removals are Predict's API alone — until 1.155.44 this waited for the on-chain account check too)
-            return {**out, "read": False, "problem": f"没登录上 Predict（{self.live.not_ready_why}）：没有本地记录的挂单（手动单、旧版本留下的）"
-                                                     f"这次没撤，登录上后{again}"}
+            why = ""
+            try:
+                async with asyncio.timeout(within or self.LIVE_CANCEL_SIGN_IN_S):  # (none asked for where the command had its time for one: SIGN_IN_TRIES)
+                    await self.live.api.ensure_auth()
+            except Exception as error:
+                why = self.live_cancel_said(error)
+            if why:
+                return {**out, "read": False, "problem": f"没登录上 Predict（{why}）：没有本地记录的挂单（手动单、旧版本留下的）"
+                                                         f"这次没撤，登录上后{again}"}
         rows, unread = [], ""
         try:
             async with asyncio.timeout(within):

@@ -442,8 +442,20 @@ async def r12_test_order_lost_answer():
     fake.fail_create = "HTTP 400: order value below minimum"
     text = await bot.live_action("test", [], NOW)
     assert "1/4 下单失败：HTTP 400" in text and "请求体（不含签名）" in text and "2/4" not in text, text
-    # 1.154.72 (an outside audit, P1-4): the record — its hash — not written: nothing sent (it used to be sent all the same)
+    # 1.155.57 (the outside audit of 12-30, P3-07): refused by the bot's own gate as it was about to leave (Telegram's doubt over the token, the
+    # safe mode: PredictApi.send) — not sent, and said so. It read 结果未知 and was looked for by its hash, kept for the next test to look for again
     fake.fail_create = None
+
+    async def shut(body):
+        raise L.SendRefused("Telegram 不接受 TELEGRAM_BOT_TOKEN，正在再问，问清楚之前不下单")
+    fake.create_order = shut
+    looked = len([c for c in fake.calls if c[0] == "order"])
+    text = await bot.live_action("test", [], NOW)
+    assert "1/4 下单失败：Telegram 不接受 TELEGRAM_BOT_TOKEN" in text and "未知" not in text and "2/4" not in text, text
+    assert bot.store.get("live:test")["hash"].lower() not in (bot.store.get(bot.LIVE_TEST_OPEN) or {}) and bot.live_test_failed, bot.store.get(bot.LIVE_TEST_OPEN)
+    assert len([c for c in fake.calls if c[0] == "order"]) == looked, "not looked for"
+    fake.create_order = real_create
+    # 1.154.72 (an outside audit, P1-4): the record — its hash — not written: nothing sent (it used to be sent all the same)
     creates, real_put = len([c for c in fake.calls if c[0] == "create"]), bot.store.put
 
     def broken(key, value, *args, **kwargs):

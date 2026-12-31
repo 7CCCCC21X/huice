@@ -1172,6 +1172,37 @@ def preopen_surge_of(e: Mapping) -> dict[str, Any]:
     return {"surge": on, "surge_pct": pct, "surge_seconds": seconds}
 
 
+STATE_EXAMPLE = "要写到文件，例如 /data/bot.sqlite3"
+
+
+def state_file(e: Mapping) -> str:
+    """STATE_DB: the file the bot keeps its records in. 1.155.57 (an outside audit, 12-30: P2-05): a value no file can be kept at — nothing,
+    a folder (the volume's own, /data), a place under a file — is refused by its name, so that the bot starts in its safe mode and says
+    so (start_config). It went down with "unable to open database file" at every start, its quotes left on the book, nobody told. The
+    blanks round a pasted value are none of it (one alone was a file of that name beside the program, gone with every deploy). What
+    the value itself tells, and no more: a disk that does not answer is no wrong variable — that start fails, and the next is tried."""
+    path = str(e.get("STATE_DB", "./data/bot.sqlite3")).strip()
+    if not path:
+        raise ValueError(f"STATE_DB 是空的：{STATE_EXAMPLE}")
+    if path != ":memory:":
+        if path.endswith("/") or Path(path).is_dir():
+            raise ValueError(f"STATE_DB 填的是一个文件夹：{STATE_EXAMPLE}")
+        if (over := next((p for p in Path(path).parents if p.exists()), None)) is not None and not over.is_dir():
+            raise ValueError(f"STATE_DB 前半段（{over.name}）是一个文件，不是文件夹：{STATE_EXAMPLE}")
+    return path
+
+
+def state_other(path: str) -> str:
+    """Why the file at ``path`` is not the bot's database ("" where it is one, is empty, is not there, or does not read): a SQLite file
+    begins with its name. Not for one a connection has open: closing a second handle on it lets go of this process's locks."""
+    try:
+        with open(path, "rb") as file:
+            head = file.read(16)
+    except OSError:
+        return ""
+    return f"STATE_DB 填的文件（{Path(path).name}）不是数据库：填错了文件，或者文件坏了" if head and head != b"SQLite format 3\x00" else ""
+
+
 @dataclasses.dataclass(frozen=True)
 class PreopenSettings:
     """The pre-open quoting mode's settings (preopen.py), read with the rest of Config from the environment and the control
@@ -1310,7 +1341,7 @@ class PreopenSettings:
 
     @staticmethod
     def db_of(e: Mapping) -> str:
-        state = str(e.get("STATE_DB", "./data/bot.sqlite3"))
+        state = state_file(e)
         return str(e.get("PREOPEN_DB") or (":memory:" if state == ":memory:" else str(Path(state).with_suffix(".preopen.sqlite3"))))
 
     @classmethod
@@ -2436,7 +2467,7 @@ class Config:
         return cls(
             token=e.get("TELEGRAM_BOT_TOKEN", "").strip(),
             admin_id=bounded_int(e, "ADMIN_USER_ID", 0, 0, 10**15),
-            symbols=symbols, db_path=e.get("STATE_DB", "./data/bot.sqlite3"), preopen=preopen, rules=rules,
+            symbols=symbols, db_path=state_file(e), preopen=preopen, rules=rules,
             threshold=threshold,
             cooldown=bounded_int(e, "ALERT_COOLDOWN_SECONDS", 300, 0, 86400),
             poll=bounded_int(e, "POLL_SECONDS", 5, 3, 3600),
@@ -2690,6 +2721,9 @@ def start_config(env: Mapping[str, str] | None = None) -> Config:
         config = Config.from_env(e)
     except Exception as error:
         config = safe_config(e, error)
+    if other := state_other(config.db_path):  # 1.155.57 (P2-05): some other file there — known by reading it, once, before anything has it open
+        config = Config.from_env({**{k: v for k, v in config.env.items() if k != "STATE_DB"},
+                                  SAFE_ENV: "\n".join(x for x in (config.safe, f"STATE_DB：{safe_why('STATE_DB', ValueError(other), config.db_path)}") if x)})
     if not TELEGRAM_TOKEN.fullmatch(config.token):
         refused = ValueError("请在 Railway Variables 配置 TELEGRAM_BOT_TOKEN，不要写进代码或提交到 GitHub")
         if not config.live_key:
@@ -6400,6 +6434,14 @@ class IndexFutures:
             if spot_error:
                 self.spot_error = (f"{quote.source}: {why}；" if quote.spot_source == quote.source else "") + spot_error
                 LOG.debug("HSI spot unavailable: %s", self.spot_error)
+        cur = self.quote
+        if (cur is not prev and cur is not None and cur.spot is not None and self.cash_open(now_ms)
+                and (quote.spot is None or self.spot_market_ms(cur) > self.spot_market_ms(quote))):
+            # 1.155.57 (an outside audit, 12-30: P1-05): the index's own round, beside this one (refresh), has brought a newer one while this
+            # one waited — for a timed feed, for a jump to be borne out. It stands: put over it, the older one was the card's price
+            # for a second, until that round's next
+            quote = dataclasses.replace(quote, spot=cur.spot, spot_prev=cur.spot_prev, spot_source=cur.spot_source, spot_ms=cur.spot_time, water=None)
+            self.spot_error = ""
         if not self.spot_error:
             self.spot_at = time.monotonic()
         self.quote, self.error = quote, ""
@@ -30191,9 +30233,11 @@ class Bot:
     def measure_snapshots(self) -> None:
         """The cards' σ factors (VolBook.calib) and the stock cards' clocks from the snapshots on disk, each card's read once for both
         (1.155.26; 1.154.69: the stock cards' too). One that does not read: the estimates alone, until the next outcome measures again."""
-        with contextlib.suppress(Exception):
+        try:
             stocks, self.clocks = self.stock_measures()
             self.vols.calib = self.sigma_calibs(stocks=stocks)
+        except Exception as error:  # 1.155.57 (an outside audit, 12-30: P2-09): said — the cards were priced without their factors, and nothing told why
+            LOG.warning("校准快照没读成，涨跌卡先只用估算的 σ，下次有收盘结果时再量：%s", clean_error(error) or type(error).__name__)
 
     CALIB_ALL = frozenset({"all", "全部", "full"})
     CALIB_TEXT = frozenset({"text", "文字", "消息"})
@@ -40581,6 +40625,29 @@ LEAVE: Any = None  # how the process ends once the bot has stopped (run_out): os
 LEAVE_TASKS_S = 2.0  # the tasks still there at that moment are cancelled and have this long to unwind
 
 
+def stop_now(*_: Any) -> None:
+    """SIGTERM while there is no loop yet to hear it (main): the same as Ctrl-C — what is open is closed, and the program is over."""
+    raise KeyboardInterrupt
+
+
+def stop_at_start(bot: Bot) -> list:
+    """SIGTERM and SIGINT heard from the run's first step on: the start under way is cancelled, as Ctrl-C always did. [] until one came.
+    1.155.57 (an outside audit, 12-30: P2-04): the handlers came with the loops (Bot.run), up to a minute and more of reading records and
+    signing in later. A container's first process ignores a signal it has no handler for: the one Railway sends at a deploy was lost, the
+    bot went on into its loops and placed orders until it was killed 45 s later, the next one waiting for its volume all that time."""
+    asked, run = [], asyncio.current_task()
+
+    def stop() -> None:
+        if not asked:
+            asked.append(time.monotonic())
+            bot.stopping.set()
+            run.cancel()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):  # (no signals here: not the main thread)
+            asyncio.get_running_loop().add_signal_handler(sig, stop)
+    return asked
+
+
 async def run_out(bot: Bot, over: Any) -> int:
     """The bot's run to its end, and with it the process's (``over``, 1.155.50). By then everything is done — the orders on their way
     answered, the modes stopped, the store's writes committed — and yet the process stayed: asyncio.run waits for every request
@@ -40588,7 +40655,15 @@ async def run_out(bot: Bot, over: Any) -> int:
     runs, and nothing else does: the data volume is this process's, the next one starts when it is gone. (A demo on live-sized
     records: 11 to 19 s after "Stopped safely"; a thread that never came back would have held it until Railway's kill, 45 s.)
     A run that ends by an error goes the interpreter's way, as before."""
-    code = await bot.run()
+    asked = stop_at_start(bot)
+    try:
+        code = await bot.run()
+    except asyncio.CancelledError:
+        if not asked:
+            raise
+        code = 0  # (stopped while it started: what it had begun was ended on the way here — live.LiveBot.run)
+        bot.start_kept(end=int(time.time() * 1000), code=code)
+        LOG.info("Stopped safely while starting (exit 0; the stop took %.1f s)", time.monotonic() - asked[0])
     if LEAVE is not None:
         rest = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
         for task in rest:
@@ -40640,6 +40715,8 @@ def main() -> int:
                 raise ValueError("请先设置 PREDICT_PRIVATE_KEY（和可选的 PREDICT_ACCOUNT、PREDICT_API_KEY）")
             import live
             return asyncio.run(live.live_approve(config) if args.approve else live.live_check(config))
+        with contextlib.suppress(ValueError):  # (not the main thread: a test's)
+            signal.signal(signal.SIGTERM, stop_now)  # 1.155.57: until the run hears it itself (stop_at_start)
         marks.append(["载入程序", round(time.monotonic() - PROCESS_BEGAN, 1)])  # 1.155.49: the start's steps before there is a bot to keep them (Bot.start_step)
         port = early_port(config.web_port)  # 1.155.48: held before the database is read (Bot.web_open answers on it)
         private_state(config.db_path, config.preopen.db)  # (1.155.14: the files made before the umask above, before they are opened)

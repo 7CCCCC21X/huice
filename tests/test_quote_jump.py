@@ -498,6 +498,29 @@ async def feed_hsi(clock) -> None:
             break
         assert hsi.quote.spot == D("25092")
     assert 12 <= took <= 16 and hsi.quote.spot == D(f"24300.{10 + took // 2 - 1}"), (took, hsi.quote.spot)
+    # 1.155.57 (the outside audit of 12-30, P1-05): the page's round and the index's own side by side, the page's older figure looked at — it is far
+    # from the one in hand — while the other brings a newer one: that one stands. The older was put over it, the card's price for a second
+    for sina, tencent, future in (("24905", "24903", "24660"), (None, "24903", "24655"), ("24905", None, "24650")):
+        bot, w = fresh(clock)
+        hsi, told = bot.hsi, []
+        w.say(页=("24650", "24750.09"), 恒指新浪=None, 恒指腾讯=None)
+        await hsi.refresh(w.now, True)
+        for n in range(2):
+            w.on(30)
+            w.say(页=("24650", f"24750.{19 + n}"), 恒指新浪=None, 恒指腾讯=None)
+            await hsi.refresh(w.now, True)
+        assert (hsi.quote.spot, hsi.quote.spot_source) == (D("24750.20"), "etnet") and hsi.spot_error == "", (hsi.quote, hsi.spot_error)
+        w.on(30)
+        hsi.refreshed = hsi.spot_refreshed = -1e9  # (both rounds due)
+        hsi.on_quote = lambda: told.append((int(hsi.quote.spot), hsi.quote.spot_source))
+        w.say(页=(future, "24900.10"), 恒指新浪=sina, 恒指腾讯=tencent)
+        w.slow.update({"页": 0.01, "恒指新浪": 0.03, "恒指腾讯": 0.03})
+        await hsi.refresh(w.now)
+        newest = (24905, "新浪") if sina else (24903, "腾讯")
+        assert told[-1] == (int(hsi.quote.spot), hsi.quote.spot_source) == newest and hsi.quote.spot_time == w.now, (told, hsi.quote)
+        first = next(n for n, (price, _) in enumerate(told) if price > 24800)
+        assert all(price > 24800 for price, _ in told[first:]), told
+        assert hsi.quote.last == D(future) and hsi.quote.water is None and hsi.spot_error == "" and hsi.error == "", hsi.quote  # (the futures are the page's)
     # the timed feeds failing right after a far print (they are asked again half a minute later): the card stands still meanwhile, until the
     # page's own index, some seconds behind, bears it out — or is still at the old price, and Sina has not said it again for ten seconds
     for level, how in ((24938, "etnet 也是 24,938"), (24761, "")):
