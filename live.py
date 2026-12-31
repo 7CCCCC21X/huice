@@ -12192,7 +12192,7 @@ class LiveBot(core.Bot):
     def preopen_review_build(self, archive_share: Any, read_archive: Any, review: Any) -> dict | None:
         try:
             if self.preopen is not None:
-                rows, old = list(self.preopen.ledger.rows.values()), self.preopen.ledger.archived()
+                rows, old = self.preopen_sheet(), self.preopen.ledger.archived()
             else:
                 rows, old = self.preopen_file_rows(), read_archive(self.config.preopen.db)
         except Exception as error:
@@ -13223,12 +13223,29 @@ class LiveBot(core.Bot):
         bets, pending = self.preopen_part(("ev",), make)
         return [dict(b) for b in bets], [dict(p) for p in pending]
 
-    def preopen_rows_held(self) -> list[dict]:
-        """preopen_rows — within a build that already read them (preopen_range), those: one list for all its tables."""
+    def preopen_rows_held(self) -> Any:
+        """preopen_rows — within a build that already read them (preopen_range), those: one list for all its tables; the running
+        controller's as its sheet (preopen_sheet)."""
         kept = self.review_held()
         if kept is not None and "range" in kept:
             return kept["range"][0] or []
-        return self.preopen_rows()
+        if self.preopen is None:
+            return self.preopen_rows()
+        try:
+            return self.preopen_sheet()
+        except Exception:  # (as preopen_rows)
+            return []
+
+    def preopen_sheet(self) -> Any:
+        """1.155.58: the running controller's records as the review's tables are added up from them (preopen.Ledger.sheet: the sums of
+        every eight hours nothing changed in since are kept from build to build) — one a build of the review's data: its tables all
+        stand on the records as they were at one moment."""
+        kept = self.review_held()
+        if kept is None:
+            return self.preopen.ledger.sheet()
+        if "sheet" not in kept:
+            kept["sheet"] = self.preopen.ledger.sheet()
+        return kept["sheet"]
 
     def review_stamp(self) -> tuple:
         """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode's records, its archive's count, the archive's
@@ -13283,9 +13300,9 @@ class LiveBot(core.Bot):
             return None
         return warm
 
-    def preopen_range(self, what: str) -> tuple[list[dict] | None, Any]:
+    def preopen_range(self, what: str) -> tuple[Any, Any]:
         """(the pre-open mode's records, the archive's share standing for its archived ones) for a table over a range of days
-        (preopen_cards, preopen_levels): the controller's ledger, or the file while the mode is off; the share is
+        (preopen_cards, preopen_levels): the controller's ledger (its sheet: preopen_sheet), or the file while the mode is off; the share is
         preopen_review's ArchiveShare brought up to date, None when it cannot stand for the archive (then only the records
         and windows of the older days come out short, never a fill or a P&L). (None, None) when the records cannot be read."""
         from preopen import archive_share
@@ -13296,7 +13313,7 @@ class LiveBot(core.Bot):
         if kept is not None and "range" in kept:
             return kept["range"]
         try:
-            rows = list(self.preopen.ledger.rows.values()) if self.preopen is not None else self.preopen_file_rows()
+            rows = self.preopen_sheet() if self.preopen is not None else self.preopen_file_rows()
         except Exception as error:
             LOG.warning("预挂%s读取失败：%s", what, core.clean_error(error) or type(error).__name__)
             return None, None

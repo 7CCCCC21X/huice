@@ -1174,7 +1174,7 @@ async def _review_by_counts(folder):
         assert [(x["label"], x["records"], x["markets"]) for x in summary] == [("11-09 周一", 2, 2), ("11-07 周六", 1, 1), ("11-06 周五", 8, 4), ("累计", 11, 7)]
         assert [(x["name"], x["records"], x["windows"]) for x in page["cards"]] == [("BTC 15分涨跌", 10, 6), ("宇树 15分涨跌", 2, 2)]
         assert [(x["name"], x["records"]) for x in page["sides"]] == [("涨", 12), ("跌", 11)]
-        assert [(x["records"], x["filled"]) for x in page["weekly"]] == [(1, 0.0), (11, 10.0)] and list(page["daily"]["days"]) == ["2026-11-06", "2026-11-09", "2026-11-07"]
+        assert [(x["records"], x["filled"]) for x in page["weekly"]] == [(1, 0.0), (11, 10.0)] and list(page["daily"]["days"]) == ["2026-11-06", "2026-11-07", "2026-11-09"]
         share = bot.preopen_share
         assert set(share.known) == {_p.window_of(x) for x in led.rows.values()} and len(share.known) == 5, "of the windows, the working records' alone are kept"
 

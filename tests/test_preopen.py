@@ -2892,18 +2892,34 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(([x["name"] for x in lv["levels"]], lv["pnl"], lv["settled"]), (["49¢×50", "49¢×10"], 5.1, 1))
             self.assertIsNone(m.Bot.preopen_levels(bot, "2026-11-06", "2026-11-07"), "a bot without the mode: no block")
             # 1.154.26: within one build of the review page (review_scope) the review is made once — the daily summary and the
-            # analysis both ask — and each record's figures once (quote_of: four walks of every record a build); the same
-            # figures as made afresh, and nothing kept beyond the build
+            # analysis both ask — and, asked for by quote_of, each record's figures once; the same figures as made afresh, and
+            # nothing of either kept beyond the build
             rows_now = list(ctl.ledger.rows.values())
             fresh_review, fresh_bets, fresh_cards = p.review(rows_now, NOW), p.ev_bets(rows_now), p.cards_between(rows_now, "2026-11-06", "2026-11-07")
             self.assertIsNot(p.quote_of(rows_now[0]), p.quote_of(rows_now[0]))
             made, real_made = [], p.quote_made
             p.quote_made = lambda pair: made.append(pair.get("slug")) or real_made(pair)
             try:
+                # 1.155.58: the tables are added up from sums kept a shift — a record's figures made for them once, whatever is asked, and
+                # not again at the next build; those of the records listed under 最近 (the two with a fill) made for the listing alone
+                ctl.ledger.shifts.clear()
+                asked = lambda: (bot.preopen_review(), bot.preopen_cards("2026-11-06", "2026-11-07"), bot.preopen_levels("2026-11-06", "2026-11-07"),
+                                 bot.preopen_hours("2026-11-06", "2026-11-07"), bot.preopen_ev())
+                with bot.review_scope():
+                    self.assertEqual(asked()[1], fresh_cards)
+                filled = sorted(r["slug"] for r in rows_now if p.has_fill(r))
+                self.assertEqual((len(filled), sorted(made)), (2, sorted(filled * 2)), "two records with a fill: once for the sums, once for the list")
+                made.clear()
+                with bot.review_scope():
+                    self.assertEqual(asked()[1], fresh_cards)
+                self.assertEqual(sorted(made), filled, "nothing changed since: the listing alone")
+                made.clear()
                 with bot.review_scope():
                     first = bot.preopen_review()
                     self.assertIs(bot.preopen_review(), first)
+                    made.clear()
                     self.assertIs(p.quote_of(rows_now[0]), p.quote_of(rows_now[0]))
+                    self.assertEqual(made, [rows_now[0]["slug"]], "asked for twice, made once")
                     self.assertEqual((p.review(rows_now, NOW), p.ev_bets(rows_now), p.cards_between(rows_now, "2026-11-06", "2026-11-07")), (fresh_review, fresh_bets, fresh_cards))
                     with bot.review_scope():  # (one within another: the outer one's)
                         self.assertIs(bot.preopen_review(), first)
@@ -2916,9 +2932,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(p.review(off_file, NOW), fresh_review)
                     self.assertTrue(all(held[0] is ctl.ledger.rows.get(held[0]["slug"]) for held in p.QUOTES_KEPT[1].values()) and len(p.QUOTES_KEPT[1]) <= len(rows_now))
                     self.assertGreater(len(made), len(own_makes), "made afresh each time it is asked")
-                    made[:] = own_makes  # (the count below is of the controller's own records)
-                self.assertEqual((len(made), len(set(made)), set(made) <= {r["slug"] for r in rows_now}), (4, 4, True),
-                                 "each record's figures once for the whole build (the one whose orders were never sent is in no table)")
+                    made.clear()
+                    p.quote_of(rows_now[0])
+                    self.assertEqual(made, [], "still the one made at the build's beginning")
             finally:
                 p.quote_made = real_made
             self.assertTrue(p.QUOTES_KEPT is None and bot.review_kept is None and bot.preopen_review() is not first and bot.preopen_review() == first)

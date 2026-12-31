@@ -357,6 +357,7 @@ async def the_same_bodies() -> None:
                 status, _, plain = web.journal_json(query)
                 assert status == 200, (label, status)
                 web.cache.clear(); web.built.clear()
+                bot.preopen.ledger.shifts.clear()  # (1.155.58: the sums the build in one piece left are not found made — the slices make their own)
                 misses, made, ticks = getattr(bot, "review_misses", 0), web.warms[0], [0]
 
                 async def tick() -> None:
@@ -576,6 +577,7 @@ async def over_http() -> None:
             def expire(name: str = "journal.json") -> bytes:
                 kept = web.cache[name][1]
                 web.cache[name] = (time.monotonic() - 1.0, kept)
+                bot.preopen.ledger.shifts.clear()  # (1.155.58: with the sums kept there would be next to nothing left to make in slices)
                 return kept
             status, heads, fresh = await get(port, target + "?soft=1")
             assert status == 200 and "x-warming" not in heads and int(heads["x-kept-seconds"]) > 0, "kept and not due: served as it is"

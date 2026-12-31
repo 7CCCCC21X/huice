@@ -114,9 +114,10 @@ class Old:
         self.lines = {"cdate": {("BTC 5分涨跌", "2026-11-21"): Line(100, 50), ("BTC 5分涨跌", "2026-11-23"): Line(40, 20),
                                 ("英伟达 15分涨跌", "2026-11-21"): Line(7, 7), ("BTC 5分涨跌", "2026-11-14"): Line(9, 9)},
                       "ldate": {((0.47, 30.0), "2026-11-21"): Line(60, 30), ((0.47, 30.0), "2026-11-23"): Line(5, 5)}}
+        self.known = {}  # (none of them a window the working records hold too: preopen.Sheet.both)
         self.asked = []
 
-    def counted(self, r, kind, key, qs):
+    def counted(self, r, kind, key, both):
         self.asked.append((kind, key))
         line = self.lines[kind].get(key)
         if line is not None:
