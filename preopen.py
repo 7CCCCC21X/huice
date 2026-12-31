@@ -4373,8 +4373,8 @@ class Sheet:
         """The shifts there are records of, the earliest first."""
         if self.marks is not None:
             return sorted(self.marks)
-        self.lot(0)
-        return sorted(self.lots or ())
+        self.lot(0)  # (every record by its shift; the first one's own list, empty, is no shift)
+        return sorted(number for number, lot in (self.lots or {}).items() if lot)
 
     def cards(self, number: int) -> dict[tuple[str, str], CardShift]:
         """A shift's records by card."""

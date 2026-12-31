@@ -124,7 +124,7 @@ assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){i
 assert "每 60 秒" not in PAGE and "页面每 5 分钟也会自动刷新" not in PAGE and PAGE.count("页面也会自己刷新：服务器有新数据时就读") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top; 1.155.25: as it reads now)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
 assert "innerHTML" not in PAGE and "(function(){" not in PAGE.split("<script>", 2)[2][:200]
-assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count(",readJ)") == 9, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's; 1.155.19: the picked cards' table, the ninth)"
+assert PAGE.count("if(!r.ok)throw await oops(r)") - 1 + PAGE.count("await askJ(base+") == 9 and PAGE.count(",readJ)") == 1, "every read's 503 in the server's words (the count test_journal keeps; 1.155.10: readJ's; 1.155.19: the picked cards' table, the ninth)"
 for fn in ("function tallyCheck(", "function evTicks(", "function renderList(", "function seekPlan(", "function keepDetail(", "function exportNotes(",
            "function rowBtn(", "function keyBtn(", "function colorStyle(", "function keepX(", "function oidCell("):
     assert fn in PAGE, fn

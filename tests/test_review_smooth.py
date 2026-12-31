@@ -3,7 +3,8 @@
 The figures are made in well under a second now (tests/test_review_sums.py); this is how they are served:
 
   * a body made in slices keeps out of a pre-open cancel's last three seconds, not of the fifteen a build in one piece does;
-  * a request that comes in such a stretch waits it out with the body being made — it is not told to come back;
+  * a request that comes in such a stretch waits it out with the body being made — it is not told to come back; the questions made in one piece, tenths
+    of a second each (a filter's tables, a line's records, 市场涨跌统计), the same: they were refused for the fifteen seconds before every cancel;
   * the page's first read is shown the kept body whatever its age while it is of the same Beijing day, never another day's;
   * the list is kept made: a minute after a start, every ten minutes, just after midnight — never while the start is under way, in the rule
     taker's stretch, by a cancel, or beside another body being made;
@@ -62,7 +63,7 @@ class Bot:
         self.config = types.SimpleNamespace(web_control_key="", web_port=0, web_base="", web_trust_proxy=False)
         self.market = types.SimpleNamespace(now_ms=lambda: self.now)
         self.preopen = types.SimpleNamespace(cancel_soon=lambda within: self.cancel_in is not None and self.cancel_in <= within)
-        self.jobs, self.pieces, self.said, self.start_read = [], [], [], None
+        self.jobs, self.pieces, self.said, self.start_read, self.tally_ready = [], [], [], None, True
 
     def rules_clear(self, seconds):
         return self.clear
@@ -86,6 +87,24 @@ class Bot:
 
     def journal_cards(self, flt, *span):
         return {"cards": len(self.pieces)}
+
+    def journal_ev(self, flt, *span):
+        return {"ev": len(self.pieces)}
+
+    def journal_analysis(self, flt):
+        return {"analysis": len(self.pieces)}
+
+    def journal_rows(self, flt, *what):
+        return {"rows": len(self.pieces)}
+
+    def version_starts(self):
+        return []
+
+    def tally_cache_name(self, *what):
+        return "|".join(what)
+
+    def tally_payload(self, *what):
+        return {"tally": len(self.pieces), "ready": self.tally_ready}
 
     def starting_text(self):
         return self.doing
@@ -194,6 +213,58 @@ async def the_stretch() -> None:
     bot.clear, bot.hold = True, False
     await asyncio.wait_for(asyncio.wait(set(web.warming.values())), 5)
     print("the stretch ok")
+
+
+async def the_light_ones() -> None:
+    """Every other question of the page by a cancel: none refused for its fifteen seconds."""
+    way = "&way=taker"
+    for query, how in (("analysis=1" + way, "sliced"), ("rows=1&lean=1&day=today", "one piece"), ("rows=1&range=7d" + way, "one piece"), ("tally=BTC-5M&range=7d", "one piece"),
+                       ("cards=1&range=7d" + way, "one piece"), ("ev=1&range=7d" + way, "one piece")):
+        bot = Bot()
+        web = server(bot)
+        bot.cancel_in = 10_000
+        status, body, _ = await asked(web, query)
+        assert status == 200 and bot.pieces == [how], (query, status, body, bot.pieces)
+        # its last seconds: waited out, and made then
+        web.cache.clear(); web.built.clear()
+        bot.cancel_in = 2_000
+        waits = asked(web, query)
+        await asyncio.sleep(0.05)
+        assert not waits.done() and len(bot.pieces) == 1, query
+        bot.cancel_in = None
+        assert (await asyncio.wait_for(waits, 5))[0] == 200 and bot.pieces == [how] * 2, (query, bot.pieces)
+        assert (await asked(web, query))[0] == 200 and len(bot.pieces) == 2, (query, "kept")
+        # a stretch that does not end: told to come back soon — the page does, by itself
+        web.cache.clear(); web.built.clear()
+        web.WARM_HOLD_S = 0.04
+        bot.cancel_in = 2_000
+        status, body, _ = await asyncio.wait_for(asked(web, query), 5)
+        assert status == 503 and body["busy"] is True and body["soon"] is True and "撤单时间" in body["message"], (query, body)
+        # the rule taker's, which may last hours: said at once, and no word of soon
+        web.WARM_HOLD_S, bot.cancel_in, bot.clear = 5.0, None, False
+        began = time.monotonic()
+        status, body, _ = await asked(web, query)
+        assert status == 503 and body["busy"] is True and body["soon"] is False and time.monotonic() - began < 1.0, (query, body)
+        # ...one that begins while a question waits: no longer waited for
+        bot.clear, bot.cancel_in = True, 2_000
+        for task in list(web.warming.values()):
+            task.cancel()
+        await asyncio.sleep(0.01)
+        waits = asked(web, query)
+        await asyncio.sleep(0.03)
+        assert not waits.done()
+        bot.clear = False
+        assert (await asyncio.wait_for(waits, 1))[0] == 503, query
+        for task in list(web.warming.values()):
+            task.cancel()
+    # a tally not ready yet is not kept, however it was asked for
+    bot = Bot()
+    web = server(bot)
+    bot.tally_ready = False
+    assert (await asked(web, "tally=BTC-5M"))[1] == {"tally": 1, "ready": False} and (await asked(web, "tally=BTC-5M"))[1] == {"tally": 2, "ready": False}
+    bot.tally_ready = True
+    assert (await asked(web, "tally=BTC-5M"))[1]["tally"] == 3 == (await asked(web, "tally=BTC-5M"))[1]["tally"]
+    print("the light ones ok")
 
 
 async def the_kept_first() -> None:
@@ -386,6 +457,7 @@ async def in_a_browser() -> None:
 
 async def run() -> None:
     await the_stretch()
+    await the_light_ones()
     await the_kept_first()
     await kept_made()
     await the_html()

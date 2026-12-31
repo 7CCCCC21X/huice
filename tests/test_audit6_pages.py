@@ -674,7 +674,7 @@ def page_texts():
     """What the pages say, as text (the browser part checks them at work)."""
     j, c, w = m.JOURNAL_PAGE, m.CONTROL_PAGE, m.WEB_PAGE
     for name in ("loadCards", "loadEv", "loadAna", "loadDetail", "loadRows", "wkLoad", "tallyLoad"):
-        assert "fetchTimed(" in js_fn(j, name), name  # every read of the review page under a deadline
+        assert "fetchTimed(" in js_fn(j, name) or "await askJ(" in js_fn(j, name), name  # every read of the review page under a deadline (askJ, 1.155.58: fetchTimed, asked again)
     assert not re.search(r"\balert\([^)]", j) and not re.search(r"\balert\([^)]", c), "a note in the page, not alert()"
     assert c.count("toTimeString") == 0 and "getHours()" not in w, "the device's clock"
     assert "已有挂单保留。" not in c and "原策略已有的挂单保留（要撤点“撤掉本策略挂单”）；开盘前预挂会撤掉挂着的单，恢复后重新挂；规则吃单不再下单。" in c

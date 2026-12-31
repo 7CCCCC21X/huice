@@ -858,10 +858,10 @@ def page_source() -> None:
                  "if(warming)plan(300,0);",
                  "const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));",
                  "plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}",
-                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}",
+                 "if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting||e.soon?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}",
                  'addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});',
                  'addEventListener("focus",()=>{seenAt=Date.now();back()});', 'addEventListener("online",()=>back());',
-                 "if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}"):
+                 "if(load.began<hidAt&&Date.now()-hidAt>3000){load.again=true;if(load.ctl){load.ctl.gone=true;load.ctl.abort()}}return}"):
         assert want in page, want
     assert "setInterval(" not in page[page.index("async function load(){"):], "no fixed interval: the next read by what the server said"
     assert page.count('addEventListener("visibilitychange"') == 1
@@ -990,6 +990,16 @@ async def the_page() -> None:
             assert "规则吃单正在优先时段" in s["meta"] and "10 秒后自动重试" in s["meta"] and s["force"], s
             plan.update(status=200, body=None)
             await page.clock.run_for(10_100)
+            s = await settled(n + 2)
+            assert s["meta"].startswith("数据 ") and s["fails"] == 0
+            # ...a pre-open cancel's seconds (soon, 1.155.58): three
+            plan.update(status=503, body={"ok": False, "busy": True, "soon": True, "message": "开盘前预挂马上到撤单时间"})
+            n = len(asked)
+            await page.evaluate("void load()")
+            s = await settled(n + 1)
+            assert "开盘前预挂马上到撤单时间" in s["meta"] and "3 秒后自动重试" in s["meta"], s
+            plan.update(status=200, body=None)
+            await page.clock.run_for(3_100)
             s = await settled(n + 2)
             assert s["meta"].startswith("数据 ") and s["fails"] == 0
             # locked for wrong keys: read again when the lock ends, not hammered meanwhile, no key asked for

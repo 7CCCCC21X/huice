@@ -335,12 +335,12 @@ async def run():
     # instead of every one, and not at all while it is not looked at
     # (1.154.78: a busy answer marked as such — the export's alert then points to 强制刷新, tests/test_force_refresh.py)
     # (1.155.48: with every page's own words for an answer that is not the bot's — PAGE_FAILS, driven in test_start_page.py)
-    assert 'const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}' in m.JOURNAL_PAGE
+    assert 'const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.soon=!!j.soon;e.starting=!!j.starting}return e}' in m.JOURNAL_PAGE
     # (1.154.80: 周末数据's own loader the eighth — tests/test_weekend.py)
     # (1.155.10: six of them through readJ, under fetchTimed's deadline — the list's own read and the export's keep theirs)
     assert "const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};" in m.JOURNAL_PAGE
     # (1.155.19: 预挂按价格档位's picked cards' read the ninth — tests/test_level_pick.py)
-    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count(",readJ)") == 9 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
+    assert m.JOURNAL_PAGE.count("if(!r.ok)throw await oops(r)") - 1 + m.JOURNAL_PAGE.count("await askJ(base+") == 9 and m.JOURNAL_PAGE.count(",readJ)") == 1 and 'throw new Error("HTTP "+r.status)' not in m.JOURNAL_PAGE
     # (1.155.25: minutes old — said with the reason the server gave: nothing rebuilt now (kept 0), or the body's own keep)
     assert 'const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;' in m.JOURNAL_PAGE and "OLD_MS=180000" in m.JOURNAL_PAGE
     assert 'metaLine(old?Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算"):"")' in m.JOURNAL_PAGE

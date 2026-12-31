@@ -20641,7 +20641,7 @@ PAGE_FAILS = r"""// 1.155.48: this bot's own answers are taken at their word (it
 async function oops(r){let t="",j=null;try{t=await r.text();j=JSON.parse(t)}catch(e){}
   const s=r.status,own=!!j&&typeof j.message==="string"&&!("code" in j);
   if(!own&&(s===502||s===503||s===504||s===404&&t.trim()!=="not found"))return noAnswer("机器人没有应答（HTTP "+s+"）：多半是刚部署、正在重启，一般一两分钟就好");
-  const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.starting=!!j.starting}return e}
+  const e=new Error(s===503&&own?j.message:"HTTP "+s);if(own){e.said=j.message;e.busy=!!j.busy;e.soon=!!j.soon;e.starting=!!j.starting}return e}
 function noAnswer(why,off){const e=new Error(why);e.down=true;e.off=!!off;return e}
 function noNet(e){  // (fetch itself failed: no answer at all)
   throw e&&e.name==="AbortError"?e:navigator.onLine===false?noAnswer("这台设备现在没有网络",true):noAnswer("连不上机器人：多半是正在重启，也可能是这台设备的网络不通")}
@@ -22087,6 +22087,10 @@ async function fetchTimed(url,read,ms,headOnly){ms=ms||20000;const ctl=new Abort
   catch(e){throw e&&e.name==="AbortError"?new Error(Math.round(ms/1000)+" 秒没有回应"):e}
   finally{clearTimeout(timer)}}
 const readJ=async r=>{if(!r.ok)throw await oops(r);return r.json()};
+// 1.155.58: told to come back in a moment (soon: a pre-open cancel's seconds) — asked again by itself, what stands held meanwhile: a filter picked just then
+// stood at 读取失败 until the next refresh, an export had to be tapped again
+const patient=async ask=>{for(let n=0;;n++)try{return await ask()}catch(e){if(!e.soon||n>=6)throw e;await new Promise(f=>setTimeout(f,3000))}};
+const askJ=url=>patient(()=>fetchTimed(url,readJ));
 // 1.155.29 (an outside UX audit, 12-17): a part's answer read again at a refresh (按市场, 价格档位, 模型 EV, a line's records, 周末数据) that says
 // the same as the last — but when it was made — leaves what is drawn as it stands (the curve and the tables were made anew each time);
 // each part keeps its last 20 answers (one a filter, a span, a card: they piled up for as long as the page was open)
@@ -22305,7 +22309,7 @@ function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]
 // stood silently under the list's newer 已刷新 time)
 async function loadAna(){  // the daily summary and the analysis over the filter: the server's, the records the list holds being only the latest
   const fk=filterKey();if(!fk||loadAna.busy===fk)return;loadAna.busy=fk;
-  try{const j=await fetchTimed(base+"/journal.json?analysis=1&"+fk,readJ);if(fk!==filterKey())return;ana=Object.assign(j,{key:fk,ok:Date.now()})}
+  try{const j=await askJ(base+"/journal.json?analysis=1&"+fk);if(fk!==filterKey())return;ana=Object.assign(j,{key:fk,ok:Date.now()})}
   catch(e){if(fk!==filterKey())return;if(ana&&ana.key===fk&&ana.ok)ana.error=e.message||"读取失败";else ana={key:fk,error:e.message||"读取失败"}}  // a failed refresh keeps what was shown
   finally{if(loadAna.busy===fk)loadAna.busy=null}
   if(fk===filterKey())steady(()=>render(true))}  // (1.155.58: the list, the tiles and the chips are not theirs)
@@ -22414,7 +22418,7 @@ let plPick=(()=>{try{const v=JSON.parse(localStorage.getItem("jrnplpick")||"[]")
 const lvCache={},lvBusy=new Set();
 function plSet(keys){plPick=keys;try{localStorage.setItem("jrnplpick",JSON.stringify(keys))}catch(e){}market()}
 async function loadLevels(q){const at=okAt;if(lvBusy.has(q))return;lvBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=lvCache[q];same=sameData(old,d);lvCache[q]={at,data:same?old.data:d}}
+  try{const d=await askJ(base+"/journal.json?"+q),old=lvCache[q];same=sameData(old,d);lvCache[q]={at,data:same?old.data:d}}
   catch(e){lvCache[q]={at,error:e.message||"读取失败",data:(lvCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{lvBusy.delete(q);capCache(lvCache,q)}
   if(!same)steady(market)}
@@ -22452,7 +22456,7 @@ function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the use
   const d=$("dl");[...poRebate(shown),...poEvRows(shown.ev,shown.pnl)].forEach(([k,v])=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)});
   keepX(el,()=>el.replaceChildren(...(note?[note]:[]),...(d.children.length?[d]:[]),(shown.levels||[]).length?poLevels(shown.levels):$("p","small mut",few?"选中的卡这段时间预挂没有记录":"这段时间预挂没有记录"),hint(PO_LEVEL_HINT)))}
 async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=cardsCache[q];same=sameData(old,d);cardsCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=cardsCache[q];same=sameData(old,d);cardsCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){cardsCache[q]={at,error:e.message||"读取失败",data:(cardsCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{cardsBusy.delete(q);capCache(cardsCache,q)}
   if(!same)steady(market)}
@@ -22484,7 +22488,7 @@ function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模�
 function evRetry(q){const b=$("button","lnk","重试");b.type="button";b.addEventListener("click",()=>{b.disabled=true;b.textContent="重试中…";loadEv(q)});return b}
 function evStale(c,q){const p=$("p","small bad evnote","这个区间这次没读到（"+c.error+"），下面是 "+(c.ok?clock(c.ok):"上一次")+" 读到的");p.append(evRetry(q));return p}
 async function loadEv(q){const at=okAt;if(evBusy.has(q))return;evBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=evCache[q];same=sameData(old,d);evCache[q]={at,ok:Date.now(),data:same?old.data:d}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=evCache[q];same=sameData(old,d);evCache[q]={at,ok:Date.now(),data:same?old.data:d}}  // (1.155.10: fetchTimed)
   catch(e){const old=evCache[q]||{};evCache[q]={at,ok:old.ok||0,error:e.message||"读取失败",data:old.data}}  // a failed re-read keeps what was shown, and when it was read
   finally{evBusy.delete(q);capCache(evCache,q)}
   if(!same)steady(curve)}
@@ -22622,7 +22626,7 @@ function recTable(ts,g){  // one compact table of records (1.114.1): in groups b
       if(open){const d=$("tr","det"),td=$("td","wrap"),box=$("div","dwrap");td.colSpan=10;box.append(detailBox(t));td.append(box);d.append(td);tb.append(d)}})});
   tb.append(sumRow("合计",stat(ts),"all"));w.append(tb);return w}
 async function loadRows(q){const at=okAt;if(rowsBusy.has(q))return;rowsBusy.add(q);  // a panel's records, as the page stood (at): read again once it refreshes
-  let same=false;try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
+  let same=false;try{const d=await askJ(base+"/journal.json?"+q),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
   catch(e){rowsCache[q]={at,error:e.message||"读取失败",rows:(rowsCache[q]||{}).rows}}  // a failed re-read keeps what was shown
   finally{rowsBusy.delete(q);capCache(rowsCache,q)}
   if(!same)steady(summary)}
@@ -22928,10 +22932,11 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   if(t0&&t0.mismatch)sub.append(" · ",$("span","bad sg","结果不一致 "+t0.mismatch));if(t0&&t0.local)sub.append(" · ",$("span","warn sg","待确认 "+t0.local));
   const sum=k=>parts.reduce((a,p)=>a+(Number(p[k])||0),0),po=P&&P.total,held=V&&po&&(po.open||po.resting)?"模拟另计 持仓 "+po.open+" · 挂单中 "+po.resting:"";
   const hold=several?V.parts.filter(p=>p.open||p.resting).map(p=>p.name+" "+[p.open?"持仓 "+p.open:"",p.resting?"挂单 "+p.resting:""].filter(Boolean).join("、")).join(" · "):"";
-  el.replaceChildren(recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
+  const now=[recent("今天",p=>p.today),recent("近 7 天",p=>p.week),
     tile("累计"+tag,money(s.pnl),tone(s.pnl),sub,split(p=>p.total),reb(s),V?paper(po):""),
     tile("进行中"+tag,"持仓 "+sum("open"),"","成本 "+usd(sum("open_cost"))+(mt&&mt.marked?" · 浮动 "+money(mt.unrealized)+"（"+(several?"原策略 ":"")+mt.marked+" 笔有报价）":"")
-      +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held))}
+      +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held)];
+  place(el,now.map((x,i)=>{const was=el.children[i];return was&&was.isEqualNode(x)?was:x}))}  // (1.155.58: one that says the same stands)
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -23010,12 +23015,17 @@ function heading(){const name=data.live?"交易复盘":"模拟交易复盘";docu
 const HOLDS=!!(window.CSS&&CSS.supports&&CSS.supports("overflow-anchor","auto"));
 function inView(){const at=[];for(let e=document.querySelector(".wrap"),go=true;go&&at.length<14;){go=false;
   for(const c of e.children){const r=c.getBoundingClientRect();if(r.height&&r.bottom>0){at.unshift([c,r.top]);e=c;go=r.top<0&&c.childElementCount>0;break}}}return at}
-// (tapped: gives what was tapped — that keeps its place, in every browser alike, the browser's own holding off meanwhile: it may hold what stands below)
-function steady(fn,tapped){if(!tapped&&((steady.off===undefined?HOLDS:steady.off)||scrollY<=0))return fn();
-  const top=e=>e&&e.isConnected?e.getBoundingClientRect().top:null,seen=e=>{const r=e&&e.getBoundingClientRect();return r&&r.bottom>0&&r.top<innerHeight?r.top:null};  // (tapped by a script, out of sight: nothing to keep)
-  const root=document.documentElement,was=tapped?seen(tapped()):inView();if(tapped)root.classList.add("still");
-  try{return fn()}finally{let d=0;if(tapped){const now=top(tapped());if(was!==null&&now!==null)d=now-was}else{const w=was.find(x=>x[0].isConnected);if(w)d=top(w[0])-w[1]}
-    if(Math.abs(d)>=1)scrollBy({top:d,behavior:"instant"});if(tapped)requestAnimationFrame(()=>requestAnimationFrame(()=>root.classList.remove("still")))}}
+// (tapped: gives what was tapped — that keeps its place, in every browser alike, the browser's own holding off meanwhile: it may hold what stands
+// below. And as long as the page has not been moved since, what comes for it — the filter's tables, a record — is drawn around it too)
+function steady(fn,tapped){const root=document.documentElement,top=e=>e&&e.isConnected?e.getBoundingClientRect().top:null;
+  const seen=e=>{const r=e&&e.getBoundingClientRect();return r&&r.bottom>0&&r.top<innerHeight?r.top:null};  // (tapped by a script, out of sight: nothing to keep)
+  if(tapped)steady.tap={of:tapped,y:scrollY};else if(steady.tap&&Math.abs(scrollY-steady.tap.y)<1)tapped=steady.tap.of;
+  let was=tapped?seen(tapped()):null;
+  if(was!==null)root.classList.add("still");
+  else{tapped=null;if((steady.off===undefined?HOLDS&&!root.classList.contains("still"):steady.off)||scrollY<=0)return fn();was=inView()}
+  try{return fn()}finally{let d=0;if(tapped){const now=top(tapped());if(now!==null)d=now-was}else{const w=was.find(x=>x[0].isConnected);if(w)d=top(w[0])-w[1]}
+    if(Math.abs(d)>=1)scrollBy({top:d,behavior:"instant"});
+    if(tapped){steady.tap.y=scrollY;const n=steady.n=(steady.n||0)+1;requestAnimationFrame(()=>requestAnimationFrame(()=>{if(steady.n===n)root.classList.remove("still")}))}}}
 const railed=fn=>steady(fn,()=>document.getElementById("filters"));  // (a chip's tap)
 // ...and the page's own read is not drawn under a moving finger, nor while the page still glides: once it has rested a moment, three seconds
 // at the most (刷新 asked for meanwhile: at once)
@@ -23102,7 +23112,7 @@ function lastKeep(){try{const el=document.getElementById("tiles");if(data)localS
     if(!keyKeep())return lastDrop();if(!load.txt||!okAt||allLoaded||dead||load.keyBad||load.txt.length>LAST_MAX||lastKeep.txt===load.txt)return;
     sessionStorage.setItem(LAST,JSON.stringify([pageMark(),okAt])+"\n"+load.txt);lastKeep.txt=load.txt}catch(e){lastDrop()}}
 function lastShow(){let s=null;try{s=sessionStorage.getItem(LAST)}catch(e){}if(!s||linkSeek)return;if(!keyKeep())return lastDrop();
-  const cut=s.indexOf("\n");try{const [mark,at]=JSON.parse(s.slice(0,cut)),now=Date.now();if(mark!==pageMark()||at>now||now-at>LAST_MS||bjDay(at)!==bjDay(now))return lastDrop();
+  const cut=s.indexOf("\n");try{const [mark,at]=JSON.parse(s.slice(0,cut)),now=Date.now();if(mark!==pageMark()||at>now||now-at>LAST_MS||bjDay(at)!==bjDay(now)||at<=Number(localStorage.getItem("jrnout")))return lastDrop();
     data=JSON.parse(s.slice(cut+1));keptAt=at;prepSearch(data.trades);colorStyle(data.color_style);document.getElementById("meta").replaceChildren(...metaLine(""));busyMark();render()}
   catch(e){data=null;keptAt=0;DRAWN.clear();lastDrop();document.getElementById("meta").replaceChildren("加载中…")}}
 function two(n){return String(n).padStart(2,"0")}
@@ -23161,8 +23171,8 @@ function plan(ms,fresh){const day=864e5-(Date.now()+288e5)%864e5+2500;  // 1.155
   clearTimeout(nextT);freshAt=Date.now()+(fresh==null?ms:fresh);  // freshAt: from when a read can bring something new
   nextT=setTimeout(()=>{nextT=0;if(document.visibilityState!=="hidden")load()},ms)}
 function back(now){if(dead||load.keyBad||document.visibilityState==="hidden")return;
-  if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew
-    if(load.ctl&&load.began<hidAt&&Date.now()-hidAt>3000){load.ctl.gone=true;load.again=true;load.ctl.abort()}return}
+  if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew (its answer being drawn: read anew after it)
+    if(load.began<hidAt&&Date.now()-hidAt>3000){load.again=true;if(load.ctl){load.ctl.gone=true;load.ctl.abort()}}return}
   if(now||fails||Date.now()>=freshAt)load()}
 function busyMark(){const m=document.getElementById("meta");if(!m||!m.append||document.getElementById("metabusy"))return;
   const s=$("span","mut","更新中…");s.id="metabusy";(m.querySelector(".mw")||m).append(s)}
@@ -23199,11 +23209,12 @@ async function load(){  // the list: light rows, the open trades and the last fe
     if(old)showForce();  // 1.155.3: offered when what is shown is minutes old (the line says so), or a read failed — the one 刷新 otherwise
     // (1.155.25: the next read — at once while the new figures are made; else when this body's time is up, see plan above)
     same=data.server_ms&&data.server_ms===lastMs?same+1:0;lastMs=data.server_ms||0;
+    const seek=seekPlan();
+    await drawBody(repeat);  // (1.155.58: ...planned once it is drawn: the draw goes in parts, and a read due meanwhile found this one busy — it was lost, and every one after it)
     if(warming)plan(300,0);
     else{const fresh=Math.min(SLOW_MS,Math.max(FLOOR_MS,(isFinite(kept)?kept:60)*1000+1500));
       plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}
-    const seek=seekPlan();
-    await drawBody(repeat);if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
+    if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
     if(tallyOpen&&tallyLoad.bad)tallyLoad(0,true);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek);
     load.txt=txt}  // (drawn: the next read that says the same is a repeat — a draw that failed is not, it is tried again)
@@ -23211,7 +23222,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
     // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
-    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
+    let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting||e.soon?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
     document.getElementById("meta").replaceChildren($("span",e.starting?"warn":"bad",(e.starting?"⏳ ":"⚠️ 读取失败：")+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+downFor(e)+
       (hms?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
@@ -23223,7 +23234,7 @@ function expDone(a){if(a.dataset.wait)return;clearTimeout(a.expT);delete a.datas
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{if(!ctlKey()&&!keepTrust.dev)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
   if(a.dataset.busy||a.dataset.wait)return;a.dataset.wait="1";  // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
-  try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
+  try{const u=URL.createObjectURL(await patient(()=>fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true)));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
   catch(err){delete a.dataset.busy;toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
     if(err.busy)showForce()}finally{delete a.dataset.wait;expDone(a)}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
@@ -23384,7 +23395,7 @@ function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{}
   document.getElementById("tallysum").textContent=j.name+" 涨 "+c.up+" · 跌 "+c.down+(c.flat?" · 平 "+c.flat:"")}
 async function tallyLoad(tries,quiet){tallyLoad.bad=false;const my=++tallySeq,el=document.getElementById("tally");if(!tries&&!quiet){if(el.querySelector(".tdots")){document.getElementById("tallysum").textContent="读取中…";hold("tally",true)}else el.replaceChildren($("p","small mut","读取中…"))}
   const q=tallyRng?"&range="+tallyRng:"&from="+tallyFrom+"&to="+tallyTo;
-  try{const j=await fetchTimed(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,readJ);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
+  try{const j=await askJ(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
     const sel=document.getElementById("tcard");if(!sel.options.length)(j.cards||[]).forEach(c=>{const o=document.createElement("option");o.value=c.key;o.textContent=c.name;sel.append(o)});
     if(j.key!==tallyKey||j.from!==(tallyLast||{}).from||j.to!==(tallyLast||{}).to)tallyDay="";
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
@@ -23400,7 +23411,7 @@ try{wkOpen=localStorage.getItem("jrnwk")==="1";const m=localStorage.getItem("jrn
   if(m==="preopen"||m==="sim"||m==="both"){wkMode=m;wkModeSet=true}if(c==="crypto"||c==="all")wkScope=c}catch(e){}
 function wkQuery(){return ["weekend=1",...(wkSince?["since="+wkSince]:wkSpan?["span="+wkSpan]:["from="+wkFrom,"to="+(wkTo||wkFrom)]),"scope="+wkScope].join("&")}
 async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);let same=false;
-  try{const d=await fetchTimed(base+"/journal.json?"+q,readJ),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
+  try{const d=await askJ(base+"/journal.json?"+q),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){wkCache[q]={at,error:e.message||"读取失败",data:(wkCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{wkBusy.delete(q);capCache(wkCache,q)}
   if(!same)steady(wkView)}
@@ -23857,7 +23868,7 @@ try{if(!key&&localStorage.getItem("ctldev")==="1"){$("keycard").classList.add("k
 async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;
   const done=await askAct({action:all?"devices_forget":"device_forget"},all?"记住过口令的设备（现在 "+n+" 台"+(device?"，包括这台":"")+"）都要重新输入口令。机器人照常运行，不受影响。\n如果口令已经被别人知道，光退出不够：要在 Railway 把 WEB_CONTROL_KEY 换成新的。"
     :"这台设备再打开控制台和复盘页，都要重新输入口令。机器人照常运行，不受影响。",{title:t+"？",ok:"退出",label:t});
-  if(done)try{sessionStorage.removeItem("jrnlast")}catch(e){}return done}  // (what 复盘页 kept for this tab, 1.155.58)
+  if(done)try{sessionStorage.removeItem("jrnlast");localStorage.setItem("jrnout",Date.now())}catch(e){}return done}  // (what 复盘页 kept for this tab, 1.155.58; the other tabs': by the time)
 let keyBad=false;  // the poll stops re-sending a key the server refused: five tries lock the client out for ten minutes
 function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
 $("remember").addEventListener("change",keep);$("key").addEventListener("change",()=>commitKey());
@@ -25024,7 +25035,9 @@ class WebServer:
     # held the cancels that must land before the window starts
     PREOPEN_CLEAR_MS = 15_000
     # 1.155.58 (the owner, 12-31: "打开复盘页面 感觉不流畅"): ...for a build in one piece. One whose figures are made in slices holds the loop for a tenth
-    # of a second at the most: it keeps out of this much — of every five minutes the fifteen seconds were three times what it needs
+    # of a second at the most: it keeps out of this much — of every five minutes the fifteen seconds were three times what it needs. And what is
+    # made in tenths of a second altogether (planned: a line's records, 市场涨跌统计, 按市场 and 模型 EV of a filter) the same: a market tapped in those
+    # fifteen seconds stood at 按筛选读取失败 until the page's next refresh
     PREOPEN_SLICED_MS = 3_000
     PREOPEN_BUSY_TEXT = ("开盘前预挂马上到撤单时间（开场前十几秒），复盘数据这几秒不重算，免得撤单被拖慢；十几秒后自动恢复，"
                          "急着看就稍后再点“强制刷新”")
@@ -25166,7 +25179,12 @@ class WebServer:
             plan: dict = {}
             self.journal_json(query, plan)
             name, parts = plan.get("name"), plan.get("parts")
-            if not name or not parts or not self.due(name) or self.taker_first():
+            if not name or not self.due(name) or self.taker_first():
+                return
+            until = time.monotonic() + self.WARM_HOLD_S
+            if not parts:  # (made by the route in one piece, tenths of a second: when the cancel's stretch is over)
+                while self.busy_seen() and time.monotonic() < until and not self.taker_first():
+                    await asyncio.sleep(self.WARM_POLL_S)
                 return
             task = self.warming.get(name)
             if task is None:
@@ -25179,7 +25197,6 @@ class WebServer:
                 # slice at a time; the page shows that and reads again (cached: WEB_KEPT_FIRST; the answer's X-Warming)
                 WEB_KEPT_FIRST.set(name)
                 return
-            until = time.monotonic() + self.WARM_HOLD_S
             while not task.done() and not (self.busy_seen() and (time.monotonic() >= until or self.taker_first())):
                 await asyncio.wait({task}, timeout=self.WARM_POLL_S)
         except Exception as error:
@@ -25326,7 +25343,7 @@ class WebServer:
 
     def busy(self, sliced: bool = False) -> bool:
         """Whether a heavy body (HEAVY) is not to be built now: the rule taker goes first (taker_first), or the pre-open mode has a cancel
-        due — ``sliced`` (1.155.58): a body made in slices, which keeps out of that cancel's last seconds alone (PREOPEN_SLICED_MS)."""
+        due — ``sliced`` (1.155.58): a body made in slices, or a light one (planned), which keeps out of that cancel's last seconds alone (PREOPEN_SLICED_MS)."""
         return self.taker_first() or self.preopen_soon(self.PREOPEN_SLICED_MS if sliced else self.PREOPEN_CLEAR_MS)
 
     def taker_first(self) -> bool:
@@ -25384,7 +25401,7 @@ class WebServer:
         if WEB_FORCE.get() and self.priority():
             LOG.info("强制刷新：规则吃单的优先时段里重算了 %s，占了 %.1f 秒", name, time.perf_counter() - began)
 
-    def cached(self, name: str, build: Any, ready: Any = None) -> bytes:
+    def cached(self, name: str, build: Any, ready: Any = None, light: bool = False) -> bytes:
         entry = self.cache.get(name)
         now = time.monotonic()
         heavy = name.partition("?")[0] in self.HEAVY
@@ -25397,7 +25414,7 @@ class WebServer:
             # (1.155.25: ...or its warm-up is under way and waiting such a stretch out — warm_for let this request go on; were
             # the stretch over this very moment, the build here, in one piece, would be the seconds the slices are there to spare)
             warming = ready is None and (task := (self.__dict__.get("warming") or {}).get(name)) is not None and not task.done()
-            if heavy and (warming or self.busy(ready is not None)):
+            if heavy and (warming or self.busy(ready is not None or light)):
                 if entry is None or WEB_FORCE.get():  # (forced, and the taker's own seconds: said, not the old one served unasked)
                     raise WebBusy(self.busy_text())
                 if review:
@@ -25642,7 +25659,7 @@ class WebServer:
                 try:
                     return self.heavy(parts[2], query)
                 except WebBusy as busy:  # 1.154.26: the rule taker goes first — nothing built now (cached)
-                    return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "busy": True, "message": str(busy)})
+                    return 503, "application/json; charset=utf-8", self.json_body({"ok": False, "busy": True, "soon": str(busy) == self.PREOPEN_BUSY_TEXT, "message": str(busy)})
             if parts[2] == "why.json":  # the cards' "为什么挂 / 不挂单": an account's orders, keyed as the review data is (handle)
                 return 200, "application/json; charset=utf-8", self.cached(
                     "why.json", lambda: self.json_body(self.bot.why_payload()))
@@ -25680,11 +25697,11 @@ class WebServer:
 
     def planned(self, plan: dict | None, name: str, parts: list[tuple], build: Any) -> bytes:
         """cached(name, build) — or, asked for the plan alone (journal_json's ``plan``), nothing built: the body's name and the
-        heavy parts of it a stepped build makes ahead (Bot.review_warm) written into it."""
+        heavy parts of it a stepped build makes ahead (Bot.review_warm) written into it. Without any it is light: tenths of a second in one piece."""
         if plan is not None:
             plan.update(name=name, parts=parts, build=build)
             return b""
-        return self.cached(name, build)
+        return self.cached(name, build, light=not parts)
 
     def journal_json(self, query: str, plan: dict | None = None) -> tuple[int, str, bytes]:
         """journal.json: the review page's list (light rows: the open trades and the last JOURNAL_HISTORY finished
@@ -25696,9 +25713,9 @@ class WebServer:
         flag = lambda key: (params.get(key) or [""])[0].strip().lower() not in {"", "0", "false", "off", "no"}
         ctype = "application/json; charset=utf-8"
         tid = (params.get("id") or [""])[0]
-        # (1.155.25: ``plan`` — nothing is built: the body's name in the cache and its heavy parts, for warm_for; the answers
-        # that have none — one record, 市场涨跌统计, a filter's analysis, a line's records — leave it empty)
-        if plan is not None and (tid or (params.get("tally") or [""])[0].strip() or flag("analysis") or flag("rows")):
+        # (1.155.25: ``plan`` — nothing is built: the body's name in the cache and its heavy parts, for warm_for; one record leaves it empty.
+        # 1.155.58: 市场涨跌统计, a line's records and a filter's tables have no such parts, and say so: they are waited for all the same)
+        if plan is not None and tid:
             return 200, ctype, b""
         if tid:
             row = self.bot.journal_trade(tid)
@@ -25717,7 +25734,7 @@ class WebServer:
             def build() -> bytes:
                 got["payload"] = payload = self.bot.tally_payload(arg("tally"), arg("from"), arg("to"), arg("range"))
                 return self.json_body(payload)
-            body = self.cached(name, build)
+            body = self.planned(plan, name, [], build)
             if "payload" in got and not got["payload"].get("ready"):
                 self.cache.pop(name, None)
                 self.built.pop(name, None)
@@ -25726,7 +25743,7 @@ class WebServer:
         if flag("analysis"):  # the daily summary and the analysis over the page's filter (1.107.0)
             flt = self.filter_of(params)
             name = "journal.json?analysis" + "".join(f"&{k}={v}" for k, v in sorted(flt.items()))
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_analysis(flt)))
+            return 200, ctype, self.planned(plan, name, [("review",)], lambda: self.json_body(self.bot.journal_analysis(flt)))
         arg = lambda key: (params.get(key) or [""])[0].strip()[:10]
         since = (params.get("since") or [""])[0].strip()[:16]  # 1.154.70: from a version's first run (ms), to the minute
         week = journal_week(arg("week"))  # 1.154.80: 按市场 / 模型 EV / a line's records over the weekend's alone, or the weekdays'
@@ -25770,7 +25787,7 @@ class WebServer:
                                                         self.bot.version_starts())
             name = ("journal.json?rows&day=" + day + (f"&from={first}&to={last}" if ranged else "") + (f"&since={since_ms}" if since_ms else "")
                     + ("&lean=1" if lean else "") + (f"&week={week}" if week else "") + "".join(f"&{k}={v}" for k, v in sorted(flt.items())))
-            return 200, ctype, self.cached(name, lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
+            return 200, ctype, self.planned(plan, name, [], lambda: self.json_body(self.bot.journal_rows(flt, day, lean, *((first, last) if ranged else (None, None)), week, since_ms)))
         full, everything = flag("full"), flag("all")
         name = "journal.json" + ("?full" if full else "?all" if everything else "")
         return 200, ctype, self.planned(plan, name, [("review",), ("today",), ("ev",), ("model",), ("sides",)], lambda: self.json_body(

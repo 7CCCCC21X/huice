@@ -278,12 +278,14 @@ async def the_pages() -> None:
             await gone.close()
 
             # --- signed out: asked first, then every tab wants the key
+            await page.evaluate("sessionStorage.setItem('jrnlast','[]')")  # (what the review page kept for this tab)
             await page.click("#keyout")
             await page.wait_for_selector(".dlg")
             assert "都要重新输入口令" in await page.inner_text(".dlg")
             await page.click(".dlg button.pri")
             await page.wait_for_selector("body.locked #key", state="visible")
             assert not await page.is_visible("#keyout") and "这台设备已退出" in await page.inner_text("#toast")
+            assert await page.evaluate("[sessionStorage.getItem('jrnlast'),Math.abs(Date.now()-Number(localStorage.getItem('jrnout')))<20000]") == [None, True]
             await other.evaluate("load(true)")
             await other.wait_for_selector("body.locked #key", state="visible")
             await review.evaluate("void load()")
