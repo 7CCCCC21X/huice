@@ -4142,6 +4142,9 @@ class LiveBot(core.Bot):
             self.live_fee_more(trade, now_ms)
             return
         bought, avg = float(trade.get("shares") or 0), float(trade["avg"])
+        read = trade.get("cost_read") if isinstance(trade.get("cost_read"), dict) else {}
+        if read.get("fee") is not None and abs(float(read.get("shares") or 0) - bought) < 1e-6:
+            return  # 1.155.57: what Predict took of every one of these shares is known, and it is nothing (live_true_cost)
         cut = bought * core.taker_fee(avg, int((st.get("want") or {}).get("fee_bps") or 0)) / avg if avg > 0 else 0.0
         if bought <= 1e-9 or not 1e-9 < cut < bought:
             return
@@ -4187,7 +4190,8 @@ class LiveBot(core.Bot):
         (a loss −$25.44 for −$25.00). Held = bought − the fee's shares at that average, the cost the average × the shares bought.
         Shares a positions trim cut are the holding's own figure: never taken again."""
         calc, st = trade.get("fee_calc"), trade.get("live")
-        if not isinstance(calc, dict) or not isinstance(st, dict) or trade.get("maker") or trade.get("avg") is None:
+        if (not isinstance(calc, dict) or not isinstance(st, dict) or trade.get("maker") or trade.get("avg") is None
+                or (trade.get("cost_read") or {}).get("fee") is not None):  # (1.155.57: read from its matches, not computed: live_true_cost)
             return
         avg, was = float(trade["avg"]), float(calc.get("avg") or 0)
         if avg <= 0 or abs(avg - was) < 1e-9:
@@ -4208,12 +4212,24 @@ class LiveBot(core.Bot):
     def live_cost_hash(trade: dict) -> str:
         """1.155.50: the hash of a taker's order that is over and whose fills are still costed at its limit (cost_confirmed False:
         live_apply) — what its match events are asked by (live_cost_round); "" for any other record. Not one whose shares were
-        booked from the account's holding (live_from_holding: net of the fee, costed at the position's own average)."""
+        booked from the account's holding (live_from_holding: net of the fee, costed at the position's own average). 1.155.57: nor one
+        costed by them already — but for those whose fee they were not asked for then (live_fee_unread)."""
         st = trade.get("live")
-        if (trade.get("cost_confirmed") is not False or trade.get("maker") or not isinstance(st, dict) or st.get("state") != "done"
+        if ((trade.get("cost_confirmed") is not False and not LiveBot.live_fee_unread(trade)) or trade.get("maker") or not isinstance(st, dict) or st.get("state") != "done"
                 or float(trade.get("shares") or 0) <= 1e-9 or not st.get("hash") or LiveBot.live_from_holding(trade)):
             return ""
         return str(st["hash"]).lower()
+
+    @staticmethod
+    def live_fee_unread(trade: dict) -> bool:
+        """1.155.57 (an outside audit, 12-30: P1-08): a taker's fills costed by their matches (live_true_cost, 1.155.50–56) at the very price
+        its order was signed at, with nothing kept of the fee they state: a maker's fill costs that, and Predict takes no fee of it —
+        booked with the taker's all the same. Asked for once more. A fill below it took the book: its fee was cut as stated."""
+        read, want = trade.get("cost_read"), (trade.get("live") or {}).get("want") or {}
+        if not isinstance(read, dict) or "fee" in read or trade.get("avg") is None:
+            return False
+        avg, limit = float(trade["avg"]), float(want.get("limit") or want.get("cap") or 1)
+        return avg > limit - 0.0101 and avg >= tick_price(to_wei(limit)) / WEI - 1e-6  # (signed on the cent under it)
 
     def live_true_cost(self, trade: dict, got: int, spent: int, taken: int | None, now_ms: int) -> bool:
         """1.155.50 (the walk-through of 12-24, item 7): a taker's fills costed at the prices they were bought at — ``got`` shares for
@@ -4224,6 +4240,9 @@ class LiveBot(core.Bot):
         The fee's shares are taken off here, exactly, unless a positions check has cut the record already (live_late_fills (b): the
         outcome's shortfall spread over its records — right in all, not each) — with both sides of a market bought, each short by
         its own fee, that check took the one's shortfall for shares merged with the other's, and the fee stayed in the records.
+        1.155.57 (an outside audit, 12-30: P1-08): and as stated where that is nothing — an order that stood on the book, sold into: a
+        maker's fill, no fee. The formula's 2 % was cut all the same, at the settlement or left from one before this read: 100 bought at
+        50¢ and won, 98 paid out. What the matches say of the fee is kept (``cost_read``: fee, of how many shares; None: not stated).
         What changed is kept on the record (``cost_read``) — not among its order's events: their latest is when the record last
         changed (core.trade_updated), by which the positions check picks the orders ended lately, and the page sorts."""
         st, want = trade["live"], trade["live"].get("want") or {}
@@ -4235,11 +4254,12 @@ class LiveBot(core.Bot):
         if not 0 < avg <= limit + 0.0005:
             return False
         bps, was, cost, booked = int(want.get("fee_bps") or 0), float(trade.get("avg") or limit), float(trade["price"]) * held, self.live_settled_pnl(trade)
-        fee = core.taker_fee(avg, bps)
+        stated = bought * taken / got if taken is not None and taken < got else None  # (on the record's own scale: the order is signed in whole hundredths)
+        fee = core.taker_fee(avg, bps) if stated is None else avg * stated / bought
         trade.update(avg=avg, fee=fee, price=avg + fee, slip=avg - float(trade.get("best", avg)), cost_confirmed=True)
         calc = trade.get("fee_calc") if isinstance(trade.get("fee_calc"), dict) else None
-        off = (bought * taken / got if taken is not None else bought * fee / avg if calc else 0.0)  # (on the record's own scale: the order is signed in whole hundredths)
-        if (cut <= 1e-9 or (calc and abs(float(calc.get("cut") or 0) - cut) < 1e-5)) and 1e-9 < off < bought:
+        off = stated if stated is not None else bought * fee / avg if calc else 0.0
+        if (cut <= 1e-9 or (calc and abs(float(calc.get("cut") or 0) - cut) < 1e-5)) and (1e-9 < off < bought or (stated is not None and cut > 1e-9)):
             held = round(bought - off, 6)
             cut = round(bought - held, 6)
             trade.update(shares=held, fee_shares=cut)
@@ -4248,7 +4268,8 @@ class LiveBot(core.Bot):
             self.live_trim_afresh(trade)
         if cut > 1e-9:
             trade["price"] = avg * bought / held  # (unrounded, as live_fee_trim's: price × shares is the money spent)
-        trade["cost_read"] = {"at": now_ms, "avg_was": was, "cost_was": round(cost, 6)}
+        trade["cost_read"] = {"avg_was": was, "cost_was": round(cost, 6), **(trade.get("cost_read") or {}),  # (read again: what it stood at before the first)
+                              "at": now_ms, "shares": bought, "fee": None if stated is None else round(stated, 6)}
         if booked is not None:
             # Never a loss of today's (live_note_late). A real price is at the limit or under it, so all that can fall is a winner settled
             # before 1.154.82, paid out on the shares bought, the fee's among them (100 @ 50¢, 98 held: +$49, really +$48) — history. Counted
@@ -4268,12 +4289,13 @@ class LiveBot(core.Bot):
             return
         due, open_n, apart_n = [], 0, 0
         for tid, t in self.sim_trades().items():
-            if t.get("cost_confirmed") is False and (digest := self.live_cost_hash(t)):
-                open_n += 1
+            first = t.get("cost_confirmed") is False  # (1.155.57: the others are asked for their fee alone, costed already — not among those counted)
+            if (first or t.get("cost_read")) and (digest := self.live_cost_hash(t)):
+                open_n += first
                 (tries, again), opened = self.live_cost_waits.get(digest, (0, 0)), int(t.get("opened") or 0)
                 if again <= now_ms:
                     due.append((opened, tid, digest))
-                apart_n += tries > 0 and now_ms - opened >= self.LIVE_COST_OLD_MS
+                apart_n += first and tries > 0 and now_ms - opened >= self.LIVE_COST_OLD_MS
         self.live_cost_open_n, self.live_cost_apart_n = open_n, apart_n
         self.live_cost_next_ms = now_ms + (self.LIVE_COST_EVERY_MS if len(due) > self.LIVE_COST_BATCH else self.LIVE_COST_LOOK_MS)
         told = self.store.get(self.LIVE_COST_KEY)
@@ -4288,6 +4310,12 @@ class LiveBot(core.Bot):
                                  + (f"复盘页的累计盈亏因此{'多' if change > 0 else '少'}了 {money(abs(change)).lstrip('+')}（" if abs(change) >= 0.005 else "复盘页的累计盈亏合计不变（各笔有增有减，")
                                  + "算在各笔自己的日子里，不算今天的盈亏）。以后的吃单成交后一两分钟内自动改准。",
                                  key="live:cost")
+        elif not due and int(told.get("free") or 0) > int(told.get("free_told") or 0):  # 1.155.57 (live_fee_unread): history made right, said once
+            n, change = int(told["free"]) - int(told.get("free_told") or 0), float(told.get("free_pnl") or 0)
+            self.store.put(self.LIVE_COST_KEY, {**told, "free_told": int(told["free"]), "free_pnl": 0.0})
+            if change >= 0.005:
+                self.live_notify(f"ℹ️ 过去 {n:,} 笔吃单是挂在盘口上等到的成交：Predict 没收手续费，以前却按吃单扣了份数。已经改准，复盘页的累计盈亏因此多了 {money(change).lstrip('+')}"
+                                 "（算在各笔自己的日子里）。", key="live:cost-free")
         if due:
             batch = [(tid, digest) for _, tid, digest in sorted(due)[-self.LIVE_COST_BATCH:]]  # (after a start the records stand in the store's order)
             self.live_cost_task = asyncio.create_task(self.live_cost_round(batch), name="live-cost")
@@ -4305,12 +4333,13 @@ class LiveBot(core.Bot):
             return
         self.live_cost_error = ""
         now_ms, trades = self.market.now_ms(), self.sim_trades()
-        less, pnl, done, fees = 0.0, 0.0, 0, 0
+        less, pnl, done, fees, free, free_pnl = 0.0, 0.0, 0, 0, 0, 0.0
         for tid, digest in batch:
             trade = trades.get(tid)
             if trade is None or self.live_cost_hash(trade) != digest:
                 continue  # (moved, removed or costed while the read was on its way)
             cost, booked, cut = float(trade["price"]) * float(trade["shares"]), self.live_settled_pnl(trade), float(trade.get("fee_shares") or 0)
+            first = trade.get("cost_confirmed") is False
             try:
                 fits = self.live_true_cost(trade, *legacy_fills(events, digest), now_ms)
             except core.RemoteError as error:
@@ -4321,17 +4350,21 @@ class LiveBot(core.Bot):
                 continue
             self.live_cost_waits.pop(digest, None)
             self.live_save(tid, trade)
-            done += 1
+            done += first
             less += cost - float(trade["price"]) * float(trade["shares"])
             if booked is not None:
-                pnl += self.live_settled_pnl(trade) - booked
-                fees += cut <= 1e-9 < float(trade.get("fee_shares") or 0)
+                change = self.live_settled_pnl(trade) - booked
+                pnl += change
+                fees += first and cut <= 1e-9 < float(trade.get("fee_shares") or 0)
+                if not first and float(trade.get("fee_shares") or 0) <= 1e-9 < cut:
+                    free, free_pnl = free + 1, free_pnl + change
         self.live_cost_open_n = max(self.live_cost_open_n - done, 0)
-        if done:
+        if done or free:
             kept = self.store.get(self.LIVE_COST_KEY)
             kept = kept if isinstance(kept, dict) else {"told": True}
             self.store.put(self.LIVE_COST_KEY, {**kept, "n": int(kept.get("n") or 0) + done, "less": round(float(kept.get("less") or 0) + less, 6),
-                                                "pnl": round(float(kept.get("pnl") or 0) + pnl, 6), "fees": int(kept.get("fees") or 0) + fees})
+                                                "pnl": round(float(kept.get("pnl") or 0) + pnl, 6), "fees": int(kept.get("fees") or 0) + fees,
+                                                **({"free": int(kept.get("free") or 0) + free, "free_pnl": round(float(kept.get("free_pnl") or 0) + free_pnl, 6)} if free else {})})
 
     def live_cost_line(self) -> str:
         """/diag: how the takers' real costs stand ("" with nothing read and nothing to read). 1.155.52 (the owner's /diag of 12-26): "合计少

@@ -170,7 +170,7 @@ async def real_price() -> None:
     assert asked == [[digest]], asked
     assert t["cost_confirmed"] is True and abs(t["avg"] - 0.46) < 1e-9 and (t["shares"], t["fee_shares"]) == (98.0, 2.0), t
     assert abs(t["price"] * t["shares"] - 46.0) < 1e-9 and abs(t["slip"] - (0.46 - t["best"])) < 1e-9 and abs(t["fee"] - 0.0092) < 1e-9, (t["price"], t["slip"])
-    assert t["cost_read"] == {"at": TNOW + 200_000, "avg_was": 0.5, "cost_was": 51.0}, t["cost_read"]
+    assert t["cost_read"] == {"at": TNOW + 200_000, "avg_was": 0.5, "cost_was": 51.0, "shares": 100.0, "fee": 2.0}, t["cost_read"]
     assert m.trade_updated(t) == stamp and len(t["live"]["events"]) == events, "not an order that ended just now (the positions check, the page's order)"
     kept = bot.store.get(f"sim:{TID}")
     assert kept["avg"] == t["avg"] and kept["shares"] == 98.0 and kept["cost_confirmed"] is True
@@ -469,15 +469,17 @@ async def what_fits() -> None:
     assert says(100, 100, limit=None, cap=None) is not None and says(100, 101, limit=None, cap=None) is None
     empty = {**m.json.loads(raw), "shares": 0.0}  # (never asked about: and nothing is made of it)
     assert not bot.live_true_cost(empty, 0, 0, 0, TNOW) and not bot.live_true_cost(empty, WEI, WEI // 2, 0, TNOW) and "cost_read" not in empty
-    # the fee: none taken, none cut — the average plus the fee a share, as with a stated price; one that took everything is no fee
+    # the fee: none taken, none in the cost (1.155.57, P1-08: a maker's fill — the formula's stood in it); one that took everything is no fee
     one = says(100, 45, 0.0)
-    assert (one["shares"], one.get("fee_shares")) == (100.0, None) and abs(one["price"] - (0.45 + m.taker_fee(0.45, one["live"]["want"]["fee_bps"]))) < 1e-9 and one["price"] > 0.45
+    assert (one["shares"], one.get("fee_shares"), one["price"], one["fee"], one["cost_read"]["fee"]) == (100.0, None, 0.45, 0.0, 0.0), one
+    one = says(100, 45, None)
+    assert abs(one["price"] - (0.45 + m.taker_fee(0.45, one["live"]["want"]["fee_bps"]))) < 1e-9 and one["price"] > 0.45 and one["cost_read"]["fee"] is None
     assert says(100, 45, 0.0, fee_bps=None)["price"] == 0.45 and says(100, 45, None, fee_bps=None)["price"] == 0.45  # (no rate stated: no fee)
     assert says(100, 45, 100.0)["shares"] == 100.0 and says(100, 45, 99.0)["shares"] == 1.0
     one = says(100, 45, None)  # not stated in shares, nothing cut yet: left to the positions check, or the settlement
     assert one["shares"] == 100.0 and one["cost_confirmed"] is True and "fee_calc" not in one
     one = says(100, 45)
-    assert one["cost_read"] == {"at": TNOW, "avg_was": 0.5, "cost_was": round(100 * t["price"], 6)} and abs(one["price"] * one["shares"] - 45) < 1e-9
+    assert one["cost_read"] == {"at": TNOW, "avg_was": 0.5, "cost_was": round(100 * t["price"], 6), "shares": 100.0, "fee": 2.0} and abs(one["price"] * one["shares"] - 45) < 1e-9
     assert one["fee_calc"] == {"avg": 0.45, "shares": 100.0, "cut": 2.0} and one["slip"] == 0.45 - one.get("best", 0.45)
     one = m.json.loads(raw)  # (part of it stated a price before: what it stood at is what is kept)
     one["avg"] = 0.47
@@ -488,6 +490,114 @@ async def what_fits() -> None:
     assert bot.live_true_cost(one, 100 * WEI, 45 * WEI, 2 * WEI, TNOW) and (one["shares"], one["fee_shares"], "fee_untrimmed" in one) == (98.0, 2.0, False), one
     assert bot.__dict__.get("live_pnl_epoch", 0) == epoch
     print("WHAT_FITS_OK")
+
+
+async def maker_filled() -> None:
+    """1.155.57 (an outside audit, 12-30: P1-08): a taker that found nothing stands on the book until it runs out, and may be sold into: a
+    maker's fill, of which Predict takes no fee (its leg states 0 shares: all 38 makers' buys among the test network's latest 40 events read on
+    12-31) — the 2 % went off the record all the same, at its settlement or left from one before the read: 100 won, 98 paid out."""
+    def makers(digest: str, shares: float = 100, fee: float = 0.0, price: float = 0.50) -> dict:
+        return event(leg("0xseller", shares, 1 - price, 1.0, quote="Ask", unit="COLLATERAL"), leg(digest, shares, price, fee))
+    for up, worth in ((1.0, 50.0), (0.0, -50.0)):
+        for first in ("read", "settled"):
+            bot, t, digest = await bought(100)
+            matched(bot, makers(digest))
+            if first == "read":
+                await read(bot, TNOW + 200_000)
+                assert (t["shares"], t.get("fee_shares"), t["price"], t["fee"]) == (100.0, None, 0.5, 0.0), t
+            bot.sim_settle(t, up, "收盘", TNOW + 300_000, "本地预结算")
+            bot.sim_save([(TID, t)])
+            if first == "settled":
+                assert (t["shares"], t["fee_shares"]) == (98.0, 2.0) and abs(pnl(t) - (98 * up - 50)) < 1e-9, (t["shares"], pnl(t))
+                await read(bot, TNOW + 400_000)
+            assert (t["shares"], float(t.get("fee_shares") or 0)) == (100.0, 0.0) and abs(pnl(t) - worth) < 1e-9, (up, first, t["shares"], pnl(t))
+            bot.live_fee_trim({**t, "status": "filled"}, TNOW + 500_000)
+            assert abs(bot.live_daily_pnl(bot.sim_trades(), TNOW + 500_000) - worth) < 1e-9
+    # half of it taken as it arrived, half sold into after: the fee of the one half
+    bot, t, digest = await bought(100)
+    matched(bot, event(leg(digest, 50, 0.48, 1.0)), makers(digest, 50))
+    await read(bot, TNOW + 200_000)
+    assert (t["shares"], t["fee_shares"]) == (99.0, 1.0) and abs(t["price"] * 99 - 49) < 1e-9 and abs(t["fee"] - 0.0049) < 1e-9, t
+    bot.sim_settle(t, 1.0, "收盘 涨", TNOW + 300_000, "本地预结算")
+    assert t["shares"] == 99.0 and abs(pnl(t) - 50) < 1e-9
+    # the rest of it learned after that read, and settled before the next: the formula's until the matches say of them all
+    bot, t, digest = await bought(50)
+    matched(bot, makers(digest, 50))
+    await read(bot, TNOW + 200_000)
+    assert (t["shares"], t["cost_read"]["shares"], t["cost_read"]["fee"]) == (50.0, 50.0, 0.0)
+    bot.live_apply(TID, t, row(100), None, TNOW + 210_000)
+    assert t["shares"] == 100.0 and t["cost_confirmed"] is False
+    bot.sim_settle(t, 1.0, "收盘 涨", TNOW + 220_000, "本地预结算")
+    bot.sim_save([(TID, t)])
+    assert (t["shares"], t["fee_shares"]) == (98.0, 2.0), t
+    matched(bot, makers(digest, 60), makers(digest, 40))
+    await read(bot, TNOW + 400_000)
+    assert (t["shares"], t["fee_shares"], t["cost_read"]["shares"]) == (100.0, 0.0, 100.0) and abs(pnl(t) - 50) < 1e-9, t
+    # ...and a price its record states later (no legacy record does): the fee read is not worked out again at it
+    one = {**t, "avg": 0.4, "fee_calc": {"avg": 0.5, "shares": 100.0, "cut": 0.0}}
+    bot.live_fee_recut(one, TNOW + 500_000)
+    assert one["shares"] == 100.0
+    print("MAKER_FILLED_OK")
+
+
+async def fees_of_before() -> None:
+    """...and the records of 1.155.50–56 costed by their matches with the fee they stated thrown away: those that cost the very price they were
+    signed at (a maker's fill does) asked once more — their P&L right, said once; not counted among those still to be costed."""
+    def before(t: dict, limit: float = 0.50, avg: float = 0.50, up: float | None = 1.0) -> None:
+        """As 1.155.56 left one whose matches said ``avg`` and no fee, settled on ``up``."""
+        bot, fee = make, m.taker_fee(avg, t["live"]["want"]["fee_bps"])
+        t.update(shares=100.0, avg=avg, fee=fee, price=avg + fee, cost_confirmed=True, cost_read={"at": 5, "avg_was": 0.77, "cost_was": 51.0})
+        t["live"]["want"]["limit"] = limit
+        t.pop("fee_calc", None), t.pop("fee_shares", None)
+        if up is not None:
+            m.Bot.sim_settle(bot, t, up, "收盘", TNOW + 30_000, "Predict 最终结果")
+            bot.live_fee_trim({**t, "status": "filled"}, TNOW)  # (nothing of the copy is kept)
+            t.update(shares=98.0, fee_shares=2.0, price=avg * 100 / 98, fee_calc={"avg": avg, "shares": 100.0, "cut": 2.0})
+    make, t, digest = await bought(100)
+    notes: list = []
+    make.live_notify = lambda text, key="", **kw: notes.append((key, text))
+    make.store.put(make.LIVE_COST_KEY, {"n": 900, "less": 500.0, "pnl": -74.43, "fees": 800, "told": True})
+    before(t)
+    # (tid, limit, avg, settled on) — the matches: a maker's, a taker's at its limit, one under its limit, a maker's that lost, one not settled
+    cases = {"b1": (0.507, 0.50, 1.0), "b2": (0.50, 0.50, 1.0), "b3": (0.50, 0.48, 1.0), "b4": (0.50, 0.50, 0.0), "b5": (0.50, 0.50, None)}
+    raw = m.json.dumps(t)
+    for tid, (limit, avg, up) in cases.items():
+        one = m.json.loads(raw)
+        one["live"].update(hash="0x" + tid, order_id=tid)
+        one.update(status="filled", opened=TNOW)
+        before(one, limit, avg, up)
+        make.sim_save([(tid, one)])
+    make.sim_save([(TID, t)])
+    trades = make.sim_trades()
+    assert [make.live_fee_unread(trades[k]) for k in (TID, "b1", "b2", "b3", "b4", "b5")] == [True, True, True, False, True, True]
+    asked = matched(make, *(event(leg("0xseller", 100, 0.5, 1.0, quote="Ask", unit="COLLATERAL"), leg(h, 100, 0.50, 0.0)) for h in (digest, "0xb1", "0xb4", "0xb5")),
+                    event(leg("0xb2", 100, 0.50, 2.0)), event(leg("0xb3", 100, 0.48, 2.0)))
+    was = {k: pnl(trades[k]) for k in (TID, "b1", "b2", "b3", "b4")}
+    await read(make, TNOW + 200_000)
+    assert len(asked) == 1 and sorted(asked[0]) == sorted([digest.lower(), "0xb1", "0xb2", "0xb4", "0xb5"]), asked
+    trades = make.sim_trades()
+    got = {k: (trades[k]["shares"], float(trades[k].get("fee_shares") or 0)) for k in (TID, "b1", "b2", "b3", "b4", "b5")}
+    assert got == {TID: (100.0, 0.0), "b1": (100.0, 0.0), "b2": (98.0, 2.0), "b3": (98.0, 2.0), "b4": (100.0, 0.0), "b5": (100.0, 0.0)}, got
+    assert {k: round(pnl(trades[k]) - v, 6) for k, v in was.items()} == {TID: 2.0, "b1": 2.0, "b2": 0.0, "b3": 0.0, "b4": 0.0}
+    assert trades["b5"]["price"] == 0.5 and trades["b2"]["cost_read"] == {"avg_was": 0.77, "cost_was": 51.0, "at": TNOW + 200_000, "shares": 100.0, "fee": 2.0}, trades["b2"]["cost_read"]
+    kept = make.store.get(make.LIVE_COST_KEY)
+    assert (kept["n"], kept["fees"], kept["free"], kept["free_pnl"], round(kept["pnl"], 6)) == (900, 800, 3, 4.0, -70.43), kept
+    assert "还有" not in make.live_cost_line() and "另有" not in make.live_cost_line(), make.live_cost_line()
+    # asked once: then said, once
+    assert notes == []
+    for at in (300_000, 400_000):
+        await read(make, TNOW + at)
+    assert len(asked) == 1 and notes == [("live:cost-free", "ℹ️ 过去 3 笔吃单是挂在盘口上等到的成交：Predict 没收手续费，以前却按吃单扣了份数。已经改准，复盘页的累计盈亏因此多了 $4.00（算在各笔自己的日子里）。")], notes
+    # a read of theirs that does not add up is no order still costed at its limit
+    late = m.json.loads(raw)
+    late["live"].update(hash="0xb9", order_id="b9")
+    late.update(status="filled", opened=TNOW - 9 * 3_600_000)
+    before(late)
+    make.sim_save([("b9", late)])
+    for at in (500_000, 600_000):
+        await read(make, TNOW + at)
+    assert "还有" not in make.live_cost_line() and "另有" not in make.live_cost_line() and late["shares"] == 98.0 and make.live_cost_waits, make.live_cost_line()
+    print("FEES_OF_BEFORE_OK")
 
 
 async def pace_and_backlog() -> None:
@@ -759,6 +869,27 @@ async def rule_taker() -> None:
         clock.ms += 60_000
         await t.true_costs()
         assert (round(won["pnl"], 6), round(lost["pnl"], 6)) == (56.0, -42.0), (won, lost)
+        # 1.155.57 (P1-08): the fee as the matches state it — none for an order that stood on the book and was sold into, part for one that did
+        # for a part; by the formula where they state none in shares, and for shares read after
+        for i, (fee, kept) in enumerate(((0.0, 100.0), (0.5, 99.5), (None, 98.0))):
+            rec = window(t, f"m{i}", rule_order(t, f"0xm{i}"))
+            events[:] = [event(leg(f"0xm{i}", 100, 0.45, fee))]
+            await t.settle()
+            o = rec["orders"][0]
+            assert o["fee_taken"] == fee and abs(R.kept_shares(o) - kept) < 1e-9 and abs(rec["pnl"] - (kept - 45)) < 1e-6, (fee, o, rec["pnl"])
+            assert abs(R.kept_shares({**o, "filled": 150.0}) - (kept + 49)) < 1e-9
+        # ...the windows of 1.155.50–56, their orders costed at the very price they were signed at (a maker's fill is): read once more
+        def told(slug: str, avg: float, **more) -> dict:
+            return window(t, slug, rule_order(t, "0x" + slug, limit=0.457, avg=avg, avg_stated=True, fills_read=100.0, **more), result="up", pnl=98 - avg * 100)
+        olds = {"q0": told("q0", 0.45), "q1": told("q1", 0.45), "q2": told("q2", 0.44), "q3": told("q3", 0.45, paper=True)}
+        events[:] = [event(leg("0xseller", 100, 0.55, 1.0, quote="Ask", unit="COLLATERAL"), leg("0xq0", 100, 0.45, 0.0)), event(leg("0xq1", 100, 0.45, 2.0))]
+        asked.clear()
+        for _ in range(3):
+            clock.ms += 60_000
+            await t.true_costs()
+        assert len(asked) == 1 and sorted(asked[0]) == ["0xq0", "0xq1"], asked
+        assert {k: round(r["pnl"], 6) for k, r in olds.items()} == {"q0": 55.0, "q1": 53.0, "q2": 54.0, "q3": 53.0}, olds
+        assert not any(map(t.cost_open, olds["q0"]["orders"])) and t.owner.store.get("rule:q0")["pnl"] == 55.0
         # dearer than the limit allows, a sale: nothing booked
         for n, bad in enumerate((leg("0xb0", 100, 0.47, 2.0), leg("0xb1", 100, 0.40, 2.0, quote="Ask"))):
             rec = window(t, f"b{n}", rule_order(t, f"0xb{n}"), result="up", pnl=53.0)
@@ -1327,6 +1458,8 @@ async def run() -> None:
     await settled_long_ago()
     await cut_once()
     await what_fits()
+    await maker_filled()
+    await fees_of_before()
     await pace_and_backlog()
     await from_the_sync()
     await rule_taker()

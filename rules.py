@@ -482,9 +482,16 @@ def fee_usd(o: dict) -> float:
 
 def kept_shares(o: dict) -> float:
     """The shares an order's fills left in the account: those bought less the fee Predict takes in shares — all of them on the new
-    protocol (1.155.39: its fee is USDT, fee_usd)."""
+    protocol (1.155.39: its fee is USDT, fee_usd). 1.155.57 (an outside audit, 12-30: P1-08): the fee its matches state, where they were
+    read (book_avg: fee_taken, of the fills_read shares) — nothing for a fill made as a maker, the order standing on the book when someone
+    sold into it — and by the formula for the shares they were not read for."""
     shares = float(o.get("filled") or 0)
-    return shares if is_v2(o) else shares * (1 - fee_share(order_avg(o), order_bps(o)))
+    if is_v2(o):
+        return shares
+    share = fee_share(order_avg(o), order_bps(o))
+    if o.get("fee_taken") is None:
+        return shares * (1 - share)
+    return shares - float(o["fee_taken"]) - max(shares - float(o.get("fills_read") or 0), 0.0) * share
 
 
 def hold_of(o: dict) -> float:
@@ -3223,10 +3230,10 @@ class RuleTaker:
     def book_avg(self, order: dict, events: Any, shares: float) -> bool:
         """The average price a legacy order's ``shares`` were bought at, from its match events (live.legacy_fills), onto the order: its
         limit until then. False, and why on the order, when they do not account for those shares, do not read, or cost more than the
-        limit allows. The fee's shares follow from the average (kept_shares: Predict's own formula, exact on every buy read)."""
+        limit allows. The fee's shares as they state them (1.155.57: fee_taken, None where they state none: kept_shares)."""
         import live
         try:
-            got, spent, _ = live.legacy_fills(events, order.get("api_hash") or order["hash"])
+            got, spent, taken = live.legacy_fills(events, order.get("api_hash") or order["hash"])
         except core.RemoteError as error:
             order["fills_error"] = core.clean_error(error)
             return False
@@ -3235,8 +3242,17 @@ class RuleTaker:
             order["fills_error"] = f"成交记录里这张单 {got / live.WEI:g} 份、均价 {avg * 100:.1f}¢，订单记录 {shares:g} 份：还没对上，下次再读"
             return False
         order.pop("fills_error", None)
-        order.update(avg=avg, avg_stated=True, fills_read=shares)
+        order.update(avg=avg, avg_stated=True, fills_read=shares, fee_taken=round(shares * taken / got, 9) if taken is not None and taken < got else None)
         return True
+
+    def fee_open(self, order: dict) -> bool:
+        """1.155.57 (P1-08): one costed by its matches before their fee was kept (book_avg) — at the price it was signed at, as a maker's
+        fill is: read once more (true_costs)."""
+        import live
+        if "fee_taken" in order or not order.get("avg_stated") or order.get("fills_read") is None or order.get("avg") is None:
+            return False
+        return (float(order["avg"]) >= live.tick_price(live.to_wei(float(order.get("limit") or 1))) / live.WEI - 1e-6
+                and self.cost_open({**order, "avg_stated": False}))
 
     async def window_costs(self, orders: list[dict]) -> None:
         """A window's orders' real average prices read from their matches before it is settled, on either protocol — nothing for one known
@@ -3271,7 +3287,7 @@ class RuleTaker:
         if now < self.cost_next_ms or self.fast or self.cooling() > 0:
             return
         due = [(slug, rec, o) for slug, rec in self.recs.items() if rec.get("mode") == "on" for o in rec.get("orders") or []
-               if self.cost_open(o) and int(o.get("cost_next_ms") or 0) <= now]
+               if (self.cost_open(o) or self.fee_open(o)) and int(o.get("cost_next_ms") or 0) <= now]
         self.cost_next_ms = now + COST_EVERY_MS
         if not due:
             return
@@ -3285,7 +3301,7 @@ class RuleTaker:
             self.note(f"读吃单的真实成交价失败：{core.clean_error(error) or type(error).__name__}")
             return
         for slug, rec, o in batch:
-            if self.recs.get(slug) is not rec or not self.cost_open(o):
+            if self.recs.get(slug) is not rec or not (self.cost_open(o) or self.fee_open(o)):
                 continue
             if not self.book_avg(o, events, float(o.get("filled") or 0)):
                 tries = int(o.get("cost_tries") or 0)
