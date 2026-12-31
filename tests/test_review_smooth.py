@@ -335,6 +335,11 @@ async def kept_made() -> None:
         bot.start_read.set()
         await asyncio.sleep(0.09)
         assert built() == 0, "nothing while the start is under way"
+        bot.start_read.clear()  # (the records still being read: whether the device is known stands in them)
+        assert (await fetch(web.port, f"/p/{TOKEN}/device.json"))[0] == 503
+        bot.start_read.set()
+        status, _, body = await fetch(web.port, f"/p/{TOKEN}/device.json")
+        assert status == 200 and json.loads(body) == {"ok": False}, body
         bot.doing, began = "", time.monotonic()
         assert await until(lambda: built() == 1) and time.monotonic() - began >= 0.045, "a while after its end"
         assert await until(lambda: isinstance((web.zips.get("journal.json") or (0, 0))[1], bytes)), "its gzip made with it"
@@ -357,10 +362,13 @@ async def kept_made() -> None:
         bot.now += 24 * HOUR
         web.cache["journal.json"] = (time.monotonic() + 0.08, web.cache["journal.json"][1])
         web.built["journal.json"] = time.monotonic() - 5
-        n = len(bot.jobs)
+        # (nor is a go counted that made nothing: the next one would come READY_RETRY_S later — a minute)
+        n, gone, plain = len(bot.jobs), [], web.journal_json
+        web.journal_json = lambda query, plan=None: gone.append(query) or plain(query, plan)
         assert not web.same_day("journal.json") and not web.due("journal.json")
         await asyncio.sleep(0.04)
-        assert built() == 3 and len(bot.jobs) == n, (built(), len(bot.jobs), n)
+        assert built() == 3 and len(bot.jobs) == n and not gone, (built(), len(bot.jobs), n, gone)
+        del web.journal_json
         assert await until(lambda: built() == 4) and web.same_day("journal.json")
         # not in the rule taker's stretch, not by a cancel, not beside another body — and as soon as they are over
         for field, on, off in (("clear", False, True), ("cancel_in", 2_000, None), ("doing", "正在重启", "")):

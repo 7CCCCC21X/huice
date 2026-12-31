@@ -21203,7 +21203,8 @@ async function whyFetch(){  // [status, the answer's JSON or null] of one read o
 async function loadWhy(force){
   if(whyBusy||(!force&&(whyKeyBad||Date.now()-whyAt<5000)))return;whyBusy=true;let again=false,same=false;
   try{const[st,body]=await whyFetch(),j=body&&typeof body==="object"?body:{};
-    if(st===403){whyData=null;whySig=""}  // (1.155.58, its own review: signed out, or refused — an account's orders are not left standing under it)
+    // (1.155.58, its own review: signed out, or refused — an account's orders are not left standing under the question)
+    if(st===403&&whyData){whyData=null;whySig="";if(last)try{show(last)}catch(e){}}
     if(st===403||st===429){whyNoKey=st===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(st===403&&await whyAsk(j.message||"需要控制口令"))again=true;
       throw new Error(j.message||("HTTP "+st))}
     if(st<200||st>=300)throw new Error(st===503&&j.starting?j.message:"HTTP "+st);if(j!==body)throw new Error("数据格式不对");
@@ -23132,7 +23133,7 @@ let okAt=0,dead=false,keptAt=0;
 // tab showed last is kept for it as it is left (sessionStorage: gone with the tab, and with 退出 on the control page), and drawn at once when it
 // is opened again within the half hour, the same Beijing day, by the same page; the new figures come behind it as ever
 const LAST="jrnlast",LAST_MS=1800000,LAST_MAX=2000000,pageMark=()=>base+"|"+document.scripts[document.scripts.length-1].textContent.length;
-function lastDrop(){try{sessionStorage.removeItem(LAST)}catch(e){}}
+function lastDrop(){lastKeep.txt="";try{sessionStorage.removeItem(LAST)}catch(e){}}
 // (its own review: 退出 took the figures off no page that stood open — the browser's Back, another tab, showed them all to whoever held the phone
 // then; and a key refused left them under its question. Hidden from then on, until an answer is good again)
 function locked(on){locked.on=on;document.body.classList.toggle("locked",on);if(on)lastDrop()}

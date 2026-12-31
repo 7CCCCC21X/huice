@@ -366,6 +366,9 @@ def the_check() -> None:
             ledger = c.ledger
             bot = L.LiveBot(core.Config.from_env(env), core.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: c.now), None)
             assert bot.preopen is None and bot.sim_ev_waits() is False and bot.preopen_ev() == ([], []), "a bot without the mode"
+            bot.web = object()
+            assert bot.sim_ev_waits() is False, "...with the pages: no list of the mode's to wait for"
+            bot.web = None
             bot.preopen = types.SimpleNamespace(ledger=ledger)
             # a start: nothing summed yet
             ledger.shifts.clear()

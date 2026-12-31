@@ -364,6 +364,8 @@ async def the_pages() -> None:
             await review.wait_for_selector("#keybtn")
             assert await review.evaluate(seen) == 0 and await review.evaluate("sessionStorage.getItem('jrnlast')") is None and await review.query_selector("#forcebtn") is None
             assert "旧数据" not in await review.inner_text("#meta"), await review.inner_text("#meta")
+            await review.evaluate("dispatchEvent(new Event('pagehide'))")
+            assert await review.evaluate("sessionStorage.getItem('jrnlast')") is None, "nor is anything kept of it as the page is left"
             await review.click("#scref")  # (刷新 asks again, as it did)
             await review.wait_for_selector(".kdlg")
             await review.click(".kdlg button[type=button]")
@@ -405,6 +407,57 @@ async def the_pages() -> None:
             await review.press(".kdlg input.kin", "Enter")
             await review.wait_for_function("() => !document.body.classList.contains('locked') && !load.busy")
             assert await review.evaluate("localStorage.setItem('jrnout',Date.now()+9e5),[outAt(),ctlKey(),outHere()]") == [0, KEY, False]
+            await ctx.close()
+
+            # --- 退出 slow on its way: another tab asks before it is through and is still answered — it is told again once it is; an answer asked for
+            # before it is not shown; a tab that heard nothing of it sends no key typed before it either
+            ctx = await phone()
+            page = await tab(ctx, "/control")
+            await page.wait_for_selector("body.locked #key")
+            await page.fill("#key", KEY)
+            await page.press("#key", "Enter")
+            await page.wait_for_selector("#keycard.keyok.device")
+            review, other, gate = await tab(ctx, "/journal"), await tab(ctx, "/control"), asyncio.Event()
+            await review.wait_for_function("() => !!data && !load.busy")
+            await other.wait_for_function(shown)
+
+            async def slow(route) -> None:
+                await gate.wait()
+                await route.continue_()
+            await page.route(lambda u: u.endswith("/control"), slow, times=1)
+            await page.click("#keyout")
+            await page.click(".dlg button.pri")
+            await review.wait_for_function("() => outAt()>0&&okAt>outAt()&&!load.busy&&!document.body.classList.contains('locked')")
+            await other.wait_for_function("() => outAt()>0&&okMs>outAt()&&!loading&&!!data")
+            asked = asyncio.Event()
+
+            async def late(route) -> None:  # (its answer made by the server before 退出, on its way still when it is through)
+                got = await route.fetch()
+                asked.set()
+                await through.wait()
+                await route.fulfill(response=got, headers={k: v for k, v in got.headers.items() if k.lower() != "set-cookie"})
+            through = asyncio.Event()
+            await other.route(lambda u: "control.json" in u, late, times=1)
+            await other.evaluate("void load(true)")
+            await asyncio.wait_for(asked.wait(), 5)
+            await other.evaluate("window.drawn=0;new MutationObserver(()=>{if(!document.body.classList.contains('locked'))drawn++}).observe(document.body,{attributes:true,attributeFilter:['class']});0")
+            gate.set()
+            await page.wait_for_selector("body.locked #key", state="visible")
+            await review.wait_for_selector(".kdlg", timeout=4000)
+            assert await review.evaluate(seen) == 0
+            await other.wait_for_selector("body.locked", timeout=4000)
+            through.set()
+            await other.wait_for_selector("body.locked #key", state="visible", timeout=4000)
+            assert await other.evaluate("drawn") == 0 and await other.evaluate("!data"), "asked for before 退出: not shown"
+            assert await page.evaluate("[key,document.getElementById('key').value]") == ["", ""] and page.sent[-1][1] == ""
+            # (the note alone, no event: a tab is told nothing of what it writes itself)
+            typed = "k => {const at=Date.now()-5000;sessionStorage.setItem('ctlkey',k);sessionStorage.setItem('ctlkeep','1');sessionStorage.setItem('ctlkeyat',at);return at}"
+            await other.evaluate("k => {keyAt=(" + typed + ")(k);key=k}", KEY)
+            n = len(other.sent)
+            await other.evaluate("void load(true)")
+            await other.wait_for_timeout(300)
+            assert len(other.sent) > n and all(k == "" for _, k, _ in other.sent[n:]), other.sent[n:]
+            assert await review.evaluate("k => {(" + typed + ")(k);return [ctlKey(),sessionStorage.getItem('ctlkey')]}", KEY) == ["", None]
             await ctx.close()
 
             # --- the answer to 退出 lost on its way: the other tabs hide what they show all the same, and go by what the server says
@@ -456,6 +509,22 @@ async def the_pages() -> None:
                 assert got[0] is True and (x is page or got[1] == 0), ("hidden at once", got)
             await review.wait_for_function("() => !document.body.classList.contains('locked')&&!load.busy")  # (the server still knows it: shown again)
             await page.wait_for_function(shown)
+            odds = await tab(ctx, "")
+            await odds.wait_for_function("() => !!last")
+            for event in ("document.dispatchEvent(new Event('visibilitychange'))", "dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))"):
+                assert await page.evaluate(f"localStorage.setItem('jrnout',Date.now()),{event},document.body.classList.contains('locked')") is True, event
+                await page.wait_for_function(shown)
+                assert await odds.evaluate("loadWhy(true).then(()=>!!whyData&&whyAt>0)")
+                await odds.wait_for_timeout(5)
+                assert await odds.evaluate(f"localStorage.setItem('jrnout',Date.now()),{event},whyData") is None, event
+            assert await odds.evaluate("loadWhy(true).then(()=>!!whyData)")
+            await odds.wait_for_timeout(5)
+            await page.evaluate("localStorage.setItem('jrnout',Date.now())")
+            await odds.wait_for_function("() => whyData===null", timeout=2000)
+            await odds.route(lambda u: "why.json" in u, lambda route: route.fulfill(status=403, content_type="application/json", body=json.dumps({"ok": False, "locked": True, "message": "需要控制口令"})))
+            await odds.evaluate("window.shows=[];{const plain=show;show=d=>{shows.push(whyData);return plain(d)}};whyData={orders:[]};void loadWhy(true)")
+            await odds.wait_for_selector(".kdlg")
+            assert await odds.evaluate("[whyData,shows]") == [None, [None]], "refused: the orders of before do not stand under the question"
             # ...a mark ended elsewhere (another device's 全部设备退出, a new key): what this tab kept is taken away with the refusal, not left under the question
             assert await review.evaluate("dispatchEvent(new Event('pagehide')),!!sessionStorage.getItem('jrnlast')")
             web.device_forget(True, "", "")
@@ -503,6 +572,14 @@ async def the_pages() -> None:
                     await page.evaluate("load()")
                     await page.wait_for_function(ready)
                     assert len(opened) == 2 and await page.evaluate("document.documentElement.dataset.v") == ("1.0.0" if stays else m.VERSION), (name, stays, opened)
+                    if not stays:  # (open since before the update, left and brought back: looked at again; a plain read is not)
+                        await page.evaluate("sessionStorage.clear(),document.documentElement.dataset.v='1.0.0',load()")
+                        await page.wait_for_function(ready)
+                        await page.wait_for_timeout(100)
+                        assert len(opened) == 2 and await page.evaluate("document.documentElement.dataset.v") == "1.0.0", (name, "a page in use is left alone")
+                        await page.evaluate("dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))")
+                        await page.wait_for_function("v => document.documentElement.dataset.v===v", arg=m.VERSION)
+                        assert len(opened) == 3
                     await page.close()
             await ctx.close()
 
@@ -554,8 +631,23 @@ async def the_pages() -> None:
             await page.wait_for_function(shown)
             await page.wait_for_function("() => document.getElementById('keysaid').textContent.includes('这个浏览器不保存登录')", timeout=3000)
             assert (await page.evaluate(kept)) == [KEY, "1"] and await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            await page.evaluate("localStorage.setItem('jrnout',Date.now()-600000),keyAt")
             await page.reload()
             await page.wait_for_function(shown)
+            assert (await page.evaluate(kept)) == [KEY, "1"] and all(k == KEY for _, k, _ in page.sent[-2:]), page.sent
+            await ctx.route(lambda u: "device.json" in u or "journal.json" in u, dropped)
+            review, marks = await tab(ctx, "/journal"), []
+            review.on("request", lambda r: marks.append(r.url) if "device.json" in r.url else None)
+            await review.wait_for_selector(".kdlg")
+            await review.fill(".kdlg input.kin", KEY)
+            await review.press(".kdlg input.kin", "Enter")
+            await review.wait_for_function("() => !!data && !load.busy")
+            await review.evaluate("load().then(()=>load())")
+            await review.wait_for_timeout(300)
+            assert len(marks) == 1 and await review.evaluate(kept) == [KEY, "1"], marks
+            await review.reload()
+            await review.wait_for_function("() => !!data && !load.busy")
+            assert await review.query_selector(".kdlg") is None and await review.evaluate(kept) == [KEY, "1"]
             await ctx.close()
             await browser.close()
         await web.stop()

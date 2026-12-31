@@ -12,7 +12,9 @@ an empty page. Now:
   * the room of the figures is there from the first moment; 更新中… moves nothing;
   * the tab's last figures are shown at once when the page is opened again — not after another day, half an hour, by another version's page, nor
     where the key is not to be kept;
-  * the numbers of the curve's points are made when they are asked for; the page's own body leaves out what the page asks for by itself.
+  * the numbers of the curve's points are made when they are asked for; the page's own body leaves out what the page asks for by itself;
+  * (its own review) a filter whose records are gone is let go before anything is drawn; a filter's tables that say the same stand; what a table
+    could not be read for says so in its heading; no answer of any part is drawn under a finger; one asked for before 退出 is not shown.
 
 Offline; the page's part runs in Chromium when Playwright is there. Run: python tests/test_review_page.py
 """
@@ -541,6 +543,142 @@ async def told_to_come_back(phone: Phone) -> None:
     print("told to come back ok")
 
 
+async def a_filter_gone(phone: Phone, bot) -> None:
+    """The records of the market picked leave the list: chips and tables go back to 全部 together — the chips said 全部, the tables stayed on it."""
+    key, extra = trade("only-1", bot.market.now_ms(), 1.0, "日经指数 12-09", "N225", "吃")
+    bot.store.put(key, extra)
+    # (every state of the two together as the page draws: the chip that is lit, the tables' own note)
+    await phone.new("addEventListener('DOMContentLoaded',()=>{window.seen=[];const look=()=>{const c=document.querySelector('#filters .cardchips .chip.on'),f=!document.getElementById('sumfilt').hidden;"
+                    "const s=(c?1:0)+'/'+(f?1:0);if(seen[seen.length-1]!==s)seen.push(s)};new MutationObserver(look).observe(document.body,{childList:true,subtree:true,attributes:true})})")
+    await phone.open()
+    chip = "[...document.querySelectorAll('#filters .cardchips .chip')].find(b=>b.dataset.f==='c:'+(data.trades.find(t=>t.id==='only-1|up|吃')||{}).card)"
+    assert await phone.js(f"!!({chip})"), await phone.js("[...document.querySelectorAll('#filters .cardchips .chip')].map(b=>b.dataset.f)")
+    await phone.js(f"({chip}).click()")
+    await phone.quiet()
+    assert await phone.js("cardF!=='all'&&!document.getElementById('sumfilt').hidden&&document.querySelectorAll('#list .tr').length===1")
+    bot.store.delete_keys([key])
+    n = len(phone.asked)
+    await phone.js("seen.length=0")
+    await phone.refresh()
+    assert await phone.js("[cardF,kindF,wayF,stateF,document.getElementById('sumfilt').hidden,document.getElementById('mktfilt').hidden,document.querySelectorAll('#list .tr').length]") == ["all", "all", "all", "all", True, True, 50]
+    assert await phone.js("!document.getElementById('fclear')") and not any("analysis=1" in q for q in phone.asked[n:]), phone.asked[n:]
+    # ...and the list's own state, which no table goes by
+    await phone.js("document.querySelectorAll('#filters .chip')[1].click()")
+    state = await phone.js("stateF")
+    assert state != "all"
+    await phone.refresh()
+    assert await phone.js("stateF") == state, "one that still matches stands"
+    await phone.ctx.close()
+    print("a filter gone ok")
+
+
+async def the_filters_tables(phone: Phone, bot) -> None:
+    """A market picked: a read that brings the same for it leaves its tables the elements they are."""
+    await (await phone.new("localStorage.setItem('jrnana','1');")).open()
+    await phone.js("document.querySelectorAll('#filters .cardchips .chip')[1].click()")
+    await phone.quiet()
+    await until(lambda: phone.js("ana&&ana.key===filterKey()&&!!ana.ok&&!loadAna.busy"), why="its tables")
+    mark = "window.was=[...document.querySelectorAll('#s-cards table,#summary table,#anabody table')]"
+    n = await phone.js(mark + ";was.length")
+    assert n >= 4, n
+    ok = await phone.js("ana.ok")
+    await asyncio.sleep(1.05)
+    await phone.refresh()
+    await until(lambda: phone.js(f"ana.ok>{ok}&&!loadAna.busy"), why="read again")
+    await asyncio.sleep(0.3)
+    assert await phone.js("was.filter(e=>e.isConnected).length") == n, "the same figures: nothing made anew"
+    # another market's are not taken for this one's: every table its own
+    before = await phone.js("document.getElementById('summary').textContent")
+    await phone.js("document.querySelectorAll('#filters .cardchips .chip')[0].click()")
+    await until(lambda: phone.js("ana&&ana.key===filterKey()&&!!ana.ok&&!loadAna.busy&&!document.querySelector('.hold')"), why="the other's")
+    await phone.quiet()
+    whole = await phone.js("fetch(base+'/journal.json?analysis=1&'+filterKey(),{headers:{'X-Control-Key':ctlKey()}}).then(r=>r.json()).then(j=>[JSON.stringify(j.summary)===JSON.stringify(ana.summary),JSON.stringify(j.analysis.total)===JSON.stringify(ana.analysis.total)])")
+    assert whole == [True, True] and await phone.js("document.getElementById('summary').textContent") != before, whole
+    await phone.ctx.close()
+    print("the filter's tables ok")
+
+
+async def not_read(phone: Phone) -> None:
+    """A part that could not be read: its heading says so, not 读取中… for good; read again it is there, heading and all."""
+    await (await phone.new("localStorage.setItem('jrnwk','1');")).open()
+    down = {"on": True}
+
+    async def broken(route) -> None:
+        if down["on"]:
+            return await route.fulfill(status=500, content_type="application/json", body="{}")
+        await route.continue_()
+    await phone.page.route(lambda u: any(w in u for w in ("cards=1", "ev=1", "weekend=1", "levels=1")), broken)
+    heads = "Object.fromEntries(['scrng','plrng','phrng','evrng','wksum'].map(i=>[i,document.getElementById(i).offsetParent?document.getElementById(i).textContent:'']))"
+    was = await phone.js(heads)
+    assert was["plrng"] and was["phrng"] and was["evrng"] and was["wksum"], was
+    await phone.js("document.querySelector(\"#cbar .tq[data-r='30d']\").click();document.querySelectorAll('#cbar .tq[data-w]')[2].click();document.querySelector(\"#wkbar .tq[data-s='8w']\").click()")
+    await until(lambda: phone.js("!cardsBusy.size&&!evBusy.size&&!wkBusy.size"), why="all told so")
+    await asyncio.sleep(0.4)
+    got = await phone.js(heads)
+    assert [got[k] for k in ("plrng", "phrng", "evrng", "wksum")] == ["没读到"] * 4, got
+    assert await phone.js("['p-levels','p-hours','a-ev','wk'].every(i=>!document.getElementById(i).classList.contains('hold')&&/失败/.test(document.getElementById(i).textContent))"), await phone.js("document.getElementById('p-levels').outerHTML.slice(0,200)")
+    # (a level's own window was being read as the days' failed: what is said in its place is not left pale)
+    assert await phone.js("hold('p-levels',true),market(),document.getElementById('p-levels').classList.contains('hold')") is False
+    down["on"] = False
+    await phone.refresh()
+    await until(lambda: phone.js("!cardsBusy.size&&!evBusy.size&&!wkBusy.size&&!document.querySelector('.hold')"), why="read again")
+    await asyncio.sleep(0.3)
+    got = await phone.js(heads)
+    assert not any("没读到" in v or "读取中" in v for v in got.values()) and "30" in got["plrng"] and "30" in got["phrng"], got
+    await phone.ctx.close()
+    print("not read ok")
+
+
+async def no_part_under_a_finger(phone: Phone) -> None:
+    """The answer to anything the page asked for — a day's figures, a filter's tables, a line's records, a trade — waits for the finger as the page's own body does."""
+    await (await phone.new("localStorage.setItem('jrnwk','1');localStorage.setItem('jrnana','1');")).open()
+    await phone.slow(0.25, "cards=1", "ev=1", "weekend=1", "levels=1", "rows=1", "analysis=1", "id=")
+    for name, act, drawn in (
+            ("the days", "document.querySelector(\"#cbar .tq[data-r='30d']\").click()", "!document.getElementById('mktbody').classList.contains('hold')&&document.getElementById('scrng').textContent.includes('30')"),
+            ("the curve", "document.querySelector(\"#cbar .tq[data-r='all']\").click()", "/全部/.test(document.getElementById('evrng').textContent)&&!document.getElementById('a-ev').classList.contains('hold')"),
+            ("周末数据", "document.querySelector(\"#wkbar .tq[data-s='8w']\").click()", "/8/.test(document.getElementById('wksum').textContent)&&!document.getElementById('wk').classList.contains('hold')"),
+            ("a line", "document.querySelector('#s-cards .rowbtn').click()", "!/读取中/.test(document.getElementById('s-detail').innerText)&&document.getElementById('s-detail').innerText.length>10"),
+            ("a day's line", "document.querySelector('#summary .rowbtn').click()", "!/读取中/.test(document.getElementById('d-detail').innerText)&&document.getElementById('d-detail').innerText.length>10"),
+            ("a trade", "document.querySelector('#list .tr .row').click()", "!!document.querySelector('#list .tr.open')&&!/读取这笔/.test(document.querySelector('#list .tr.open').innerText)&&document.querySelector('#list .tr.open').childNodes.length>1"),
+            ("a filter", "document.querySelectorAll('#filters .cardchips .chip')[1].click()", "!!ana&&ana.key===filterKey()&&!document.querySelector('#sumbody.hold,#anabody.hold,.hold')&&!/读取中/.test(document.getElementById('summary').innerText)")):
+        n = len(phone.asked)
+        await phone.js(f"window.draws=0;window.spy=new MutationObserver(()=>draws++);{act};({FINGER})('touchstart');0")
+        assert not await phone.js(drawn), (name, "there before its answer: nothing to see here")
+        await until(lambda n=n: phone.js(f"{len(phone.asked)}>{n}"), why=name + " asked")
+        await phone.js("spy.observe(document.querySelector('.wrap'),{childList:true,subtree:true})")
+        await asyncio.sleep(0.75)
+        assert await phone.js("draws") == 0 and not await phone.js(drawn), (name, "drawn under the finger", await phone.js("draws"))
+        await phone.js(f"({FINGER})('touchend')")
+        await until(lambda drawn=drawn: phone.js(drawn), 2.0, name + ": once it is off")
+        await phone.js("spy.disconnect()")
+        await phone.quiet()
+    await phone.ctx.close()
+    print("no part under a finger ok")
+
+
+async def signed_out_meanwhile(phone: Phone) -> None:
+    """退出 while an answer is on its way: that answer is not shown; the page asks anew and goes by what is said then."""
+    await (await phone.new()).open()
+    gate, held = asyncio.Event(), []
+
+    async def hold(route) -> None:
+        held.append(1)
+        await gate.wait()
+        await route.continue_()
+    await phone.page.route(lambda u: u.endswith("/journal.json"), hold, times=1)
+    ok, n = await phone.js("okAt"), len(phone.asked)
+    await phone.js("!!load()")
+    await until(lambda: phone.js(f"{len(phone.asked)}>{n}"), why="asked")
+    await phone.js("window.drawn=[];{const plain=drawBody;drawBody=function(...a){drawn.push(okAt);return plain.apply(this,a)}};sessionStorage.setItem('ctlkeyat',Date.now()+60000);localStorage.setItem('jrnout',Date.now()+1);0")
+    await asyncio.sleep(0.02)
+    n = len(phone.asked)
+    gate.set()
+    await until(lambda: phone.js(f"okAt>{ok}&&!load.busy&&drawn.length>0"), why="asked anew, and shown")
+    assert held == [1] and len(phone.asked) == n + 1 and await phone.js("drawn.length") == 1 and await phone.js("okAt>outAt()&&!document.body.classList.contains('locked')"), (phone.asked[n:], await phone.js("drawn"))
+    await phone.ctx.close()
+    print("signed out meanwhile ok")
+
+
 async def the_points(phone: Phone) -> None:
     """模型 EV's numbers, point by point: made when they are opened, there to stay at the next read."""
     await (await phone.new()).open()
@@ -579,7 +717,8 @@ async def the_pages(bot, now) -> None:
             only = os.environ.get("PARTS", "").split()
             for name, part in (("stands", lambda: what_stands(phone(), bot)), ("picked", lambda: a_day_picked(phone())), ("place", lambda: in_its_place(phone())),
                                ("finger", lambda: under_a_finger(phone(), bot)), ("next", lambda: the_next_read(phone())), ("last", lambda: the_tabs_last(phone())), ("soon", lambda: told_to_come_back(phone())),
-                               ("points", lambda: the_points(phone()))):
+                               ("points", lambda: the_points(phone())), ("gone", lambda: a_filter_gone(phone(), bot)), ("tables", lambda: the_filters_tables(phone(), bot)), ("unread", lambda: not_read(phone())),
+                               ("parts", lambda: no_part_under_a_finger(phone())), ("out", lambda: signed_out_meanwhile(phone()))):
                 if not only or name in only:
                     await part()
             await browser.close()
