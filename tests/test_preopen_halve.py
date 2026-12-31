@@ -1345,8 +1345,8 @@ async def changed_the_same_day() -> None:
         assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、48¢×20、47¢×100"] * 2 + ["49¢×15、48¢×20、47¢×200"], [rests(ctl, api, at) for at in EVENING[1:]]
         assert set(ids(ctl, [s for s in btc(active(ctl)) if P.pair_quote(ctl.ledger.rows[s])[0] != 0.48])) <= set(kept), "each 47¢ the order it was: moved down, not bid again"
         await finish(ctl)
-    # ...one whose other side the owner has taken off the book moves nowhere: 47¢ is not bid again under its new place either, on half or let back (nor is
-    # 48¢, whose place that record holds — as ever)
+    # ...one whose other side the owner has taken off the book: 47¢ is not bid again under its new place either, on half or let back. 1.155.56: that
+    # record holds its price, no longer the place 48¢ was put in at — quoted in those rounds as in the others
     with tempfile.TemporaryDirectory() as folder:
         db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
         ctl, api, clock, notes = controller(evening, now=E, **{**HALF, **two}, **db)
@@ -1362,11 +1362,11 @@ async def changed_the_same_day() -> None:
         ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_SHARES="30", PREOPEN_LEVELS="48x40,47x200")
         ctl.check_card_stops(clock.ms)
         await minutes(ctl, clock, 3)
-        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、48¢×20、47¢×100", "49¢×15", "49¢×15"], [rests(ctl, api, at) for at in EVENING[1:]]
+        assert [rests(ctl, api, at) for at in EVENING[1:]] == ["49¢×15、48¢×20、47¢×100", "49¢×15、48¢×20", "49¢×15、48¢×20"], [rests(ctl, api, at) for at in EVENING[1:]]
         set_lines(ctl, 60)
         ctl.check_card_stops(clock.ms)
         await minutes(ctl, clock, 3)
-        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×30"] * 2, [rests(ctl, api, at) for at in EVENING[2:]]
+        assert [rests(ctl, api, at) for at in EVENING[2:]] == ["49¢×30、48¢×40"] * 2, [rests(ctl, api, at) for at in EVENING[2:]]
         await finish(ctl)
 
 

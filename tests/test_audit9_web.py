@@ -46,7 +46,7 @@ class Job:
         self.log.append(self.name)
         return self.n >= 3
 
-    def fits(self) -> bool:
+    def fits(self, last: bool = False) -> bool:
         return True
 
     def drop(self, some: bool = False) -> bool:

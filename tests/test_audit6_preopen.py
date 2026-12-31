@@ -144,7 +144,8 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(kept["phase"], "closing", name)  # (as before: withdrawn to be quoted again as the settings say)
                     await finish(again)
                     continue
-                self.assertEqual((kept["phase"], kept.get("reason"), again.resumed, dict(again.kept)), ("active", None, 1, {}), name)
+                placed = {c["slug"]: ("side", kept["created_ms"])} if "PREOPEN_KEEP_PLACED" in after else {}  # (1.155.56: its round as placed, while it rests)
+                self.assertEqual((kept["phase"], kept.get("reason"), again.resumed, dict(again.kept)), ("active", None, 1, placed), name)
                 self.assertEqual(again.due(clock.ms), [], name)
                 self.assertEqual(api.removed, [], name)
                 self.assertEqual(api.rows[kept["orders"]["down"]["hash"]]["status"], "OPEN", name)
@@ -238,10 +239,12 @@ class Audit6PreopenTests(unittest.IsolatedAsyncioTestCase):
             wanted, _, sent, same, quote = await scenario(f"insert above, active, KEEP {keep}", "48x20,46x40", "48x20,47x30,46x40", "#2", "active",
                                                           PREOPEN_KEEP_PLACED=keep)
             self.assertEqual((sent, same), ([("#2", "0.47", "30")], ["#3"]), keep)  # (moved to #3 by relevel, the hedge resting on)
-        for how in ("closing", "closed"):
+        # (withdrawn a moment ago, its last reads to come: it holds #2 till they are in. 1.155.56: read to its end, it holds its price alone —
+        # the level put in above it is quoted in this round as in the others, the filled record under a name of its own)
+        for how, sends, name in (("closing", [], "#2"), ("closed", [("#2", "0.47", "30")], "#2@0")):
             wanted, pending, sent, same, quote = await scenario(f"insert above, {how}", "48x20,46x40", "48x20,47x30,46x40", "#2", how)
-            self.assertEqual([w[0][len(window):] for w in wanted], [], how)  # (#2 is held by the filled record; #3 is its price)
-            self.assertEqual((sent, same, pending), ([], ["#2"], 2), how)
+            self.assertEqual([w[0][len(window):] for w in wanted], [k for k, _, _ in sends], how)  # (#3 is its price)
+            self.assertEqual((sent, same, pending), (sends, [name], 2 - len(sends)), how)
         for how in ("closing", "closed"):
             wanted, pending, sent, same, quote = await scenario(f"delete above, {how}", "48x20,47x30,46x40", "48x20,46x40", "#3", how)
             self.assertNotIn(("#2", "0.46", "40"), sent, how)

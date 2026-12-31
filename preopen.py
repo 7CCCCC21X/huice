@@ -46,10 +46,13 @@ import contextlib
 import copy
 import dataclasses
 import datetime as dt
+import functools
 import hashlib
+import itertools
 import json
 import logging
 import math
+import operator
 import re
 import sqlite3
 import threading
@@ -196,6 +199,7 @@ TAKEN_OFF_AGAIN_MS = 30 * 60_000  # ...and the next ones this long after that no
 LEFT_LIST_MS = 60 * 60_000        # an order's id is kept this long after it left the account's list (Controller.left_list)
 LISTING_FIELDS = ("id", "conditionId", "status", "tradingStatus", "question", "outcomes")  # the details' fields the discovery reads
 LISTING_FULL_FIELDS = (*LISTING_FIELDS, "feeRateBps", "isNegRisk", "isYieldBearing")  # ...and what the order itself needs: a category answer carrying them all is placed on without the details read (1.133.0)
+SALT_TRIES = 50  # 1.155.56: how many attempts on from a level's last one place_pair looks for orders no record holds yet (one, or two, where any is held)
 MAX_ATTEMPTS = 5       # a window's quotes that ended by its own failure, at most (a pair withdrawn before the start is quoted again under a new salt)
 # 1.154.84 (the owner: "加多次数 改成5次，部署后前面的会重新挂"): 5, was 3 — a level that had used its three is quoted again (its strikes
 # are counted afresh from the records at the start: 3 or 4 is under 5), the refused ones REFUSED_RETRY_MS after their refusal as before
@@ -245,6 +249,8 @@ PURGE_PAGE = 200
 PURGE_BUDGET_S = 0.05
 PURGED_KEY, PURGED_N_KEY, PURGE_AT_KEY = "archive_purged", "archive_purged_n", "archive_purge_at"  # the ledger's settings: their counts, how many, where the last pass stopped
 ADOPT_CHUNK = 1000  # the records a start saves in one transaction (Controller.adopt, 1.154.42): a commit a thousand, not one each
+RELEVEL_CHUNK = 400  # 1.155.55: ...and the fewest that move to another place in the ladder in one (Controller.relevel: whole rounds, so some more)
+ADOPT_SLICE_S = 0.05  # 1.155.55: ...and how long it looks at them before the event loop has its turn (Controller.adopting)
 
 
 class PriceTrail:
@@ -385,6 +391,8 @@ class Ledger:
         self.token_name: dict[str, str] = {}
         self.seq: dict[str, int] = {}  # a record's place in ``rows`` (its order of entry): what the walks' own order was
         self.seq_next = 0
+        self.levels_moved = 0  # 1.155.55: the records moved to another place in the ladder since the file was opened (relevel; LiveBot.review_stamp)
+        self.taken_off = 0  # ...and the resting pairs its starts found not as the settings say, and withdrew (adopting; live.ReviewWarm.off_book)
         # 1.154.22 — the model trader's positions check asks, once a minute, which outcomes hold a fill of this mode's not read for
         # certain yet and what this mode's orders filled these thirty days (unverified_outcomes, fills_by_outcome): two walks of
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
@@ -640,6 +648,25 @@ class Ledger:
             self.reindex()
         return [self.rows[name] for level in range(core.PREOPEN_MAX_LEVELS)
                 for name in self.tries.get(slug if level == 0 else f"{slug}#{level}", ()) if name in self.rows]
+
+    def last_rounds(self, rows: list[dict], n: int, wanted: Any) -> tuple[list[dict], int]:
+        """The records ``wanted`` of the last ``n`` rounds that have one — every level of theirs, in no order — and how many rounds those
+        are; ``rows``: this ledger's, the last round's at the end. (Controller.timing_line: "最近 20 场" once took the last 20 records, three
+        rounds of seven levels.) 1.155.55: the walk ends at the n-th round, whose records the attempts' index names (window_rows): it went
+        on through every record there is, three times over — 0.2 s of the event loop at each /preopen with 70,000 of them."""
+        rounds: set[str] = set()
+        for p in reversed(rows):
+            if wanted(p):
+                rounds.add(window_of(p))
+                if len(rounds) == n:
+                    break
+        return [p for name in rounds for p in self.window_rows(name) if wanted(p)], len(rounds)
+
+    def latest(self, key: str) -> tuple[dict, int]:
+        """1.155.55: a level's (record_key) latest record — its highest attempt, of equal ones the first in ``rows`` — and the place there of
+        its first one: what a walk of every record that keeps each level's latest finds, and where it comes to the level (Controller.unquotable)."""
+        held = self.tries[key]
+        return self.rows[min(held, key=lambda name: (-held[name], self.seq[name]))], min(self.seq[name] for name in held)
 
     def strikes(self) -> dict[str, int]:
         """window_strikes of every record, from the few that counted against their window when last saved (a record is
@@ -1110,6 +1137,16 @@ class Ledger:
             # last peak until the next checkpoint (a start's first reads)
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         self.conn.close()
+
+    async def empty(self) -> None:
+        """1.155.55: the records in memory let go of — a ledger's that is closed, its controller gone (LiveBot.preopen_let_go) — a few at a
+        time: at once they took a quarter of a second of the event loop, 70,000 of them. The file is not touched, nor the table as whoever
+        is going through it has it."""
+        rows, self.rows = list(self.rows.values()), {}
+        self.reindex()
+        while rows:
+            del rows[-200:]
+            await asyncio.sleep(0)
 
     def kept(self, name: str, value: Any = None) -> Any:
         """1.154.97: a value kept across starts in the settings table (as pause keeps its own): written when ``value`` is given; the
@@ -1757,6 +1794,14 @@ def whole_quote(pair: dict) -> tuple[float, float]:
     of its level (``half``: Controller.enqueue)."""
     price, shares = pair_quote(pair)
     return price, float(pair.get("half") or shares)
+
+
+def level_said(pair: dict) -> str:
+    """Which of its round's levels a pair is, after the round's name: " 第 3 档", nothing for the first. 1.155.56: by its price once it has
+    stepped aside (relevel) — its place is another level's."""
+    if "@" in str(pair.get("slug") or ""):
+        return f" {pair_quote(pair)[0] * 100:g}¢ 那一档"
+    return f" 第 {int(pair['level']) + 1} 档" if pair.get("level") else ""
 
 
 def ladder_words(ladder: Mapping[int, tuple]) -> str:
@@ -2871,19 +2916,6 @@ def one_a_round(pairs: Iterable[dict]) -> list[dict]:
     return list(first.values())
 
 
-def last_rounds(pairs: list[dict], n: int) -> tuple[list[dict], int]:
-    """The records of the last ``n`` rounds in ``pairs`` (every level of theirs there, the order kept), and how many rounds those are:
-    timing_line's "最近 20 场" took the last 20 records — three rounds of seven levels."""
-    rounds: set[str] = set()
-    out = []
-    for p in reversed(pairs):
-        name = window_of(p)
-        if name in rounds or len(rounds) < n:
-            rounds.add(name)
-            out.append(p)
-    return out[::-1], len(rounds)
-
-
 RESULT_PAY = {"up": 1.0, "down": 0.0, "split": 0.5}  # a settled pair's result -> what its 涨 side pays a share (settle_pair's ``up``)
 
 
@@ -2967,6 +2999,15 @@ def signed_of(body: Any) -> dict:
         return data["order"]
     order = body.get("order")
     return order if isinstance(order, dict) else {}
+
+
+@functools.lru_cache(maxsize=4096)
+def signed_amounts(price: Any, shares: Any) -> tuple[str, str]:
+    """1.155.55: (makerAmount, takerAmount) of a bid for ``shares`` at ``price``, as its signature says them (live.limit_amounts) — kept: a
+    few dozen levels, asked for each of thousands of resting pairs at every start (differs)."""
+    import live
+    amounts = live.limit_amounts(True, live.to_wei(price), live.to_wei(shares))
+    return str(amounts["maker"]), str(amounts["taker"])
 
 
 def body_price(body: Any) -> str:
@@ -3392,6 +3433,19 @@ def has_fill(pair: dict) -> bool:
     return float((orders.get("up") or {}).get("filled") or 0) + float((orders.get("down") or {}).get("filled") or 0) > 0
 
 
+def rests_or_filled(pair: dict) -> bool:
+    """1.155.56: whether a record still stands for its price in its round: it rests, its withdrawal is not read to its end, or it has a fill."""
+    return pair["phase"] == "active" or not pair.get("accounted") or has_fill(pair)
+
+
+def one_sided(pair: dict) -> bool:
+    """Whether a pair rests on with one leg alone: the other ended with a fill (1.155.10), or was withdrawn by itself as BTC ran to its side
+    (1.155.53: Controller.check_surge) — and this one open with an id. A start leaves it as it is, whatever the settings say now (differs)."""
+    legs = list(pair["orders"].values())
+    ended = [o["state"] in {"final", "removed"} and (float(o.get("filled") or 0) > 0 or bool(o.get("pulled"))) for o in legs]
+    return any(ended) and not all(ended) and all(gone or (o["state"] == "open" and bool(o.get("id"))) for gone, o in zip(ended, legs))
+
+
 def ev_bets(rows: list[dict]) -> list[dict]:
     """The mode's settled fills as bets for the review page's 模型 EV 对实际盈亏 (core.sim_ev_timeline, 1.140.0): each accounted
     pair (one window) is one bet at the pair's price over its filled sides — EV = (0.5 − price) × the shares filled, P&L the
@@ -3516,7 +3570,8 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
             "daily": {"days": {date: summary_shape(summary(date, dates[date], "date", date)) for date in dates if date <= today},
                       "total": summary_shape(summary("全部", [q for q in paced(qs) if q["date"] <= today], "all", ""))},  # the daily summary's share (core.merge_preopen_summary)
             "resting_usd": round(sum(q["price"] * q["shares"] * sum(q["sent"].values()) for q in paced(qs) if q["active"]), 4),
-            "days": [summary(day, days[day], "day", day) for day in sorted(days, key=latest, reverse=True)],
+            # 1.155.55: each with its whole date (the page's table sorts by it: MM-DD alone puts 01-01 before 12-31 of the year before)
+            "days": [{**summary(day, days[day], "day", day), "date": core.beijing_day(latest(day) / 1000)} for day in sorted(days, key=latest, reverse=True)],
             "cards": [summary(card, cards[card], "card", card) for card in sorted(cards, key=lambda c: (-size(c), c))],
             "levels": [level(k) for k in sorted(levels, reverse=True)],  # the highest bid first
             "hours": [summary(f"{card} {hour:02d} 时开始".strip(), hours[(card, hour)], "hour", (card if many else only, hour)) for card, hour in sorted(hours)],
@@ -4875,7 +4930,8 @@ class Controller:
         import live
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
-        opened = getattr(owner, "preopen_opened", None)  # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open)
+        # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open); 1.155.55: ...or handed over by the last controller (preopen_hand_over)
+        opened = getattr(owner, "preopen_opened", None)
         if isinstance(opened, Ledger):
             owner.preopen_opened = None
             if opened.path != self.settings.db:
@@ -4996,7 +5052,7 @@ class Controller:
         self.resumed_windows: set[str] = set()  # 1.155.50: ...of which rounds
         self.requoted_windows: set[str] = set()  # ...and which rounds those were
         # 1.155.4 (PREOPEN_KEEP_PLACED): the pairs taken over that differ from the settings in what is signed into their orders — record
-        # key -> (how: differs' "ladder" / "expiry", the record's creation: kept_how); and the windows holding one of another
+        # key -> (how: differs' "ladder" / "expiry", or "side": kept_how; the record's creation); and the windows holding one of another
         # price, size or level than the ladder's now -> those records' keys (frozen_window: nothing is added to them)
         self.kept: dict[str, tuple[str, int]] = {}
         self.frozen: dict[str, set[str]] = {}
@@ -5016,8 +5072,12 @@ class Controller:
         self.rereading = False  # a known window's re-read is out (reread_known): the late final reads wait for it (behind_placements, 1.154.54)
         self.card_holds: dict[str, str] = {}  # card key -> why its windows are not quoted now (card_hold: near the day's limit, halted)
         self.card_checked_ms = 0
-        self.listed_until_ms = max((int(p.get("start_ms") or 0) for p in self.ledger.rows.values()), default=0)  # the latest window seen listed
         self.listed_by_card: dict[str, int] = {}  # card key -> the latest window of it seen listed (the status, per card: a card never found stands out)
+        for p in self.ledger.rows.values():
+            key, start = str(p.get("key") or ""), int(p.get("start_ms") or 0)
+            if start > self.listed_by_card.get(key, -1):
+                self.listed_by_card[key] = start
+        self.listed_until_ms = max(self.listed_by_card.values(), default=0)  # the latest window seen listed
         self.listed_at: dict[str, int] = {}  # card key -> when its latest window was first seen listed: the next listing is expected LISTING_CYCLE_MS on (poll_wait)
         self.allowance_cache: dict[str, tuple[int, int]] = {}  # exchange key -> (read at, allowance in wei)
         self.allowance_reads: dict[str, asyncio.Future] = {}  # ...and the read of it under way (allowance_read: one for every placement waiting)
@@ -5025,8 +5085,6 @@ class Controller:
         self.allowance_notes: dict[str, str] = {}  # ...and, by exchange key, why the last of them failed — for /preopen, until it is read again
         self.details: dict[str, tuple[int, dict]] = {}  # market id -> (read at, its details): one read for every level of a window (1.154.2)
         self.detail_reads: dict[str, asyncio.Future] = {}  # market id -> the read of its details under way: the levels asking meanwhile share it (details_read, 1.154.60)
-        for p in self.ledger.rows.values():
-            self.listed_by_card[str(p.get("key") or "")] = max(self.listed_by_card.get(str(p.get("key") or ""), 0), int(p.get("start_ms") or 0))
         self.account_lock = asyncio.Lock()
         # 1.154.0: PREOPEN_API_KEY — a second key of the account's for this mode alone: Predict limits each key (240 a minute by
         # default), so the mode's own traffic (thousands of orders, the snapshot's pages) has its own budget (its own PredictPacer)
@@ -5218,8 +5276,13 @@ class Controller:
         self.wrote(self.ledger.drop(slug, self.asks()))  # (the file not asked: no error, but owed — for wrote no good news)
 
     def move(self, moves: list[tuple[str, str]]) -> None:
-        """Records under new keys (Ledger.move); none to move says nothing about the file (keep)."""
+        """Records under new keys (Ledger.move); none to move says nothing about the file (keep). 1.155.55: with the mark of one being
+        withdrawn (cancel_pair: /live cancel <id> between two portions of a level move) — left on the old key, it had the level that
+        stands there now passed over by every retry and read until the next start."""
         error = self.ledger.move(moves, self.asks())
+        if held := [move for move in moves if move[0] in self.cancelling]:
+            self.cancelling.difference_update(old for old, _ in held)
+            self.cancelling.update(new for _, new in held)
         if moves:
             self.wrote(error)
 
@@ -5738,7 +5801,7 @@ class Controller:
         self.stuck_told &= {p["slug"] for p in stuck}
         if not stuck or ({p["slug"] for p in stuck} <= self.stuck_told and now_ms - self.stuck_said_ms < STUCK_AGAIN_MS):
             return
-        one = lambda p: (str(p.get("name") or window_of(p)) + (f" 第 {int(p['level']) + 1} 档" if p.get("level") else "")
+        one = lambda p: (str(p.get("name") or window_of(p)) + level_said(p)
                          + f" 撤单 {(now_ms - int(p.get('cancel_ms') or 0)) // 60_000} 分钟后仍未结清："
                          + "；".join(f"{SIDE_WORDS.get(s, s)}：{ORDER_WORDS.get(o['state'], o['state'])}" for s, o in p["orders"].items())
                          + (f"（{p['reason']}）" if p.get("reason") else ""))
@@ -5765,6 +5828,8 @@ class Controller:
         controller before this one are told of by this one."""
         now, off = self.now(), self.taken_off
         for pair in self.ledger.rows.values():
+            if int(pair.get("start_ms") or 0) <= now - core.DAY_MS:
+                continue  # (withdrawn before its round's start: longer ago than that. 1.155.55: most of a large ledger, at every setting saved)
             for order in (pair.get("orders") or {}).values():
                 if isinstance(at := order.get("taken_off"), int) and now - at < core.DAY_MS:
                     self.taken[str(order.get("id"))] = (at, pair)
@@ -5821,10 +5886,11 @@ class Controller:
         """What becomes of a level somebody else withdrew an order of: "back" (placed again since), "soon" (it will be: supersedable's
         rules, once its last reads are in), else why it is not (TAKEN_OFF_GONE). ``quoted``: the rounds the settings quote now."""
         key, card, start = record_key(pair), str(pair.get("key") or ""), int(pair["start_ms"])
-        if (held := self.ledger.rows.get(key)) is not None and held is not pair and held["phase"] == "active":
-            return "back"
         if has_fill(pair):
             return "filled"
+        price = whole_quote(pair)[0]  # (1.155.56: by its level's price — another level may stand on that key since the ladder changed)
+        if any(p is not pair and (p["phase"] == "active" or has_fill(p)) and whole_quote(p)[0] == price for p in self.ledger.window_rows(window_of(pair))):
+            return "back"  # (one filled by now as well: a price with a fill is not quoted again, so it came after)
         if core.protocol_refusal(window_of(pair)) and not self.settings.predict_protocol:
             return "protocol"
         if self.card_stopped(card, start):
@@ -5836,7 +5902,7 @@ class Controller:
         unread = 0 if pair.get("accounted") else 1
         if start - self.now() < self.settings.timing(card).entry_cutoff * 1000 + unread * LATE_FILL_MS:
             return "late"
-        if (card, start) not in quoted or int(pair.get("level") or 0) >= len(self.settings.levels_for(card)):
+        if (card, start) not in quoted or all(float(p) != price for p, _ in self.settings.levels_for(card)):
             return "off"
         return "spent" if strikes.get(key, 0) + unread >= MAX_ATTEMPTS else "soon"
 
@@ -7370,7 +7436,7 @@ class Controller:
                 found[slug] = pair
         return [pair for _, pair in sorted(found.items(), key=lambda kv: ledger.seq[kv[0]])]
 
-    def resumable(self, pair: dict) -> bool:
+    def resumable(self, pair: dict, rounds: dict | None = None) -> bool:
         """An active pair found at the start (a restart, a settings change) that keeps resting, its queue position with it:
         every order open with an id, the card still quoted, the size and price as the settings say, signed to expire no
         later than they say (the cancel time is derived again: adopt), the start still ahead. Anything else is withdrawn.
@@ -7388,9 +7454,9 @@ class Controller:
         1.155.4: the judgement itself is differs' — this is its "nothing differs". What differs in a signed thing alone (a later
         expiry, another price or size, a level gone) is withdrawn as said here, unless PREOPEN_KEEP_PLACED keeps it (adopt).
         1.155.10: a pair one leg of which has ended with a fill rests on as it is, its other leg open with an id (differs)."""
-        return self.differs(pair) == ""
+        return self.differs(pair, rounds) == ""
 
-    def differs(self, pair: dict) -> str | None:
+    def differs(self, pair: dict, rounds: dict | None = None) -> str | None:
         """What an active pair found at the start differs from the settings in — resumable's judgement, said in three (1.155.4):
 
         - None: it is not to rest at all — its card off, its start passed, a window the rules keep out (the first after an open,
@@ -7408,44 +7474,31 @@ class Controller:
         可以选择新的市场才生效，旧的保持原样的 这样就不用全部重新挂了". A changed level or an expiry moved away from the start withdrew every
         resting pair it touched — a day's windows, each first in its queue — to sign them again: hours of final reads and
         placements, the book empty meanwhile (1.154.54 spared the expiry moved towards the start, 1.154.95 a level that only
-        changed its place). With the switch on they rest on: the settings hold for what is placed from now on."""
-        import live
-        if pair.get("key") not in self.settings.markets or self.now() >= pair["start_ms"]:
+        changed its place). With the switch on they rest on: the settings hold for what is placed from now on.
+
+        ``rounds`` (1.155.55): what round_rules said of the rounds asked for so far, for a walk of many pairs (adopting)."""
+        if self.now() >= pair["start_ms"]:
             return None
-        rolling = next((r for r in core.preopen_cards() if r.key == pair["key"]), None)
-        if rolling is None or session_opening(rolling, int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()),
-                                              open_quiet_ms(self.settings), self.settings):
-            return None  # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
-        if not rolling.exists(int(pair["start_ms"]), self.owner.config.holidays.get(rolling.exchange, frozenset()) if rolling.exchange else frozenset()):
-            # 1.155.10 (outside audits, 12-04: R09): a window no session holds now — a holiday put into the calendar since it was
-            # quoted (candidate_problem's 不在交易时段内): withdrawn, as PREOPEN.md says of 休市 (it rested on to its cancel time)
+        at = (str(pair.get("key") or ""), int(pair["start_ms"]))
+        if rounds is None or at not in rounds:
+            rules = self.round_rules(*at)
+            if rounds is not None:
+                rounds[at] = rules
+        else:
+            rules = rounds[at]
+        if rules is None:
             return None
-        if market_shut(rolling, int(pair["start_ms"]), self.settings):
-            # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn. 1.155.14 (美股 23 小时): and a US stock
-            # card's outside the hours PREOPEN_US_HOURS says now — the night's, the pre-market's, the after-hours' with it switched to
-            # regular — or one of its regular session's two auction windows under 23h
-            return None
-        if leaning_window(rolling, int(pair["start_ms"])):
-            return None  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
-        if not weekend_ok(self.settings, str(pair.get("key") or ""), int(pair["start_ms"])):
-            return None  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one): withdrawn
-        if off_hour(self.settings, int(pair["start_ms"])):
-            return None  # 1.155.48: in the hours not quoted, set (or widened) since: withdrawn
         expires = int(pair.get("expires") or 0)
         if not expires:
             return None
-        legs = list(pair["orders"].values())
-        # (1.155.53: ...or withdrawn alone by check_surge: the other one rests to its cancel time, across a start as well)
-        ended = [o["state"] in {"final", "removed"} and (float(o.get("filled") or 0) > 0 or bool(o.get("pulled"))) for o in legs]
-        if any(ended) and not all(ended) and all(gone or (o["state"] == "open" and o.get("id")) for gone, o in zip(ended, legs)):
+        if one_sided(pair):
             # 1.155.10 (outside audits, 12-04: B P1-02): a leg ended with a fill is no reason to withdraw the pair's other one —
             # it rests on until it fills too or its cancel time (monitor_pair, 11-17), as it would have without this start. A
             # restart, a deploy or any setting saved withdrew it ("设置不同，撤掉后重新报价"), and a level with a fill is never
             # quoted again (supersedable): the hedge was gone for good. Taken over as it is, whatever its price, size or expiry
-            # say against the settings now (nothing kept or frozen for it: what it holds is a position, not a quote)
+            # say against the settings now (what it holds is a position, not a quote: adopt has a word of its own for one kept as placed, "side")
             return ""
-        # signed to stay on the book longer than the card's expiry says now (1.152.0: BTC 5-minute's own); 1.154.54: an earlier one rests on
-        late = expires > pair["start_ms"] // 1000 - self.settings.timing(str(pair.get("key") or "")).expiry_seconds
+        late = expires > rules[0]  # signed to stay on the book longer than the card's expiry says now; 1.154.54: an earlier one rests on
         price, shares = pair_quote(pair)
         index = int(pair.get("level") or 0)
         ladder = self.settings.levels_for(str(pair.get("key") or ""))  # (1.154.37: BTC 5-minute's own, where set)
@@ -7459,19 +7512,45 @@ class Controller:
         if not same and (price <= 0 or shares <= 0):
             return None
         try:
-            amounts = live.limit_amounts(True, live.to_wei(level[0] if same else price), live.to_wei(level[1] if same else shares))
+            amounts = signed_amounts(*(level[:2] if same else (price, shares)))
         except (ValueError, ArithmeticError):
             return None  # (a record whose own price or size is no order's: nothing to keep it by)
         for order in pair["orders"].values():
             signed = signed_of(order.get("body"))  # (1.155.38: either shape; a whole-cent price and whole shares sign the same amounts on both)
             if (order["state"] != "open" or not order.get("id")
-                    or str(signed.get("makerAmount")) != str(amounts["maker"]) or str(signed.get("takerAmount")) != str(amounts["taker"])):
+                    or str(signed.get("makerAmount")) != amounts[0] or str(signed.get("takerAmount")) != amounts[1]):
                 return None
         return "ladder" if not same else "expiry" if late else ""
 
+    def round_rules(self, key: str, start_ms: int) -> tuple[int, int] | None:
+        """1.155.55: a round's part of differs' judgement, the same for every level of it (up to sixteen were each judged through the
+        calendars). None: the settings and the calendars keep the round out now. Else until when its orders may be signed to stay on the
+        book (unix seconds; 1.152.0: a card's own expiry) and when they are withdrawn (ms; 1.155.40: by the round's start as well, a US
+        card's pre-market ones have a time of their own)."""
+        rolling = next((r for r in core.preopen_cards() if r.key == key), None) if key in self.settings.markets else None
+        if rolling is None:
+            return None  # its card off
+        holidays = self.owner.config.holidays.get(rolling.exchange, frozenset())
+        if (session_opening(rolling, start_ms, holidays, open_quiet_ms(self.settings), self.settings)
+                # 1.135.1: a first window after an open, quoted before the rule (or with it off; 1.151.1: it is never off): withdrawn
+                or not rolling.exists(start_ms, holidays if rolling.exchange else frozenset())
+                # 1.155.10 (outside audits, 12-04: R09): a window no session holds now — a holiday put into the calendar since it was
+                # quoted (candidate_problem's 不在交易时段内): withdrawn, as PREOPEN.md says of 休市 (it rested on to its cancel time)
+                or market_shut(rolling, start_ms, self.settings)
+                # 1.150.1: gold's and oil's windows in CME's shut, quoted before the rule: withdrawn. 1.155.14 (美股 23 小时): and a US stock
+                # card's outside the hours PREOPEN_US_HOURS says now — the night's, the pre-market's, the after-hours' with it switched to
+                # regular — or one of its regular session's two auction windows under 23h
+                or leaning_window(rolling, start_ms)  # 1.154.19: a window with a known lean (gold's 05:15 New York), quoted before the rule: withdrawn
+                or not weekend_ok(self.settings, key, start_ms)  # 1.136.0: the weekend switched off since it was quoted (1.154.86: or to BTC's alone, this card not one)
+                or off_hour(self.settings, start_ms)):  # 1.155.48: in the hours not quoted, set (or widened) since
+            return None
+        return (start_ms // 1000 - self.settings.timing(key).expiry_seconds,
+                start_ms - self.settings.timing(key, start_ms).cancel_seconds * 1000)
+
     def kept_how(self, pair: dict) -> str:
-        """Why a pair rests as placed since this start (adopt, PREOPEN_KEEP_PLACED): "ladder" / "expiry" (differs); "" for a pair as
-        the settings say — and for another record that has taken a kept one's key since (a level quoted again)."""
+        """Why a pair rests as placed since this start (adopt, PREOPEN_KEEP_PLACED): "ladder" / "expiry" (differs), 1.155.56: "side" (on one
+        leg, of a level the ladder has no more); "" for a pair as the settings say — and for another record that has taken a kept one's key
+        since (a level quoted again)."""
         entry = self.kept.get(str(pair.get("slug") or ""))
         return entry[0] if entry is not None and entry[1] == int(pair.get("created_ms") or 0) else ""
 
@@ -7481,13 +7560,16 @@ class Controller:
         old ladder's, and the new ladder's on top of them would be neither — 43¢ × 320 kept and 43¢ × 160 beside it, or a level
         twice where the ladder moved. It is quoted as the settings say once those pairs are gone (withdrawn and verified); the
         windows listed from now on are the new ladder's from the first. 1.155.54: and one of its levels withdrawn by its card's halving
-        does not make it the settings' (own_left): it goes on with half of its own, and what was taken comes back as it was."""
+        does not make it the settings' (own_left): it goes on with half of its own, and what was taken comes back as it was. 1.155.56: so
+        does one on one leg whose level the ladder has no more ("side"), until it is withdrawn or the next start finds it filled up: the levels
+        below have moved past it (relevel), and nothing else in the round says that it was placed under another ladder."""
         held = self.frozen.get(slug)
         if not held:
             return False
         for key in held:
             pair = self.ledger.rows.get(key)
-            if pair is not None and self.kept_how(pair) == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")):
+            how = "" if pair is None else self.kept_how(pair)
+            if how == "ladder" and (pair["phase"] == "active" or not pair.get("accounted")) or how == "side" and pair["phase"] == "active":
                 return True
         if self.own_left(slug)[0]:
             return True
@@ -7498,6 +7580,13 @@ class Controller:
         """The records found at the start: an active pair as the settings say is taken over (resumable) — and, PREOPEN_KEEP_PLACED
         on, one that differs from them in what is signed into its orders alone (differs: kept, 1.155.4); any other pair not
         at its end is withdrawn and reconciled (interrupted attempts included — a recovered record never gets a new salt)."""
+        for _ in self.adopting():
+            pass
+
+    def adopting(self) -> Iterator[None]:
+        """adopt's work, step by step: what waits for the event loop has its turn after each (run). 1.155.55: every setting saved is a
+        start, and with 12,000 pairs resting (every card, thirteen levels, a day ahead) the look at them held the loop for 0.7 s, twice
+        that on a busy machine. Whoever stops in the middle closes it (contextlib.closing): what it changed so far is saved then."""
         # 1.154.42: what the start changes is saved a transaction a thousand records (save_many), not a commit a record. 1.154.20
         # spared the restart with the settings as they were; a start with another cancel time, or another price or size at a
         # level, still saved every resting pair by itself — 12,000 commits in one stretch of the event loop, each a wait for
@@ -7505,10 +7594,15 @@ class Controller:
         # still (a changed setting on the control page is such a start). The records, and what the file holds once this has
         # returned, are the same; one saved here twice (an old one given its price, then its cancel time) is written once.
         changed: dict[str, dict] = {}
-        self.relevel()  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
-        keeps, now = bool(getattr(self.settings, "keep_placed", False)), self.now()
+        rounds: dict[tuple[str, int], tuple[int, int] | None] = {}  # (differs: a round's rules looked up once)
+        yield from self.relevel(rounds)  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
+        yield
+        keeps, now, began = bool(getattr(self.settings, "keep_placed", False)), self.now(), time.perf_counter()
         try:
             for pair in list(self.ledger.rows.values()):
+                if time.perf_counter() - began > ADOPT_SLICE_S:
+                    yield
+                    began = time.perf_counter()
                 if (pair.get("halved") or pair.get("trip") or pair.get("own")) and int(pair.get("start_ms") or 0) > now:
                     if self.halved_before(pair, keeps):
                         changed[pair["slug"]] = pair
@@ -7518,15 +7612,13 @@ class Controller:
                         pair.update(price=str(price), shares=str(int(shares) if shares == int(shares) else shares))
                         changed[pair["slug"]] = pair
                 # 1.155.4 (PREOPEN_KEEP_PLACED): a pair that differs in what is signed into its orders alone rests on as placed
-                how = self.differs(pair) if pair["phase"] == "active" else None
+                how = self.differs(pair, rounds) if pair["phase"] == "active" else None
                 if how == "" or (how and keeps):
                     # (1.154.54: ...or at its own signed expiry, for a pair signed to leave the book before the cancel time the
                     # settings say now — resumable: nothing rests past its signature, and nothing is asked of it after. A pair
                     # kept as placed is withdrawn at the cancel time the settings say now as well: the cancel time is this
                     # code's own, in no order, and a change of it never withdrew anything to be signed again)
-                    # (1.155.40: by the window's start — a US card's pre-market windows have a cancel time of their own)
-                    cancel_ms = min(pair["start_ms"] - self.settings.timing(str(pair.get("key") or ""), int(pair["start_ms"])).cancel_seconds * 1000,
-                                    int(pair["expires"]) * 1000)
+                    cancel_ms = min(rounds[(str(pair["key"]), int(pair["start_ms"]))][1], int(pair["expires"]) * 1000)
                     if pair.get("cancel_ms") != cancel_ms:
                         # 1.154.20: saved only when its cancel time changes (the setting did). A restart with the same settings took
                         # over 12,000 resting pairs with a committed write each (synchronous=FULL: an fsync a pair, on the event loop)
@@ -7535,19 +7627,31 @@ class Controller:
                         changed[pair["slug"]] = pair
                     self.resumed += 1
                     self.resumed_windows.add(window_of(pair))
+                    if keeps and one_sided(pair) and not self.in_ladder(pair):
+                        how = "side"  # 1.155.56: on one leg, of a level the ladder has no more: its round stays as placed (frozen_window)
                     if how:
                         self.kept[str(pair["slug"])] = (how, int(pair.get("created_ms") or 0))
-                        if how == "ladder":
+                        if how != "expiry":
                             self.frozen.setdefault(window_of(pair), set()).add(str(pair["slug"]))
                     if pair.get("key"):  # the listing horizon as the records know it: the status's 发布到, and the discovery's "beyond the listing", from the start
                         self.listed_by_card[pair["key"]] = max(self.listed_by_card.get(pair["key"], 0), int(pair["start_ms"]))
                 elif pair["phase"] != "closed" and not pair.get("accounted"):
+                    self.ledger.taken_off += pair["phase"] == "active"
                     pair.update(phase="closing", retry_ms=0, **({"reason": "设置不同，撤掉后重新报价", "free": True} if pair["phase"] == "active" else {}))
                     changed[pair["slug"]] = pair
+            while len(changed) > ADOPT_CHUNK:
+                self.keep([changed.pop(slug) for slug in list(itertools.islice(changed, ADOPT_CHUNK))])
+                yield
         finally:  # (a record that cannot be judged stops the start, as before: what was changed before it is saved all the same)
-            rows = list(changed.values())
-            for at in range(0, len(rows), ADOPT_CHUNK):
-                self.keep(rows[at:at + ADOPT_CHUNK])
+            while changed:
+                self.keep([changed.pop(slug) for slug in list(itertools.islice(changed, ADOPT_CHUNK))])
+
+    def in_ladder(self, pair: dict) -> bool:
+        """1.155.56: whether its card's ladder has a pair's level now, at its price and whole shares: the first as the first (differs), a deeper
+        one at any deeper place (relevel)."""
+        price, shares = whole_quote(pair)
+        ladder = self.settings.levels_for(str(pair.get("key") or ""))
+        return any(float(p) == price and float(q) == shares for p, q in (ladder[1:] if int(pair.get("level") or 0) else ladder[:1]))
 
     def halved_before(self, pair: dict, keeps: bool) -> bool:
         """1.155.54: what a start reads off a record of a round still ahead that a card's halving marked (note_halved, enqueue): since when that
@@ -7564,7 +7668,7 @@ class Controller:
             return False
         return bool([halved.pop("own", None), pair.pop("own", None)] != [None, None])
 
-    def relevel(self) -> None:
+    def relevel(self, rounds: dict | None = None) -> Iterator[None]:
         """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
         a resting deeper level is judged by its place in the ladder (window#<index>: resumable) — a level put in above it, or one
         taken out, moved every level after it, and adopt withdrew them all to quote each again: their queue positions lost, every
@@ -7577,22 +7681,37 @@ class Controller:
         left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says.
 
         1.155.4 (PREOPEN_KEEP_PLACED): a record standing on the place that adopt will keep there as placed does not step aside —
-        the level stays where it is, kept as well; a move to a place left free is made as ever."""
+        the level stays where it is, kept as well; a move to a place left free is made as ever.
+
+        1.155.55: some RELEVEL_CHUNK records a transaction, whole rounds, and the event loop's turn after each (adopting): every level
+        below one taken out of the ladder moves in every round of a day ahead, and 4,300 at once held the loop for 0.7 s. Each round is
+        written whole, so a stop or a crash between two leaves rounds moved and rounds not — the next start moves those.
+
+        1.155.56 (asked for by the owner, 12-30): a pair one leg of which has filled rests on whatever the ladder says (one_sided) — and with
+        its level taken out it kept the place as well: the level below, which belongs there now, was not moved, then pushed off its own place
+        by the next one and withdrawn (47¢ taken out: 46¢ gone from every round with a fill at 47¢, until 47¢ was put back). It steps aside
+        (key@attempt) as any other record there does, and rests on under that name: also where the level that belongs there now has no pair
+        resting to move (withdrawn by a pause, or the ladder's first: out_of_place), so that one is quoted there again."""
         moves: list[tuple[dict, str, int]] = []  # (the pair, its key now, its place now)
+        loose: list[dict] = []  # (1.155.56: the pairs on one leg whose place is another level's, or of another size, now)
         for pair in list(self.ledger.rows.values()):
             index = int(pair.get("level") or 0)
-            if not index or pair["phase"] != "active" or pair.get("accounted") or "@" in str(pair.get("slug") or ""):
+            if pair["phase"] != "active" or pair.get("accounted") or "@" in str(pair.get("slug") or ""):
                 continue
             ladder = self.settings.levels_for(str(pair.get("key") or ""))
             price, shares = whole_quote(pair)  # (1.155.54: its level's, for one quoted at half of them)
             if index < len(ladder) and float(ladder[index][0]) == price and float(ladder[index][1]) == shares:
                 continue  # where it was: adopt judges it as ever
+            if index < len(ladder) and one_sided(pair):
+                loose.append(pair)
+            if not index:
+                continue
             at = next((i for i, (p, q) in enumerate(ladder) if i and float(p) == price and float(q) == shares), None)
             if at is None:
                 continue  # not in the ladder now: adopt withdraws it
             pair["level"] = at
             try:
-                ok = self.resumable(pair)
+                ok = self.resumable(pair, rounds)
             finally:
                 pair["level"] = index
             if ok:
@@ -7602,40 +7721,74 @@ class Controller:
             targets[key] = targets.get(key, 0) + 1
         moves = [m for m in moves if targets[m[1]] == 1]  # (two records for one place — never this code's doing: neither moves)
         moving = {str(pair["slug"]) for pair, _, _ in moves}
-        # (a pair resting on the place as the settings say — the same price twice in one window, never this code's doing: no move there)
+        # (a pair resting on the place as the settings say, or on one leg at that price — the same price twice in one window: no move there)
         moves = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
-                                          and held["phase"] == "active" and self.resumable(held))]
+                                          and held["phase"] == "active" and self.resumable(held, rounds)
+                                          and not (one_sided(held) and whole_quote(held)[0] != whole_quote(m[0])[0]))]
         while moves and getattr(self.settings, "keep_placed", False):
             # 1.155.4: a record standing on the place, staying, and to be kept there as placed (differs) does not step aside — it
             # would rest on under a superseded record's name. The level that would have taken its place stays where it is (kept
             # too, adopt), and so does one that would have taken that level's: until none is left
             moving = {str(pair["slug"]) for pair, _, _ in moves}
             free = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
-                                             and held["phase"] == "active" and self.differs(held))]
+                                             and held["phase"] == "active" and self.differs(held, rounds))]
             if len(free) == len(moves):
                 break
             moves = free
-        if not moves:
-            return
         moving = {str(pair["slug"]) for pair, _, _ in moves}
-        aside: list[tuple[str, str]] = []
-        for _, key, _ in moves:
-            held = self.ledger.rows.get(key)
-            if held is not None and key not in moving:
-                name = f"{key}@{int(held.get('attempt') or 0)}"
-                if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
-                    held["attempt"] = self.ledger.attempt_after(key)
-                    name = f"{key}@{held['attempt']}"
-                aside.append((key, name))
-        ups = sorted((m for m in moves if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
-        downs = sorted((m for m in moves if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
-        renames = []
-        for pair, key, at in [*ups, *downs]:
-            renames.append((str(pair["slug"]), key))
-            pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
-        self.move([*aside, *renames])
-        self.relevelled += len(renames)
-        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
+        of_round: dict[str, list[tuple[dict, str, int]]] = {}  # (1.155.55: a round's moves together — its keys are its own)
+        for move in moves:
+            of_round.setdefault(window_of(move[0]), []).append(move)
+        taken = {key for _, key, _ in moves}
+        aside: dict[str, list[str]] = {}  # (1.155.56: of a round, the pairs on one leg that make room for a level with nothing resting to move there)
+        for pair in loose:
+            key, ladder = str(pair["slug"]), self.settings.levels_for(str(pair.get("key") or ""))
+            if key not in moving and key not in taken and self.resumable(pair, rounds) and self.out_of_place(pair, float(ladder[int(pair.get("level") or 0)][0])):
+                aside.setdefault(window_of(pair), []).append(key)
+                of_round.setdefault(window_of(pair), [])
+        if not of_round:
+            return
+        batch: list[tuple[str, str]] = []
+        room = 0  # (1.155.56: the pairs on one leg that step aside, resting on)
+        for window, part in of_round.items():
+            had = room
+            for key in [*(key for _, key, _ in part), *aside.get(window, ())]:
+                held = self.ledger.rows.get(key)
+                if held is not None and key not in moving:
+                    name = f"{key}@{int(held.get('attempt') or 0)}"
+                    if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
+                        held["attempt"] = self.ledger.attempt_after(key)
+                        name = f"{key}@{held['attempt']}"
+                    batch.append((key, name))
+                    room += held["phase"] == "active" and one_sided(held)
+            ups = sorted((m for m in part if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
+            downs = sorted((m for m in part if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
+            for pair, key, at in [*ups, *downs]:
+                batch.append((str(pair["slug"]), key))
+                pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
+            self.relevelled += len(part)
+            self.ledger.levels_moved += len(part) + room - had
+            if len(batch) >= RELEVEL_CHUNK:
+                self.move(batch)
+                batch = []
+                yield
+        self.move(batch)
+        LOG.info("开盘前预挂：%s", "；另有 ".join(x for x in (f"{len(moves)} 档换到档位表里的新位置（价格份数没变），挂单留着" if moves else "",
+                                                       f"{room} 档一边已成交，让出位置、另一边照挂" if room else "") if x))
+
+    def out_of_place(self, pair: dict, price: float) -> bool:
+        """1.155.56: whether a record with a fill stands on a place of the ladder that belongs to another level now, one at ``price``: its own
+        level has moved (it is in the ladder still: one put in or taken out above it), or is gone from the ladder and the round has had
+        ``price`` before (that level moved up). A fill holds its own price's place, no other's. False where neither is so: its level was given
+        a price the round never had — and a level that has filled is not quoted again in that round, at another price or size either."""
+        mine = whole_quote(pair)[0]
+        return mine != price and (any(float(p) == mine for p, _ in self.settings.levels_for(str(pair.get("key") or "")))
+                                  or any(whole_quote(p)[0] == price for p in self.ledger.window_rows(window_of(pair))))
+
+    def makes_room(self, pair: dict, price: float) -> bool:
+        """1.155.56: out_of_place of a record off the book (withdrawn, or filled on both sides) — every order of it read to its end, so that
+        nothing is under way for it: it steps aside as the level at ``price`` is quoted there (enqueue). One that rests did at the start (relevel)."""
+        return pair["phase"] != "active" and has_fill(pair) and all(order_verified(o) for o in pair["orders"].values()) and self.out_of_place(pair, price)
 
     def supersedable(self, pair: dict, strikes: int | None = None) -> bool:
         """A pair withdrawn before its window — a stop, a pause, a settings change, an external cancel — with the start
@@ -7827,7 +7980,7 @@ class Controller:
         failures cap, not waiting on a withdrawal's reconciliation (counted as pending), the deeper ones only near the start.
         ``card``: the window's card, whose ladder it is (levels_for — BTC 5-minute's own, 1.154.37)."""
         wanted = []
-        holders = None  # (the window's records not to be quoted over: read once, when a level is about to be wanted)
+        rows = None  # (the window's records: read once, when a level is about to be wanted)
         # (round_levels: nothing for a card its own loss line stopped today (1.155.24: check_card_stops), nor for a window holding pairs kept as
         # placed under another ladder (1.155.4: PREOPEN_KEEP_PLACED) — as it is until they are gone; 1.155.54: half of them for a card on
         # half its size, and of a window as placed what that halving took of it)
@@ -7837,24 +7990,38 @@ class Controller:
             key = slug if level == 0 else f"{slug}#{level}"  # sorts after the first level's key, before the next's
             if key in self.queued or strikes.get(key, 0) >= MAX_ATTEMPTS:
                 continue
-            if key in self.ledger.rows and not self.supersedable(self.ledger.rows[key], strikes.get(key, 0)):
-                if self.ledger.rows[key]["phase"] != "active" and not self.ledger.rows[key].get("accounted"):
+            held = self.ledger.rows.get(key)
+            if held is not None and not self.supersedable(held, strikes.get(key, 0)) and not self.makes_room(held, float(price)):
+                if held["phase"] != "active" and not held.get("accounted"):
                     st["pending"] += 1  # withdrawn, its final reads not in yet: quoted again once they are
                 continue
-            if holders is None:
-                holders = [p for p in self.ledger.window_rows(slug) if not self.supersedable(p, strikes.get(record_key(p), 0))]
-            if others := [p for p in holders if record_key(p) != key
-                          and whole_quote(p) == (float(price), float(self.whole_shares(slug, card, level, price, shares)))]:
-                # (1.155.54: by the level's whole shares — one filled at half of them, or before its card went on half, is that level's as well)
-                # 1.155.10 (outside audits, 12-04: B P1-03(1)): this price and size held in the window under another key — a level
-                # put in or taken out above it moved them to this key, and "有成交的不再报" was asked of this key's record alone: a
-                # level that filled (resting on, being withdrawn, or closed with the result to come) was bid again beside its
-                # fill, up to twice the size. Not quoted over a record that is not to be quoted again (supersedable)
+            if rows is None:
+                rows = self.ledger.window_rows(slug)
+            if others := [p for p in rows if p is not held and self.holds_price(p, key, float(price), lambda: self.whole_shares(slug, card, level, price, shares), strikes)]:
                 if any(p["phase"] != "active" and not p.get("accounted") for p in others):
                     st["pending"] += 1
                 continue
             wanted.append((key, level, price, shares))
         return wanted
+
+    def holds_price(self, pair: dict, key: str, price: float, whole: Any, strikes: Mapping[str, int]) -> bool:
+        """Whether another record of the round keeps the level at ``price`` from being quoted at ``key``.
+
+        1.155.10 (outside audits, 12-04: B P1-03(1)): a level put in or taken out above it moves a level to another key, and "有成交的不再报"
+        was asked of that key's record alone: one that had filled (resting on, being withdrawn, or closed with the result to come) was
+        bid again beside its fill, up to twice the size. Not over a record of its price and size (``whole``: 1.155.54, the level's whole
+        shares — one filled at half of them, or before its card went on half, is that level's as well) that is not to be quoted again
+        (supersedable).
+
+        1.155.56 (asked for by the owner, 12-30): nor over one under this very key that stepped aside (key@attempt) — a level taken out with one
+        side filled and put back was quoted a second time beside its fill; nor beside one of its price that rests, is not read to its end or has
+        a fill, whatever its size (a ladder has a price once: taken out and put back with other shares, it is the same level)."""
+        mine, shares = whole_quote(pair)
+        if mine != price:
+            return False
+        if rests_or_filled(pair):
+            return True
+        return record_key(pair) != key and shares == float(whole()) and not self.supersedable(pair, strikes.get(record_key(pair), 0))
 
     async def probe_listings(self, known_before: dict, full: bool, attempts: dict, strikes: dict, st: dict) -> None:
         """Each card's windows beyond its latest known listing, in start order, the cards side by side: the next listing is
@@ -8506,29 +8673,36 @@ class Controller:
             self.room_held.pop(c["slug"], None)
             amounts = (live.predict_limit_amounts(True, live.to_wei(price), live.to_wei(shares), decimals) if v2
                        else live.limit_amounts(True, live.to_wei(price), live.to_wei(shares)))
-            orders = {}
-            for side, (outcome, _) in zip(("up", "down"), outcomes):
-                identity = (f"preopen-v2|{self.owner.config.live_chain}|{self.owner.live.wallet.maker.lower()}|{current['market_id']}|"
-                            f"{outcome['token']}|{current['expires']}|{price}|{shares}"
-                            + (f"|L{c['level']}" if c.get("level") else "")      # a deeper level: its own salt, whatever price the first level moves to
-                            + (f"|{c['attempt']}" if c.get("attempt") else ""))  # a window quoted again: a new salt, the first attempt's unchanged
-                salt = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % live.MAX_SALT
-                if v2:
-                    # (its expiry judged on this mode's clock: Predict takes 2 minutes to 30 days — the entry cut-off keeps 125 s and more)
-                    signed = live.build_predict_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], current["expires"],
-                                                      salt=salt, now_s=self.now() / 1000)
-                    digest, signature = self.owner.live.wallet.sign_predict_order(signed)
-                    body = live.predict_post_only(signed, signature, digest, amounts["price"])
-                else:
-                    signed = live.build_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, current["expires"], salt=salt)
-                    digest, signature = self.owner.live.wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
-                    body = {"data": {"order": {**signed, "signature": signature, "hash": digest},
-                                     "strategy": "LIMIT", "pricePerShare": str(amounts["price_per_share"]),
-                                     "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}}
-                orders[side] = {"hash": digest.lower(), "id": "", "state": "prepared", "filled": 0.0, "index_set": int(outcome.get("index_set") or 0),
-                                "body": body, **({"fee_bps": info.fee_bps} if v2 else {})}  # (1.155.38: /v2 signs no fee — the rebate estimate's rate kept here)
+            # 1.155.56: an attempt whose very orders a record holds already is passed over. A level moved to another place in the ladder
+            # (relevel) takes its record from its old key; withdrawn there, and the ladder put back, it was quoted at the old key as that
+            # key's first attempt once more — the same salt, the same hashes: taken for the withdrawn pair's (before_send), it was never
+            # sent, at every pass again to the round's start
+            for attempt in range(int(c.get("attempt") or 0), int(c.get("attempt") or 0) + SALT_TRIES):
+                orders = {}
+                for side, (outcome, _) in zip(("up", "down"), outcomes):
+                    identity = (f"preopen-v2|{self.owner.config.live_chain}|{self.owner.live.wallet.maker.lower()}|{current['market_id']}|"
+                                f"{outcome['token']}|{current['expires']}|{price}|{shares}"
+                                + (f"|L{c['level']}" if c.get("level") else "")      # a deeper level: its own salt, whatever price the first level moves to
+                                + (f"|{attempt}" if attempt else ""))  # a window quoted again: a new salt, the first attempt's unchanged
+                    salt = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % live.MAX_SALT
+                    if v2:
+                        # (its expiry judged on this mode's clock: Predict takes 2 minutes to 30 days — the entry cut-off keeps 125 s and more)
+                        signed = live.build_predict_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], current["expires"],
+                                                          salt=salt, now_s=self.now() / 1000)
+                        digest, signature = self.owner.live.wallet.sign_predict_order(signed)
+                        body = live.predict_post_only(signed, signature, digest, amounts["price"])
+                    else:
+                        signed = live.build_order(self.owner.live.wallet, outcome["token"], amounts["maker"], amounts["taker"], info.fee_bps, current["expires"], salt=salt)
+                        digest, signature = self.owner.live.wallet.sign_order(signed, info.neg_risk, info.yield_bearing)
+                        body = {"data": {"order": {**signed, "signature": signature, "hash": digest},
+                                         "strategy": "LIMIT", "pricePerShare": str(amounts["price_per_share"]),
+                                         "isPostOnly": True, "selfTradePrevention": "CANCEL_TAKER"}}
+                    orders[side] = {"hash": digest.lower(), "id": "", "state": "prepared", "filled": 0.0, "index_set": int(outcome.get("index_set") or 0),
+                                    "body": body, **({"fee_bps": info.fee_bps} if v2 else {})}  # (1.155.38: /v2 signs no fee — the rebate estimate's rate kept here)
+                if not any(o["hash"] in self.ledger.known()[1] for o in orders.values()):
+                    break
             pair = {**current, "slug": c["slug"], "window": current["slug"], "level": int(c.get("level") or 0),  # the record's key: the window's slug, #<level> for a deeper level
-                    "attempt": int(c.get("attempt") or 0), "price": str(price), "shares": str(shares),
+                    "attempt": attempt, "price": str(price), "shares": str(shares),
                     "phase": "active", "orders": orders, "created_ms": self.now(), "tries": 0, "retry_ms": 0,
                     "open_seen_ms": self.now() if str(market.get("tradingStatus") or "").upper() == "OPEN" else 0,
                     "seen_ms": int(c.get("read_ms") or 0),  # when the discovery read it listed (the 发现→挂上 of the status)
@@ -10945,7 +11119,9 @@ class Controller:
                 # there (a record it must change — a window that started during a restart, a pair to withdraw — on a ledger
                 # it cannot write) ended the mode with the orders it had just taken over left resting, unmonitored, while
                 # the crash notice said they were withdrawn; now it withdraws them like any crash.
-                self.adopt()  # the last run's pairs: taken over as they are, or withdrawn and reconciled
+                with contextlib.closing(self.adopting()) as steps:  # the last run's pairs: taken over as they are, or withdrawn and reconciled
+                    for _ in steps:
+                        await asyncio.sleep(0)  # (1.155.55: the event loop's turn between two)
                 self.workers_started = self.place_workers()
                 jobs = [asyncio.create_task(self.account_loop(), name="preopen-account"),
                         asyncio.create_task(self.discovery_loop(), name="preopen-discovery"),
@@ -10982,9 +11158,9 @@ class Controller:
     def timing_line(self) -> str:
         """What the last windows measured: the cancel's round trip and how long before the start it was confirmed, and how
         long before the start the listing first showed them OPEN — the evidence PREOPEN_CANCEL_SECONDS is set against."""
-        rows = sorted(self.ledger.rows.values(), key=lambda p: p["cancel_ms"])
+        rows = sorted(self.ledger.rows.values(), key=operator.itemgetter("cancel_ms"))
         # the scheduled cancels only: a withdrawal at a restart or a settings change says nothing about the last stretch
-        sent, sent_n = last_rounds([p for p in rows if p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000], 20)
+        sent, sent_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("cancel_sent_ms") and p.get("cancel_done_ms") and p["cancel_sent_ms"] >= p["cancel_ms"] - 1000)
         parts = []
         if sent:
             trips = sorted((p["cancel_done_ms"] - p["cancel_sent_ms"]) / 1000 for p in sent)
@@ -10993,21 +11169,21 @@ class Controller:
                          f"（最短 {leads[0]:.0f}；最近 {sent_n} 场）")
         else:
             parts.append("撤单确认用时：还没有撤过")
-        opened, opened_n = last_rounds([p for p in rows if p.get("open_seen_ms")], 20)
+        opened, opened_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("open_seen_ms"))
         if opened:
             leads = sorted((p["start_ms"] - p["open_seen_ms"]) / 1000 for p in opened)
             parts.append(f"撮合开启（列表显示 OPEN）在开场前中位 {leads[len(leads) // 2]:.0f} 秒（最早 {leads[-1]:.0f}、最晚 {leads[0]:.0f}；{opened_n} 场）")
         else:
             unseen = len({window_of(p) for p in rows if not p.get("open_seen_ms") and self.now() >= p["cancel_ms"]})
             parts.append(f"撮合开启：{unseen} 场到撤单时还没见到 OPEN" if unseen else "撮合开启：还没有观察")
-        placed, placed_n = last_rounds([p for p in rows if p.get("created_ms")], 20)
+        placed, placed_n = self.ledger.last_rounds(rows, 20, lambda p: p.get("created_ms"))
         if placed:  # how long before the start a window was found listed and placed: the evidence PREOPEN_AHEAD_MINUTES is set against
             leads = sorted((p["start_ms"] - p["created_ms"]) / 60_000 for p in placed)
             parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{placed_n} 场）"
                          + ("，贴着提前范围：Predict 可能发布得更早，可调大 PREOPEN_AHEAD_MINUTES"
                             if self.settings.ahead_minutes < 1440 and leads[-1] >= self.settings.ahead_minutes - 15 else ""))
         # (1.154.94: the first levels — a listing's deeper ones wait FRESH_DEEP_WAIT_MS on purpose: not the queue position's)
-        quick = [p for p in rows if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms") and not int(p.get("level") or 0)][-20:]
+        quick = list(itertools.islice((p for p in reversed(rows) if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms") and not int(p.get("level") or 0)), 20))
         # 1.154.63: a listing found while this start's first account snapshot was still being read waited for it (hold) — 11-26
         # 16:25:54, the settings saved twice and the bot deployed within minutes, each a start and a first read of 188 pages
         # (52 s): 发现→挂上 read 27.1 s for the listing that fell in one, the first after 2.5 s ones. Said apart, not in the median
@@ -11053,16 +11229,13 @@ class Controller:
         REFUSED_RETRY_MS after the refusal while its window starts REFUSED_RETRY_AHEAD_MS or more on and its failures are
         under the cap (refused_retry_due); the rest are refused for good."""
         strikes = self.ledger.strikes()
-        latest: dict[str, dict] = {}
         now = self.now()
-        for p in self.ledger.rows.values():
-            if int(p.get("start_ms") or 0) <= now:
-                continue  # 1.154.20: a window that has begun is listed by nothing below (its start is under every cutoff): its level's records — one start a level — need no look
-            k = record_key(p)
-            if k not in latest or int(p.get("attempt") or 0) > int(latest[k].get("attempt") or 0):
-                latest[k] = p
+        # 1.154.20: a window that has begun is listed by nothing below (its start is under every cutoff): its level's records — one start a
+        # level — need no look. 1.155.55: nor does a level with no record accounted and off the book: its latest rests, or is not read to its end
+        over = {record_key(p) for p in self.ledger.rows.values() if p.get("accounted") and p["phase"] != "active" and int(p.get("start_ms") or 0) > now}
+        latest = sorted(((k, *self.ledger.latest(k)) for k in over), key=operator.itemgetter(2))  # (in the order the records are kept in)
         spent, refused, again = [], [], []
-        for k, p in latest.items():
+        for k, p, _ in latest:
             cutoff = self.now() + self.settings.timing(str(p.get("key") or "")).entry_cutoff * 1000  # (1.152.0: BTC 5-minute's own)
             if p["phase"] == "active" or not p.get("accounted") or int(p.get("start_ms") or 0) <= cutoff:
                 continue
@@ -11081,7 +11254,8 @@ class Controller:
         withdrawn with a fill: its position is that level's, it is not quoted again (supersedable) — after PREOPEN_OFF_HOURS was set and lifted
         it was counted as 补挂中 to its window's start. ``starts``: window_starts as the caller has just read it (the status)."""
         now = self.now()
-        active = {record_key(p) for p in self.ledger.rows.values() if p["phase"] == "active"}
+        # (1.155.55: one that rests is never accounted — bookkeep, settle_pair; 1.155.56: by its own name — one that stepped aside is not that place's)
+        active = {str(p["slug"]) for p in self.ledger.pending() if p["phase"] == "active"}
         strikes = self.ledger.strikes()
         windows: set[str] = set()
         pairs, usd = 0, 0.0
@@ -11095,6 +11269,7 @@ class Controller:
                 continue  # 1.155.51: on Predict's new protocol, its switch off — passed over (protocol_line says them), not waiting to be placed
             if self.skipped.get(slug, "").startswith(SKIPPED_MARKET):
                 continue  # ...nor one passed over for what its market says: a fee, a question of another time, not open to orders (skipped_line says it)
+            stood = None  # (1.155.56: the prices of the round with a pair resting or filled, read once, for a level with none on its place)
             # (round_levels: 1.155.4, one kept as placed under another ladder (PREOPEN_KEEP_PLACED) has nothing more to be placed in it)
             for level, (price, shares) in self.round_levels(slug, rolling.key, start).items():
                 if level and start - now > self.settings.deep_ahead_minutes * 60_000:
@@ -11102,8 +11277,13 @@ class Controller:
                 key = slug if level == 0 else f"{slug}#{level}"
                 if key in active or strikes.get(key, 0) >= MAX_ATTEMPTS:
                     continue
-                if (held := self.ledger.rows.get(key)) is not None and (has_fill(held) or refused_pair(held) and start - now < REFUSED_RETRY_AHEAD_MS):
+                if ((held := self.ledger.rows.get(key)) is not None
+                        and (has_fill(held) and not self.makes_room(held, float(price)) or refused_pair(held) and start - now < REFUSED_RETRY_AHEAD_MS)):
                     continue  # (1.154.65: refused, and not to be quoted again — it was counted here as waiting for a placement that never came)
+                if stood is None:
+                    stood = {whole_quote(p)[0] for p in self.ledger.window_rows(slug) if p["phase"] == "active" or has_fill(p)}
+                if float(price) in stood:
+                    continue  # 1.155.56: its price rests or has filled in this round under another name (holds_price): not quoted again
                 windows.add(slug)
                 pairs += 1
                 usd += 2 * float(price) * float(shares)
@@ -11140,13 +11320,27 @@ class Controller:
             said.append(("、".join(none) + " " if len(none) <= 3 else f"其余 {len(none)} 张") + idle)
         return "各卡：" + "；".join(said)
 
+    STATUS_PARTS = ("timing_line", "unquotable", "unplaced", "surge_line", "loss_text", "risk")  # what of the status goes through the records
+
+    async def status_ready(self) -> None:
+        """1.155.55: the parts of the status that go through the records, worked out ahead of it, a turn of the event loop each: in one
+        piece the text held it 0.15 s at 70,000 records (0.4 before), and a round's withdrawal due just then waited. For the status()
+        called right after this, with nothing run in between: it takes them (``status_made``)."""
+        made = {}
+        for name in self.STATUS_PARTS:
+            made[name] = getattr(self, name)()
+            await asyncio.sleep(0)
+        self.status_made = made
+
     def status(self) -> str:
         # 1.154.20: the counts in one pass and from the ledger's own (Ledger.pending, windows, strikes) — the status walked every
         # record a dozen times (39,000: 0.2 s on the event loop), and the control page asked for it every five seconds
+        made = self.__dict__.pop("status_made", None) or {}
+        part = lambda name, *args: made[name] if name in made else getattr(self, name)(*args)
         total, resting = len(self.ledger.rows), 0
         cleared = total - sum(1 for p in self.ledger.pending() if not p.get("accounted"))
-        reserved = self.risk()
-        spent, refused, again = self.unquotable()
+        reserved = part("risk")
+        spent, refused, again = part("unquotable")
         quoted_to: dict[str, int] = {}  # card -> the latest window with a quote resting (the first level's, the deeper ones wait for the start)
         early = 0  # ...and those signed, before a setting changed, to leave the book earlier than the settings say now (resumable, 1.154.54)
         expiry_of = {key: self.settings.timing(key).expiry_seconds for key, _ in self.settings.own}  # (1.154.75: every card with its own; 1.155.17: any card)
@@ -11154,7 +11348,7 @@ class Controller:
         # price, size or level than the ladder's (and the windows they hold as they are), or signed to expire later; the last of their starts
         kept_ladder = kept_expiry = kept_until = 0
         kept_windows: set[str] = set()
-        for p in self.ledger.rows.values():  # (one pass for the resting ones: their count, and each card's latest)
+        for p in self.ledger.pending():  # (one pass for the resting ones: their count, and each card's latest)
             if p["phase"] == "active":
                 resting += 1
                 if p.get("key"):
@@ -11163,20 +11357,20 @@ class Controller:
                     early += 1
                 if self.kept and (how := self.kept_how(p)):
                     kept_until = max(kept_until, int(p.get("start_ms") or 0))
-                    if how == "ladder":
+                    if how != "expiry":
                         kept_ladder += 1
                         kept_windows.add(window_of(p))
                     else:
                         kept_expiry += 1
         starts = window_starts(self.now(), self.owner.config, self.settings, self.windows_kept)  # the rounds looked for now, once for both below
-        windows_left, pairs_left, usd_left = self.unplaced(starts)
+        windows_left, pairs_left, usd_left = part("unplaced", starts)
         shut_cards = {h: "、".join(r.coin for r in core.preopen_cards() if getattr(r, "hours", "") == h and r.key in self.settings.markets) for h in SHUT_TEXT}  # 1.150.1: the cards a shut keeps back
         quiet = open_quiet_ms(self.settings) // 60_000  # 1.151.1: the minutes in force (the first window after an open always)
         cme_next = next(iter(core.cme_shuts(self.now(), self.now() + 5 * core.DAY_MS)), None) if shut_cards["cme"] else None  # CME's shut now in force, or the next
         def beside(p: dict) -> str:  # 1.154.81: a refused level's market bids and the balance when it was refused (refusal_context)
             ctx = next((o["refused_ctx"] for o in p["orders"].values() if o.get("refused_ctx")), None)
             return f"（这场两边挂单合计 ${ctx['usd']:,.0f}，余额 ${ctx['balance']:,.0f}）" if ctx else ""
-        named = lambda ps: "、".join(str(p.get("name") or window_of(p)) + (f" 第 {int(p['level']) + 1} 档" if p.get("level") else "") + beside(p)
+        named = lambda ps: "、".join(str(p.get("name") or window_of(p)) + level_said(p) + beside(p)
                                     for p in ps[:3]) + ("…" if len(ps) > 3 else "")
         # (1.154.65: why Predict refused them, by kind, the most first — it said "post-only 会吃单等" whatever the answers were)
         reasons = lambda ps: "按原因：" + "、".join(f"{why} {n} 档" for why, n in collections.Counter(refusal_words(p) or "没说原因" for p in ps).most_common(4))
@@ -11207,7 +11401,7 @@ class Controller:
                           if card in self.settings.markets for key in keys)
                 + (f"；{shut_cards['us']}{us_hours_words(self.settings, quiet)}" if shut_cards["us"] else "")  # the end's date only when not the start's
                 + self.weekend_line() + self.off_hours_line() + "\n"
-                + own_lines(self.settings) + self.surge_line() +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
+                + own_lines(self.settings) + part("surge_line") +  # 1.152.0 / 1.154.37: BTC 5-minute's own; 1.154.75 ETH 5- and 15-minute's too
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
                 + (f"；挂着的里面 {kept_ladder + kept_expiry} 条跟现在的设置不一样、按挂出去时的样子留着（“改设置只对新挂的生效”开着）："
@@ -11224,7 +11418,7 @@ class Controller:
                 + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
                 + (f"；重新报价 {count_text(len(self.requoted_windows), self.requoted)}" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:.12g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
-                + self.loss_text()
+                + part("loss_text")
                 + self.card_loss_text()
                 + self.recon.line(self.reconciling())
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else soon) if pairs_left else "")
@@ -11263,4 +11457,4 @@ class Controller:
                 + (f"\n被拒后等重挂：{len(again)} 档——{reasons(again)}；被拒 {REFUSED_RETRY_MS // 60_000} 分钟后再挂一次（每档最多 {MAX_ATTEMPTS} 次），如 {named(again)}"
                    if again else "")
                 + (f"\n{refusal}" if (refusal := self.refusal_line()) else "") + "\n"
-                f"实测：{self.timing_line()}" + ("" if busy else "\n" + bulk))
+                f"实测：{part('timing_line')}" + ("" if busy else "\n" + bulk))

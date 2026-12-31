@@ -361,7 +361,8 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
             self.bot.stopping.clear()
 
     async def test_the_mode_switched_off_while_a_pause_of_it_is_answered(self):
-        """/preopen off sent behind /preopen pause (or the control page): the mode is gone by the time the pause has withdrawn what rested."""
+        """/preopen off sent behind /preopen pause (or the control page): the mode is gone by the time the pause has withdrawn what rested.
+        Said so in either answer (1.155.55; until then the one with a count went on with the status of the mode that is gone: "已暂停")."""
         bot, line = self.bot, ""
 
         class Mode:
@@ -375,7 +376,7 @@ class Lanes(unittest.IsolatedAsyncioTestCase):
             def status(self):
                 return "开盘前预挂：已暂停"
         try:
-            for line, says in (("", "开盘前预挂模式已关闭"), ("预挂单已撤 2 张", "预挂单已撤 2 张\n开盘前预挂：已暂停")):
+            for line, says in (("", "开盘前预挂模式已关闭"), ("预挂单已撤 2 张", "预挂单已撤 2 张\n开盘前预挂模式已关闭")):
                 bot.preopen = Mode()
                 self.assertEqual(await bot.cmd_preopen(m.Request("/preopen", ["pause"], ADMIN, 0, ADMIN)), says)
         finally:

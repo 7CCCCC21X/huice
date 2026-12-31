@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.54"
+VERSION = "1.155.56"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -611,12 +611,14 @@ def krx_first_day(year: int, holidays: frozenset) -> dt.date:
 #     (A50_HALF_DAY_END) and there is no T+1 session that evening.
 #   CME Globex holiday schedules (1.151.0; gold and oil, the pre-open mode's CME cards — override with CME_EARLY_DAYS /
 #     CME_CLOSED_DAYS): an early halt of metals and energy (the US holidays CME trades through, the day after Thanksgiving,
-#     the eves of Christmas and New Year — 12:15 to 14:45 New York time by product and year, CME fixes them about two weeks
-#     ahead: taken as shut from noon), and the days with no session (Christmas, New Year's Day, Good Friday). Listed wide on
-#     purpose: a day too many costs an afternoon of gold and oil quotes, a day missing leaves them on a standing index.
+#     Christmas Eve — 12:15 to 14:45 New York time by product and year, CME fixes them about two weeks ahead: taken as shut
+#     from noon), and the days with no session (Christmas, New Year's Day, Good Friday). Listed wide on purpose: a day too
+#     many costs an afternoon of gold and oil quotes, a day missing leaves them on a standing index.
+#     1.155.55: not New Year's Eve — CME's own schedule for 2026-12-31 is the regular close (17:00 New York time) for metals
+#     and energy, then shut to Sunday 01-03 18:00; it was listed, and gold's and oil's windows from noon on were left out.
 DEFAULT_SPECIAL_DAYS = {"HK_HALF": "2026-12-24,2026-12-31,2027-02-05,2027-12-24,2027-12-31", "KR_LATE": "2026-11-19",
                         "SG_HALF": "2026-02-16,2026-12-24,2026-12-31,2027-02-05,2027-12-24,2027-12-31",
-                        "CME_EARLY": "2026-11-26,2026-11-27,2026-12-24,2026-12-31,2027-01-18,2027-02-15,2027-05-31,2027-06-18,2027-07-05,"
+                        "CME_EARLY": "2026-11-26,2026-11-27,2026-12-24,2027-01-18,2027-02-15,2027-05-31,2027-06-18,2027-07-05,"
                                      "2027-09-06,2027-11-25,2027-11-26",
                         "CME_CLOSED": "2026-12-25,2027-01-01,2027-03-26,2027-12-24"}
 HOLIDAY_WARN_DAYS = 30  # warn this many days before the configured calendar runs out
@@ -1420,7 +1422,11 @@ class PreopenSettings:
                 mine = []  # (as every card's: nothing of its own)
             own_ladders[key] = (mine, o_cents, o_shares, o_deep, whole)
         deep = int_of("PREOPEN_DEEP_AHEAD_MINUTES", "0", True) or ahead
-        limit_gap = float(e.get("PREOPEN_LIMIT_GAP_PCT", "2") or 0)
+        gap_text = e.get("PREOPEN_LIMIT_GAP_PCT", "2")
+        try:
+            limit_gap = float(gap_text or 0)
+        except ValueError:  # 1.155.55: as int_of's — letters were answered "could not convert string to float: 'abc'" on the control page
+            raise ValueError(f"PREOPEN_LIMIT_GAP_PCT 要填数字（0～20，不带单位），现在是“{str(gap_text).strip()[:24]}”") from None
         if not 0 <= limit_gap <= 20:
             raise ValueError("PREOPEN_LIMIT_GAP_PCT 0～20（0 = 不管涨跌停和临停）")
         open_quiet = int_of("PREOPEN_OPEN_QUIET_MINUTES", "15", True)
@@ -9076,6 +9082,16 @@ class GcWatch:
 
 
 GC_WATCH = GcWatch()
+
+
+def memory_line(path: str = "/proc/self/status") -> str:
+    """1.155.55, /diag's line: how much of the machine's memory the process holds, and the most it has held since it started; "" where the
+    system does not say. (Each setting of the pre-open mode's saved left a second copy of its records behind, 570 MB, and nothing told of it.)"""
+    try:
+        read = {name: int(rest.split()[0]) for name, _, rest in (line.partition(":") for line in Path(path).read_text().splitlines()) if name in {"VmRSS", "VmHWM"}}
+        return f"占用 {read['VmRSS'] / 1024:,.0f} MB（本次启动后最高 {read['VmHWM'] / 1024:,.0f} MB）"
+    except (OSError, ValueError, KeyError, IndexError):
+        return ""
 
 
 @contextlib.contextmanager
@@ -22454,7 +22470,8 @@ function versions(a){  // 按设置版本: one table per setting that changed, a
     b.addEventListener("click",()=>{verAll=!verAll;versions(a)});vb.append(b)}}
 const poPn=x=>{const b=$("b","",money(x));b.className=tone(x);return b},poWl=r=>r.settled?r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）":"—";
 function poTable(rows,key){  // the pre-open mode's summary table: a row per day / card / start hour (1.155.10: key — each its own sort, sortable)
-  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","返佣预估","没成交撤掉"],rows.map(r=>[r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.settled?sk(money(r.rebate||0),r.rebate||0):"—",r.withdrawn||"—"]),{first:["盈亏","返佣预估","已结算","待结算"],key})}
+  // (1.155.55: a day by its whole date — 01-01 was sorted before 12-31 of the year before)
+  return table(["分组","记录","场次","挂着","有成交","成交份数","成交额","待结算","已结算","盈亏","返佣预估","没成交撤掉"],rows.map(r=>[r.date?sk(r.name,r.date):r.name,r.records,r.windows,r.resting||"—",r.filled_windows||"—",num(r.filled),usd(r.volume),r.pending||"—",poWl(r),r.settled?poPn(r.pnl):"—",r.settled?sk(money(r.rebate||0),r.rebate||0):"—",r.withdrawn||"—"]),{first:["盈亏","返佣预估","已结算","待结算"],key})}
 function preopenSection(po){  // 开盘前预挂 (1.128.0): the mode's own ledger — the totals, by day / card / start hour / side, the windows that filled
   const el=document.getElementById("a-preopen");el.replaceChildren();
   const t=po.total,d=$("dl"),p=(k,v)=>{const dd=$("dd","");if(Array.isArray(v))dd.append(...v);else dd.textContent=v;d.append($("dt","",k),dd)};
@@ -24801,7 +24818,8 @@ class WebServer:
         """The body ``name`` made with its heavy figures in slices (Bot.review_warm), the event loop's turn between any two,
         and kept (cached). The rule taker's stretch and a pre-open cancel go first — the slices, and the build after them,
         wait (WARM_WAIT_S in all, then the warm-up is given up). A second go when something moved under the first (the
-        archive's pass, midnight: ReviewWarm.fits). Nothing to make ahead — no pre-open mode, no records — and nothing is
+        archive's pass, midnight: ReviewWarm.fits) — 1.155.55: and a third, settings are often saved a few in a row (each go is
+        made in slices; given up, the build is one piece). Nothing to make ahead — no pre-open mode, no records — and nothing is
         done: the build is the route's. One at a time (warm_gate): another body's warm-up first, this one waits its turn."""
         try:
             async with self.warm_gate():
@@ -24817,7 +24835,7 @@ class WebServer:
         if not self.due(name):  # (made meanwhile — while this one waited its turn)
             return
         make, waited = getattr(self.bot, "review_warm", None), 0.0
-        for _ in range(2):
+        for last in (False, False, True):
             job = make(parts) if callable(make) else None
             if job is None:
                 return
@@ -24836,7 +24854,7 @@ class WebServer:
                     if not done:
                         await asyncio.sleep(0)  # (the loop's turn: whatever is ready runs before the next slice)
                 self.warms[2] = max(self.warms[2], job.longest)
-                if job.fits():
+                if job.fits(last):
                     if self.due(name):  # (not built meanwhile by another road)
                         self.cached(name, build, job)
                         self.warms[0], self.warms[3] = self.warms[0] + 1, job.spent
@@ -38811,6 +38829,8 @@ class Bot:
                 lines.append(f"🚀 启动：{began}")
         if (disk := self.disk_line()):  # 1.155.10 (outside audits, 12-04: B P2-07): how full the database's volume is
             lines.append(f"💽 数据盘：{disk}")
+        if held := memory_line():  # 1.155.55
+            lines.append(f"🧠 内存：{held}")
         if (watch := getattr(self, "loop_watch", None)) is not None:
             lines.append(f"⏱️ 主循环：{watch.line()}")
         if GC_WATCH.watching:

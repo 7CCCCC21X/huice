@@ -281,6 +281,14 @@ async def run():
     assert "核对 16 条记录 0.5s；每分钟一次的持仓核对上次 20.1s（12 页））" in "\n".join(bot.diag_state(NOW)), "\n".join(bot.diag_state(NOW))
     bot.live_sync_detail = bot.live_late_last = None
 
+    # 1.155.55: how much memory the process holds, where the system says (memory_line: test_preopen_handover)
+    st = bot.diag_state(NOW)
+    held = [row for row in st if row.startswith("🧠")]
+    assert len(held) == 1 and __import__("re").fullmatch(r"🧠 内存：占用 [\d,]+ MB（本次启动后最高 [\d,]+ MB）", held[0]), held
+    saved, m.memory_line = m.memory_line, lambda: ""
+    assert [row for row in st if row != held[0]] and not any(row.startswith("🧠") for row in bot.diag_state(NOW)), "not said there: no line"
+    m.memory_line = saved
+
     # /diag from Telegram (admin only): a "working on it" note, then the report
     await bot.process_message({"text": "/diag", "chat": {"id": 1}, "from": {"id": 42}, "date": time.time()})
     assert tg.sent[0].startswith("🩺 正在逐个检测数据源") and tg.sent[-1].startswith(f"🩺 数据源检测 v{m.VERSION}"), tg.sent

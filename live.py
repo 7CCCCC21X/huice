@@ -3182,7 +3182,7 @@ class ReviewWarm:
         try:
             with bot.review_scope(self):  # (what the thunks' making reads is kept for the build: the records, the marks)
                 rows, share = bot.preopen_range("复盘")
-                self.stamp = bot.review_stamp()
+                self.stamp, self.taken_off = bot.review_stamp(), self.off_book()
                 thunks = [t for part in parts if (t := bot.review_thunk(part, self.kept, rows, share)) is not None] if rows else []
 
             def make() -> None:
@@ -3210,12 +3210,18 @@ class ReviewWarm:
         with self.bot.review_scope(self):
             return self.steps.step(seconds)
 
-    def fits(self) -> bool:
+    def off_book(self) -> int:
+        """1.155.55: how many resting pairs the mode's starts have withdrawn (preopen.Ledger.taken_off): a setting saved under the slices."""
+        return int(getattr(getattr(self.bot.preopen, "ledger", None), "taken_off", 0) or 0)
+
+    def fits(self, last: bool = False) -> bool:
         """Whether what the slices made can stand for the build: every one ended, none raised, nothing moved under them — the
-        build is then told it was warmed (``warmed``: what it still has to make itself is a miss, LiveBot.preopen_part)."""
+        build is then told it was warmed (``warmed``: what it still has to make itself is a miss, LiveBot.preopen_part).
+        1.155.55: nor resting pairs withdrawn by a setting saved meanwhile (off_book), the page would show them as resting — but
+        for the ``last`` go: a count a minute old is better than the whole build in one piece, seconds of the event loop."""
         if self.closed or self.steps is None or not self.steps.done or self.steps.error is not None:
             return False
-        if self.bot.review_stamp() != self.stamp:
+        if self.bot.review_stamp() != self.stamp or (not last and self.off_book() != self.taken_off):
             return False
         self.kept["warmed"] = True
         return True
@@ -10215,6 +10221,7 @@ class LiveBot(core.Bot):
             # an error for an answer — and the model trader's pause, lifted the line before, gone all the same; today's loss stop
             # not lifted, nothing of that said
             mode = getattr(self, "preopen", None)
+            was_paused = bool(getattr(mode, "manual_pause", False))
             unsaved = self.preopen_pause_now(mode, False) if mode is not None or self.preopen_word() is not None else ""
             lifted = ""
             record = self.live_kill_record()
@@ -10241,6 +10248,13 @@ class LiveBot(core.Bot):
                 # 1.155.12: the pre-open mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD) — not lifted by this command either; said, with
                 # how it is lifted (the page's 恢复 is this command: the owner pressing it would else read nothing of the mode staying off)
                 lifted = f"；开盘前预挂模式仍不挂单：{why}"
+            if was_paused:
+                # 1.155.55 (the fifth walk): the mode's own pause goes with this command (1.154.85), and the answer did not say so: the
+                # page's question names it — sent as a command, the pairs were back on the book with no word of it. With what still holds
+                # the mode back, where the lines above have not said it. (A mode not running: preopen_pause_now's own words, in ``unsaved``)
+                why = str(getattr(mode, "withdrawing", lambda: "")() or "")
+                then = f"，但仍不挂单：{why}" if why else "，会重新挂单" if self.preopen_active() else ""
+                lifted = "；开盘前预挂的手动暂停也一起解除了" + ("" if why and why in lifted else then) + lifted
             if (names := list(getattr(getattr(self, "preopen", None), "cards_stopped", lambda: [])() or [])) and self.preopen_active():
                 # 1.155.24: nor the cards their own loss line holds today (PREOPEN_CARD_MAX_DAILY_LOSS_USD, a card's own) — said, as the mode's
                 # (the cards first, as the mode's line above: preopen_active reads the configuration, and is asked only with a card stopped)
@@ -10321,6 +10335,7 @@ class LiveBot(core.Bot):
             return self.positions_text(rows, now_ms)
         if action not in {"", "status", "状态"}:
             return no_such_word("/live", action, self.LIVE_WORDS)
+        await self.preopen_ready(getattr(self, "preopen", None))  # (1.155.55: its status is in the text)
         return core.Reply(self.live_text(now_ms), html=True)
 
     # --- the control page --------------------------------------------------------------------------------------------------
@@ -11344,6 +11359,7 @@ class LiveBot(core.Bot):
                 own = asyncio.create_task(self.live_cancel_own(words, now_ms), name="live-cancel-own")
                 try:
                     await asyncio.wait({own}, timeout=self.LIVE_CANCEL_OWN_S)
+                    preopen = getattr(self, "preopen", None) or preopen  # 1.155.55: the one there is by now (a crashed one started again, a setting saved meanwhile)
                     try:
                         line = await preopen.withdraw_all("管理员撤单")  # 1.141.0: thousands go in batches from the mode's own loop
                     except Exception as error:  # 1.155.44 (P2-007): said beside what was done, not in its place
@@ -12431,16 +12447,18 @@ class LiveBot(core.Bot):
                     # 1.155.43: known until a new one is made, as after a hand-over — a start that fails now withdraws what its records
                     # say may still rest, says so and tries again (preopen_start_failed); it was one try, its failure in the log alone
                     self.preopen_handed = cur
+                else:
+                    self.preopen_let_go(cur)
                 cur = None
             if cur is not None:
                 if getattr(cur, "winding", ""):
                     if want.enabled:  # switched back on while winding down: the new controller takes the records over
-                        await self.preopen_stop("重新开启", keep=True)
+                        await self.preopen_stop("重新开启", keep=True, hand=True)
                         self.preopen_handed = cur
                 elif not want.enabled:  # 1.141.0: switched off — every order withdrawn in batches until none is left, then it stops itself
                     cur.wind_down("预挂模式已关闭")
                 elif cur.settings != want:
-                    await self.preopen_stop("设置改变", keep=want.enabled)
+                    await self.preopen_stop("设置改变", keep=want.enabled, hand=True)
                     self.preopen_handed = cur  # (want.enabled here: kept for the next controller)
             if self.preopen is None and not self.stopping.is_set():
                 if want.enabled:
@@ -12565,7 +12583,8 @@ class LiveBot(core.Bot):
         # 1.155.46: by what the file itself held when it was opened — a new one in a damaged one's place, with the records handed over in it
         # already, counted as the old one, and the fills only that one has as nobody's
         self.preopen_blind_note(bool(getattr(getattr(preopen, "ledger", None), "held", False)))
-        self.preopen_handed, self.preopen_start_tries = None, 0  # (1.155.10: made — it takes the records over from the file; preopen_start_failed)
+        last, self.preopen_handed, self.preopen_start_tries = getattr(self, "preopen_handed", None), None, 0  # (1.155.10: made — it has the records; preopen_start_failed)
+        self.preopen_let_go(last)
         self.preopen_began = time.monotonic()  # (1.155.43: stall_watch)
         task = self.preopen_task = asyncio.create_task(preopen.run(), name="preopen")
 
@@ -12653,6 +12672,11 @@ class LiveBot(core.Bot):
             self.preopen_first_failed(text, tries)
             return
         self.preopen_start_why = text
+        # 1.155.55: the ledger handed over open (preopen_hand_over) is closed, whether the constructor that failed had taken it or not: the
+        # removals below are marked in memory alone, and the next try reads the file, as it always did
+        self.preopen_opened = None
+        with contextlib.suppress(Exception):
+            handed.ledger.close()
         LOG.error("开盘前预挂模式重新启动失败（第 %d 次）：%s", tries, text)
         if tries == 1:  # (the page's list of errors keeps ten: not one a try)
             self.live_note_error(f"开盘前预挂模式重新启动失败：{text}")
@@ -12734,9 +12758,10 @@ class LiveBot(core.Bot):
         self.preopen_retry_due = due
         self.preopen_retry_task = asyncio.get_running_loop().create_task(again(), name="preopen-retry")
 
-    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0) -> None:
+    async def preopen_stop(self, why: str, keep: bool = False, timeout: float = 20.0, hand: bool = False) -> None:
         """The mode stopped: its own stop set, its task waited for. Its run() withdraws its orders on the way out unless
-        ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over."""
+        ``keep`` (a settings change, the process stopping): they stay on the book for the next controller to take over.
+        ``hand`` (1.155.55): one is made right after this, on the same records (preopen_hand_over)."""
         preopen, task = self.preopen, self.preopen_task
         if preopen is None:
             return
@@ -12755,14 +12780,58 @@ class LiveBot(core.Bot):
         self.preopen_unsaved = {}
         with contextlib.suppress(Exception):
             self.preopen_unsaved = preopen.ledger.left()  # 1.155.46: ...and its records
-        with contextlib.suppress(Exception):
-            preopen.ledger.close()
+        if not (hand and self.preopen_hand_over(preopen, task)):
+            with contextlib.suppress(Exception):
+                preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
         self.preopen_day_read = None  # its last records are on file now: read afresh at the next loss check (preopen_file_day)
         # (1.155.18, the sixth outside audit, P3-02: the mode's day counted from its file from now — preopen_pnl: the sums kept by the day's
         # count of settlements, the rule taker's, made afresh, not up to PNL_FRESH_MS on the running mode's figure)
         self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
         LOG.info("开盘前预挂模式停止：%s", why)
+
+    def preopen_hand_over(self, preopen: Any, task: asyncio.Task | None) -> bool:
+        """1.155.55 (the walk-through of 12-30): the stopped controller's ledger kept open for the one made next (Controller's constructor
+        takes it: preopen_opened) — whether it was. Every setting saved on the control page read the file again, whole, on the event loop:
+        2.9 s at 70,000 records, the bot standing still for them, and a save seconds before a round's start had its orders withdrawn at the
+        start itself. The records in memory are the file's: only where the controller ended well, of its own accord, with nothing owed to
+        the file — else, or for another file, it is read afresh, as it was."""
+        from preopen import Ledger, unsigned
+        ledger = getattr(preopen, "ledger", None)
+        if (not isinstance(ledger, Ledger) or ledger.path == ":memory:" or ledger.path != self.config.preopen.db or self.preopen_opened is not None
+                or ledger.owes or self.preopen_unwritten[0] or self.preopen_unsaved
+                or task is None or not task.done() or task.cancelled() or task.exception() is not None):
+            return False
+        for row in ledger.pending():  # (a placement the stop cut short: the signature is its request's alone, never the file's — preopen.stored)
+            for order in (row.get("orders") or {}).values():
+                if (clean := unsigned(order)) is not order:
+                    order["body"] = clean["body"]
+        ledger.held = bool(ledger.rows or ledger.archived_count)  # (what the file holds now: preopen_blind_note)
+        self.preopen_opened = ledger
+        return True
+
+    PREOPEN_LET_GO_S = 120.0  # 1.155.55: a stopped controller's records are dropped this long after nobody takes over from it any more (preopen_let_go)
+
+    def preopen_let_go(self, old: Any) -> None:
+        """1.155.55: what a stopped controller held, dropped once nobody takes over from it any more: its records (unless the one there is
+        now goes on with them), its copy of the account's open orders, the listings it read. It is a ring of objects — its clients call back
+        into it — and set aside from the collector with all else alive when that was last done (GcWatch.settle): nothing freed it before
+        the next day's full walk, and every setting saved left the whole ledger in memory once more, 570 MB at 70,000 records.
+
+        The records PREOPEN_LET_GO_S on: a command that began with that controller counts by them to its end. An emergency stop waits five
+        seconds for the model trader's part, a crashed mode's withdrawal goes on for up to half a minute and names the orders of unknown
+        outcome last — emptied under it, it found nothing left, and answered ✅ with orders still on the book."""
+        if old is None:
+            return
+        ledger = getattr(old, "ledger", None)
+        if ledger is not getattr(self.preopen, "ledger", None) and callable(empty := getattr(ledger, "empty", None)):
+            async def later() -> None:
+                await asyncio.sleep(self.PREOPEN_LET_GO_S)
+                await empty()
+            self.preopen_emptying = asyncio.get_running_loop().create_task(later(), name="preopen-let-go")  # (held: the loop keeps no task alive by itself)
+        for name in ("account_rows", "listed_ids", "left_list", "details", "sniffed"):  # (new ones in their place: whoever still has the old goes on with it)
+            if held := getattr(old, name, None):
+                setattr(old, name, type(held)())
 
     def preopen_active(self) -> bool:
         """Whether the pre-open mode is running for real: its orders go out only with LIVE=on (paper trading goes on with
@@ -13061,13 +13130,15 @@ class LiveBot(core.Bot):
         return self.preopen_rows()
 
     def review_stamp(self) -> tuple:
-        """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode, its archive's count, the archive's
-        share as it was counted, the Beijing day."""
+        """What must stand still under a stepped build's slices (ReviewWarm.fits): the mode's records, its archive's count, the archive's
+        share as it was counted, the Beijing day. 1.155.55: the records, not the controller — a setting saved makes a new one that goes
+        on with them (preopen_hand_over); each save under a build had it given up and made in one piece, 5 s of the event loop at 67,000
+        records. Levels moved to another place at that start (relevel) are another matter: the build begins again."""
         ledger = getattr(self.preopen, "ledger", None)
         share = getattr(self, "preopen_share", None)
         today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
-        return (id(self.preopen), int(getattr(ledger, "archived_count", 0) or 0), getattr(share, "count", None), getattr(share, "top", None),
-                getattr(share, "plain", None), today)
+        return (ledger, int(getattr(ledger, "levels_moved", 0) or 0), int(getattr(ledger, "archived_count", 0) or 0),
+                getattr(share, "count", None), getattr(share, "top", None), getattr(share, "plain", None), today)
 
     def review_thunk(self, part: tuple, kept: dict, rows: list[dict], share: Any) -> Any:
         """What a stepped build's worker runs for one ``part`` of its plan (WebServer.journal_json): the accessor the build
@@ -13277,6 +13348,17 @@ class LiveBot(core.Bot):
                 else f"周末只挂 {'、'.join(names)}：{span}只挂这几张卡（周末挂哪几张卡），其他卡已挂的撤掉；{back}" if names
                 else f"周末一张都不挂：“周末挂哪几张卡”点亮的卡都没在“预挂哪几张卡”里点亮，{span}不挂")
 
+    @staticmethod
+    async def preopen_ready(mode: Any) -> None:
+        """1.155.55: what of ``mode``'s status goes through its records, worked out before it is asked for (Controller.status_ready)."""
+        if callable(ready := getattr(mode, "status_ready", None)):
+            await ready()
+
+    async def preopen_said(self) -> str:
+        """The pre-open mode's status, for a command's answer."""
+        await self.preopen_ready(self.preopen)
+        return self.preopen.status() if self.preopen is not None else "开盘前预挂模式已关闭"  # (switched off meanwhile)
+
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
         if action == "resume" and self.config.safe:
@@ -13293,13 +13375,13 @@ class LiveBot(core.Bot):
             if not result["ok"] and "已在运行中生效" not in result["message"]:
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + await self.preopen_said() if self.preopen is not None else "")
         if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off", "btc"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram (btc: 1.154.86)
             result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND": req.args[1].lower()}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:  # (in force, not yet in the database: said in the answer below)
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + self.preopen.status() if self.preopen is not None else "")
+            return result["message"] + "\n" + self.preopen_weekend_said() + ("\n" + await self.preopen_said() if self.preopen is not None else "")
         if action == "weekend":  # 1.155.50: alone, what is in force and how to change it; another word is none it knows
             word = "" if len(req.args) < 2 or req.args[1].lower() in {"cards", "card", "卡"} else " ".join(req.args[1:])
             return no_such_word("/preopen weekend", word, self.PREOPEN_WEEKEND_HOW) if word else f"现在：{self.preopen_weekend_said()}\n{self.PREOPEN_WEEKEND_HOW}"
@@ -13308,7 +13390,7 @@ class LiveBot(core.Bot):
             if not result["ok"] and "已在运行中生效" not in result["message"]:
                 return "❌ " + result["message"]
             await self.preopen_apply()
-            return result["message"] + "\n" + (self.preopen.status() if self.preopen is not None else "开盘前预挂模式已关闭")
+            return result["message"] + "\n" + await self.preopen_said()
         if action == "probe":  # the listing's fields and the windows it would place now, read-only: run before PREOPEN_15M=on
             from preopen import Settings, probe, safe_api
             try:
@@ -13371,14 +13453,14 @@ class LiveBot(core.Bot):
             unsaved = self.preopen_pause_now(mode, action == "pause")  # (1.154.76: a write that fails holds back no withdrawal)
             line = await mode.withdraw_all("管理员暂停开盘前模式") if action == "pause" else ""
             unsaved = await self.preopen_pause_kept(mode, unsaved)
-            if unsaved or line:
-                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), mode.status()])
+            if unsaved or line:  # (1.155.55: with the status of the controller there is by now)
+                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), await self.preopen_said()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
         elif action and action not in {"status", "状态"}:
             return no_such_word("/preopen", action, "停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n开关：/preopen on｜/preopen off\n看状态：/preopen\n"
                                                     "其他：/preopen check｜probe｜weekend｜测速｜排队")
-        return self.preopen.status() + self.preopen_share_line()
+        return await self.preopen_said() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
     telegram_doubted = ""   # ...and why nothing is placed while a refused one is asked about again (telegram_doubt); "" otherwise

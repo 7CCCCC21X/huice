@@ -1364,6 +1364,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             clock.ms = pairs[0]["cancel_ms"] + 1
             self.assertNotIn(pairs[7], ctl.due(clock.ms))
             self.assertEqual(sorted(x["slug"] for x in ctl.due(clock.ms)), sorted(x["slug"] for x in pairs if not x.get("accounted")))
+            pairs[7]["phase"] = "closed"  # (as bookkeep and settle_pair leave it: nothing accounted rests — Controller.unplaced and status count on it)
             ctl.ledger.save(pairs[7])
             same(ctl, "saved accounted: out of the working records")
             # the day's loss cap, asked by every gate: over the day's records with a P&L
@@ -1831,6 +1832,33 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(again.queue.qsize(), 0, "not quoted again: the window is left out")
             await self.finish(again)
 
+    async def test_gold_and_oil_on_new_years_eve(self):
+        """1.155.55 (the fifth walk): CME closes metals and energy at the usual 17:00 New York time on 2026-12-31. It was listed as an early
+        halt: gold's and oil's windows from 12:00 — 北京 01-01 01:00 to 06:00 — were left out. Quoted to the close now; New Year's Day's
+        session, the weekend and the reopen's first window as before."""
+        et = lambda mo, d, h, mi=0, y=2026: m.et_wall_ms(dt.date(y, mo, d), h, mi)
+        bj = lambda ms: dt.datetime.fromtimestamp(ms / 1000, m.BEIJING).strftime("%m-%d %H:%M")
+        cards = {r.key: r for r in m.WINDOW_UPDOWN_MARKETS}
+        self.assertNotIn("12-31", m.DEFAULT_SPECIAL_DAYS["CME_EARLY"])
+        if (template := Path(m.__file__).parent / ".env.example").exists():  # (the image has the code and the tests alone)
+            self.assertIn("CME_EARLY_DAYS=" + m.DEFAULT_SPECIAL_DAYS["CME_EARLY"] + "\n", template.read_text(encoding="utf-8"))
+        ctl, api, clock = controller(PREOPEN_MARKETS="xau,cl,btc", PREOPEN_AHEAD_MINUTES="1440", PREOPEN_OPEN_QUIET_MINUTES="15", PREOPEN_WEEKEND="on")
+        for key in ("XAU-15M", "CL-15M"):
+            quoted = lambda day: [s for r, s in p.window_starts(et(12, day, 8), ctl.owner.config, ctl.settings) if r.key == key]
+            got = quoted(31)
+            self.assertEqual(got, [s + m.DAY_MS for s in quoted(30) if s < et(12, 30, 17)], key + ": the day before's, to the close (the leaning windows out on both)")
+            late = [bj(s) for s in got if s >= et(12, 31, 12)]
+            self.assertEqual((late[0], late[-1] >= "01-01 05:30", len(late) >= 18), ("01-01 01:00", True, True), late)
+            for at, shut in ((et(12, 31, 12), False), (et(12, 31, 16, 45), False), (et(12, 31, 17), True), (et(1, 1, 12, 0, 2027), True), (et(1, 3, 17, 45, 2027), True), (et(1, 3, 18, 0, 2027), False)):
+                self.assertEqual(bool(p.market_shut(cards[key], at)), shut, (key, bj(at)))
+            later = [s for r, s in p.window_starts(et(1, 3, 12, 0, 2027), ctl.owner.config, ctl.settings) if r.key == key]
+            self.assertEqual(later[0], et(1, 3, 18, 15, 2027), key + ": not the reopen's first")
+        # the model trader's look at the same hours (window_hours_hold): no hold until the close
+        hold = lambda at: m.window_hours_hold(cards["XAU-15M"].window_spec(at))
+        self.assertEqual([hold(et(12, 31, h, 45)) for h in (11, 12, 16)], ["", "", ""])
+        self.assertIn("黄金休市", hold(et(12, 31, 17)))
+        await self.finish(ctl)
+
     async def test_cme_holidays_and_us_hours_are_not_quoted(self):
         """1.151.0: gold's and oil's CME holiday schedules — an early halt (CME_EARLY_DAYS: shut from 12:00 New York time) and a day
         without a session (CME_CLOSED_DAYS: the session it would have had, from 18:00 the evening before) — merge with the daily
@@ -1842,9 +1870,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((xau.hours, cards["CL-15M"].hours, nvda.hours, cards["BTC-15M"].hours, cards["SKHYNIX-15M"].hours), ("cme", "cme", "us", "", ""))
         # Thanksgiving (11-26) and the day after (11-27), both early: from noon, the Thursday's to its 18:00, the Friday's to Sunday's
         self.assertEqual(m.cme_shuts(et(11, 26, 0), et(11, 30, 0)), [(et(11, 26, 12), et(11, 26, 18)), (et(11, 27, 12), et(11, 29, 18))])
-        # Christmas Eve (early) and Day (closed), New Year's Eve (early) and Day (closed), Good Friday 2027 (closed): one shut each
+        # Christmas Eve (early) and Day (closed), New Year's Eve (a usual day's close: 1.155.55) and Day (closed), Good Friday 2027 (closed): one shut each
         self.assertIn((et(12, 24, 12), et(12, 27, 18)), m.cme_shuts(et(12, 24, 0), et(12, 28, 0)))
-        self.assertIn((et(12, 31, 12), et(1, 3, 18, 0, 2027)), m.cme_shuts(et(12, 31, 0), et(1, 4, 0, 0, 2027)))
+        self.assertEqual(m.cme_shuts(et(12, 31, 0), et(1, 4, 0, 0, 2027)), [(et(12, 31, 17), et(1, 3, 18, 0, 2027))])
         self.assertIn((et(3, 25, 17, 0, 2027), et(3, 28, 18, 0, 2027)), m.cme_shuts(et(3, 25, 0, 0, 2027), et(3, 29, 0, 0, 2027)))
         quiet = 15 * 60_000
         for at, shut, opening in ((et(11, 26, 11, 45), False, False), (et(11, 26, 12), True, False), (et(11, 26, 17, 45), True, False),

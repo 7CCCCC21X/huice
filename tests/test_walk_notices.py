@@ -25,6 +25,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 from urllib.parse import parse_qsl, urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -600,6 +601,64 @@ class Words(Case):
         self.assertTrue(card.startswith("💵") or "真实交易" in card, card[:60])
         self.assertIn("没有订单号为 al 的真实挂单", await self.ask(bot, "/live cancel al"))
 
+    async def test_a_resume_says_the_pre_opens_pause_went_with_it(self):
+        """1.155.55 (the fifth walk): /live resume lifts /preopen pause as well (1.154.85) — the page's question names it, the command's
+        answer said nothing, and the pairs were back on the book. Said with what still holds the mode back, each reason once."""
+        head, went = "▶️ 真实交易已恢复：满足条件的建议会重新下单", "；开盘前预挂的手动暂停也一起解除了"
+        env = dict(PREOPEN_15M="on", PREOPEN_DB=":memory:", LIVE_MAX_DAILY_LOSS_USD="1000")
+
+        async def mode(**more):
+            bot = await sw.ready(**{**env, **more})
+            bot.preopen = P.Controller(bot)
+            self.addCleanup(bot.preopen.ledger.close)
+            return bot, bot.preopen
+        bot, ctl = await mode()
+        self.assertEqual(await self.ask(bot, "/live resume"), head + "。", "no pause of the mode's stood: nothing of it")
+        for first in ("/preopen pause", "/live cancel all"):  # (both pause it)
+            await self.ask(bot, first)
+            self.assertTrue(ctl.manual_pause, first)
+            self.assertEqual(await self.ask(bot, "/live resume"), head + went + "，会重新挂单。", first)
+            self.assertEqual((ctl.manual_pause, ctl.ledger.pause(), ctl.withdrawing()), (False, False, ""))
+            self.assertEqual(await self.ask(bot, "/live resume"), head + "。", "told once")
+        # the model trader's own pause alone, beside a mode that goes on: not this
+        await self.ask(bot, "/live pause")
+        self.assertEqual(await self.ask(bot, "/live resume"), head + "。")
+        # a pause the file did not take back: resumed in this run, and the warning beside it
+        await self.ask(bot, "/preopen pause")
+        with mock.patch.object(ctl.ledger, "pause", side_effect=OSError("disk full")):
+            said_now = await self.ask(bot, "/live resume")
+        self.assertTrue(said_now.startswith(head + went + "，会重新挂单。\n⚠️ 预挂的恢复没写进数据库（"), said_now)
+        self.assertFalse(ctl.manual_pause)
+        # the mode's own loss line holds it still: both, the reason once
+        bot, ctl = await mode(PREOPEN_MAX_DAILY_LOSS_USD="100")
+        ctl.ledger.save(settled("s1", bot.market.now_ms(), -105.0))
+        await self.ask(bot, "/preopen pause")
+        said_now, why = await self.ask(bot, "/live resume"), ctl.loss_stop()
+        self.assertTrue(why)
+        self.assertEqual(said_now, head + went + "；开盘前预挂模式仍不挂单：" + why + "。")
+        # the day's stop of all three lifted with it: the mode quotes again, and both are said
+        bot, ctl = await mode(LIVE_MAX_DAILY_LOSS_USD="100")
+        ctl.ledger.save(settled("s1", bot.market.now_ms(), -105.0))
+        bot.live_check_kill(bot.sim_trades(), bot.market.now_ms())
+        await self.ask(bot, "/preopen pause")
+        said_now = await self.ask(bot, "/live resume")
+        still = ctl.withdrawing()  # (its own look at the same cap: not lifted by the command, and said by its line)
+        self.assertEqual(still, "已达到今日真实亏损上限")
+        self.assertEqual(said_now, head + went + "；同时解除了今日亏损停机：今日已结算 −$105.00，再亏到 −$205.00 会再次停机。开盘前预挂模式仍不挂单：" + still + "。")
+        # ...lifted earlier today, paused since: no other line says why the mode stays off, so this one does
+        await self.ask(bot, "/preopen pause")
+        self.assertEqual(await self.ask(bot, "/live resume"), head + went + "，但仍不挂单：" + still + "。")
+        # LIVE=pause: no new orders — said too
+        bot, ctl = await mode()
+        await self.ask(bot, "/preopen pause")
+        bot.apply_config(dataclasses.replace(bot.config, live_mode="pause"))
+        self.assertEqual(await self.ask(bot, "/live resume"), head + went + "，但仍不挂单：真实交易未开启。")
+        # a mode whose loop has ended (it starts again by itself): lifted, nothing promised
+        bot, ctl = await mode()
+        await self.ask(bot, "/preopen pause")
+        ctl.alive = False
+        self.assertEqual(await self.ask(bot, "/live resume"), head + went + "。")
+
     async def test_the_words_named_do_what_they_say(self):
         """Every command the answer names is one."""
         bot = await sw.ready()
@@ -648,7 +707,8 @@ class Words(Case):
 
     async def test_preopen_and_rules(self):
         ctl, api, _ = tp.controller()
-        bot = types.SimpleNamespace(preopen=ctl, preopen_share_line=lambda: "", reply=None)
+        bot = types.SimpleNamespace(preopen=ctl, preopen_share_line=lambda: "", reply=None, preopen_ready=L.LiveBot.preopen_ready)
+        bot.preopen_said = lambda: L.LiveBot.preopen_said(bot)  # (1.155.55)
         for word in ("stop", "关掉", "paus"):
             answer = await L.LiveBot.cmd_preopen(bot, m.Request("/preopen", [word], 1, 0, 42))
             self.assertTrue(answer.startswith(f"❌ 没有“/preopen {word}”这个命令，什么都没做。\n停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n"), answer)

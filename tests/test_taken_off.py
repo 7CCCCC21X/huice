@@ -322,8 +322,18 @@ async def what_becomes_of_them() -> None:
     assert await waves(1, off) == "：2 张不再挂（按现在的设置不挂）。"
 
     def fewer(ctl, clock, pairs) -> None:
-        pairs[1]["level"] = len(ctl.settings.levels_for("BTC-15M"))
+        pairs[1].update(level=len(ctl.settings.levels_for("BTC-15M")), price="0.31")
     assert await waves(2, fewer) == "：2 张几分钟内会按设置重新挂上；2 张不再挂（按现在的设置不挂）。"
+
+    def moved_up(ctl, clock, pairs) -> None:  # (1.155.56: one above it taken out — its record's place is past the ladder's end, its price is not)
+        pairs[1]["level"] = len(ctl.settings.levels_for("BTC-15M"))
+    assert await waves(2, moved_up) == "，几分钟内会按设置重新挂上。"
+
+    def there_already(ctl, clock, pairs) -> None:  # (...and quoted again already, where its level is now; another level resting on its old place is not it)
+        first = pairs[0]
+        ctl.ledger.rows[f"{first['slug']}#1"] = {**first, "slug": f"{first['slug']}#1", "phase": "active", "level": 1}
+        ctl.ledger.rows[pairs[1]["slug"]] = {**pairs[1], "phase": "active", "price": "0.31"}
+    assert await waves(2, there_already) == "：2 张已经按设置重新挂上了；2 张几分钟内会按设置重新挂上。"
 
     def stopped(ctl, clock, pairs) -> None:
         ctl.card_stop_until = {"BTC-15M": pairs[0]["start_ms"] + 1}
