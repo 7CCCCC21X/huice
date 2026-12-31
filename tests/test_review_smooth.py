@@ -183,7 +183,16 @@ async def the_stretch() -> None:
     web.cache.clear(); web.built.clear()
     status, body, _ = await asyncio.wait_for(asked(web), 5)
     assert status == 503 and body["busy"] is True and "开盘前预挂马上到撤单时间" in body["message"], body
-    bot.cancel_in = None
+    assert body["soon"] is True, body
+    # ...over just as the request is let go, the body still being made and nothing kept: come back soon as well — it was told of the rule
+    # taker's hours, and the page waited for its next read; in those hours it is told of them (its own review, 12-31)
+    bot.cancel_in, bot.hold = None, True
+    status, _, said = web.route("GET", PATH, "")
+    assert status == 503 and json.loads(said)["soon"] is True and json.loads(said)["message"] == web.PREOPEN_BUSY_TEXT, said
+    bot.clear = False
+    status, _, said = web.route("GET", PATH, "")
+    assert status == 503 and json.loads(said)["soon"] is False and json.loads(said)["message"] == web.BUSY_TEXT, said
+    bot.clear, bot.hold = True, False
     await asyncio.wait_for(asyncio.wait({web.warming["journal.json"]}), 5)
     assert "journal.json" in web.cache and len(bot.pieces) == 4 and set(bot.pieces) == {"sliced"}
     # the stretch comes between the last slice and the build: the build waits it out too (it holds the loop longest)
@@ -344,6 +353,15 @@ async def kept_made() -> None:
         assert await until(lambda: built() == 3) and web.same_day("journal.json")
         await asyncio.sleep(0.03)
         assert built() == 3
+        # ...but one made a moment before it stands its time first (cached: due): slices made for it were made for nothing, over and over
+        bot.now += 24 * HOUR
+        web.cache["journal.json"] = (time.monotonic() + 0.08, web.cache["journal.json"][1])
+        web.built["journal.json"] = time.monotonic() - 5
+        n = len(bot.jobs)
+        assert not web.same_day("journal.json") and not web.due("journal.json")
+        await asyncio.sleep(0.04)
+        assert built() == 3 and len(bot.jobs) == n, (built(), len(bot.jobs), n)
+        assert await until(lambda: built() == 4) and web.same_day("journal.json")
         # not in the rule taker's stretch, not by a cancel, not beside another body — and as soon as they are over
         for field, on, off in (("clear", False, True), ("cancel_in", 2_000, None), ("doing", "正在重启", "")):
             n = built()
@@ -415,6 +433,7 @@ async def the_html() -> None:
     try:
         tags = {}
         for path, page in (("", m.WEB_PAGE), ("/journal", m.JOURNAL_PAGE)):
+            page = page.replace('<html lang="zh-CN">', f'<html lang="zh-CN" data-v="{m.VERSION}">')  # (which version it is: tests/test_device.py)
             status, heads, body = await fetch(port, base + path)
             tag = tags[path] = heads["etag"]
             assert status == 200 and body == page.encode() and heads["cache-control"] == "private, no-cache" and tag.startswith('W/"'), heads

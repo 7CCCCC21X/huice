@@ -323,30 +323,30 @@ async def the_tally(opened, quiet) -> None:
     await until(lambda: page.evaluate("(tallyLast||{}).from==='2026-12-07'"), why=await tally())
     await page.click("#tallybody .tq[data-r=yesterday]")
     assert await lit() == ["昨天"], await lit()
-    # one refused for want of the key is asked for again with the page's next read — in quiet: what stands stays till the answer is here; one that
-    # failed for good stands till a tap (it was asked for again with every read, 读取中… and 读取失败 in turns)
+    # one that failed is asked for again with the page's next read — in quiet: what stands stays till the answer is here (1.155.58: whatever it failed
+    # of — one that failed for good stood till a tap, its heading at 读取中…; before that it was asked for again with 读取中… and 读取失败 in turns)
     answer = {"status": 403}
     await page.route(lambda u: "tally=" in u, lambda route: route.fulfill(status=answer["status"], content_type="application/json", body="{}"))
     await page.click("#tallybody .tq[data-r=today]")
     await until(lambda: page.evaluate("document.getElementById('tally').textContent.startsWith('读取失败')"))
     await page.evaluate("() => { const t = document.getElementById('tally'); window.words = []; new MutationObserver(() => words.push(t.textContent)).observe(t, {childList: true}) }")
-    for status, n in ((403, 1), (500, 2), (500, 2)):
+    for status, n in ((403, 1), (500, 2), (500, 3)):
         answer["status"] = status
         if n == 1:
             asked.clear()
         await page.evaluate("load()")
         await quiet(page)
         await asyncio.sleep(0.2)
-        assert len(asked) == n, (status, asked)
+        assert len(asked) == n and await page.inner_text("#tallysum") == "没读到", (status, asked)
     words = await page.evaluate("words")
-    assert words == ["读取失败：HTTP 403", "读取失败：HTTP 500"], words
+    assert words == ["读取失败：HTTP 403", "读取失败：HTTP 500", "读取失败：HTTP 500"], words
     await page.click("#tallybody .tq[data-r=today]")
-    await until(lambda: page.evaluate("words.length===4"))
-    assert (await page.evaluate("words"))[2:] == ["读取中…", "读取失败：HTTP 500"] and len(asked) == 3, await page.evaluate("words")
+    await until(lambda: page.evaluate("words.length===5"))
+    assert (await page.evaluate("words"))[3:] == ["读取中…", "读取失败：HTTP 500"] and len(asked) == 4, await page.evaluate("words")
     # folded, a failed one is left alone till it is opened
     answer["status"] = 403
     await page.click("#tallybody .tq[data-r=today]")
-    await until(lambda: page.evaluate("words.length===6"))
+    await until(lambda: page.evaluate("words.length===7"))
     await page.click("#tallyhd")
     asked.clear()
     await page.evaluate("load()")

@@ -9,6 +9,7 @@ to the next (Ledger.sheet, touch). A figure kept a moment too long would be a wr
   * each way of changing a record, by itself, makes its eight hours be summed anew — and only those;
   * a build made in slices stands for the records as they were listed, and one that ends late does not put its sums over a newer build's;
   * records that are no ledger's (a test's, an export's) are summed for the call;
+  * outside a build the sums are asked for only where they stand (Ledger.summed): the hourly check of the model after a start waits for them;
   * and seven records summed by hand: the figures themselves, which the comparisons above — the same sums twice — would not see go wrong.
 
 Offline. Run: python tests/test_review_sums.py
@@ -22,6 +23,7 @@ import random
 import sys
 import tempfile
 import time
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -347,6 +349,103 @@ def any_records() -> None:
     print("any records ok")
 
 
+def the_check() -> None:
+    """The model's hourly check (LiveBot.preopen_ev, sim_ev_waits): off the sums where they stand, off the records where they do not yet —
+    the sums of every shift made for it from nothing held the event loop three seconds where measured, two seconds into every start."""
+    import live as L
+    summed: list = []
+    plain, P.card_shifts = P.card_shifts, lambda rows: summed.append(len(rows)) or plain(rows)
+    env = {"TELEGRAM_BOT_TOKEN": "1:x", "WEB_CONTROL_KEY": "demo-key-123456", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64, "PREDICT_API_KEY": "k", "SYMBOLS": "UNITREEUSDT",
+           "HSI_FUTURES": "off", "KOSPI_INDEX": "off"}
+    text = lambda x: json.dumps(x, default=repr, sort_keys=True)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Changes(str(pathlib.Path(tmp) / "x.sqlite3"), 41)
+            while len(c.ledger.rows) < 400:
+                c.change()
+            ledger = c.ledger
+            bot = L.LiveBot(core.Config.from_env(env), core.Store(":memory:"), types.SimpleNamespace(now_ms=lambda: c.now), None)
+            assert bot.preopen is None and bot.sim_ev_waits() is False and bot.preopen_ev() == ([], []), "a bot without the mode"
+            bot.preopen = types.SimpleNamespace(ledger=ledger)
+            # a start: nothing summed yet
+            ledger.shifts.clear()
+            assert ledger.in_step() and not ledger.summed() and len(ledger.touched) > ledger.SUMMED_LEFT
+            want = [sorted(map(text, x)) for x in (P.ev_bets(list(ledger.rows.values())), P.ev_pending(list(ledger.rows.values())))]
+            assert len(want[0]) > 20 and want[1]
+            summed.clear()
+            got = bot.preopen_ev()
+            assert [sorted(map(text, x)) for x in got] == want and not summed and not ledger.shifts, "off the records, no shift summed"
+            # it waits for the review's first list where there is a page to make it for — at a start alone, and not for ever
+            assert bot.web is None and not bot.sim_ev_waits(), "no web pages: nobody makes that list"
+            bot.web, ran = object(), []
+            bot.sim_ev = lambda: ran.append(1) or {"recent": {"flag": False}}
+            assert bot.EV_WAIT_SECONDS == 900.0 and bot.sim_ev_waits()
+            assert bot.sim_ev_check(c.now) == "" and not ran and bot.sim_ev_checked < 0, "not run, and not counted as run"
+            bot.started_mono -= 901
+            assert not bot.sim_ev_waits() and bot.sim_ev_check(c.now) == "" and ran == [1], "nobody made it: run, as before"
+            bot.started_mono += 901
+            assert bot.sim_ev_checked > 0 and not bot.sim_ev_waits(), "once run, no later one waits"
+            del bot.sim_ev
+            bot.sim_ev_checked = -1e9
+            # the first list made: the check runs, off its sums
+            assert bot.sim_ev_waits()
+            P.review(ledger.sheet(), c.now)
+            assert ledger.summed() and not bot.sim_ev_waits()
+            summed.clear()
+            got = bot.preopen_ev()
+            assert [sorted(map(text, x)) for x in got] == want and not summed
+            assert bot.sim_ev_check(c.now) is not None and bot.sim_ev_checked > 0
+            # a few shifts moved on since: those alone are summed anew; many (an archive pass over weeks): the records again
+            by = {}
+            for r in ledger.rows.values():
+                if r.get("start_ms"):
+                    by.setdefault(r["start_ms"] // P.SHIFT_MS, r)
+            some = list(by.values())
+            assert len(some) > 2 * ledger.SUMMED_LEFT, len(some)
+            for r in some[:ledger.SUMMED_LEFT]:
+                ledger.save(r)
+            assert ledger.summed()
+            summed.clear()
+            got = bot.preopen_ev()
+            assert [sorted(map(text, x)) for x in got] == want and len(summed) == ledger.SUMMED_LEFT, summed
+            for r in some[:ledger.SUMMED_LEFT + 1]:
+                ledger.save(r)
+            assert not ledger.summed()
+            summed.clear()
+            got = bot.preopen_ev()
+            assert [sorted(map(text, x)) for x in got] == want and not summed
+            # within a build of the review's data the sheet is the build's, summed or not
+            with bot.review_scope():
+                got = bot.preopen_ev()
+                assert [sorted(map(text, x)) for x in got] == want and summed and "sheet" in bot.review_held()
+            # a record put in by hand: the ledger is not in step, its sums stand for nothing
+            assert ledger.summed()
+            ledger.rows["by-hand"] = {**copy.deepcopy(some[0]), "slug": "by-hand"}
+            assert not ledger.in_step() and not ledger.summed()
+            bot.store.close()
+            ledger.close()
+    finally:
+        P.card_shifts = plain
+    print("the check ok")
+
+
+def the_twins() -> None:
+    """A sheet's windows that have archived records too (both): kept under two objects' numbers — the two are kept with them, for a number is
+    given again once its object is let go."""
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Changes(str(pathlib.Path(tmp) / "x.sqlite3"), 29)
+        while len(c.ledger.rows) < 80:
+            c.change()
+        sheet = c.ledger.sheet()
+        spanned = sheet.span("", "9999-12-31")
+        old = types.SimpleNamespace(known={})
+        sheet.both(spanned, old, ("all",))
+        assert sheet.twins and all(held[0] in [card for _, card in spanned] and held[1] is old and held[2] == [] for held in sheet.twins.values())
+        assert {(id(a), id(b)) for a, b, _ in sheet.twins.values()} == set(sheet.twins)
+        c.ledger.close()
+    print("the twins ok")
+
+
 def by_hand() -> None:
     """Two rounds of one card and a third of another, seven records: every figure of the tables worked out by hand."""
     BJ = lambda d, h: int(dt.datetime(2026, 12, d, h, 0, tzinfo=core.BEIJING).timestamp() * 1000)
@@ -394,6 +493,8 @@ def run() -> None:
     every_change()
     in_slices()
     any_records()
+    the_check()
+    the_twins()
     print("REVIEW_SUMS_OK")
 
 

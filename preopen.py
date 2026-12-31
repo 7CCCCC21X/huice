@@ -555,6 +555,16 @@ class Ledger:
             self.reindex()
         return Sheet(list(self.rows.values()), self)
 
+    SUMMED_LEFT = 8  # so many shifts at the most whose sums are to be made anew (summed: the days now on, an archive pass)
+
+    def summed(self) -> bool:
+        """Whether the review's sums stand (shifts) but for a few shifts: a table over every day is next to nothing then. Before a build has
+        made them, or after everything moved, it would make them all, in one piece where it is not made in slices."""
+        if not self.in_step():
+            return False
+        left = sum(1 for n, mark in self.touched.items() if (kept := self.shifts.get(n)) is None or kept[0] != mark)
+        return left <= self.SUMMED_LEFT
+
     def unsure_rows(self) -> list[dict]:
         """The records with an order sent whose fills were not known for certain when last saved: every record
         unverified_outcomes would name an outcome of is among them (a record is judged there as it stands)."""
@@ -4342,7 +4352,7 @@ class Sheet:
         self.made: dict[int, dict] = {}         # shift -> its cards, as this sheet has them
         self.lots: dict[int, list] | None = None  # shift -> its records, of the shifts to be summed anew
         self.cuts: dict[tuple, dict] = {}       # (shift, from when) -> its cards over the windows from then on (span)
-        self.twins: dict[tuple, list] = {}      # (a CardShift, the archive's counts: their ids) -> its windows that have archived records too (both)
+        self.twins: dict[tuple, tuple] = {}     # (a CardShift, the archive's counts: their ids) -> the two, its windows that have archived records too (both)
 
     def __iter__(self) -> Any:
         return iter(self.rows)
@@ -4424,9 +4434,10 @@ class Sheet:
         kinds = frozenset(kinds)
         for shift, card in spanned:
             pause()
-            twins = self.twins.get((id(card), id(old)))
-            if twins is None:
-                twins = self.twins[(id(card), id(old))] = [(hour, levels, lines) for window, (hour, levels) in card.wins.items() if (lines := old.known.get(window))]
+            held = self.twins.get((id(card), id(old)))
+            if held is None:  # (the two kept with it: another object may get the number of one let go)
+                held = self.twins[(id(card), id(old))] = (card, old, [(hour, levels, lines) for window, (hour, levels) in card.wins.items() if (lines := old.known.get(window))])
+            twins = held[2]
             if not twins:
                 continue
             whole = [(kind, key) for kind, key in (("all", ""), ("date", shift.date), ("day", shift.day), ("card", card.card), ("week", shift.weekend),

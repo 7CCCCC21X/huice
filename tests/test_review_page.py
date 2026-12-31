@@ -64,7 +64,7 @@ class Phone:
         self.asked: list = []
         self.page.on("request", lambda r: "/journal.json" in r.url and self.asked.append(r.url.partition("/journal.json")[2]))
         clock = f"{{const real=Date.now.bind(Date),plain=Date;Date=class extends plain{{constructor(...a){{a.length?super(...a):super(real()+({self.ahead}))}}static now(){{return real()+({self.ahead})}}}}}};"
-        await self.page.add_init_script(clock + f"sessionStorage.setItem('ctlkey','{KEY}');" + init)
+        await self.page.add_init_script(clock + f"sessionStorage.setItem('ctlkey','{KEY}');sessionStorage.setItem('ctlkeyat',Date.now());" + init)
         return self
 
     async def open(self, quiet: bool = True, tail: str = "") -> "Phone":

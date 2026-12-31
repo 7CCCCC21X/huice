@@ -21154,7 +21154,7 @@ function takerLine(t){  // 距吃单: how far the trader itself (its own bar, ca
 // WEB_CONTROL_KEY configured answers 403 with "nokey": there is no key to type, so the row shows the server's message once
 // (no prompt, no 5 s re-polls; a click on the title reads again) instead of asking after every value typed
 let whyData=null,whyAt=0,whyBusy=false,whyErr="",whyKeyBad=false,whyNoKey=false,whySig="";
-function whyKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function whyKey(){try{if(outAt()>Number(sessionStorage.getItem("ctlkeyat")))keyDrop();return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
@@ -21163,10 +21163,17 @@ function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
 // and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
 // back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
 function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
-function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0")}catch(e){}}
+// (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
+// one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0");sessionStorage.setItem("ctlkeyat",Math.max(Date.now(),outAt()+1))}catch(e){}}
 function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";
-  if(keepTrust.dev){sessionStorage.removeItem("ctlkey");sessionStorage.removeItem("ctlkeep")}}catch(e){}}
+// (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
+// its tab until the tab's next read, minutes later)
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev)return keyDrop();
+  const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
+  keepTrust.asked=at;fetch(location.pathname.replace(/\\/$/,"")+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -21196,6 +21203,7 @@ async function whyFetch(){  // [status, the answer's JSON or null] of one read o
 async function loadWhy(force){
   if(whyBusy||(!force&&(whyKeyBad||Date.now()-whyAt<5000)))return;whyBusy=true;let again=false,same=false;
   try{const[st,body]=await whyFetch(),j=body&&typeof body==="object"?body:{};
+    if(st===403){whyData=null;whySig=""}  // (1.155.58, its own review: signed out, or refused — an account's orders are not left standing under it)
     if(st===403||st===429){whyNoKey=st===403&&!!j.nokey;if(whyNoKey)whyKeyBad=true;else if(st===403&&await whyAsk(j.message||"需要控制口令"))again=true;
       throw new Error(j.message||("HTTP "+st))}
     if(st<200||st>=300)throw new Error(st===503&&j.starting?j.message:"HTTP "+st);if(j!==body)throw new Error("数据格式不对");
@@ -21206,6 +21214,7 @@ async function loadWhy(force){
   if(again)return loadWhy(true);
   if(same){document.querySelectorAll(".whyat").forEach(e=>{e.textContent="数据 "+whyData.generated_at});return}
   if(last){try{show(last)}catch(e){}}}
+function whyOut(){if(!whyData||outAt()<=whyAt)return false;whyData=null;whySig="";whyErr="";whyAt=0;return true}  // 退出 since they were read
 async function whyRekey(){whyKeyBad=false;if(await whyAsk("重新输入控制口令"))loadWhy(true);else if(last)render(last)}
 function whyRow(p){
   if(!p||!p.market_id||!p.taker)return null;  // the books the trader prices: they carry its distance to a taker buy (with real trading set up only a stub of it, state off: the lines themselves are an account's orders and come with the key, in this row)
@@ -21674,6 +21683,10 @@ document.getElementById("reset").addEventListener("click",e=>{const b=e.currentT
   ["order","hidden","secs","hot","oppOff","oppTaker","oppMakers","oppTakers","oppPoints","folded","oneRow","secsort","hotmap"].forEach(k=>{try{localStorage.removeItem(k)}catch(e){}});keep("hideSec",hideSec);
   drawPanel();drawLegend();if(last)render(last)});
 /*PAGE_FAILS*/
+// 1.155.58 (its own review): Back brings a page from the browser's own cache without asking — kept there since this version: after an update the page
+// before it ran on the new one's figures. Its version stands in its first line (data-v); the first answer of another one loads it anew, once
+let pageNew=true;function pageOld(v){const mine=document.documentElement.dataset.v;if(!pageNew)return false;pageNew=false;if(!mine||!v||v===mine)return false;
+  try{if(sessionStorage.getItem("oddsv")===v)return false;sessionStorage.setItem("oddsv",v)}catch(e){return false}location.reload();return true}
 let loading=null,lastSig="",dead=false,behind=false;  // the fetch in flight: a slow answer never piles up behind the next tick, and a hung one is cut off
 // (behind: something came in while the tab was hidden and was not drawn — its next answer is drawn whatever it is: 1.154.89, P04)
 const LOAD_TIMEOUT_MS=8000;
@@ -21685,6 +21698,7 @@ function load(){
     if(!r.ok)throw await oops(r);
     const d=await r.json();
     if(!d||typeof d!=="object"||!Array.isArray(d.items))throw new Error("数据格式不对");
+    if(pageOld(d.version))return;
     if(fin(d.server_ms))skew=d.server_ms-Date.now();
     if(last)for(const it of d.items){const k=it&&favKey(it),o=last.items.find(x=>favKey(x)===k);  // a fair price that moved since the last refresh
       if(o&&o.fair_up!=null&&it.fair_up!=null&&Math.abs(o.fair_up-it.fair_up)>=5e-4)changedAt[k]={at:Date.now(),up:it.fair_up>o.fair_up}}
@@ -21802,11 +21816,13 @@ const SYNC={favs:()=>{favs=readFavs()},hidden:()=>{hidden=stored("hidden",[],str
   hot:()=>{hotCents=stored("hot",10,okHot);HOT=hotCents/100},hotmap:()=>{hotMap=stored("hotmap",{},okHotMap)},oppOff:()=>{oppOff=stored("oppOff",[],strs)},
   oppMakers:()=>{oppMakers=stored("oppMakers",true,isBool)},oppTakers:()=>{oppTakers=stored("oppTakers",true,isBool)},oppPoints:()=>{oppPoints=stored("oppPoints",true,isBool)},
   secsort:()=>{secSort=stored("secsort",{},v=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(x=>typeof x==="string"))},
-  theme:()=>{theme=stored("theme","auto",v=>typeof v==="string"&&Object.prototype.hasOwnProperty.call(THEMES,v));applyTheme()}};
+  theme:()=>{theme=stored("theme","auto",v=>typeof v==="string"&&Object.prototype.hasOwnProperty.call(THEMES,v));applyTheme()},jrnout:whyOut};
 addEventListener("storage",e=>{if(e.storageArea&&e.storageArea!==localStorage)return;
   const run=e.key===null?Object.values(SYNC):SYNC[e.key]?[SYNC[e.key]]:[];if(!run.length)return;run.forEach(f=>f());
   if(editing)drawPanel();drawLegend();if(last)render(last)});
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")load()});  // back from another tab: fetch at once (what came in hidden with it: behind)
+const cameBack=()=>{if(whyOut()&&last)render(last);load()};
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")cameBack()});  // back from another tab: fetch at once (what came in hidden with it: behind)
+addEventListener("pageshow",e=>{if(e.persisted){pageNew=true;cameBack()}});  // 1.155.58
 load();connectLive();setInterval(()=>{if(document.visibilityState!=="hidden")load()},5000);setInterval(tick,1000);  // a hidden tab waits: visibilitychange fetches at once on return
 </script></body></html>"""
 
@@ -21959,6 +21975,8 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 .rtbl{container-type:inline-size}.rtbl tr.det>td{padding:0;min-width:0}.rtbl .dwrap{width:100cqw;max-width:100cqw;position:sticky;left:0}
 /* UI-P1-12: 16px in the fields on a touch screen — iOS zooms the page into a smaller one when it is focused */
 @media (pointer:coarse){input,select,textarea{font-size:16px!important}}
+/* 1.155.58 (its own review): signed out, or the key refused — nothing but the title and its line (locked) */
+body.locked .wrap>:not(header):not(.btns),body.locked .btns>:not(#scref),body.locked #totop,body.locked #jtoast{display:none!important}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1 id="title">交易复盘</h1><div class="meta" id="meta">加载中…</div></div><div class="hlinks"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button></div></header>
 <div class="btns"><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV<small id="csvwhat">全部记录，一笔一行</small></a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV<small id="scsvwhat">每日汇总，全部记录</small></a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV<small>模型定价的样本，和筛选无关</small></a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON<small>全部记录的完整内容，不按筛选</small></a><p class="mnote" id="exnote">搜索框、状态筛选（持仓、挂单中、已结算…）和顶部选的日子都不影响导出</p></div></details><button type="button" class="btn" id="findbtn" title="跳到交易列表的搜索框">🔍 查交易</button><button type="button" class="btn" id="scref" title="立即重读整页（列表、按市场、模型 EV、每日汇总、复盘分析一起）；页面也会自己刷新：服务器有新数据时就读，切回这个页面时马上读；没人操作 15 分钟后放慢到每 5 分钟">刷新</button><span class="small mut bat" id="scat"></span></div>
@@ -22301,7 +22319,7 @@ async function loadDetail(id,fresh){  // one trade's whole record (its snapshots
     if(last())keepDetail(id,rec);return rec})();
   go.set(id,{p,seq});
   try{return await p}
-  finally{if(last()){go.delete(id);if(openId===id)openRedraw()}}}
+  finally{if(last()){go.delete(id);if(openId===id){await calm();if(openId===id)openRedraw()}}}}
 function filterKey(){const p=[];if(cardF!=="all")p.push("card="+encodeURIComponent(cardF));if(kindF!=="all")p.push("kind="+encodeURIComponent(kindF));
   if(wayF!=="all")p.push("way="+wayF);return p.join("&")}
 function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]||kindF):"",wayF!=="all"?(wayF==="maker"?"挂单":"吃单"):""].filter(Boolean).join(" · ")}
@@ -22310,10 +22328,10 @@ function filterText(){return [cardF!=="all"?cardF:"",kindF!=="all"?(KINDS[kindF]
 // stood silently under the list's newer 已刷新 time)
 async function loadAna(){  // the daily summary and the analysis over the filter: the server's, the records the list holds being only the latest
   const fk=filterKey();if(!fk||loadAna.busy===fk)return;loadAna.busy=fk;
-  try{const j=await askJ(base+"/journal.json?analysis=1&"+fk);if(fk!==filterKey())return;ana=Object.assign(j,{key:fk,ok:Date.now()})}
+  try{const j=await askJ(base+"/journal.json?analysis=1&"+fk);if(fk!==filterKey())return;ana=Object.assign(keepParts(ana&&ana.key===fk&&ana.ok?ana:null,j),{key:fk,ok:Date.now()})}
   catch(e){if(fk!==filterKey())return;if(ana&&ana.key===fk&&ana.ok)ana.error=e.message||"读取失败";else ana={key:fk,error:e.message||"读取失败"}}  // a failed refresh keeps what was shown
   finally{if(loadAna.busy===fk)loadAna.busy=null}
-  if(fk===filterKey())steady(()=>render(true))}  // (1.155.58: the list, the tiles and the chips are not theirs)
+  await calm();if(fk===filterKey())steady(()=>render(true))}  // (1.155.58: the list, the tiles and the chips are not theirs)
 function src(){  // what the summary and the analysis show: every record, or the filter's (fetched once per filter, then with each refresh) — at: read when; fail: its refresh failed
   const fk=filterKey();if(!fk)return{s:data.summary||[],a:data.analysis||{},label:"",at:okAt};
   if(ana&&ana.key===fk)return !ana.ok?{s:null,a:null,label:filterText(),err:ana.error}:{s:ana.summary||[],a:ana.analysis||{},label:filterText(),at:ana.ok,fail:ana.error||""};
@@ -22382,7 +22400,7 @@ function market(part){  // 按市场: today's rows come with the summary's analy
   if(!data)return;
   const S=src(),cel=document.getElementById("s-cards"),lab=document.getElementById("scrng");document.getElementById("scat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
   fillVersions(document.getElementById("cver"),cardSince);filterLine(document.getElementById("mktfilt"),S);
-  const say=(w,rest)=>{hold("mktbody");DRAWN.delete("s-cards");cel.replaceChildren($("p","small mut",w));cardDetail([],"");levelsView(null,"",rest);hoursView(null,"",rest)};
+  const say=(w,rest)=>{hold("mktbody");DRAWN.delete("s-cards");cel.replaceChildren($("p","small mut",w));cardDetail([],"");const of=/失败/.test(rest||"")?"没读到":"";levelsView(null,of,rest);hoursView(null,of,rest)};
   const wait=(w,rest)=>{if(!cel.querySelector("table"))return say(w,rest);lab.textContent=w;hold("mktbody",true)};  // (1.155.58: the tables held till the days' own come)
   // 1.155.57 (an outside audit, 12-30: P2-14): 按市场 says so too, and 按价格档位 / 按开始小时 go, as with any filter — they kept every record's figures under it
   if(S.s===null)return S.err?say("按筛选读取失败："+S.err):wait("按筛选读取中…");
@@ -22400,7 +22418,7 @@ function market(part){  // 按市场: today's rows come with the summary's analy
   levelsView(pl,label);hoursView(ph,label)}
 function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owner: "复盘可以看主要盈利都在哪个时间段不"): every card's windows by the Beijing hour they start, on 按市场's days (preopen.hours_between)
   const box=document.getElementById("phbox"),el=document.getElementById("p-hours");
-  if(wait){if(!box.hidden){DRAWN.delete("p-hours");el.replaceChildren($("p","small mut",wait))}return}
+  if(wait){if(!box.hidden){DRAWN.delete("p-hours");document.getElementById("phrng").textContent=label;el.replaceChildren($("p","small mut",wait))}return}
   if(!ph){box.hidden=true;DRAWN.delete("p-hours");el.replaceChildren();return}  // no pre-open mode (or the filter bar on)
   box.hidden=false;document.getElementById("phrng").textContent=label;if(stands("p-hours",ph))return;
   const done=ph.filter(r=>r.settled_shares>0),pick=(xs,n)=>xs.slice(0,n).map(r=>{const s=$("span","",r.name+" ");s.append(poPn(r.pnl));return s});
@@ -22422,7 +22440,7 @@ async function loadLevels(q){const at=okAt;if(lvBusy.has(q))return;lvBusy.add(q)
   try{const d=await askJ(base+"/journal.json?"+q),old=lvCache[q];same=sameData(old,d);lvCache[q]={at,data:same?old.data:d}}
   catch(e){lvCache[q]={at,error:e.message||"读取失败",data:(lvCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{lvBusy.delete(q);capCache(lvCache,q)}
-  if(!same)steady(market)}
+  if(!same){await calm();steady(market)}}
 function plPicker(cards,pick){  // the button beside the heading says what is counted; the chips under it (shown on a tap) pick
   const btn=document.getElementById("plpk"),row=document.getElementById("plchips"),names=cards.filter(c=>pick.includes(c.key)).map(c=>c.label);
   const PL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],grp=PL_GROUPS.find(([g])=>{const ks=cards.filter(c=>c.group===g);return ks.length>1&&ks.length===pick.length&&ks.every(c=>pick.includes(c.key))});
@@ -22440,7 +22458,7 @@ function plPicker(cards,pick){  // the button beside the heading says what is co
   row.replaceChildren(...kids);if(at)row.scrollLeft=at}
 function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the user: "这个也可以用时间选择，给这个查看方式往上调"): under 按市场, on its days — each price level's settled fills against a coin toss (preopen.levels_between)
   const box=document.getElementById("plbox"),el=document.getElementById("p-levels");
-  if(wait){if(!box.hidden){DRAWN.delete("p-levels");el.replaceChildren($("p","small mut",wait))}return}  // (the days' figures on their way: the block keeps its place)
+  if(wait){if(!box.hidden){hold("p-levels");DRAWN.delete("p-levels");document.getElementById("plrng").textContent=label;el.replaceChildren($("p","small mut",wait))}return}  // (the days' figures on their way: the block keeps its place)
   if(!pl){box.hidden=true;hold("p-levels");DRAWN.delete("p-levels");el.replaceChildren();return}  // no pre-open mode (or the filter bar on: the mode's records are not the filter's)
   box.hidden=false;document.getElementById("plrng").textContent=label;
   // 1.155.19: the cards picked (those of the span: a pick of none of them, or of all, counts every card)
@@ -22460,7 +22478,7 @@ async function loadCards(q){const at=okAt;if(cardsBusy.has(q))return;cardsBusy.a
   try{const d=await askJ(base+"/journal.json?"+q),old=cardsCache[q];same=sameData(old,d);cardsCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){cardsCache[q]={at,error:e.message||"读取失败",data:(cardsCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{cardsBusy.delete(q);capCache(cardsCache,q)}
-  if(!same)steady(market)}
+  if(!same){await calm();steady(market)}}
 function cardsPick(rng,from,to,since){cardRng=rng;cardFrom=from||"";cardTo=to||"";cardSince=since||"";cardOpen="";document.querySelectorAll("#cbar .tq[data-r]").forEach(b=>b.classList.toggle("on",!cardSince&&b.dataset.r===cardRng));market();curve()}  // (1.155.3: 模型 EV too; 1.155.58: what goes by the days alone)
 const evCache={},evBusy=new Set();  // 1.154.70: 模型 EV 对实际盈亏 over a span, read for it (journal.json?ev=1&…) — 1.155.3: the span picked in the date bar at the top, 按市场's
 let evQ="";  // 1.154.89: the span shown's query (journal.json?ev=1&…), "" for the analysis' own 近 30 天
@@ -22480,7 +22498,7 @@ function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模�
   const say=(...kids)=>{evSection.ev=null;box.replaceChildren(...kids)};
   if(wait&&!(c&&c.error)&&box.querySelector("table")){lab.textContent=wait;return hold("evbody",true)}  // (1.155.58: the chart and its tables held till the span's own come)
   hold("evbody");
-  if(wait){say($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
+  if(wait){lab.textContent=c&&c.error?"没读到":wait;say($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
   if(has)evSection(ev,stale);
   else say(...(stale?[stale]:[]),$("p","small mut",(own?"近 30 天":"这段时间")+"没有已结算的记录（原策略按下单日、预挂按场次开始日）：可以在最上面的日期栏换成“全部”或别的日子"))}
 // 1.154.89 (an outside audit, 11-29: J02): each span its own last good read (ok, its time) and its last error — a span re-read that failed (a
@@ -22492,7 +22510,7 @@ async function loadEv(q){const at=okAt;if(evBusy.has(q))return;evBusy.add(q);let
   try{const d=await askJ(base+"/journal.json?"+q),old=evCache[q];same=sameData(old,d);evCache[q]={at,ok:Date.now(),data:same?old.data:d}}  // (1.155.10: fetchTimed)
   catch(e){const old=evCache[q]||{};evCache[q]={at,ok:old.ok||0,error:e.message||"读取失败",data:old.data}}  // a failed re-read keeps what was shown, and when it was read
   finally{evBusy.delete(q);capCache(evCache,q)}
-  if(!same)steady(curve)}
+  if(!same){await calm();steady(curve)}}
 function luckCell(r){  // 偏离 (1.151.0): the settled P&L against the expectation at the order, in the σ the order's own probabilities give
   const l=r.luck;if(!l||!l.bets||!(l.sigma>0))return"—";const z=l.z,out=$("span","");
   const b=$("b",z<=-2?"bad":z>=2?"ok":"",(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ");
@@ -22630,7 +22648,7 @@ async function loadRows(q){const at=okAt;if(rowsBusy.has(q))return;rowsBusy.add(
   let same=false;try{const d=await askJ(base+"/journal.json?"+q),old=rowsCache[q];same=!!old&&!old.error&&!!old.rows&&sameJson(old.rows,d);rowsCache[q]={at,rows:same?old.rows:d}}  // (1.155.10: fetchTimed)
   catch(e){rowsCache[q]={at,error:e.message||"读取失败",rows:(rowsCache[q]||{}).rows}}  // a failed re-read keeps what was shown
   finally{rowsBusy.delete(q);capCache(rowsCache,q)}
-  if(!same)steady(summary)}
+  if(!same){await calm();steady(summary)}}
 function anaTable(rows,extra){  // one summary table: records, fills, the settled P&L against the model's expectation, the hit rate against the mean fair price, open, unrealized — plus a table's own columns
   // (1.155.10, B P2-11: extra.ord — the groups are buckets, sorted by their place: <10¢ … ≥30¢, 剩 ≥12 分 … 剩 <3 分, a setting's values as they
   // came; 持仓中 by the positions, then the resting orders — 挂单 N went last; extra.key — the table's own name, sortable)
@@ -22972,6 +22990,9 @@ function risk(){  // the open positions by the event that settles them (ten mark
     const gb=bl.filter(b=>/组上限/.test(b.why||"")).length;  // 1.155.50: the group cap's own; the other reasons' (a quiet time, the order before) counted apart
     const p=$("p","small",(gb?"最近一周被组上限拦下 "+gb+" 次":"最近一周没有被组上限拦下的买入")+(bl.length>gb?"，因别的原因没下成 "+(bl.length-gb)+" 次":"")+"：每一次的时间、价格、原因和市场出结果后若买入的盈亏都在复盘分析里 ");p.append(go);parts.push($("div","sub","被拦下的买入"),p)}
   el.replaceChildren(...parts)}
+function chipsLeft(){  // 1.155.58 (its own review): a filter that matches nothing in the new list is let go before anything is drawn — the chips said 全部, the tables stayed on it
+  const any=fn=>data.trades.some(fn);if(!STATES.some(([k,,fn])=>k===stateF&&any(fn)))stateF="all";if(!any(t=>t.maker)||!any(t=>!t.maker))wayF="all";
+  if(!any(t=>t.kind===kindF))kindF="all";if(!any(t=>t.card===cardF))cardF="all"}
 function filters(){  // one row of chips with counts; a chip nobody matches is not shown; 全部 is the status's own, 清除筛选 clears them all (1.143.1)
   const ts=data.trades,cnt=fn=>ts.filter(fn).length,parts=[];
   const chip=(key,t,n,on,fn)=>{const b=$("button","chip"+(on?" on":""));b.type="button";b.dataset.f=key;b.append(t,$("span","n",String(n)));b.addEventListener("click",fn);return b};
@@ -23112,17 +23133,26 @@ let okAt=0,dead=false,keptAt=0;
 // is opened again within the half hour, the same Beijing day, by the same page; the new figures come behind it as ever
 const LAST="jrnlast",LAST_MS=1800000,LAST_MAX=2000000,pageMark=()=>base+"|"+document.scripts[document.scripts.length-1].textContent.length;
 function lastDrop(){try{sessionStorage.removeItem(LAST)}catch(e){}}
+// (its own review: 退出 took the figures off no page that stood open — the browser's Back, another tab, showed them all to whoever held the phone
+// then; and a key refused left them under its question. Hidden from then on, until an answer is good again)
+function locked(on){locked.on=on;document.body.classList.toggle("locked",on);if(on)lastDrop()}
+function outHere(){if(dead||!(okAt||keptAt)||outAt()<=Math.max(okAt,keptAt))return false;
+  if(!locked.on){locked(true);document.getElementById("meta").replaceChildren($("span","mut","这台设备已退出，正在核对…"))}return true}
+// (...and Back brings a page from the browser's own cache without asking — kept there since this version: after an update the page before it ran
+// on the new one's figures. Its version stands in its first line (data-v); the first answer of another one loads it anew, once)
+let pageNew=true;function pageOld(v){const mine=document.documentElement.dataset.v;if(!pageNew)return false;pageNew=false;if(!mine||!v||v===mine)return false;
+  try{if(sessionStorage.getItem("jrnv")===v)return false;sessionStorage.setItem("jrnv",v)}catch(e){return false}location.reload();return true}
 function lastKeep(){try{const el=document.getElementById("tiles");if(data)localStorage.setItem("jrntiles",JSON.stringify([innerWidth,el.offsetHeight]));
-    if(!keyKeep())return lastDrop();if(!load.txt||!okAt||allLoaded||dead||load.keyBad||load.txt.length>LAST_MAX||lastKeep.txt===load.txt)return;
+    if(!keyKeep())return lastDrop();if(!load.txt||!okAt||allLoaded||dead||locked.on||load.keyBad||load.txt.length>LAST_MAX||lastKeep.txt===load.txt)return;
     sessionStorage.setItem(LAST,JSON.stringify([pageMark(),okAt])+"\n"+load.txt);lastKeep.txt=load.txt}catch(e){lastDrop()}}
 function lastShow(){let s=null;try{s=sessionStorage.getItem(LAST)}catch(e){}if(!s||linkSeek)return;if(!keyKeep())return lastDrop();
-  const cut=s.indexOf("\n");try{const [mark,at]=JSON.parse(s.slice(0,cut)),now=Date.now();if(mark!==pageMark()||at>now||now-at>LAST_MS||bjDay(at)!==bjDay(now)||at<=Number(localStorage.getItem("jrnout")))return lastDrop();
+  const cut=s.indexOf("\n");try{const [mark,at]=JSON.parse(s.slice(0,cut)),now=Date.now();if(mark!==pageMark()||at>now||now-at>LAST_MS||bjDay(at)!==bjDay(now)||at<=outAt())return lastDrop();
     data=JSON.parse(s.slice(cut+1));keptAt=at;prepSearch(data.trades);colorStyle(data.color_style);document.getElementById("meta").replaceChildren(...metaLine(""));busyMark();render()}
   catch(e){data=null;keptAt=0;DRAWN.clear();lastDrop();document.getElementById("meta").replaceChildren("加载中…")}}
 function two(n){return String(n).padStart(2,"0")}
 function clock(ms){clock.f=clock.f||new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});  // 1.155.2: Beijing time (it was the device's)
   return clock.f.format(new Date(ms))}
-function ctlKey(){try{return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
+function ctlKey(){try{if(outAt()>Number(sessionStorage.getItem("ctlkeyat")))keyDrop();return sessionStorage.getItem("ctlkey")||""}catch(e){return ""}}
 function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){return ""}}
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
@@ -23131,10 +23161,17 @@ function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
 // and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
 // back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
 function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
-function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0")}catch(e){}}
+// (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
+// one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0");sessionStorage.setItem("ctlkeyat",Math.max(Date.now(),outAt()+1))}catch(e){}}
 function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";
-  if(keepTrust.dev){sessionStorage.removeItem("ctlkey");sessionStorage.removeItem("ctlkeep")}}catch(e){}}
+// (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
+// its tab until the tab's next read, minutes later)
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev)return keyDrop();
+  const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
+  keepTrust.asked=at;fetch(base+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
   return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
@@ -23174,7 +23211,7 @@ function plan(ms,fresh){const day=864e5-(Date.now()+288e5)%864e5+2500;  // 1.155
   if(fresh!=null){ms=Math.min(ms,day);fresh=Math.min(fresh,day)}
   clearTimeout(nextT);freshAt=Date.now()+(fresh==null?ms:fresh);  // freshAt: from when a read can bring something new
   nextT=setTimeout(()=>{nextT=0;if(document.visibilityState!=="hidden")load()},ms)}
-function back(now){if(dead||load.keyBad||document.visibilityState==="hidden")return;
+function back(now){if(outHere())now=true;if(dead||load.keyBad||document.visibilityState==="hidden")return;
   if(load.busy){  // a read the tab was hidden over (a phone freezes the page, the connection gone with it): given up, read anew (its answer being drawn: read anew after it)
     if(load.began<hidAt&&Date.now()-hidAt>3000){load.again=true;if(load.ctl){load.ctl.gone=true;load.ctl.abort()}}return}
   if(now||fails||Date.now()>=freshAt)load()}
@@ -23190,11 +23227,13 @@ async function load(){  // the list: light rows, the open trades and the last fe
   // (...and soft=1 while nothing is shown yet: what the server has kept comes at once, the new figures made behind it — X-Warming)
   const wantAll=allLoaded||!!load.more,ask=[wantAll?"all=1":"",okAt?"":"soft=1"].filter(Boolean).join("&");
   try{const key=ctlKey();const r=await fetch(base+"/journal.json"+(ask?"?"+ask:""),{cache:"no-store",headers:keyHeads(key),signal:ctl.signal}).catch(noNet);keepTrust(r);
+    if(r.status===403)locked(true);
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}load.ctl=null;  // 1.150.0: "nokey" (a real account, WEB_CONTROL_KEY unset): nothing to type, the message once
       if(r.status===403&&j.nokey){load.keyBad=true;load.noKey=true}else if(r.status===403&&await askKey(j.message||"需要控制口令"))again=true;
       // (1.155.25: locked for wrong keys — read again when the lock ends, as the answer says; not hammered meanwhile)
       const e=new Error(j.message||("HTTP "+r.status));if(r.status===429){const m=/(\d+) 秒后再试/.exec(e.message);e.wait=m?(Number(m[1])+2)*1000:SLOW_MS}throw e}
     if(!r.ok)throw await oops(r);const txt=await r.text(),j=JSON.parse(txt);load.ctl=null;  // (1.154.26: a 503 says why — the rule taker goes first, nothing is built now: oops)
+    if(pageOld(j.version))return;if(outAt()>load.began){ctl.gone=load.again=true;throw new Error("signed out")}  // (退出 since it was asked: not shown, asked anew)
     clearTimeout(slow);if(data&&!asked)await calm();  // (1.155.58; the answer has come: no 更新中… after it)
     const head=n=>{try{return r.headers.get(n)}catch(e){return null}},hk=head("X-Kept-Seconds"),kept=hk===null||hk===""?NaN:Number(hk),warming=head("X-Warming")==="1";
     // 1.154.89 (J11): the page shown as read whatever a link asks for — the link's trade looked for after (seekPlan, seekOlder)
@@ -23204,8 +23243,8 @@ async function load(){  // the list: light rows, the open trades and the last fe
     // 按市场, 价格档位, 模型 EV, the filter's tables; the weekend's; an open record's details): each may have moved on while this one was
     // kept. (load.txt: the last body drawn whole)
     const repeat=!!data&&!load.more&&!linkSeek&&!asked&&txt===load.txt;
-    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=keepParts(data,j);okAt=Date.now();fails=0;downAt=0;  // (the same: the records the rows on screen hold kept)
-    if(!repeat){prepSearch(data.trades);colorStyle(data.color_style)}if(filterKey())loadAna();  // the filter's tables refreshed with the list
+    if(load.more){allLoaded=true;load.more=false}if(!repeat)data=keepParts(data,j);okAt=Date.now();fails=0;downAt=0;locked(false);  // (the same: the records the rows on screen hold kept)
+    if(!repeat){chipsLeft();prepSearch(data.trades);colorStyle(data.color_style)}if(filterKey())loadAna();  // the filter's tables refreshed with the list
     // (1.155.25: minutes old — why: kept 0 is the server's "nothing rebuilt now, this is the last one"; else its body's own keep)
     const age=Date.now()-(data.server_ms||Date.now()),old=!warming&&age>OLD_MS;
     document.getElementById("meta").replaceChildren(...metaLine(old?Math.round(age/60000)+" 分钟前算的："+(kept===0?"规则吃单的优先时段和预挂撤单前后不重算，过后自动更新":"重算一次要占机器人几秒，所以隔几分钟才重算"):""));
@@ -23222,13 +23261,13 @@ async function load(){  // the list: light rows, the open trades and the last fe
     if(tallyOpen&&tallyLoad.bad)tallyLoad(0,true);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek);
     load.txt=txt}  // (drawn: the next read that says the same is a repeat — a draw that failed is not, it is tried again)
-  catch(e){DRAWN.clear();if(!ctl.gone){const hms=okAt||keptAt?clock(okAt||keptAt):"";if(dead||load.keyBad)lastDrop();  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
+  catch(e){DRAWN.clear();if(!ctl.gone){const hms=!locked.on&&(okAt||keptAt)?clock(okAt||keptAt):"";if(dead||load.keyBad)lastDrop();  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
     if(load.more){load.more=false;load.moreFailed=e.name==="AbortError"?"20 秒没有回应":(e.message||"读取失败");if(data)render()}  // the button again, saying why
     if(e.message==="HTTP 404")dead=true;
     // 1.155.25: tried again by itself — not a dead link, nor a key that is to be typed first; after a lock for wrong keys, when it ends
     let wait=0;if(!dead&&!load.keyBad&&!again){if(e.wait){fails=0;wait=e.wait}else{fails++;wait=e.starting||e.soon?3000:e.busy?10000:Math.min(e.down?10000:1/0,RETRY[Math.min(fails,RETRY.length)-1])}plan(wait)}
     document.getElementById("meta").replaceChildren($("span",e.starting?"warn":"bad",(e.starting?"⏳ ":"⚠️ 读取失败：")+(dead?"链接已失效，请在 Telegram 重新发送 /web；本页不再自动刷新":e.name==="AbortError"?"20 秒没有回应":e.message)+downFor(e)+
-      (hms?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
+      (hms?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());if(!locked.on)showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
 // 1.155.57 (its own review): the file has come — the button's own words back, and the next one asked for at once (a second within eight seconds of
@@ -23405,9 +23444,8 @@ async function tallyLoad(tries,quiet){tallyLoad.bad=false;const my=++tallySeq,el
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
     hold("tally");if(!j.ready){el.replaceChildren($("p","small mut",j.message||"读取中…"));if((tries||0)<40)setTimeout(()=>{if(my===tallySeq)tallyLoad((tries||0)+1)},1000);return}
     tallyRender(j)}
-  // (bad: worth another try at the page's next read — no key yet, the bot starting or out of reach. Any other failure stands till a tap: one that
-  // failed for good was asked for again at every read, 读取中… and 读取失败 in turns)
-  catch(e){if(my===tallySeq){tallyLoad.bad=!!(e.starting||e.busy||e.down)||/^HTTP (401|403|429)$/.test(e.message);hold("tally");el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
+  // (bad: tried again at the page's next read, quietly — a failure of any other kind stood till a tap, its heading at 读取中…)
+  catch(e){if(my===tallySeq){tallyLoad.bad=true;document.getElementById("tallysum").textContent="没读到";hold("tally");el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
 // 1.154.80 (周末数据): the weekend's windows on their own — against the weekdays of the same weeks, weekend by weekend, by level, by card
 // (where the money went: poDiag), by stretch of hours and by the hour, by how long before the start they filled; the model trader's beside them
 let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkModeSet=false,wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
@@ -23418,7 +23456,7 @@ async function wkLoad(q){const at=okAt;if(wkBusy.has(q))return;wkBusy.add(q);let
   try{const d=await askJ(base+"/journal.json?"+q),old=wkCache[q];same=sameData(old,d);wkCache[q]={at,data:same?old.data:keepSame(old&&old.data,d)}}  // (1.155.10: fetchTimed)
   catch(e){wkCache[q]={at,error:e.message||"读取失败",data:(wkCache[q]||{}).data}}  // a failed re-read keeps what was shown
   finally{wkBusy.delete(q);capCache(wkCache,q)}
-  if(!same)steady(wkView)}
+  if(!same){await calm();steady(wkView)}}
 function wkTable(rows,head,denom,opt){  // a line a group: what filled, the settled fills against a coin toss (preopen.ev_line), the hedged windows and the one-sided ones (1.155.10: opt.key, opt.ord as anaTable's)
   const per=v=>(v>=0?"+":"−")+Math.abs(v*100).toFixed(1)+"¢",pc=(a,b)=>b?Math.round(a*100/b)+"%":"—",zt=z=>z==null?"":"（"+(z>=0?"+":"−")+Math.abs(z).toFixed(1)+"σ）";
   const span=(...xs)=>{const s=$("span","");s.append(...xs);return s};
@@ -23479,7 +23517,7 @@ function wkView(){if(!wkOpen)return;const el=document.getElementById("wk"),q=wkQ
   document.querySelectorAll("#wkbar2 .tq[data-c]").forEach(b=>b.classList.toggle("on",b.dataset.c===wkScope));
   const markMode=mode=>document.querySelectorAll("#wkbar2 .tq[data-m]").forEach(b=>b.classList.toggle("on",b.dataset.m===mode));markMode(wkMode);
   if(!c||!c.data){if(!(c&&c.error)&&el.querySelector("table")){document.getElementById("wksum").textContent="读取中…";return hold("wk",true)}  // (1.155.58: held till the picked span's come)
-    hold("wk");DRAWN.delete("wk");el.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));return}
+    hold("wk");DRAWN.delete("wk");document.getElementById("wksum").textContent=c&&c.error?"没读到":"读取中…";el.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));return}
   hold("wk");
   const j=c.data,fi=document.getElementById("wkfrom"),ti=document.getElementById("wkto");
   const mode=!wkModeSet&&wkMode==="preopen"&&!j.preopen?"sim":wkMode;markMode(mode);  // 1.155.2: no pre-open mode and nothing picked — the model trader's
@@ -23567,7 +23605,8 @@ window.addEventListener("resize",()=>exportFit());
 lastShow();load();
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){hidAt=Date.now();lastKeep()}else{seenAt=Date.now();back()}});
 addEventListener("pagehide",lastKeep);
-addEventListener("pageshow",e=>{if(e.persisted){seenAt=Date.now();back(true)}});
+addEventListener("pageshow",e=>{if(e.persisted){pageNew=true;seenAt=Date.now();back(true)}});
+addEventListener("storage",e=>{if(e.key==="jrnout"&&outHere())setTimeout(back,500)});  // 退出 in another tab (asked once that is done)
 addEventListener("focus",()=>{seenAt=Date.now();back()});
 addEventListener("online",()=>back());
 ["pointerdown","pointermove","keydown","scroll","touchstart"].forEach(t=>addEventListener(t,()=>{const idle=Date.now()-seenAt>IDLE_MS;seenAt=Date.now();if(idle)back()},{passive:true,capture:true}));
@@ -23838,6 +23877,8 @@ function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
 let device=false,noMark=0;
 function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
 function keyAsks(){try{return sessionStorage.getItem("ctlkeep")==="1"}catch(e){return false}}
+function outAt(){try{const at=Number(localStorage.getItem("jrnout"))||0;return at<=Date.now()?at:0}catch(e){return 0}}  // (退出 in any tab of this browser: the odds page's words)
+function keyDrop(){try{["ctlkey","ctlkeep","ctlkeyat"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
 function keyHeads(k){return k?{"X-Control-Key":k,...(keyAsks()?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
 function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 const $=id=>document.getElementById(id);
@@ -23861,20 +23902,29 @@ const MAKER_MODES=new Set(["SIM_MAKER_AFTER_HOURS_CENTS","SIM_MAKER_DEEP_CENTS"]
 // 1.154.89 (an outside audit, 11-29: UI-P0-02): the key the requests carry is the one submitted (Enter, leaving the field: its change),
 // never one half typed — that went out with the five-second poll, each try counted towards the five that lock this address out for
 // ten minutes. The field's own value is only what is being typed
-let key="";$("remember").checked=keyKeep();try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;key=k.trim()}}catch(e){}
-function keep(){const on=$("remember").checked;keyKeep(on);noMark=0;try{if(on&&key){sessionStorage.setItem("ctlkey",key);sessionStorage.setItem("ctlkeep","1")}else ["ctlkey","ctlkeep"].concat(on?[]:["jrnlast"]).forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+// (keyAt: when it was submitted — 退出 in another tab since then lets it go: keyLate)
+let key="",keyAt=0;$("remember").checked=keyKeep();try{const k=sessionStorage.getItem("ctlkey");keyAt=Number(sessionStorage.getItem("ctlkeyat"));if(k){$("key").value=k;key=k.trim();keyLate()}}catch(e){}
+function keep(){const on=$("remember").checked;keyKeep(on);noMark=0;try{if(on&&key){sessionStorage.setItem("ctlkey",key);sessionStorage.setItem("ctlkeep","1");sessionStorage.setItem("ctlkeyat",keyAt)}else{keyDrop();if(!on)sessionStorage.removeItem("jrnlast")}}catch(e){}}
+function keyGo(){key="";if(document.activeElement!==$("key"))$("key").value="";keyDrop()}
+function keyLate(){if(key&&outAt()>keyAt)keyGo()}
 // (1.155.58: an answer to a request sent with ``k`` — by the device's mark: the key typed is let go, unless another was typed since)
 function tookKey(r,k){let d=false;try{d=r.headers.get("X-Control-Device")==="1"}catch(e){}
-  if(!d)noMark=k&&k===key&&r.ok&&keyAsks()?noMark+1:0;else if(k&&k===key){key="";if(document.activeElement!==$("key"))$("key").value="";try{["ctlkey","ctlkeep"].forEach(x=>sessionStorage.removeItem(x))}catch(e){}}
+  if(!d){noMark=k&&k===key&&r.ok&&keyAsks()?noMark+1:0;if(noMark===1)again=true}  // (its next request says whether this browser keeps the mark: asked at once)
+  else if(k&&k===key)keyGo();
   if(d!==device)try{localStorage.setItem("ctldev",d?"1":"0")}catch(e){}device=d}
 // (...and a device remembered last time: its card as such from the start — the empty field stood there until the first answer, as if asking)
 try{if(!key&&localStorage.getItem("ctldev")==="1"){$("keycard").classList.add("keyok","device");$("keysaid").textContent="✓ 这台设备已记住"}}catch(e){}
-async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;
+async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;let sent=false;
+  // (noted for this browser's other tabs as it goes out — its answer may be lost — and again once it is through: they hide what they show, and ask)
+  const note=()=>{sent=true;try{sessionStorage.removeItem("jrnlast");localStorage.setItem("jrnout",Date.now())}catch(e){}};
   const done=await askAct({action:all?"devices_forget":"device_forget"},all?"记住过口令的设备（现在 "+n+" 台"+(device?"，包括这台":"")+"）都要重新输入口令。机器人照常运行，不受影响。\n如果口令已经被别人知道，光退出不够：要在 Railway 把 WEB_CONTROL_KEY 换成新的。"
-    :"这台设备再打开控制台和复盘页，都要重新输入口令。机器人照常运行，不受影响。",{title:t+"？",ok:"退出",label:t});
-  if(done)try{sessionStorage.removeItem("jrnlast");localStorage.setItem("jrnout",Date.now())}catch(e){}return done}  // (what 复盘页 kept for this tab, 1.155.58; the other tabs': by the time)
+    :"这台设备再打开控制台和复盘页，都要重新输入口令。机器人照常运行，不受影响。",{title:t+"？",ok:"退出",label:t,onSend:note,onOk:keyGo});
+  if(sent)note();return done}
+// 退出 in another tab of this browser: this one shows nothing any more either, and asks (its own review: it stood as it was until its next read, the
+// browser's Back brought it whole)
+function outHere(){keyLate();if(gone||!data||outAt()<=okMs)return;data=null;device=false;lockView(true,"这台设备已退出，正在核对…");showStale()}
 let keyBad=false;  // the poll stops re-sending a key the server refused: five tries lock the client out for ten minutes
-function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
+function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyAt=Math.max(Date.now(),outAt()+1);keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
 $("remember").addEventListener("change",keep);$("key").addEventListener("change",()=>commitKey());
 $("key").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commitKey(true)}});
 // 1.155.29 (an outside UX audit, 12-17): the key taken, the card one line — the field (72 px; a quarter of a phone held sideways) behind 更换口令
@@ -23898,7 +23948,7 @@ let theme=readTheme();
 function applyTheme(){const r=document.documentElement;if(theme==="auto")delete r.dataset.theme;else r.dataset.theme=theme;
   const b=$("theme");b.textContent=THEMES[theme][0]+" "+THEMES[theme][1];b.title="主题："+THEMES[theme][1]+"（点击切换：自动 → 浅色 → 深色）"}
 $("theme").addEventListener("click",()=>{const ks=Object.keys(THEMES);theme=ks[(ks.indexOf(theme)+1)%ks.length];try{localStorage.setItem("theme",JSON.stringify(theme))}catch(e){}applyTheme()});applyTheme();
-addEventListener("storage",e=>{if(e.key==="theme"){theme=readTheme();applyTheme()}});
+addEventListener("storage",e=>{if(e.key==="theme"){theme=readTheme();applyTheme()}if(e.key==="jrnout"){outHere();setTimeout(()=>{if(canPoll()&&document.visibilityState==="visible")load(true)},500)}});
 // 1.154.89 (an outside audit, 11-29: UI-P0-03): the console's questions asked in the page, not with confirm() / prompt() — some in-app
 // browsers (Telegram's, where this page is mostly opened) show neither. A promise: true (the text typed, with o.input) for the OK button,
 // false (null) for 取消 or Esc; 取消 has the focus first (the field, with o.input), Tab stays in the box, the page behind it is inert, the
@@ -23932,7 +23982,7 @@ const READ={ms:15000,staleS:20};  // a read's deadline; figures this old are sai
 function canPoll(){return !keyBad&&!gone&&Date.now()>=lockUntil}
 function load(more){if(gone)return Promise.resolve(false);if(loading){if(more)again=true;return loading}
   loading=(async()=>{let ok=false;try{do{again=false;ok=await read()}while(again&&!gone)}finally{loading=null}return ok})();return loading}
-async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
+async function read(){keyLate();const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lockUntil){showStale();return false}
   const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),READ.ms);ctlRead=ctl;
   try{const r=await fetch(base+"/control.json",{cache:"no-store",headers:keyHeads(k),signal:ctl.signal}).catch(noNet);keepTrust(r);
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
@@ -23940,7 +23990,7 @@ async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lo
       gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
     if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;device=false;refused(r.status,j.message,k);return false}
     if(!r.ok)throw await oops(r);
-    const j=await r.json();if(kg!==keyGen)return false;tookKey(r,k);
+    const j=await r.json();if(kg!==keyGen)return false;if(outAt()>from){again=true;return false}tookKey(r,k);  // (signed out since it was asked)
     if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
     data=j;keyBad=false;failMsg="";failSoft=false;downAt=0;okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
   catch(e){if(kg!==keyGen)return false;failMsg=(e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e))+downFor(e);failSoft=!!e.starting;
@@ -24037,6 +24087,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
   // 1.155.57 (its own review): what was tapped meanwhile and not carried out, named with the answer (``good``: those that wait have their turn)
   const left=good=>{if(urgent)return"";const l=missed.splice(0);if(!good)turns.splice(0).forEach(t=>{t.b.classList.remove("doing");l.push(t.name)});return l.length?"\n“"+l.join("”、“")+"”没有执行：要的话再点一次":""};
   let ok=false,lost="",reload=false;
+  if(o.onSend)o.onSend();
   try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null,t="";try{t=await r.text();j=JSON.parse(t)}catch(e){}
     if(device&&r.status===200)tookKey(r,"");  // (1.155.58: signed out by it — the read that follows asks for the key)
@@ -24843,8 +24894,8 @@ $("reset").addEventListener("click",resetAsk);
 $("reload").addEventListener("click",()=>{gone=false;if($("key").value.trim()!==key)commitKey();else{keyBad=false;load(true)}});
 // (1.154.89, UI-P0-04: the poll goes on while an action is in flight — one read at a time; a tab shown again reads at once)
 load();setInterval(()=>{if(canPoll()&&document.visibilityState==="visible")load()},5000);setInterval(showStale,1000);
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&canPoll())load(true);showStale()});
-addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();if(canPoll())load(true)}});
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"){outHere();if(canPoll())load(true)}showStale()});
+addEventListener("pageshow",e=>{if(e.persisted){theme=readTheme();applyTheme();outHere();if(canPoll())load(true)}});
 // 1.155.16: back to the top (the page is long on a phone: the settings alone are six screens)
 addEventListener("scroll",()=>$("totop").classList.toggle("show",scrollY>600),{passive:true});
 $("totop").addEventListener("click",()=>scrollTo({top:0,behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}));
@@ -25102,7 +25153,8 @@ class WebServer:
         self.stream_by: dict[str, int] = {}  # client -> its event streams open now (STREAM_PER_CLIENT)
         self.conns = 0  # connections open now (CONN_MAX)
         self.server: asyncio.base_events.Server | None = None
-        self.pages = {"page": WEB_PAGE.encode("utf-8"), "journal": JOURNAL_PAGE.encode("utf-8"), "control": CONTROL_PAGE.encode("utf-8")}
+        self.pages = {name: page.replace('<html lang="zh-CN">', f'<html lang="zh-CN" data-v="{VERSION}">', 1).encode("utf-8")  # (data-v, 1.155.58: pageOld)
+                      for name, page in (("page", WEB_PAGE), ("journal", JOURNAL_PAGE), ("control", CONTROL_PAGE))}
         self.control_failures: dict[str, list[float]] = {}  # client -> monotonic times of wrong keys (CONTROL_TRIES in CONTROL_LOCK_SECONDS locks)
         self.control_lock_until: dict[str, float] = {}      # client -> locked until (monotonic); one viewer's guesses lock no one else
         self.control_global_fails: list[float] = []         # every wrong key, whatever the address: CONTROL_GLOBAL_TRIES lock the route for all
@@ -25228,7 +25280,7 @@ class WebServer:
                     continue
                 if now - ran < self.READY_FIRST_S or now - tried < self.READY_RETRY_S:
                     continue
-                if (now - self.built.get(name, -math.inf) < self.READY_EVERY_S and self.same_day(name)) or self.warming or self.busy(True):
+                if (now - self.built.get(name, -math.inf) < self.READY_EVERY_S and self.same_day(name)) or not self.due(name) or self.warming or self.busy(True):
                     continue
                 tried = now
                 plan: dict = {}
@@ -25392,11 +25444,13 @@ class WebServer:
         except Exception:
             return 0.0
 
-    def busy_text(self) -> str:
-        """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last."""
+    def busy_text(self, warming: bool = False) -> str:
+        """What a request told to come back is told (WebBusy): the priority's text, or — forced — how long that taker's seconds last. ``warming``:
+        the body is being made (cached) — with nobody else's stretch on, the cancel it waited for has just gone by: the page asks again
+        in a moment, as in that stretch (its own review, 12-31: it was told of the rule taker's, and waited for its next read)."""
         if WEB_FORCE.get() and (left := self.force_wait()) > 0:
             return self.FORCE_QUIET_TEXT.format(left=max(1, math.ceil(left)))
-        if (WEB_FORCE.get() or not self.priority()) and self.preopen_soon():
+        if (WEB_FORCE.get() or not self.priority()) and (warming or self.preopen_soon()):
             return self.PREOPEN_BUSY_TEXT
         return self.BUSY_TEXT
 
@@ -25421,7 +25475,7 @@ class WebServer:
             warming = ready is None and (task := (self.__dict__.get("warming") or {}).get(name)) is not None and not task.done()
             if heavy and (warming or self.busy(ready is not None or light)):
                 if entry is None or WEB_FORCE.get():  # (forced, and the taker's own seconds: said, not the old one served unasked)
-                    raise WebBusy(self.busy_text())
+                    raise WebBusy(self.busy_text(bool(warming)))
                 if review:
                     WEB_KEPT.set(0.0)
                 return entry[1]  # (the last one built: it carries its own time)
@@ -25614,7 +25668,7 @@ class WebServer:
     # 1.155.48 (the owner, 12-24: "复盘页面刷新不出来"): the pages are open from a start's first moment (Bot.web_open). Until its records
     # are read (Bot.start_read: the pre-open ledger, seconds of the event loop) their data says so and is asked again in a moment — a
     # request read that whole file a second time, ahead of the start's own read
-    START_DATA = ("data.json", "events", "control.json", "why.json", *HEAVY)
+    START_DATA = ("data.json", "events", "control.json", "device.json", "why.json", *HEAVY)
     START_STOP_WAIT_S = 10.0  # a stop, a pause or a withdrawal waits this long for those records at the most, then goes ahead without
 
     def unread(self) -> bool:
@@ -25878,7 +25932,10 @@ class WebServer:
         match = re.search(r"(?im)^x-control-key:[ \t]*(\S+)[ \t]*\r?$", head)
         key = match.group(1) if match else ""
         mark = self.device_of(head)
-        if mark and not key:  # 1.155.58: a device remembered — nothing guessed, so no lock for wrong keys holds it. (A key typed is judged as ever)
+        if mark:
+            # 1.155.58: a device remembered — nothing guessed, so no lock for wrong keys holds it. A key sent beside its mark is neither needed nor
+            # judged: a password manager that fills in an old one shut the owner's own phone out of the console, the emergency stop
+            # included, and five page loads locked its address; the page lets such a key go (tookKey)
             self.device_used(mark, client, head)
             return None
         if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
@@ -25891,9 +25948,7 @@ class WebServer:
             self.control_key_failed(client, now)
             return 403, "口令错误"
         self.control_key_ok(client, now)
-        if mark:
-            self.device_used(mark, client, head)
-        elif re.search(r"(?im)^x-control-remember:[ \t]*1[ \t]*\r?$", head):  # (1.155.58: the page's box ticked)
+        if re.search(r"(?im)^x-control-remember:[ \t]*1[ \t]*\r?$", head):  # (1.155.58: the page's box ticked)
             CONTROL_DEVICE_GIVE.set(self.device_cookie(self.device_mark(), head))
         return None
 
@@ -25929,6 +25984,13 @@ class WebServer:
                     return found[0]
         return ""
 
+    def device_json(self, head: str, client: str) -> tuple[int, str, bytes]:
+        """GET /p/<token>/device.json: whether this browser sent a good mark — asked by a page once, right after the answer that brought it
+        (keepTrust): it is kept, and the key typed may go. Nothing else is said, and no key is looked at."""
+        if mark := self.device_of(head):
+            self.device_used(mark, client, head)
+        return 200, "application/json; charset=utf-8", self.json_body({"ok": bool(mark)})
+
     def device_cookie(self, mark: str, head: str) -> str:
         """The Set-Cookie line that keeps ``mark`` in the browser; "" takes it away. Secure wherever the page came over HTTPS (Railway's proxy
         says so): a page opened over plain HTTP — a machine of one's own — could not keep it otherwise."""
@@ -25937,12 +25999,16 @@ class WebServer:
                 + ("; Secure" if secure else ""))
 
     def devices(self) -> dict[str, list]:
-        """The devices remembered: number -> [when it was first seen, when its mark was last made anew (s), from which address] — those
-        whose marks can still hold."""
+        """The devices remembered: number -> [when it was first seen, when its mark was last made anew (s), from which address, under which
+        key] — those whose marks can still hold (a new WEB_CONTROL_KEY ends them all: its own review — they were counted on)."""
         kept = self.bot.store.get("web:devices")
-        now = time.time()
-        return {k: v for k, v in kept.items() if isinstance(v, list) and len(v) == 3 and now - float(v[1]) <= self.DEVICE_SECONDS + self.DEVICE_RENEW_SECONDS
-                } if isinstance(kept, dict) else {}
+        now, under = time.time(), self.device_key()
+        return {k: v for k, v in kept.items() if isinstance(v, list) and len(v) == 4 and v[3] == under
+                and now - float(v[1]) <= self.DEVICE_SECONDS + self.DEVICE_RENEW_SECONDS} if isinstance(kept, dict) else {}
+
+    def device_key(self) -> str:
+        """Which control key the marks are given under now, in two bytes: enough to tell another one, of no use for finding it."""
+        return self.device_sign("key")[:4]
 
     def device_used(self, mark: str, client: str, head: str) -> None:
         """A request that came with a good mark: its address trusted as one the key came from (control_trust: its wrong keys stay counted, a
@@ -25960,7 +26026,7 @@ class WebServer:
             if device in known and not renew:
                 return
             new = device not in known
-            known[device] = [known[device][0] if not new else now, now, client]
+            known[device] = [known[device][0] if not new else now, now, client, self.device_key()]
             self.bot.store.put("web:devices", dict(sorted(known.items(), key=lambda x: x[1][1])[-self.DEVICES_KEEP:]))
             if new:
                 at = dt.datetime.fromtimestamp(now, BEIJING).strftime("%m-%d %H:%M:%S")
@@ -26212,8 +26278,8 @@ class WebServer:
             return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
         key, mark = str(data.get("key") or ""), self.device_of(head)
-        if not key and mark:  # 1.155.58: a device remembered (key_check says it the same way). The request is the page's own: checked just above, and
-            self.device_used(mark, client, head)  # the mark is sent by this server's own pages alone (SameSite=Strict)
+        if mark:  # 1.155.58: a device remembered, a key beside its mark not looked at (key_check says why). The request is the page's own: checked
+            self.device_used(mark, client, head)  # just above, and the mark is sent by this server's own pages alone (SameSite=Strict)
         else:
             if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
                 return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
@@ -26225,8 +26291,6 @@ class WebServer:
                 self.control_key_failed(client, now)
                 return answer(403, False, "口令错误")
             self.control_key_ok(client, now)
-            if mark:
-                self.device_used(mark, client, head)
         stopping = getattr(self.bot, "stopping", None)
         held = stopping is not None and stopping.is_set()
         if held and str(data.get("action") or "") not in self.CONTROL_WHILE_STOPPING:
@@ -26286,6 +26350,8 @@ class WebServer:
                 status, ctype, body = await self.control(reader, rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.is_control(path, "control.json"):
                 status, ctype, body = self.control_json(rest, self.client_of(rest, writer))
+            elif method.upper() in {"GET", "HEAD"} and self.is_control(path, "device.json"):
+                status, ctype, body = self.device_json(rest, self.client_of(rest, writer))
             elif method.upper() in {"GET", "HEAD"} and self.journal_locked() and (self.is_control(path, "journal.json") or self.is_control(path, "journal.csv")
                                                                                  or self.is_control(path, "summary.csv") or self.is_control(path, "why.json")):
                 status, ctype, body = await self.journal_keyed_warm(path, query, rest, self.client_of(rest, writer))
@@ -36484,7 +36550,7 @@ class Bot:
         """Once an hour (sim_step): the last EV_WINDOW_DAYS days' settled bets against the model's claim; when their P&L has
         fallen EV_FLAG_Z σ short on EV_MIN_BETS bets or more, one notice a day (EV_NOTICE_SECONDS, kept in the store) to the
         subscribed chats — the model is overclaiming, the thing to stop before the stop line does it. The text sent, or ""."""
-        if time.monotonic() - self.sim_ev_checked < self.SIM_EV_CHECK_SECONDS:
+        if time.monotonic() - self.sim_ev_checked < self.SIM_EV_CHECK_SECONDS or self.sim_ev_waits():
             return ""
         self.sim_ev_checked = time.monotonic()
         ev = self.sim_ev()
@@ -36501,6 +36567,10 @@ class Bot:
                 f"先看复盘页“模型 EV 对实际盈亏”按策略、按市场是哪一组在亏，再考虑调高那一组的门槛或停掉它。")
         self.sim_notify(text)
         return text
+
+    def sim_ev_waits(self) -> bool:
+        """Whether the check's figures will cost next to nothing in a moment (LiveBot: the review's sums being made after a start)."""
+        return False
 
     def sim_ev_line(self) -> str:
         """/sim's line on the model's claim against the market's answer over the last EV_WINDOW_DAYS days (sim_ev); "" with

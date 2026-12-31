@@ -13222,10 +13222,24 @@ class LiveBot(core.Bot):
         from preopen import ev_bets, ev_pending
 
         def make() -> tuple[list[dict], list[dict]]:
-            rows = self.preopen_rows_held()
+            # (its own review, 12-31: outside a build — the hourly check, /sim — with no sums kept yet, the records are read for it one by one,
+            # as ever: the sums of every shift made from nothing here held the event loop 3 s where measured, those records 1 s)
+            ledger = getattr(self.preopen, "ledger", None)
+            rows = self.preopen_rows() if ledger is not None and self.review_held() is None and not ledger.summed() else self.preopen_rows_held()
             return (ev_bets(rows), ev_pending(rows)) if rows else ([], [])
         bets, pending = self.preopen_part(("ev",), make)
         return [dict(b) for b in bets], [dict(p) for p in pending]
+
+    EV_WAIT_SECONDS = 900.0  # the first EV check after a start waits this long at the most for the review's first list (sim_ev_waits)
+
+    def sim_ev_waits(self) -> bool:
+        """1.155.58: the first hourly EV check (core.Bot.sim_ev_check) came with the first paper step, two seconds into every start, and read the
+        mode's records one by one: a second of the event loop where measured, while the orders are taken over. It waits for the review's
+        first list (WebServer.keep_ready: made in slices, a minute after a start) — read off that list's sums it is 2 ms. Not without the
+        web pages, and EV_WAIT_SECONDS at the most: then the records are read, as before."""
+        ledger = getattr(self.preopen, "ledger", None)
+        return (ledger is not None and self.web is not None and self.sim_ev_checked < 0 and not ledger.summed()
+                and time.monotonic() - self.started_mono < self.EV_WAIT_SECONDS)
 
     def preopen_rows_held(self) -> Any:
         """preopen_rows — within a build that already read them (preopen_range), those: one list for all its tables; the running

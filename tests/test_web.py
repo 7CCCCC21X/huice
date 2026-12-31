@@ -400,7 +400,7 @@ async def run():
     # gzip for a client that accepts it (the page on every open, data.json every 10 seconds per tab); plain when it does not; a HEAD carries the headers only
     st, head, body = await request(port, f"GET /p/{token} HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n".encode())
     assert st == 200 and "Content-Encoding: gzip" in head and f"Content-Length: {len(body)}" in head and "text/html" in head, head
-    assert len(body) < len(m.WEB_PAGE.encode()) / 2 and gzip.decompress(body) == m.WEB_PAGE.encode()
+    assert len(body) < len(m.WEB_PAGE.encode()) / 2 and gzip.decompress(body) == m.WEB_PAGE.replace('<html lang="zh-CN">', f'<html lang="zh-CN" data-v="{m.VERSION}">').encode()
     st, head, body = await request(port, f"GET /p/{token}/data.json HTTP/1.1\r\nHost: x\r\naccept-encoding: identity;q=1, gzip;q=0.5\r\n\r\n".encode())
     assert st == 200 and "Content-Encoding: gzip" in head and json.loads(gzip.decompress(body))["items"][0]["name"] == "上证指数"
     st, head, body = await request(port, f"GET /p/{token}/data.json HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip;q=0\r\n\r\n".encode())

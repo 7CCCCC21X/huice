@@ -119,7 +119,7 @@ TALLY = {"version": m.VERSION, "key": "BTC-5M", "name": "BTC 5分", "from": "202
 # (1.155.25: it reads when a newer body can be had — back; tests/test_review_refresh.py)
 assert PAGE.count('addEventListener("visibilitychange"') == 1, "UI-P0-09: one visibilitychange — the tab read once on coming back"
 assert 'document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){hidAt=Date.now();lastKeep()}else{seenAt=Date.now();back()}});' in PAGE
-assert "function back(now){if(dead||load.keyBad||document.visibilityState===\"hidden\")return;" in PAGE and "if(now||fails||Date.now()>=freshAt)load()}" in PAGE
+assert "function back(now){if(outHere())now=true;if(dead||load.keyBad||document.visibilityState===\"hidden\")return;" in PAGE and "if(now||fails||Date.now()>=freshAt)load()}" in PAGE
 assert "[hidden]{display:none!important}" in PAGE and "@media (pointer:coarse){input,select,textarea{font-size:16px!important}}" in PAGE
 assert "每 60 秒" not in PAGE and "页面每 5 分钟也会自动刷新" not in PAGE and PAGE.count("页面也会自己刷新：服务器有新数据时就读") == 1, "UI-P1-09: the refresh button's words (1.155.3: one, at the top; 1.155.25: as it reads now)"
 assert "decodeURIComponent(location.hash" not in PAGE and "function hashId(){" in PAGE, "UI-P0-10"
