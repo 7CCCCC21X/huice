@@ -681,4 +681,4 @@ async def main() -> None:
 
 
 asyncio.run(main())
-print("test_device OK")
+print("DEVICE_OK")
