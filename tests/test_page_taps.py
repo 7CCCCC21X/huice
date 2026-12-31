@@ -342,6 +342,13 @@ async def the_page() -> None:
                 await elsewhere("SIM_EDGE_CENTS", SIM_MAKER_DEEP_MARKETS="KOSPI")
                 await tap(page, sent, deep("all"))
                 assert value("SIM_MAKER_DEEP_MARKETS") == "", value("SIM_MAKER_DEEP_MARKETS")
+                # (one left out of 全部市场: the others are those of now — a market new since they were drawn is not left out with it)
+                was, bot.sim_catalog = bot.sim_catalog, lambda now_ms: [{"key": k, "name": k, "kind": "close"} for k in ("HSI", "SSE", "KOSPI", "N225")]
+                await elsewhere("SIM_EDGE_CENTS")
+                assert await page.query_selector(deep("N225")) is None, "not drawn yet"
+                await tap(page, sent, deep("HSI"))
+                assert value("SIM_MAKER_DEEP_MARKETS") == "KOSPI,N225,SSE", value("SIM_MAKER_DEEP_MARKETS")
+                bot.sim_catalog = was
                 await ctx.close()
 
                 # --- ticked, and not to be seen (P1-10) --------------------------------------------------------------------------------
@@ -432,6 +439,13 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
             return len(sent) >= n and await done()
         return cl.until(test)
 
+    async def out_and_held(page, sent: list, where: str) -> int:
+        """A tap whose save is out and held (``gate``): how many have been asked for with it."""
+        n = len(sent)
+        await page.click(where)
+        await saves(sent, n + 1, lambda: page.evaluate("busy!==''"))
+        return len(sent)
+
     # --- the first card off writes the list out (当前 all, then 28 names): what was touched keeps its place, and the next tap finds its chip
     bot.control_set({M: "all"})
     ctx, page, sent = await opened(slow=1.2)
@@ -452,6 +466,30 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     bot.control_set({M: "all"})
     await again(page)
     assert await page.evaluate("scrollY") == 0 and await lit(page, chip(M, "eth"))
+    await ctx.close()
+    # ...and where it is what stands above the settings that grew with the save (the quick switches: 挂单没开，不生效)
+    bot.control_set({"SIM_WAYS": "both", "SIM_MAKER_AFTER_HOURS_CENTS": "10", "SIM_MAKER_DEEP_CENTS": "25", "SIM_MAKER_DEEP_ONLY": "on"})
+    ctx, page, sent = await opened(tab="策略")
+    await page.eval_on_selector(chip("SIM_WAYS", "taker"), "e => e.scrollIntoView({block: 'center'})")
+    high = lambda: page.eval_on_selector("#quickbtns", "e => e.offsetHeight")
+    aim, was = await spot(page, chip("SIM_WAYS", "both")), await high()
+    await tap(page, sent, chip("SIM_WAYS", "taker"))
+    assert await high() > was + 20 and abs((await spot(page, chip("SIM_WAYS", "both")))[1] - aim[1]) < 2, (was, await high(), aim, await spot(page, chip("SIM_WAYS", "both")))
+    await ctx.close()
+    bot.control_set({"SIM_WAYS": None, "SIM_MAKER_AFTER_HOURS_CENTS": None, "SIM_MAKER_DEEP_CENTS": None, "SIM_MAKER_DEEP_ONLY": None})
+
+    # ...or the list shorter by 26 names once it is drawn as it stands (switched off elsewhere, a number being typed here)
+    bot.control_set({M: ",".join(o[0] for o in m.CONTROL_FORMS[M]["options"] if o[0] != "eth")})
+    ctx, page, sent = await opened()
+    await page.fill('#cards input[data-key="PREOPEN_MAX_OPEN_USD"]', "77")
+    bot.control_set({M: "btc,btc5"})
+    await again(page)
+    await page.eval_on_selector(chip(M, "xau"), "e => e.scrollIntoView({block: 'center'})")
+    aim, was = await spot(page, chip(M, "xau")), await tall()
+    assert await lit(page, chip(M, "xau"))
+    await page.mouse.click(*aim)
+    await cl.until(lambda: page.eval_on_selector(chip(M, "xau"), "e => !e.classList.contains('sel')"))
+    assert await tall() < was - 30 and abs((await spot(page, chip(M, "xau")))[1] - aim[1]) < 2 and not sent, (was, await tall(), aim, await spot(page, chip(M, "xau")))
     await ctx.close()
 
     # --- one tap too many (0.2–0.45 s after the first, saved by then): one tap; half a second and more: another
@@ -498,6 +536,20 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     await cl.until(lambda: page.evaluate("!busy&&!turns.length&&document.querySelector('#toast .msg').textContent.startsWith('“吃单”刚刚变过，没有执行')"))
     assert len(sent) == 4 and value("SIM_WAYS") == "both", sent[3:]
     await idle(page)
+    # ...a preset, and at once back to the one before, still drawn lit
+    await page.evaluate("setTab='策略';renderSettings(true)")
+    gate.clear()
+    old = value(EDGE)
+    new = next(v for v in await page.eval_on_selector_all(f'#cards .set[data-key="{EDGE}"] .opts button.opt:not(.sel)', "els => els.map(e => e.dataset.v)"))
+    await page.click(chip(EDGE, new))
+    assert await lit(page, chip(EDGE, old))
+    await page.click(chip(EDGE, old))
+    gate.set()
+    await saves(sent, 6, lambda: page.evaluate("!busy&&!turns.length"))
+    assert [x["values"] for x in sent[4:]] == [{EDGE: new}, {EDGE: old}] and value(EDGE) == old, sent[4:]
+    await idle(page)
+    del sent[4:]
+    await page.evaluate("setTab='预挂';renderSettings(true)")
     # ...the save before it not done (changed elsewhere meanwhile): those that waited are named, and not carried out
     gate.clear()
     await page.click(chip(M, "btc5"))
@@ -524,19 +576,44 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     # --- pressed before an answer came and let go after it: carried out — the chip was drawn anew under the finger, and no one got the tap
     gate.clear()
     await page.evaluate("setTab='预挂';renderSettings(true)")
-    await page.click(chip(M, "btc"))
-    n = len(sent)
+    n = await out_and_held(page, sent, chip(M, "btc"))
     await page.mouse.move(*await spot(page, chip(M, "xau")))
     await page.mouse.down()
     gate.set()
     await cl.until(lambda: page.evaluate("!busy&&owed>0"))
     assert await lit(page, chip(M, "btc")), "drawn once the finger is up"
+    gate.clear()
     await page.mouse.up()
-    await saves(sent, n + 1, lambda: page.evaluate("!busy&&!down"))
+    await saves(sent, n + 1, lambda: page.evaluate("busy!==''&&!down"))
+    await asyncio.sleep(0.1)
+    assert await page.eval_on_selector(chip(M, "xau"), "e => e.classList.contains('doing')"), "marked while its save runs: the answer draws, not the finger's going up"
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy&&!down"))
     assert value(M) == "btc5,eth5,btc1h", value(M)
     await cl.until(lambda: page.eval_on_selector(chip(M, "btc"), "e => !e.classList.contains('sel')"))
-    # ...the same across a read that found something changed; held on, the page is drawn all the same (1.5 s)
+    # ...the finger moved off it and let go elsewhere: nothing carried out, and the page drawn as it stands by now (no other read here)
     await idle(page)
+    await page.evaluate("canPoll=()=>false")
+    gate.clear()
+    n = await out_and_held(page, sent, chip(M, "eth5"))
+    await page.mouse.move(*await spot(page, chip(M, "xau")))
+    await page.mouse.down()
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy&&!loading&&owed===2"))
+    assert await lit(page, chip(M, "eth5"))
+    await page.mouse.move(1, 1)
+    await page.mouse.up()
+    await cl.until(lambda: page.eval_on_selector(chip(M, "eth5"), "e => !e.classList.contains('sel')"), 3)
+    assert len(sent) == n and value(M) == "btc5,btc1h", (value(M), sent[n:])
+    bot.control_set({M: "btc5,eth5,btc1h"})
+    await again(page)
+    # ...a phone busy drawing: a tap and the next press handled one right after the other, before any timer — the first one's letting go is its own
+    held = await page.evaluate("""async sel => { const e = document.querySelector(sel), go = t => e.dispatchEvent(new PointerEvent(t, {bubbles: true}));
+      go('pointerdown'); go('pointerup'); e.dispatchEvent(new MouseEvent('click', {bubbles: true})); go('pointerdown');
+      await new Promise(r => setTimeout(r, 80)); const held = down; go('pointerup'); e.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+      await new Promise(r => setTimeout(r, 80)); return [held, down] }""", '#cards input[data-key="PREOPEN_MAX_OPEN_USD"]')
+    assert held == [True, False], held
+    # ...the same across a read that found something changed; held on, the page is drawn all the same (1.5 s)
     await page.mouse.move(*await spot(page, chip(M, "btc5")))
     await page.mouse.down()
     bot.control_set({M: "btc5,eth5,btc1h,eth"})
@@ -588,7 +665,17 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     y = (await spot(page, box("ETH15")))[1]
     await page.click(box("ETH15"))  # the last tick taken back: the row stays where it is
     y2 = (await spot(page, box("ETH15")))[1]
-    assert await page.evaluate("clPick.size===0&&document.querySelector('#cardlines .cl-more').open") and 0 < y2 < 844, (y, y2)
+    assert await page.evaluate("clPick.size===0&&document.querySelector('#cardlines .cl-more').open") and abs(y2 - y) < 2, (y, y2)
+    # a card on ticked, and a search that finds none on: the words stand above the one listed for its tick
+    await page.fill("#setq", "BTC")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===4"))
+    await page.click(box("BTC15"))
+    await page.fill("#setq", "BNB")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===5"))
+    assert (await names())[0] == LINE("BTC15") and (await page.text_content("#cardlines .cl-list > :first-child")).startswith("搜到的卡现在都没在挂"), await names()
+    await page.fill("#setq", "")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===29"))
+    await page.click(box("BTC15"))
     # a list left with the focus (a button tapped on an iPhone takes none): the settings are drawn all the same
     await page.focus("#cardlines select[data-part=sel]")
     await page.evaluate("selAt = Date.now()")
@@ -606,18 +693,32 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
                                        " return [c.querySelector('.now .badge').textContent, b ? b.textContent : '', c.offsetHeight] }", key)
     await tap(page, sent, chip(EDGE, new))
     first = await now_is(EDGE)
-    assert first[:2] == ["已保存", "恢复环境变量"] and await page.evaluate("loading"), first
+    assert first[:2] == ["已保存", "恢复环境变量"] and await page.evaluate("!!loading"), first
     await idle(page)
     assert await now_is(EDGE) == first, (first, await now_is(EDGE))
-    await page.evaluate("setTab='预挂';renderSettings(true)")
+    # (a card's own setting: what it goes by is its own from now on, no longer every card's)
+    assert bot.control_set({"PREOPEN_OWN_MARKETS": "btc5"})["ok"]
+    await page.evaluate("setTab='全部'")
+    await again(page)
+    own, shown = "PREOPEN_BTC5_CANCEL_SECONDS", lambda: page.text_content(f'#cards .set[data-key="{own}"] .now')
+    every, sec = await shown(), next(v for v in await page.eval_on_selector_all(f'#cards .set[data-key="{own}"] .opts button.opt:not(.sel)', "els => els.map(e => e.dataset.v)") if v not in ("", "0"))
+    await tap(page, sent, chip(own, sec))
+    mine = await shown()
+    assert await page.evaluate("!!loading") and mine != every and f"当前 {sec}" in mine.replace("\xa0", " "), (every, mine)
+    await idle(page)
+    assert await shown() == mine, (mine, await shown())
+    bot.control_set({own: None, "PREOPEN_OWN_MARKETS": None})
+    await page.evaluate("setTab='预挂'")
+    await again(page)
     gate.clear()
     await page.click(chip("PREOPEN_15M", "off"))
     gate.set()
     await cl.until(lambda: page.evaluate("!busy"))
-    assert value("PREOPEN_15M") == "off" and await page.evaluate("loading")
-    n = len(sent)
-    await page.click('#cards .set[data-key="PREOPEN_15M"] .custom button.lnk')  # on again with the environment's: asked first
-    await page.wait_for_selector(".dlg", timeout=3000)
+    assert value("PREOPEN_15M") == "off" and await page.evaluate("!!loading")
+    n = len(sent)  # on again with the environment's: asked first (clicked in the page: Playwright would wait for the note over it, and the read, to go)
+    await page.eval_on_selector('#cards .set[data-key="PREOPEN_15M"] .custom button.lnk', "e => e.click()")
+    await cl.until(lambda: page.evaluate("!!document.querySelector('.dlg')"), 1)
+    assert await page.evaluate("!!loading"), "before the read that follows the save"
     assert "恢复环境变量" in await page.text_content(".dlg") and len(sent) == n, await page.text_content(".dlg")
     await ctx.close()
     bot.control_set({"PREOPEN_15M": None, EDGE: None, M: CARDS})

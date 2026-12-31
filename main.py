@@ -23778,7 +23778,9 @@ document.addEventListener("pointerdown",e=>{const t=e.target&&e.target.closest?e
   if(x){down=true;clearTimeout(downT);downT=setTimeout(letGo,1500)}},true);
 document.addEventListener("pointerup",()=>{if(down){clearTimeout(downT);downT=setTimeout(letGo,400)}},true);
 document.addEventListener("pointercancel",letGo,true);
-document.addEventListener("click",()=>{if(down)setTimeout(letGo,0)},true);  // (after the click's own handlers)
+// (after the click's own handlers — and dropped by the next press: on a phone busy drawing, two taps are handled one right after the other,
+// before any timer, and the first one's letting go let the second go too)
+document.addEventListener("click",()=>{if(down){clearTimeout(downT);downT=setTimeout(letGo,0)}},true);
 document.addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&document.activeElement&&document.activeElement.tagName==="BUTTON"){pressed.b=document.activeElement;pressed.at=Date.now()}},true);
 // 1.155.57 (its own review): one chip or quick switch tapped. Twice by accident (a double tap: the second 0.2–0.45 s later, the first one
 // saved by then) undid itself: within half a second it is one tap. Tapped while a save is under way, it was refused, and the words went with
