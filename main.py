@@ -6417,10 +6417,9 @@ class IndexFutures:
             session += "（已收市）"
         parts = [f"📈 {bold('恒指期货 ' + session)} {bold(fmt(q.last))}"]
         if q.spot is not None:
-            local = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING)
-            cash_open = hk_trading_day(local.date(), self.holidays) and dt.time(9, 30) <= local.time() <= dt.time(16, 10)
             water = "高水" if q.basis > 0 else "低水" if q.basis < 0 else "平水"
-            parts[0] += (f" → 恒指{'' if cash_open else '收盘'} {bold(fmt(q.spot))} {pct_text(percent(q.last, q.spot), style)}"
+            # 1.155.57 (an outside audit, 12-30: P3-06): by the day's own close — a half day's afternoon has 恒指收盘 too
+            parts[0] += (f" → 恒指{'' if self.cash_open(now_ms) else '收盘'} {bold(fmt(q.spot))} {pct_text(percent(q.last, q.spot), style)}"
                          f"（{water} {abs(q.basis):,.0f}）")
             if q.spot_prev:
                 parts.append(f"恒指当日 {pct_text(percent(q.spot, q.spot_prev), style)}")
@@ -20548,7 +20547,7 @@ WEB_PAGE = """<!doctype html>
 <script>try{var t=JSON.parse(localStorage.getItem("theme"));if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on white was 3.4:1, on its tint 3.0:1 (AA asks 4.5:1) */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#e4262d;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--flat:#c6ccd4;--hot:#ca2329;--hot-bg:#fdeaea;--hot-soft:#f6c4c6;--star:#f3b304;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--flat:#3a424c;--hot:#ff5a60;--hot-bg:#3a1b1f;--hot-soft:#5c2a2f;--star:#f5c518;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -20769,11 +20768,11 @@ summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{dis
 <h2 id="h-flat" hidden></h2><div class="grid" id="g-flat" hidden></div>
 <h2 id="h-fav" hidden>⭐ 收藏</h2><div class="grid" id="g-fav"></div>
 <h2 id="h-index">指数</h2><div class="grid" id="g-index"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
-<h2 id="h-contract">合约标的</h2><div class="grid" id="g-contract"></div>
-<h2 id="h-crypto">加密</h2><div class="grid" id="g-crypto"></div>
-<h2 id="h-levels">价格阶梯</h2><div class="grid wide" id="g-levels"></div>
-<h2 id="h-ladder">市值阶梯</h2><div class="grid wide" id="g-ladder"></div>
-<h2 id="h-sim">模拟交易</h2><div class="grid wide" id="g-sim"></div>
+<h2 id="h-contract" hidden>合约标的</h2><div class="grid" id="g-contract"></div>
+<h2 id="h-crypto" hidden>加密</h2><div class="grid" id="g-crypto"></div>
+<h2 id="h-levels" hidden>价格阶梯</h2><div class="grid wide" id="g-levels"></div>
+<h2 id="h-ladder" hidden>市值阶梯</h2><div class="grid wide" id="g-ladder"></div>
+<h2 id="h-sim" hidden>模拟交易</h2><div class="grid wide" id="g-sim"></div>
 <footer id="foot">模型参考，非投资建议。</footer>
 <button type="button" id="totop" title="回到顶部" aria-label="回到顶部">↑</button>
 </div>
@@ -21058,10 +21057,11 @@ function keyDialog(msg){  // the control key asked for in the page (1.154.36): p
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
-    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
-      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
-    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
+    box.append(p,inp,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实盘账户的挂单和持仓，需要控制口令（环境变量 WEB_CONTROL_KEY）：");
   if(k===null||!k.trim()){whyKeyBad=true;return false}try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}whyKeyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-11): a read is cut off after WHY_TIMEOUT_MS (it waited for ever, and no other read went out
@@ -21399,8 +21399,9 @@ function drawStale(){  // a failed refresh says the cards are old; past STALE_MS
   document.body.classList.toggle("olddata",old&&(!!okAt||!!failMsg));el.hidden=!bad;if(!bad)return;
   if(doing){document.getElementById("stalemsg").textContent="⏳ "+doing+"：行情和下单情况要等它启动完才齐";return}  // 1.155.48: open while the bot still starts
   const hms=okAt?BJT.format(new Date(okAt)):"";
-  document.getElementById("stalemsg").textContent=(failSoft?"⏳ ":"⚠️ ")+(failMsg?(failSoft?failMsg+"；":"刷新失败（"+failMsg+"），"):"")+(okAt?"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）":"还没取到数据")+
-    (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮")}
+  document.getElementById("stalemsg").textContent=(failSoft?"⏳ ":"⚠️ ")+(!okAt?(failSoft?"":"刷新失败：")+failMsg:  // (nothing drawn yet: the reason alone)
+    (failMsg?(failSoft?failMsg+"；":"刷新失败（"+failMsg+"），"):"")+"当前为旧数据：最后成功 "+hms+"（"+Math.round(gone/1000)+" 秒前）"+
+    (old?"；建议高亮已撤掉":"，"+Math.max(0,Math.ceil((STALE_MS-gone)/1000))+" 秒后撤掉建议高亮"))}
 let plan={};  // section -> the card keys it shows, for the ◀ ▶ buttons while a render is being built
 function keysOrder(g){return plan[g]||[]}
 function scrollMarks(){  // where each card's table (.pg, scrolling inside a wide 市值阶梯 card) stands, by card key
@@ -21581,7 +21582,8 @@ function load(){
     document.getElementById("foot").textContent=d.note;tick();
   }catch(e){failMsg=(e.name==="AbortError"?"超过 "+LOAD_TIMEOUT_MS/1000+" 秒没有响应":(e.message||"网络错误"))+downFor(e);failSoft=!!e.starting;  // (1.155.48: the bot has just restarted)
     if(e.message==="HTTP 404"){dead=true;failMsg="这个链接已失效（令牌已更换或网页已关闭）：请在 Telegram 重新发送 /web 取得新链接；本页不再自动刷新"}
-    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn",(failSoft?"⏳ ":"刷新失败：")+failMsg+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove())}drawStale()}
+    // 1.155.57 (an outside audit, 12-30: P3-02): nothing drawn yet — the reason is said once, in the strip with 立即重试 (the line here had it again), and no title stands over nothing
+    if(!okAt){document.getElementById("meta").replaceChildren($("span","warn","还没取到数据"+(dead?"":"，稍后自动重试")));document.querySelectorAll(".skel").forEach(e=>e.remove());document.getElementById("h-index").hidden=true}drawStale()}
   finally{clearTimeout(timer);loading=null}})();
   return loading}
 function pruneOpen(d){  // 1.154.89 (an outside audit, 11-29: UI-P1-11): what is open (details, a 为什么挂 / 不挂单 row, an edge chip) of cards and markets that are gone
@@ -21702,7 +21704,7 @@ try{if(localStorage.getItem("jrncolor")==="us")document.documentElement.dataset.
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker (and --evm below), the table heads in --muted — the
    tally's green on white was 3.4:1, the EV sums on their chip 2.7:1, a head 2.3:1 (AA asks 4.5:1); .tbl.tdays: the picked day's first cell kept its tint under the pointer;
    .thb: a sortable head's button (sortable) as tall as its cell, its padding taken back by its margin — a touch target, the row's height as it was */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--hot:#e4262d;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--faint:#98a0ab;--line:#e2e6ec;--line2:#edf0f4;--chip:#eef1f5;--chip2:#e2e6ed;--best:#2a66e0;--on-accent:#fff;--best-bg:#e8f0fe;--best-soft:#cfdefb;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--hot:#ca2329;--hot-bg:#fdeaea;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--faint:#6b747f;--line:#262c34;--line2:#20262d;--chip:#20252c;--chip2:#2b313a;--best:#79a7f7;--on-accent:#0d1014;--best-bg:#19284a;--best-soft:#2a4172;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--hot:#ff5a60;--hot-bg:#3a1b1f;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 /* 1.154.89 (an outside audit, 11-29: UI-P0-07): the EV chart's grid and ±2σ band as tokens of each theme — var(--line2) on var(--chip) was
@@ -22179,9 +22181,12 @@ function summary(){  // per day the records were opened on: records, markets, wh
   filterLine(document.getElementById("sumfilt"),S);const fk=filterKey();document.getElementById("scsv").href=base+"/summary.csv"+(fk?"?"+fk:"");document.getElementById("csv").href=base+"/journal.csv"+(fk?"?"+fk:"");
   exportNotes();
   const cel=document.getElementById("s-cards");document.getElementById("scat").textContent=S.at?"已刷新 "+clock(S.at):"";  // (1.155.10: the figures' own time, src)
-  if(rows===null){el.append($("p","small mut",S.err?"按筛选读取失败："+S.err:"按筛选读取中…"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;
+  // 1.155.57 (an outside audit, 12-30: P2-14): 按市场 says so too, and 按价格档位 / 按开始小时 go, as with any filter — they kept every record's figures under it
+  const noCards=w=>{filterLine(document.getElementById("mktfilt"),S);cel.replaceChildren($("p","small mut",w));cardDetail([]);levelsView(null);hoursView(null)};
+  if(rows===null){const w=S.err?"按筛选读取失败："+S.err:"按筛选读取中…";el.append($("p","small mut",w));noCards(w);dayDetail(null);head.textContent=S.label;
     document.getElementById("sumbody").hidden=!sumOpen;return}
-  if(!rows.length){el.append($("p","small mut",S.label?"这个筛选下没有交易":"还没有交易"));cel.replaceChildren();cardDetail([]);dayDetail(null);head.textContent=S.label;document.getElementById("sumbody").hidden=!sumOpen;return}
+  if(!rows.length){el.append($("p","small mut",S.label?"这个筛选下没有交易":"还没有交易"));if(S.label)noCards("这个筛选下没有交易");else cardsView(S);dayDetail(null);  // (no filter: 今天还没有记录)
+    head.textContent=S.label;document.getElementById("sumbody").hidden=!sumOpen;return}
   const t=$("table"),h=$("tr");["日期 / 类别","盈亏","已结算","浮动盈亏","持仓中","成交额","成交份数","记录","市场"].forEach(x=>h.append($("th","",x)));t.append(h);  // 1.155.3: the P&L first
   const cell=(v,cls)=>{const c=$("td","",v);if(cls)c.className=cls;return c};
   const wl=r=>r.settled+"（赢 "+r.wins+" 输 "+r.losses+(r.ties?" 平 "+r.ties:"")+"）";
@@ -22313,9 +22318,11 @@ function evView(a){  // 1.155.3 (the owner: one date bar for 按市场 and 模�
   // 1.154.89 (an outside audit, 11-29: J05): the section whatever the span holds — an empty 近 30 天 hid it, the way to 全部 with it
   ["h-ev","a-ev","p-ev"].forEach(id=>{document.getElementById(id).hidden=false});
   const stale=c&&c.error&&c.data?evStale(c,evQ):null;  // J02: the last read of this span failed — said by the chart it kept
-  if(wait){box.replaceChildren($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
+  // 1.155.57 (an outside audit, 12-30: P1-09): words in the chart's place — forgotten as drawn: 仅周末 and back, or two spans of one answer, kept them there
+  const say=(...kids)=>{evSection.ev=null;box.replaceChildren(...kids)};
+  if(wait){say($("p","small "+(c&&c.error?"bad":"mut"),wait),...(c&&c.error?[evRetry(evQ)]:[]));return}
   if(has)evSection(ev,stale);
-  else box.replaceChildren(...(stale?[stale]:[]),$("p","small mut",(own?"近 30 天":"这段时间")+"没有已结算的记录（原策略按下单日、预挂按场次开始日）：可以在最上面的日期栏换成“全部”或别的日子"))}
+  else say(...(stale?[stale]:[]),$("p","small mut",(own?"近 30 天":"这段时间")+"没有已结算的记录（原策略按下单日、预挂按场次开始日）：可以在最上面的日期栏换成“全部”或别的日子"))}
 // 1.154.89 (an outside audit, 11-29: J02): each span its own last good read (ok, its time) and its last error — a span re-read that failed (a
 // 503 in the rule taker's priority) kept its old chart under 已刷新 with nothing said; now said there, with the time it was read, until a
 // read of that span works (another span's warning stays its own)
@@ -22899,10 +22906,11 @@ function keyDialog(msg){  // the control key asked for in the page (1.154.36): p
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
-    const end=v=>{back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
-    back.addEventListener("keydown",e=>{if(e.key==="Escape")end(null);
-      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}});
-    box.append(p,inp,row);back.append(box);document.body.append(back);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
+      else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
+    box.append(p,inp,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function askKey(msg){const k=await keyDialog(msg+"\n这是实盘账户的交易记录，需要控制口令（环境变量 WEB_CONTROL_KEY）：");if(k===null||!k.trim()){load.keyBad=true;return false}
   try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}load.keyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-09): the dialog cancelled (or the key refused), 刷新 was stopped by keyBad without a word — the line
@@ -22967,6 +22975,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
       plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}
     const seek=seekPlan();
     render(repeat);if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
+    if(tallyOpen&&tallyLoad.bad)tallyLoad(0);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek);
     load.txt=txt}  // (drawn: the next read that says the same is a repeat — a draw that failed is not, it is tried again)
   catch(e){if(!ctl.gone){const hms=okAt?clock(okAt):"";  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
@@ -22979,11 +22988,12 @@ async function load(){  // the list: light rows, the open trades and the last fe
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
+  if(a.dataset.busy||a.dataset.wait)return;a.dataset.wait="1";  // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
-  catch(err){toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
-    if(err.busy)showForce()}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
+  catch(err){delete a.dataset.busy;toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
+    if(err.busy)showForce()}finally{delete a.dataset.wait}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -23139,7 +23149,7 @@ function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{}
   el.append(...tallyFollow(j),...tallyFills(j),...tallyStreaks(j));  // 1.144.0; 1.154.38: 预挂按前面连涨 / 连跌
   el.append($("p","small mut","数据：币安"+(j.source||"").replace("币安","")+"；"+(j.tie?"开始和结束完全一样才记平；"+tallyNear(j)+" 的照涨跌算，画浅色":"只有完全相同才记平")));
   document.getElementById("tallysum").textContent=j.name+" 涨 "+c.up+" · 跌 "+c.down+(c.flat?" · 平 "+c.flat:"")}
-async function tallyLoad(tries){const my=++tallySeq,el=document.getElementById("tally");if(!tries)el.replaceChildren($("p","small mut","读取中…"));
+async function tallyLoad(tries){tallyLoad.bad=false;const my=++tallySeq,el=document.getElementById("tally");if(!tries)el.replaceChildren($("p","small mut","读取中…"));
   const q=tallyRng?"&range="+tallyRng:"&from="+tallyFrom+"&to="+tallyTo;
   try{const j=await fetchTimed(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,readJ);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
     const sel=document.getElementById("tcard");if(!sel.options.length)(j.cards||[]).forEach(c=>{const o=document.createElement("option");o.value=c.key;o.textContent=c.name;sel.append(o)});
@@ -23147,7 +23157,7 @@ async function tallyLoad(tries){const my=++tallySeq,el=document.getElementById("
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
     if(!j.ready){el.replaceChildren($("p","small mut",j.message||"读取中…"));if((tries||0)<40)setTimeout(()=>{if(my===tallySeq)tallyLoad((tries||0)+1)},1000);return}
     tallyRender(j)}
-  catch(e){if(my===tallySeq)el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}
+  catch(e){if(my===tallySeq){tallyLoad.bad=true;el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
 // 1.154.80 (周末数据): the weekend's windows on their own — against the weekdays of the same weeks, weekend by weekend, by level, by card
 // (where the money went: poDiag), by stretch of hours and by the hour, by how long before the start they filled; the model trader's beside them
 let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkModeSet=false,wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
@@ -23249,7 +23259,7 @@ document.querySelectorAll("#cweek .tq").forEach(b=>b.addEventListener("click",()
   document.querySelectorAll("#cweek .tq").forEach(x=>x.classList.toggle("on",x===b));summary();analysis()}));  // (1.155.3: 模型 EV too)
 document.getElementById("cver").addEventListener("change",e=>{const v=e.target.value;if(v)cardsPick("","","",v);else cardsPick("today")});  // 1.154.70: since a version
 document.getElementById("cgo").addEventListener("click",()=>{const f=document.getElementById("cfrom").value,t=document.getElementById("cto").value;if(f)cardsPick("",f,t||f)});
-document.getElementById("tgo").addEventListener("click",()=>{const f=document.getElementById("tfrom").value,t=document.getElementById("tto").value;if(!f)return;tallyRng="";tallyFrom=f;tallyTo=t||f;tallyLoad(0)});
+document.getElementById("tgo").addEventListener("click",()=>{const f=document.getElementById("tfrom").value,t=document.getElementById("tto").value;if(!f)return;tallyRng="";tallyFrom=f;tallyTo=t||f;tallyMark();tallyLoad(0)});
 document.getElementById("tallyhd").addEventListener("click",()=>{tallyOpen=!tallyOpen;try{localStorage.setItem("jrntally",tallyOpen?"1":"0")}catch(e){}
   document.getElementById("tallybody").hidden=!tallyOpen;document.getElementById("foldtally").textContent=tallyOpen?"收起":"展开";if(tallyOpen&&!document.querySelector("#tally .tdots"))tallyLoad(0)});
 document.getElementById("tallybody").hidden=!tallyOpen;document.getElementById("foldtally").textContent=tallyOpen?"收起":"展开";
@@ -23277,6 +23287,7 @@ document.addEventListener("keydown",e=>{const a=document.activeElement,typing=a&
   if(typeof ResizeObserver==="function")new ResizeObserver(back).observe(document.body);
   ["wheel","touchmove","keydown","pointerdown"].forEach(k=>addEventListener(k,()=>{to=null},{passive:true}));  // (the jump's own tap sets it after)
   nav.addEventListener("click",e=>{const a=e.target.closest("a");if(!a)return;const t=document.getElementById(a.hash.slice(1));if(!t)return;e.preventDefault();
+    const up=t.closest(".body");if(up&&up.hidden)up.parentElement.querySelector(":scope>.hd").click();  // 1.155.57 (an outside audit, 12-30: P2-13): 价格档位 / 开始小时 stand in 按市场 — folded, the tap did nothing
     const body=t.querySelector(":scope>.body"),hd=t.querySelector(":scope>.hd");if(body&&body.hidden&&hd)hd.click();t.scrollIntoView({block:"start",behavior:smooth()});to=t;until=Date.now()+4000})})();
 // ...the date bar stuck at the top of a wide screen: its note folded, a shade under it; the room it takes kept for the jumps (--rbh)
 (()=>{const rb=document.getElementById("rangebar"),s=document.getElementById("rbsent");if(!rb||!s)return;
@@ -23322,7 +23333,7 @@ CONTROL_PAGE = r"""<!doctype html>
 <style>
 /* 1.155.10 (outside audits, 12-04: B P2-13): the light theme's --up / --down a shade darker — green on its tint (已保存, 运行中) was 3.0:1,
    the stale line's red on its tint 3.8:1, white on 急停's red 4.4:1 (AA asks 4.5:1) */
-:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#b86e00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
+:root{color-scheme:light;--bg:#f2f4f8;--card:#fff;--text:#161a20;--muted:#636b77;--line:#e2e6ec;--chip:#eef1f5;--best:#2a66e0;--on-accent:#fff;--warn:#9e5d00;--warn-bg:#fff4df;--up:#ca2329;--down:#127d47;--up-bg:#fdeaea;--down-bg:#e3f6ec;--best-bg:#e8f0fe;--best-soft:#cfdefb;--best2:#6f5cf0;--ring:rgba(42,102,224,.22);--glow:rgba(42,102,224,.3);--wash1:rgba(42,102,224,.22);--wash2:rgba(124,92,255,.16);--shadow:0 1px 2px rgba(18,26,40,.04),0 4px 14px rgba(18,26,40,.06);--shadow2:0 10px 30px rgba(18,26,40,.14);--r:16px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}}
 :root[data-theme=dark]{color-scheme:dark;--bg:#0d1014;--card:#171b21;--text:#e8ebef;--muted:#9aa3ae;--line:#262c34;--chip:#20252c;--best:#79a7f7;--on-accent:#0d1014;--warn:#e6a93f;--warn-bg:#33270f;--up:#ff6166;--down:#3ccc7f;--up-bg:#3a1b1f;--down-bg:#11301f;--best-bg:#19284a;--best-soft:#2a4172;--best2:#a493ff;--ring:rgba(121,167,247,.3);--glow:rgba(0,0,0,.4);--wash1:rgba(121,167,247,.22);--wash2:rgba(150,120,255,.15);--shadow:0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.28);--shadow2:0 10px 30px rgba(0,0,0,.5)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -23740,7 +23751,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!
     // (1.155.57: a loss line raised lifts its stop at the bot's next look, within half a second: read once more after it — the page said 已停 for up to 20 s)
     if(ok&&Object.keys(body.values||{}).some(k=>k.endsWith("_LOSS_USD")))setTimeout(()=>{if(canPoll())load(true)},1200)}
   return ok}
-// 1.155.57 (an outside audit, 12-30: P1-02): the values a save was answered 已保存 for put into the page's data, and the settings drawn with them,
+// 1.155.57 (an outside audit, 12-30: P2-01): the values a save was answered 已保存 for put into the page's data, and the settings drawn with them,
 // before the read that follows: until it came (a second on a phone) the next tap went by the values before, and a preset tapped back was taken
 // for the one in force. The read brings the server's own writing of them, and what follows from them
 function took(values){Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(s)s.value=v===null?backTo(s):String(v)})}
@@ -23907,7 +23918,7 @@ function capOf(s,v){return s.captions&&s.captions[v]?"（"+s.captions[v]+"）":"
 function sayValue(s,v){return s.kind==="number"?fmt(s,v)+capOf(s,v):s.none&&v===s.none?(s.nonecap||"无（一键全关）"):v===""?(s.empty||"空"):v==="none"&&(s.captions||{}).none||v+capOf(s,v)}
 function askValue(s,v){return s.zero&&v==="0"?fmt(s,v)+"（"+s.zero+"）":s.kind==="cardline"&&v!=="off"?fmt(s,v):sayValue(s,v)}  // in a question: a zero with what it means, as the preset buttons say it — $0（不设）
 function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.map(o=>o[0]):s.value.split(",")):[s.value])}
-// 1.155.57 (an outside audit, 12-30: P1-02): a list of cards or markets is saved whole. The list a card was drawn with stood in its taps: a
+// 1.155.57 (an outside audit, 12-30: P2-01): a list of cards or markets is saved whole. The list a card was drawn with stood in its taps: a
 // second chip tapped before the page was drawn again (the read after the first save under way; or, on Safari and in Telegram's browser on an
 // iPhone, for as long as a number field above kept the focus) sent the list without the first one's change — ETH switched off, then BNB:
 // ETH was on again, its orders with it. A tap now goes by the list as it stands (settingOf; listNow for a market list) and changes the one
@@ -24250,7 +24261,7 @@ function renderSettings(force){if(!data)return;
     box.prepend(j)}
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"));
   clWatch()}
-// 1.155.57 (an outside audit, 12-30: P1-02): a button tapped leaves the field typed in. Safari, and Telegram's browser on an iPhone, give a button
+// 1.155.57 (an outside audit, 12-30: P2-01): a button tapped leaves the field typed in. Safari, and Telegram's browser on an iPhone, give a button
 // no focus: the field kept it, and the settings stay as drawn while one is typed in (renderSettings) — every chip, a stop's 已停 and the tabs
 // with them, till the keyboard was put away. What was typed is kept, not saved (drafts, ladderDrafts, clBulk)
 $("settings").addEventListener("click",e=>{const a=document.activeElement;
@@ -37981,7 +37992,7 @@ class Bot:
             return {"ok": False, "message": f"操作失败：{text}"}
 
     def control_moved(self, data: dict) -> str:
-        """1.155.57 (an outside audit, 12-30: P1-02): why a list the page sends whole is not saved, "" when it may be. A tap on one card sends
+        """1.155.57 (an outside audit, 12-30: P2-01): why a list the page sends whole is not saved, "" when it may be. A tap on one card sends
         the whole list (挂哪些卡; a market list), worked out from the one the page had: changed elsewhere meanwhile — another device, a
         page left open over night, a command — that change was undone with it: cards switched off were on again, their orders with them.
         The page brings the list its tap started from (``was``: {key: value}); one that is not the list in force saves nothing. A page of

@@ -1,6 +1,6 @@
 """The board's filter / sort bar, the trade-size calculator, tap-to-open edge details, data ages and the stale-data
 warning (web page; the browser part needs Playwright + Chromium and is skipped without them)."""
-import asyncio, copy, os, re, sys, datetime as dt
+import asyncio, copy, json, os, re, sys, datetime as dt
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
@@ -215,13 +215,29 @@ async def browser_check():
         assert not await page.evaluate("document.body.classList.contains('olddata')")
         assert await look(page.locator("#g-index .card.hot").first) != await look(plain)
 
-        # never loaded at all: the header says so, the banner too
+        # never loaded at all (1.155.57, an outside audit, 12-30: P3-02): the reason said once, in the banner with 立即重试 — it stood under the
+        # title as well — and no section's title over nothing
         page2 = await browser.new_page(viewport={"width": 390, "height": 700})
-        await page2.route("**/data.json", lambda route: route.fulfill(status=503, body="down"))
+        reply = {"status": 503, "body": "down"}
+        await page2.route("**/data.json", lambda route: route.fulfill(**reply))
         await page2.goto(url)
+        titles = lambda: page2.evaluate("[...document.querySelectorAll('h2')].filter(h=>h.offsetParent).map(h=>h.textContent)")
         await page2.wait_for_selector("#stale:not([hidden])")
         # (1.155.48: a 503 that is not the bot's own JSON is the proxy's in front of it: said in words)
-        assert "刷新失败：机器人没有应答（HTTP 503）：多半是刚部署、正在重启，一般一两分钟就好，稍后自动重试" in await page2.inner_text("#meta") and "还没取到数据" in await page2.inner_text("#stalemsg")
+        assert await page2.inner_text("#stalemsg") == "⚠️ 刷新失败：机器人没有应答（HTTP 503）：多半是刚部署、正在重启，一般一两分钟就好", await page2.inner_text("#stalemsg")
+        assert await page2.inner_text("#meta") == "还没取到数据，稍后自动重试" and await titles() == [], (await page2.inner_text("#meta"), await titles())
+        assert await page2.locator(".skel").count() == 0 and await page2.is_visible("#retry")
+        # ...the bot's own word while it starts
+        reply.update(content_type="application/json", body=json.dumps({"ok": False, "starting": True, "message": "机器人 4 秒前刚重启，正在读历史记录，几秒后自动显示"}, ensure_ascii=False))
+        await page2.click("#retry")
+        await page2.wait_for_selector("#stalemsg:text-is('⏳ 机器人 4 秒前刚重启，正在读历史记录，几秒后自动显示')")
+        assert (await page2.inner_text("body")).count("刚重启") == 1 and await titles() == []
+        # ...and its first figures: the sections, each with its title
+        await page2.unroute("**/data.json")
+        await page2.click("#retry")
+        await page2.wait_for_selector("#stale", state="hidden")
+        assert (await titles())[0].startswith("指数") and await page2.locator("#g-index .card").count() == 6, await titles()
+        assert "还没取到数据" not in await page2.inner_text("#meta")
         await page2.close()
         assert not errors, errors
         if os.environ.get("WEB_SCREENSHOT"):

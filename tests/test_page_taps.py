@@ -1,6 +1,6 @@
 """1.155.57, the control page: four things of an outside audit (12-30) that held when checked.
 
-- Two cards tapped one after the other under 预挂哪几张卡: the second save undid the first (P1-02). A list is saved whole, and the tap went by the
+- Two cards tapped one after the other under 预挂哪几张卡: the second save undid the first (P2-01). A list is saved whole, and the tap went by the
   list its card was drawn with — the read after the first save still under way, or (Safari, Telegram's browser on an iPhone: a button tapped
   takes no focus) a number field above keeping the settings as they were drawn. ETH switched off, then BNB: ETH was on again. The same for a
   market list under a card, and a preset tapped back at once was taken for the one in force.
