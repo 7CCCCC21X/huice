@@ -526,6 +526,7 @@ async def the_pages() -> None:
             await odds.wait_for_selector(".kdlg")
             assert await odds.evaluate("[whyData,shows]") == [None, [None]], "refused: the orders of before do not stand under the question"
             # ...a mark ended elsewhere (another device's 全部设备退出, a new key): what this tab kept is taken away with the refusal, not left under the question
+            await review.wait_for_function("() => okAt>outAt()&&!document.body.classList.contains('locked')&&!load.busy")  # (the notes above reached it too)
             assert await review.evaluate("dispatchEvent(new Event('pagehide')),!!sessionStorage.getItem('jrnlast')")
             web.device_forget(True, "", "")
             await review.reload()
