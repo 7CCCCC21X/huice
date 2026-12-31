@@ -321,7 +321,7 @@ async def browser_check() -> None:
     assert "failed" not in result and not result["errors"], result
     assert result["head"].startswith("近 4 个周末") and "预挂 3 条已结算" in result["head"], result["head"]
     for want in ("① 周末 vs 同区间工作日", "② 逐个周末", "11-21 周末（周六 00:00 – 11-23 周一 08:00）", "③ 周末按价格档位", "④ 周末按标的", "⑤ 周末按时段",
-                 "周六 08:00–20:00（亚洲、欧洲的周六白天）", "按小时（周六 00 时到周一 07 时）", "⑥ 按成交时距开场", "周末有成交的场次"):
+                 "周六 08:00–20:00（亚洲、欧洲的周六白天）", "按小时（周六 00 时到周一 07 时）", "⑥ 按成交时距开场", "周末有成交的记录"):
         assert want in result["wk"], (want, result["wk"][:600])
     assert "全部卡" in result["all"] and result["cards"].endswith("仅周末"), result
     assert any(q.startswith("weekend=1&span=4w&scope=crypto") for q in asked) and any("weekend=1&span=4w&scope=all" in q for q in asked), asked

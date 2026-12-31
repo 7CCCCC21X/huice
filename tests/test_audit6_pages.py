@@ -299,7 +299,9 @@ async def journal_checks(browser, base_url, bot, X, Y):
     r = await page.evaluate("""() => { const BJ = (mo, d, h, mi) => Date.UTC(2026, mo - 1, d, h - 8, mi || 0);
         const draw = (pts, w) => { const host = document.createElement('div'); host.style.width = w + 'px'; document.body.append(host);
           const svg = evCurve(pts, w); host.append(svg); const vb = svg.viewBox.baseVal;
-          const texts = [...svg.querySelectorAll('text')].map(t => { const b = t.getBBox(); return {txt: t.textContent, cls: t.getAttribute('class') || '', x: b.x, y: b.y, w: b.width, h: b.height} });
+          // (1.155.59, an outside check's fonts: a figure's top and foot by where it is written, 0.8 and 0.2 of its size about its line — the box round it is
+          // as high as the font says, 1.45 of the size with Noto Sans CJK: two boxes touched by a pixel, the figures in them 7 px apart)
+          const texts = [...svg.querySelectorAll('text')].map(t => { const b = t.getBBox(), size = parseFloat(getComputedStyle(t).fontSize); return {txt: t.textContent, cls: t.getAttribute('class') || '', x: b.x, y: +t.getAttribute('y') - 0.8 * size, w: b.width, h: size} });
           const out = {W: vb.width, H: vb.height, circles: svg.querySelectorAll('circle').length, texts}; host.remove(); return out };
         const A = [[BJ(11,1,9),1,2],[BJ(11,1,12),2,1],[BJ(11,1,15),3,4],[BJ(11,5,10),4,-6],[BJ(11,10,9),5,7],[BJ(11,10,12),6,5],[BJ(11,10,15),7,9]].map(([t, ev, pnl], k) => ({t, ev, pnl, sigma: 1 + k * 0.5}));
         const Dd = [[BJ(11,1,8),0,0],[BJ(11,15,8),600000,-400000],[BJ(12,2,11),1234567.89,-987654.32]].map(([t, ev, pnl]) => ({t, ev, pnl, sigma: 50000}));

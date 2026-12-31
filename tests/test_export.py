@@ -404,7 +404,7 @@ async def the_preopen_files() -> None:
     sides = {cell(r)["行"]: cell(r) for r in tabs[1:] if r[0] == "按方向"}
     assert (float(sides["涨"]["成交份数"]), float(sides["跌"]["成交份数"]), round(float(sides["涨"]["盈亏"]) + float(sides["跌"]["盈亏"]), 4)) == (280.0, 260.0, float(total["盈亏"])), sides
     assert (sides["涨"]["盈亏"], sides["跌"]["盈亏"], sides["跌"]["赢"], sides["跌"]["输"]) == ("91.9", "-69.8", "1", "2"), sides  # (down: two losses to "up", the 50/50 a gain of 3)
-    assert {cell(r)["行"] for r in tabs[1:] if r[0] == "按天"} == {"11-07", "11-08"}
+    assert {cell(r)["行"] for r in tabs[1:] if r[0] == "按天"} == {"2026-11-07", "2026-11-08"}  # (1.155.59: whole dates, as 复盘明细's 按天)
     # 1.155.20 (the owner: "加上个返佣预估"): the maker rebate, 25% of the takers' fee (2% × min(p, 1 − p) a share; no rate on these
     # orders: 200 bps) — on the review's lines the settled fills' (0.235 + 0.0705 + 0.47 + 0.129 + 0.235), on a window's every fill's
     assert (total["返佣预估"], sides["涨"]["返佣预估"], sides["跌"]["返佣预估"], levels[1]["返佣预估"]) == ("1.1395", "0.5405", "0.599", "0.129"), (total, sides, levels)
@@ -445,7 +445,7 @@ async def the_real_trader() -> None:
     total = dict(zip(tabs[0], tabs[1]))
     review = bot.preopen_review()
     assert (int(total["挂出记录"]), int(total["场次"]), int(total["已撤没成交"])) == (review["total"]["records"], review["total"]["windows"], review["total"]["withdrawn"]) == (9, 8, 2), total
-    assert {dict(zip(tabs[0], r))["行"] for r in tabs[1:] if r[0] == "按天"} == {"11-02", "11-07", "11-08"}  # the archived quote's day is a line of the table
+    assert {dict(zip(tabs[0], r))["行"] for r in tabs[1:] if r[0] == "按天"} == {"2026-11-02", "2026-11-07", "2026-11-08"}  # the archived quote's day is a line of the table
     assert (float(total["盈亏"]), float(total["成交份数"])) == (22.1, 540.0), "the archive adds no fill and no money"
     # the rule taker's records: the store's while none runs — none here
     assert await bot.cmd_export(req("/export", "规则")) == "规则吃单没有记录（没开过，或真实交易模块没启动）"
