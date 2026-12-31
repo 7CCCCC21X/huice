@@ -270,6 +270,7 @@ async def the_pages() -> None:
             await page.evaluate("load(true)")
             await page.wait_for_selector("#keycard.keyok.device")
             assert await page.evaluate(kept) == [None, None] and await page.evaluate("[key, document.getElementById('key').value, document.cookie]") == ["", "", ""]
+            assert re.fullmatch(r"[0-9a-f]{64}", await page.evaluate("localStorage.getItem('ctltrust')") or ""), "the trust mark kept too (1.155.18): the lock for all lets a key typed here by"
             assert await page.inner_text("#keysaid") == "✓ 这台设备已记住" and not await page.is_visible("#key") and not await page.is_visible("#keyedit")
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             gate = asyncio.Event()
