@@ -609,6 +609,18 @@ async def said_gone_and_still_there() -> None:
     n = len(api.batches)
     await ctl.remove_pairs(pairs(ctl), patient=False)
     assert [sorted(wanted, key=int) for _, wanted in api.batches[n:]] == [down], api.batches[n:]
+    # ...and that is for one let go of alone: any other, confirmed by another withdrawal while this request was out, keeps the moment it was gone at
+    pair, order = pairs(ctl)[2], pairs(ctl)[2]["orders"]["down"]
+    order["state"], asked_of = "open", api.remove_orders
+
+    async def confirmed_meanwhile(wanted):
+        order.update(state="removed", gone_ms=START + 60 * S)
+        clock.ms = START + 63 * S
+        return {"removed": list(wanted), "noop": []}
+    api.remove_orders = confirmed_meanwhile
+    await ctl.remove_pairs([pair], patient=False)
+    api.remove_orders = asked_of
+    assert "pulled" not in order and order["gone_ms"] == START + 60 * S, order
     await finish(ctl)
 
 

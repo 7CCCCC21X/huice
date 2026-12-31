@@ -1065,7 +1065,11 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
 
             async def slow(bot, *a, **kw):
                 came.append(bot.starting)
-                await (asyncio.Event().wait() if where == "signing in" else asyncio.sleep(0))
+                try:
+                    await (asyncio.Event().wait() if where == "signing in" else asyncio.sleep(0))
+                except asyncio.CancelledError:
+                    came.append(bot.stopping.is_set())
+                    raise
                 return await prepare(bot, *a, **kw)
             with mock.patch.object(m.LOG, "info", lambda text, *a: said.append(text % a if a else text)), mock.patch.object(L.LiveBot, "live_prepare", slow):
                 async with self.running(api, held=where == "reading", by=lambda bot: m.run_out(bot, None)) as run:
@@ -1085,6 +1089,7 @@ class RunTests(Folder, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(((await SP.ask(run.port, "/health", page=False))[0], len(self.open(api)), len(api.sent), api.removed), (0, 4 + sent, sent, []), where)
                     if where == "signing in":
                         self.assertFalse(ctl.alive)
+                        self.assertEqual(came[1:], [True], "the bot is stopping before anything of the start is undone: nothing new goes out meanwhile")
                     row = bot.store.get(m.Bot.START_LOG)[-1]
                     self.assertEqual((row["code"], row["end"] > 0), (0, True), where)
                     self.assertEqual([x.split(" (")[0] for x in said if x.startswith("Stopped safely")],
