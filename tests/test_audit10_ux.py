@@ -165,7 +165,7 @@ async def review_phone(browser, url: str) -> None:
     assert r["t2"].endswith("#123456…234567"), r["t2"]
     assert r["rangebar"] == "static" and abs(r["theme"][0] - r["theme"][1]) <= 6 and r["links"] == 2 and not r["btns"], r
     # ...and a status line long without any id kept within the phone too (the badge shortened, its whole on hover)
-    r = await page.evaluate("""oid => { const t = data.trades.find(x => x.order_id === oid); t.text = '状态未知，对账中（已成交 0/100 份；额度照旧占用；' + '这一段说明很长'.repeat(8) + '）';
+    r = await page.evaluate("""oid => { data.trades = data.trades.map(x => x.order_id === oid ? {...x, text: '状态未知，对账中（已成交 0/100 份；额度照旧占用；' + '这一段说明很长'.repeat(8) + '）'} : x);
         renderList(); const b = [...document.querySelectorAll('#list .tr .badge')].find(x => x.title.includes('这一段说明很长')); return [document.documentElement.scrollWidth, innerWidth, !!b] }""", LONG_OID)
     assert r[0] <= 390 and r[2], r
     assert not errors, errors

@@ -251,7 +251,7 @@ async def the_pages() -> None:
             await other.wait_for_function(shown)
             assert not await other.is_visible("#key") and all(k == "" for _, k, _ in other.sent), other.sent
             review = await tab(ctx, "/journal")
-            await review.wait_for_function("() => !!data")
+            await review.wait_for_function("() => !!data && !load.busy")
             odds = await tab(ctx, "")
             assert await odds.evaluate("whyFetch().then(x => x[0])") == 200
             for x in (review, odds):
@@ -297,7 +297,7 @@ async def the_pages() -> None:
             assert await review.is_checked(".kdlg .kkeep") and "别人的手机、电脑请取消勾选" in await review.inner_text(".kdlg")
             await review.fill(".kdlg input.kin", KEY)
             await review.press(".kdlg input.kin", "Enter")
-            await review.wait_for_function("() => !!data")
+            await review.wait_for_function("() => !!data && !load.busy")
             await review.evaluate("load()")
             await review.wait_for_function("() => !!keepTrust.dev")
             assert await review.evaluate(kept) == [None, None]
@@ -311,7 +311,7 @@ async def the_pages() -> None:
             await review.uncheck(".kdlg .kkeep")
             await review.fill(".kdlg input.kin", KEY)
             await review.press(".kdlg input.kin", "Enter")
-            await review.wait_for_function("() => !!data")
+            await review.wait_for_function("() => !!data && !load.busy")
             await review.evaluate("load()")
             assert await ctx.cookies() == [] and (await review.evaluate(kept))[0] == KEY and not await review.evaluate("!!keepTrust.dev")
             page = await tab(ctx, "/control")

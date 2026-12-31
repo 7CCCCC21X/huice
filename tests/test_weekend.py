@@ -279,7 +279,7 @@ const { chromium } = require('playwright');
   await page.click('#wkbar2 .tq[data-m="both"]');
   await page.waitForFunction(() => /原策略（按下单时间/.test(document.getElementById('wk').textContent), null, { timeout: 10000 });
   await page.click('#wkbar2 .tq[data-c="all"]');
-  await page.waitForFunction(() => /全部卡/.test(document.getElementById('wk').textContent), null, { timeout: 10000 });
+  await page.waitForFunction(() => /全部卡/.test(document.getElementById('wk').textContent) && !document.querySelector('.hold'), null, { timeout: 10000 });  // (1.155.58: the span before is held till then)
   const all = await page.textContent('#wk');
   // 按市场: 仅周末
   await page.click('#cbar .tq[data-r="7d"]');

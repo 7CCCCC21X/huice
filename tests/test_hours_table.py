@@ -81,8 +81,8 @@ assert asked[-1] == ("2026-11-21", "2026-11-27", 0, ""), asked
 got = json.loads(web.route("GET", f"/p/{TOKEN}/journal.json", "cards=1&range=7d&kind=updown")[2])
 assert got["preopen_hours"] is None, "the filter bar on: the model trader's records alone, the mode's block not shown"
 page = m.JOURNAL_PAGE
-for want in ('id="phbox"', 'id="p-hours"', "function hoursView(", "hoursView((S.a||{}).preopen_hours_today,\"今天\")",
-             "hoursView(j.preopen_hours,j.label)", "赚得最多：", "亏得最多：", "预挂按开始小时"):
+for want in ('id="phbox"', 'id="p-hours"', "function hoursView(", "label=\"今天\",bad=\"\",pl=a.preopen_levels_today,ph=a.preopen_hours_today;",
+             "pl=j.preopen_levels;ph=j.preopen_hours}", "levelsView(pl,label);hoursView(ph,label)}", "赚得最多：", "亏得最多：", "预挂按开始小时"):
     assert want in page, want
 assert page.index('id="plbox"') < page.index('id="phbox"'), "under 预挂按价格档位"
 node = shutil.which("node") or ("/opt/node22/bin/node" if os.path.exists("/opt/node22/bin/node") else "")

@@ -725,6 +725,7 @@ console.log(JSON.stringify({prompts:prompts.length,fetches:asks.length,err:whyEr
     jr_run = harness + """
 let dead=false,okAt=0,allLoaded=false,openId="",data=null,details={},base="/p/T";
 function filterKey(){return ""}function loadAna(){}function render(){}function loadDetail(){}function clock(){return ""}function showForce(){}
+const DRAWN=new Map();let keptAt=0;function lastDrop(){}
 function $(tag,cls,text){return {tag,cls,text}}
 let meta=[];globalThis.document={getElementById:()=>({replaceChildren:(...a)=>{meta=a}}),querySelector:()=>null};
 """ + m.PAGE_FAILS + "\n" + jr_js + """

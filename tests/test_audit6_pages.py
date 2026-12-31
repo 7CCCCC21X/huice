@@ -435,7 +435,7 @@ async def journal_checks(browser, base_url, bot, X, Y):
     await page.wait_for_selector("#list .tr")
     await page.evaluate("cardsPick('yesterday')")
     await wait_until(lambda: len(stuck) == 1)
-    await page.wait_for_function("document.getElementById('a-ev').textContent.includes('读取中')")
+    await page.wait_for_function("document.getElementById('evrng').textContent.includes('读取中')")
     await page.clock.run_for(21_000)
     await page.wait_for_function("document.getElementById('a-ev').textContent.includes('20 秒没有回应')", timeout=5000)
     await page.click("#a-ev button.lnk")

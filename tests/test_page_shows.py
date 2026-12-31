@@ -194,13 +194,14 @@ async def the_ev(opened, quiet) -> None:
             pass  # (the page closed meanwhile)
     await page.route(lambda u: "ev=1" in u, lambda route: asyncio.create_task(slow(route)))
     await page.click("#cweek .tq[data-w=weekday]")
-    assert "读取中" in await page.inner_text("#a-ev"), await page.inner_text("#a-ev")
+    held = "({says:document.getElementById('evrng').textContent,held:document.getElementById('evbody').classList.contains('hold'),chart:!!document.querySelector('#a-ev svg')})"
+    assert await page.evaluate(held) == {"says": "读取中…", "held": True, "chart": True}, await page.evaluate(held)  # (1.155.58: the chart there stays, dimmed)
     await page.click("#cweek .tq[data-w='']")
-    assert await ev() == {"days": "今天", "chart": True, "none": False}, await ev()
+    assert await ev() == {"days": "今天", "chart": True, "none": False} and not (await page.evaluate(held))["held"], await ev()
     await quiet(page)
     assert (await ev())["chart"], await ev()
     await page.unroute_all()
-    # two spans whose answers are one and the same (every record is of these seven days): the read between them says 读取中
+    # two spans whose answers are one and the same (every record is of these seven days): the read between them holds the first's
     await page.click("#cbar .tq[data-r='7d']")
     await quiet(page)
     assert (await ev())["chart"], await ev()
@@ -241,12 +242,15 @@ async def the_markets(opened, quiet, bot, web) -> None:
     # a filter on its way: said so, and nothing of every record's under it
     await chip("恒生指数")
     got = await cards()
-    assert held or got["says"] == "按筛选读取中…", got
-    assert got["says"] == "按筛选读取中…" and got["filter"] and not got["levels"] and not got["hours"], got
+    # (1.155.58: the tables there held, dimmed, the headings saying so — and gone with the answer, below)
+    waits = await page.evaluate("['mktbody','sumbody','evbody'].map(i=>document.getElementById(i).classList.contains('hold')).concat(['scrng','sumsum','evrng'].map(i=>document.getElementById(i).textContent))")
+    assert held and got["filter"] and waits[:3] == [True] * 3 and waits[3] == waits[5] == "按筛选读取中…" and waits[4].endswith("｜按筛选读取中…"), (got, waits)
+    assert await page.evaluate("getComputedStyle(document.getElementById('s-cards')).transitionProperty") == "opacity"
     await until(lambda: page.evaluate("!!(ana&&ana.ok)"))
     await quiet(page)
     got = await cards()
     assert "恒生指数" in got["says"] or "今天还没有记录" in got["says"], got
+    assert "BTC 5分涨跌" not in got["says"] and not await page.evaluate("document.querySelectorAll('.hold').length"), got
     assert got["filter"] and not got["levels"] and not got["hours"], got
     # ...one that finds nothing
     await chip("挂单")
