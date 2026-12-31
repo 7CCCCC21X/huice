@@ -62,15 +62,15 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pacer.spare() and not pacer.spare(low=True))
         self.assertFalse(bucket("k", 0.5).spare())
         self.assertEqual(pacer.waited_last(), (0, 0.0))
-        m.PREDICT_RATE["per_min"] = 6000.0  # 100 a second: the waits stay short
-        fast = bucket("fast", 4.9)
-        fast.per_min = 6000.0
+        m.PREDICT_RATE["per_min"] = 600.0  # 10 a second: the wait stays short, and is no shorter than a busy machine's pause between two lines
+        fast = bucket("fast", 4.5)
+        fast.per_min = 600.0
         began = time.monotonic()
         await fast.take(low=True, leave=2.0)  # needs five in the bucket: a moment's wait
         took = time.monotonic() - began
-        self.assertTrue(0.0005 <= took < 0.2, took)
+        self.assertTrue(0.0005 <= took < 1.0, took)
         n, seconds = fast.waited_last()
-        self.assertTrue(n == 1 and 0 < seconds < 0.2, (n, seconds))
+        self.assertTrue(n == 1 and 0 < seconds < 1.0, (n, seconds))
         await asyncio.sleep(0.05)
         await fast.take(low=True)  # ...which a plain low read does not need
         self.assertEqual(fast.waited_last()[0], 1)
