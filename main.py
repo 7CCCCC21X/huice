@@ -24126,8 +24126,8 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
 // that follows, and with every card's value changed the cards that follow it read the one before)
 function took(values,inforce){const R=data?data.restored=data.restored||{}:{};Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(!s)return;
   const t=v===null?backTo(s):String(v);if(v===null)delete R[k];else if(!s.saved&&!s.overridden&&!(k in R)&&t!==s.value)R[k]=s.value;
-  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env);if(v!==null&&t!==""&&t!=="0")delete s.inforce});
-  if(inforce&&data)(data.settings||[]).forEach(s=>{if(inforce[s.key])s.inforce=inforce[s.key];else delete s.inforce})}
+  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env)});
+  ((data&&data.settings)||[]).forEach(s=>{const f=(inforce||{})[s.key];if(f)s.inforce=f;else delete s.inforce})}
 function drawSet(){if(!data||holdDraw(1))return;const m=focusMark(),sm=spotMark();renderSettings();renderQuick();renderPresets();spotBack(sm);focusBack(m)}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);

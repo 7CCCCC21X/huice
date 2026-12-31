@@ -151,9 +151,9 @@ async def the_page() -> None:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
 
-            async def opened(safari: bool = False, tab: str = "预挂", slow: float = 0.0, gate: asyncio.Event | None = None):
-                """A phone's page, its requests to save collected; ``slow``: each read after the first answered so many seconds later;
-                ``gate``: what is sent to be done reaches the bot once it is open."""
+            async def opened(safari: bool = False, tab: str = "预挂", slow: float | asyncio.Event = 0.0, gate: asyncio.Event | None = None):
+                """A phone's page, its requests to save collected; ``slow``: each read after the first answered so many seconds later, or
+                once an event is set; ``gate``: what is sent to be done reaches the bot once it is open."""
                 web.cache.clear()
                 ctx = await browser.new_context(viewport={"width": 390, "height": 844})
                 page, sent, reads = await ctx.new_page(), [], []
@@ -162,7 +162,8 @@ async def the_page() -> None:
 
                 async def late(route) -> None:
                     reads.append(time.monotonic())
-                    await asyncio.sleep(slow if len(reads) > 1 else 0)
+                    if len(reads) > 1:
+                        await (slow.wait() if isinstance(slow, asyncio.Event) else asyncio.sleep(slow))
                     try:
                         await route.continue_()
                     except Exception:
@@ -200,8 +201,8 @@ async def the_page() -> None:
                 n, since = len(sent), time.monotonic() - last.get("at", 0.0)
                 if last.get("where") == where and since < 0.55:
                     await asyncio.sleep(0.55 - since)
-                last.update(where=where, at=time.monotonic())
                 await page.click(where)
+                last.update(where=where, at=time.monotonic())  # (once the page has it: on a busy machine the click itself takes a while)
 
                 async def gone() -> bool:
                     return len(sent) > n and await page.evaluate("!busy")
@@ -228,13 +229,17 @@ async def the_page() -> None:
                 await ctx.close()
                 # ...and the read after the save slow to come: what the save was answered for stands at once
                 bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "15"})
-                ctx, page, sent = await opened(slow=4.0)
-                began = time.monotonic()
+                come = asyncio.Event()  # (the reads after a save: not one is answered before it is set)
+                ctx, page, sent = await opened(slow=come)
+
+                async def anew() -> None:
+                    come.set()
+                    await again(page)
+                    come.clear()
                 await tap(page, sent, chip("PREOPEN_MARKETS", "eth"))
                 await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))
                 assert not await page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => e.classList.contains('sel')")
                 await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))  # (on again: the chip as it is drawn says what the tap means)
-                assert time.monotonic() - began < 4.0, "all three before the first read came back"
                 assert [x["values"]["PREOPEN_MARKETS"] for x in sent] == ["btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h", "btc,bnb,btc5,eth5,btc1h"], sent
                 assert [x["was"]["PREOPEN_MARKETS"] for x in sent] == [CARDS, "btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h"], sent
                 assert value("PREOPEN_MARKETS") == "btc,bnb,btc5,eth5,btc1h"
@@ -253,7 +258,7 @@ async def the_page() -> None:
                 assert sent[-1]["values"] == {"SIM_EDGE_CENTS": None} and await shown("SIM_EDGE_CENTS") == f"{m.Config.sim_edge * 100:g}¢", await shown("SIM_EDGE_CENTS")
                 # a quick switch tapped twice: on, and off again; 一键搭配's 当前 goes with the first of its settings changed
                 bot.control_set({k: v or None for k, v in next(p[3] for p in m.CONTROL_PRESETS if p[0] == "balanced").items()})
-                await again(page)
+                await anew()
                 now_is = lambda: page.eval_on_selector_all("#presetbtns button", "els => els.filter(e => e.textContent.includes('当前')).length")
                 assert await now_is() == 1
                 was, n = value("SIM_MAKER_POINTS"), len(sent)
@@ -265,7 +270,7 @@ async def the_page() -> None:
                 # a market list under a card: two of them left out, one after the other
                 bot.control_set({"SIM_SKIP": ""})
                 bot.sim_catalog = lambda now_ms: [{"key": k, "name": k, "kind": "close"} for k in ("HSI", "SSE", "KOSPI")]
-                await again(page)
+                await anew()
                 await page.evaluate("detailOpen.SIM_MARKETS=true;renderSettings(true)")
                 market = lambda k: f'#cards .set[data-key="SIM_MARKETS"] .detail button.opt[title="{k}"]'
                 n = len(sent)
@@ -276,7 +281,7 @@ async def the_page() -> None:
                 assert value("SIM_SKIP") == "SSE", value("SIM_SKIP")
                 # ...and one that names the markets a mode is for: none = all of them
                 bot.control_set({"SIM_MAKER_DEEP_MARKETS": "", "SIM_SKIP": ""})
-                await again(page)
+                await anew()
                 await page.evaluate("detailOpen.SIM_MAKER_DEEP_CENTS=true;renderSettings(true)")
                 deep = lambda k: f'#cards .set[data-key="SIM_MAKER_DEEP_CENTS"] .detail button.opt[title="{k}"]'
                 n = len(sent)
@@ -397,19 +402,35 @@ async def the_page() -> None:
 
                 # --- a card's line raised: 已停 gone with the stop -------------------------------------------------------------------------
                 bot.control_set({"PREOPEN_MARKETS": "btc,eth,btc5", "PREOPEN_HALVE_MARKETS": "none", LINE("ETH15"): "250"})
-                ctl.check_card_stops(now)
-                assert ctl.cards_stopped() == ["ETH 15 分钟"]
+
+                async def stopped(names: list) -> bool:  # (a save begins the mode anew on it: the controller in force)
+                    return bot.preopen is not None and bot.preopen.cards_stopped() == names
+                await cl.until(lambda: stopped(["ETH 15 分钟"]))
                 ctx, page, sent = await opened(safari=True)
                 row = f'#cardlines .cl-row[data-key="{LINE("ETH15")}"]'
                 assert "已停 " in await page.text_content(row + " .cl-now")
                 await page.select_option(row + " select[data-part=sel]", "custom")
                 await page.fill(row + " input[data-part=in]", "5000")
+                # (the mode looks again once told to; the page's reads every five seconds are off, and the one more it makes a second after the
+                # save is kept here, let go after that look)
+                look, begin = asyncio.Event(), bot.preopen_apply
+
+                async def told() -> None:
+                    await look.wait()
+                    await begin()
+                bot.preopen_apply = told
+                await page.evaluate("{const read = load, real = setTimeout; window.load = asked => asked === true ? read(true) : Promise.resolve();"
+                                    "window.setTimeout = (f, ms, ...more) => ms === 1200 ? (window.second = f, 0) : real(f, ms, ...more)}")
                 await tap(page, sent, row + " button[data-part=go]")
-                saved = time.monotonic()
-                await asyncio.sleep(0.5)
-                ctl.check_card_stops(now)  # (the mode's next look)
-                await cl.until(lambda: page.evaluate(f"!document.querySelector('{row} .cl-now').textContent.includes('已停')"), 4)
-                assert time.monotonic() - saved < 3.5, "read once more a second after the save, not at the poll after next"
+                await idle(page)
+                assert "已停 " in await page.text_content(row + " .cl-now"), "the read after the save comes before the mode's next look"
+                look.set()
+                await cl.until(lambda: stopped([]))
+                del bot.preopen_apply
+                assert m.WebServer.CACHE_SECONDS["control.json"] < 1.2
+                web.cache.clear()  # (the server's copy is older than that by then)
+                await page.evaluate("window.second && second()")
+                await cl.until(lambda: page.evaluate(f"!document.querySelector('{row} .cl-now').textContent.includes('已停')"))
                 assert await page.text_content(row + " .cl-line b") == "$5,000"
                 await ctx.close()
 
