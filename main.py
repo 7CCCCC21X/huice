@@ -23027,7 +23027,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
       plan(Date.now()-seenAt>IDLE_MS?SLOW_MS:kept===0?Math.min(SLOW_MS,FLOOR_MS*2**Math.min(same,5)):fresh,fresh)}
     const seek=seekPlan();
     render(repeat);if(openId&&(details.has(openId)||(loadDetail.go&&loadDetail.go.has(openId))))loadDetail(openId,true);wkView();
-    if(tallyOpen&&tallyLoad.bad)tallyLoad(0);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
+    if(tallyOpen&&tallyLoad.bad)tallyLoad(0,true);  // 1.155.57 (an outside audit, 12-30: P2-11): opened before the key was typed, 市场涨跌统计 stood at 读取失败 till a tap
     if(seek==="found")scrollOpen();else if(seek==="older")seekOlder(linkSeek);else if(seek==="missing")seekMiss(linkSeek);
     load.txt=txt}  // (drawn: the next read that says the same is a repeat — a draw that failed is not, it is tried again)
   catch(e){if(!ctl.gone){const hms=okAt?clock(okAt):"";  // (gone, 1.155.25: given up for a newer read — back; it says nothing)
@@ -23039,13 +23039,17 @@ async function load(){  // the list: light rows, the open trades and the last fe
       (okAt?"；下面显示的是 "+hms+" 的旧数据":"")+(wait&&!e.wait?"；"+Math.ceil(wait/1000)+" 秒后自动重试":"")));if(load.keyBad&&!load.noKey&&!dead)document.getElementById("meta").append(keyBtn());showForce()}}
   finally{clearTimeout(timer);clearTimeout(slow);if(load.ctl===ctl)load.ctl=null;load.busy=false}
   if(again||load.again){load.again=false;load()}}
+// 1.155.57 (its own review): the file has come — the button's own words back, and the next one asked for at once (a second within eight seconds of
+// the first, other filters picked meanwhile, was dropped without a word); one still being made (up to a minute) goes on saying so
+function expDone(a){if(a.dataset.wait)return;clearTimeout(a.expT);delete a.dataset.busy;const m=document.getElementById("exports");
+  if(!m.querySelector("a[data-busy]"))m.querySelector("summary").textContent="导出 ▾"}
 ["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
   if(a.dataset.busy||a.dataset.wait)return;a.dataset.wait="1";  // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
     const t=document.createElement("a");t.href=u;t.download=a.getAttribute("download");document.body.append(t);t.click();t.remove();setTimeout(()=>URL.revokeObjectURL(u),5000)}
   catch(err){delete a.dataset.busy;toast("导出失败："+(err.starting?"机器人刚重启，还在读记录，过几秒再点一次":err.message)+(err.busy&&Date.now()>=forceUntil?"\n（可以先点页面最上面的“强制刷新”，之后一分钟内导出不用等）":""));
-    if(err.busy)showForce()}finally{delete a.dataset.wait}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
+    if(err.busy)showForce()}finally{delete a.dataset.wait;expDone(a)}})});  // (1.155.50: the button the words point at — it stood there only after a read of the page's own had failed, or minutes-old figures)
 document.getElementById("unrechd").addEventListener("click",()=>{unrecOpen=!unrecOpen;try{localStorage.setItem("jrnunrec",unrecOpen?"1":"0")}catch(e){}
   document.getElementById("unrecbody").hidden=!unrecOpen;document.getElementById("foldunrec").textContent=unrecOpen?"收起":"展开"});
 document.getElementById("statshd").addEventListener("click",()=>{statsOpen=!statsOpen;try{localStorage.setItem("jrnstats",statsOpen?"1":"0")}catch(e){}
@@ -23201,7 +23205,7 @@ function tallyRender(j){const el=document.getElementById("tally"),c=j.counts||{}
   el.append(...tallyFollow(j),...tallyFills(j),...tallyStreaks(j));  // 1.144.0; 1.154.38: 预挂按前面连涨 / 连跌
   el.append($("p","small mut","数据：币安"+(j.source||"").replace("币安","")+"；"+(j.tie?"开始和结束完全一样才记平；"+tallyNear(j)+" 的照涨跌算，画浅色":"只有完全相同才记平")));
   document.getElementById("tallysum").textContent=j.name+" 涨 "+c.up+" · 跌 "+c.down+(c.flat?" · 平 "+c.flat:"")}
-async function tallyLoad(tries){tallyLoad.bad=false;const my=++tallySeq,el=document.getElementById("tally");if(!tries)el.replaceChildren($("p","small mut","读取中…"));
+async function tallyLoad(tries,quiet){tallyLoad.bad=false;const my=++tallySeq,el=document.getElementById("tally");if(!tries&&!quiet)el.replaceChildren($("p","small mut","读取中…"));
   const q=tallyRng?"&range="+tallyRng:"&from="+tallyFrom+"&to="+tallyTo;
   try{const j=await fetchTimed(base+"/journal.json?tally="+encodeURIComponent(tallyKey)+q,readJ);if(my!==tallySeq)return;  // (1.155.10: fetchTimed)
     const sel=document.getElementById("tcard");if(!sel.options.length)(j.cards||[]).forEach(c=>{const o=document.createElement("option");o.value=c.key;o.textContent=c.name;sel.append(o)});
@@ -23209,7 +23213,9 @@ async function tallyLoad(tries){tallyLoad.bad=false;const my=++tallySeq,el=docum
     sel.value=j.key;tallyKey=j.key;document.getElementById("tfrom").value=j.from;document.getElementById("tto").value=j.to;document.getElementById("tto").max=j.today;document.getElementById("tfrom").max=j.today;
     if(!j.ready){el.replaceChildren($("p","small mut",j.message||"读取中…"));if((tries||0)<40)setTimeout(()=>{if(my===tallySeq)tallyLoad((tries||0)+1)},1000);return}
     tallyRender(j)}
-  catch(e){if(my===tallySeq){tallyLoad.bad=true;el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
+  // (bad: worth another try at the page's next read — no key yet, the bot starting or out of reach. Any other failure stands till a tap: one that
+  // failed for good was asked for again at every read, 读取中… and 读取失败 in turns)
+  catch(e){if(my===tallySeq){tallyLoad.bad=!!(e.starting||e.busy||e.down)||/^HTTP (401|403|429)$/.test(e.message);el.replaceChildren($("p","small mut","读取失败："+(e.message||e)))}}}
 // 1.154.80 (周末数据): the weekend's windows on their own — against the weekdays of the same weeks, weekend by weekend, by level, by card
 // (where the money went: poDiag), by stretch of hours and by the hour, by how long before the start they filled; the model trader's beside them
 let wkOpen=false,wkSpan="4w",wkFrom="",wkTo="",wkSince="",wkScope="crypto",wkMode="preopen",wkModeSet=false,wkPickSat="",wkCardOpen="";const wkCache={},wkBusy=new Set();
@@ -23323,7 +23329,7 @@ document.addEventListener("click",e=>{const m=document.getElementById("exports")
 // few seconds), a second tap on it not sent meanwhile; "/" goes to the search; Esc closes the menu and an open box of dates, as a tap elsewhere does
 document.querySelectorAll("#exports .mlist a").forEach(a=>a.addEventListener("click",e=>{if(a.dataset.busy){e.preventDefault();return}
   a.dataset.busy="1";const m=document.getElementById("exports"),s=m.querySelector("summary");m.open=false;s.textContent="下载准备中…";
-  setTimeout(()=>{delete a.dataset.busy;s.textContent="导出 ▾"},8000)}));
+  clearTimeout(a.expT);a.expT=setTimeout(()=>expDone(a),8000)}));
 const CUSTS=["ccust","wkcust","tcustd"];
 document.addEventListener("click",e=>{CUSTS.forEach(id=>{const d=document.getElementById(id);if(d&&d.open&&!d.contains(e.target))d.open=false})});
 document.addEventListener("keydown",e=>{const a=document.activeElement,typing=a&&(a.tagName==="INPUT"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"||a.isContentEditable);
@@ -23633,6 +23639,7 @@ function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localSto
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
 let data=null,busy="",folded=false,detailOpen={},checksFolded=false;  // (busy: the name of the ordinary action in flight, 1.154.89)
+let busyOf=null,busyKey="";  // (1.155.57: ...what was sent, and the chip it was tapped on: tapOne)
 // 1.154.88: the settings a group at a time (setTab, remembered), or what a search finds (setQ); hints folded unless opened (one card's, or all)
 let setTab="",setQ="",hintsAll=false;const openHints=new Set();
 const qNorm=x=>String(x||"").toLowerCase().replace(/\s+/g,"");  // (1.155.29: a search without the spaces — "BTC 5分" finds "BTC 5 分钟")
@@ -23758,56 +23765,89 @@ const ACT_NAMES={pause:"暂停开新仓",resume:"恢复",stop:"紧急停止",tes
   set:"保存设置",preset:"套用搭配",reset:"清除全部设置",release:"释放额度"};
 function actName(b){return b.action==="cancel"?(b.id==="all"?"撤掉本策略挂单":b.id==="account"?"撤掉账户全部挂单":"撤单 #"+b.id):ACT_NAMES[b.action]||b.action}
 const pressed={b:null,at:0};  // (1.155.27, A4: the button last pressed — act marks it while its action runs)
-document.addEventListener("pointerdown",e=>{const b=e.target&&e.target.closest&&e.target.closest("button");if(b){pressed.b=b;pressed.at=Date.now()}},true);
+// 1.155.57 (its own review): a control held down while an answer or a read is drawn was drawn anew under the finger, and the browser gives such
+// a tap to no one — nothing sent, nothing said. The page waits for the click (letGo: 0.4 s after the finger is up, 1.5 s in all, at the most);
+// ``owed``: what is to be drawn then (1 the settings, 2 the page). ``spot``: what was touched last among the settings (spotMark)
+const spot={x:null,at:0};let down=false,downT=0,owed=0;
+function letGo(){clearTimeout(downT);if(!down)return;down=false;const n=owed;owed=0;
+  if(n&&data&&!(busyOf&&busyOf.action==="set")){if(n===2)render();else drawSet()}}  // (a save under way: its answer draws)
+function holdDraw(n){if(down)owed=Math.max(owed,n);return down}
+document.addEventListener("pointerdown",e=>{const t=e.target&&e.target.closest?e.target:null,b=t&&t.closest("button"),x=t&&t.closest("button,summary,select,input,textarea,label,a");
+  if(b){pressed.b=b;pressed.at=Date.now()}
+  if(!t||!t.closest(".dlg,#toast")){spot.x=x&&$("cards").contains(x)?x:null;spot.at=Date.now()}
+  if(x){down=true;clearTimeout(downT);downT=setTimeout(letGo,1500)}},true);
+document.addEventListener("pointerup",()=>{if(down){clearTimeout(downT);downT=setTimeout(letGo,400)}},true);
+document.addEventListener("pointercancel",letGo,true);
+document.addEventListener("click",()=>{if(down)setTimeout(letGo,0)},true);  // (after the click's own handlers)
 document.addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&document.activeElement&&document.activeElement.tagName==="BUTTON"){pressed.b=document.activeElement;pressed.at=Date.now()}},true);
-function canAct(name,urgent){
+// 1.155.57 (its own review): one chip or quick switch tapped. Twice by accident (a double tap: the second 0.2–0.45 s later, the first one
+// saved by then) undid itself: within half a second it is one tap. Tapped while a save is under way, it was refused, and the words went with
+// that save's answer a moment later: it waits its turn, and is carried out from the settings as they stand then (``run``, given its button) —
+// or named with the answer, when the save before it did not go through (act)
+const tapped={k:"",at:0},turns=[],missed=[];
+function twice(k){const t=Date.now(),yes=tapped.k===k&&t-tapped.at<500;tapped.k=k;tapped.at=t;return yes}
+function tapOne(k,name,b,run){if(twice(k))return;
+  if(!busyOf||busyOf.action!=="set")return run(b);
+  if(k===busyKey||turns.some(t=>t.k===k))return toast("“"+name+"”正在保存，等它返回","info");
+  const sig=focusSig(b);b.classList.add("doing");
+  turns.push({name,k,b,run:()=>{b.classList.remove("doing");run([...document.querySelectorAll("button")].find(y=>focusSig(y)===sig)||null)}});
+  toast("“"+name+"”排在后面：前一个保存完就轮到它","info")}
+function nextTurn(){while(turns.length&&!busy)turns.shift().run()}
+function canAct(name,urgent,more){  // (more: what to call it once the action under way has answered, when that is why it is refused)
   if(gone){toast("页面链接已失效：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false);return false}
   if(!data){toast("还没有读到账户状态：等页面读到数据再操作",false);return false}
   if(!key){toast("请先输入控制口令（输完按回车）",false);return false}
   if(keyBad){toast("口令被拒绝：请重新输入口令后按回车",false);return false}
   if(Date.now()<lockUntil){toast(lockMsg+"：还要等 "+Math.ceil((lockUntil-Date.now())/1000)+" 秒才能操作",false);return false}
   if(urgent){if(stopping){toast("紧急停止正在执行，等它返回（不会重复发送）","info");return false}return true}
-  if(busy){toast("正在执行“"+busy+"”，请稍候再"+name+"（紧急停止随时可用）","info");return false}
+  if(busy){toast("正在执行“"+busy+"”，请稍候再"+name+"（紧急停止随时可用）","info");if(!missed.includes(more||name))missed.push(more||name);return false}
   return true}
 async function askAct(body,q,o){o=o||{};if(!canAct(o.label||actName(body),o.urgent))return false;
   // 1.155.29 (an outside UX audit, 12-17): the button pressed for it taken before the question — by the time act looked, the question's own
   // 确定 was the last pressed (and gone from the page): 领取已结算, 撤单, 暂停 / 恢复, 切换模式 never showed that they ran
   if(!o.btn&&pressed.b&&Date.now()-pressed.at<1500&&document.contains(pressed.b))o.btn=pressed.b;
   if(q&&!await ask(q,o))return false;return act(body,o.urgent,o)}
-async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!canAct(name,urgent))return false;
-  if(urgent)stopping=true;else busy=name;
+async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
+  if(!canAct(name,urgent,o.label||(body.action==="set"?"改"+Object.keys(body.values||{}).slice(0,2).map(k=>settingOf(k).label).join("、"):"")))return false;
+  if(urgent)stopping=true;else{busy=name;busyOf=body;busyKey=o.k||""}
   const was=data.live||{},ms=SLOW.has(body.action)?ACT_MS.slow:ACT_MS.plain,ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),ms);
   // 1.155.27 (the seventh outside audit, A4): the button pressed for it says it runs (dimmed, "…") till the answer, and a slow one
   // (the chain's, the account's: up to 90 s) says so at once — it stood as it was, nothing said, and was pressed again. 急停 aside
   const btn=urgent?null:o.btn?(document.contains(o.btn)&&!o.btn.disabled?o.btn:null):pressed.b&&Date.now()-pressed.at<1500&&document.contains(pressed.b)&&!pressed.b.disabled?pressed.b:null;
   if(btn){btn.classList.add("doing");btn.setAttribute("aria-busy","true");btn.disabled=true}
   if(!urgent&&SLOW.has(body.action))toast("正在执行“"+name+"”……（最多等 "+ms/1000+" 秒；紧急停止随时可用）","info",true);
+  // 1.155.57 (its own review): what was tapped meanwhile and not carried out, named with the answer (``good``: those that wait have their turn)
+  const left=good=>{if(urgent)return"";const l=missed.splice(0);if(!good)turns.splice(0).forEach(t=>{t.b.classList.remove("doing");l.push(t.name)});return l.length?"\n“"+l.join("”、“")+"”没有执行：要的话再点一次":""};
   let ok=false,lost="",reload=false;
   try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null,t="";try{t=await r.text();j=JSON.parse(t)}catch(e){}
     if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
-      toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":""),false);showStale()}
-    else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false)}
-    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次",false);  // (1.155.48: turned away at the door — never sent again by itself)
+      toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":"")+left(false),false);showStale()}
+    else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接"+left(false),false)}
+    else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次"+left(false),false);  // (1.155.48: turned away at the door — never sent again by itself)
     else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&body.action==="set")took(body.values);if(ok&&o.onOk)o.onOk();if(ok&&body.action==="set")drawSet();
-      toast(j.message||("HTTP "+r.status),ok)}
+      toast((j.message||("HTTP "+r.status))+left(ok),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
-  finally{clearTimeout(timer);if(urgent)stopping=false;else busy="";if(btn){btn.classList.remove("doing");btn.removeAttribute("aria-busy");btn.disabled=false}}
+  finally{clearTimeout(timer);if(urgent)stopping=false;else{busy=busyKey="";busyOf=null}if(btn){btn.classList.remove("doing");btn.removeAttribute("aria-busy");btn.disabled=false}}
   actGen++;
-  if(lost){toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();
+  if(lost){const more=left(false);toast("“"+name+"”结果未知："+lost+"。正在只读核对状态，不会重发……","info",true);const fresh=await reread();
     // 1.155.10 (outside audits, 12-04: B P2-14): the state read shows the values saved — the draft goes as a saved one's does (it stayed 未保存 beside 已保存)
-    if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();renderSettings()}
-    toast(verify(body,name,fresh,was),false)}
-  else if(reload){load(true);
+    if(fresh&&body.action==="set"&&o.onOk&&setHeld(body.values)){o.onOk();drawSet()}
+    toast(verify(body,name,fresh,was)+more,false)}
+  else if(reload){if(!urgent)nextTurn();if(urgent||!busy)load(true);  // (one that waited is under way now: the read follows the last)
     // (1.155.57: a loss line raised lifts its stop at the bot's next look, within half a second: read once more after it — the page said 已停 for up to 20 s)
     if(ok&&Object.keys(body.values||{}).some(k=>k.endsWith("_LOSS_USD")))setTimeout(()=>{if(canPoll())load(true)},1200)}
   return ok}
 // 1.155.57 (an outside audit, 12-30: P2-01): the values a save was answered 已保存 for put into the page's data, and the settings drawn with them,
 // before the read that follows: until it came (a second on a phone) the next tap went by the values before, and a preset tapped back was taken
-// for the one in force. The read brings the server's own writing of them, and what follows from them
-function took(values){Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(s)s.value=v===null?backTo(s):String(v)})}
-function drawSet(){if(!data)return;const m=focusMark();renderSettings();renderQuick();renderPresets();focusBack(m)}
+// for the one in force. The read brings the server's own writing of them, and what follows from them. (Its own review: that it is saved with
+// them — 已保存 and 恢复环境变量 came with the read, a line that pushed the cards below down under the next tap; ``restored``: what stood
+// before the first save is the environment's; a card's own no longer goes by every card's: inforce)
+function took(values){const R=data?data.restored=data.restored||{}:{};Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(!s)return;
+  const t=v===null?backTo(s):String(v);if(v===null)delete R[k];else if(!s.saved&&!s.overridden&&!(k in R)&&t!==s.value)R[k]=s.value;
+  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env);if(v!==null&&t!==""&&t!=="0")delete s.inforce})}
+function drawSet(){if(!data||holdDraw(1))return;const m=focusMark(),sm=spotMark();renderSettings();renderQuick();renderPresets();spotBack(sm);focusBack(m)}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
   if(a!==""&&c!==""&&!isNaN(Number(a))&&!isNaN(Number(c)))return Number(a)===Number(c);
@@ -23866,13 +23906,23 @@ function focusSig(x){const set=x.parentElement&&x.parentElement.closest("[data-k
 function focusMark(){const a=document.activeElement;if(!a||a===document.body||!a.closest)return null;const box=a.closest("[id]");return box?{a,box:box.id,sig:focusSig(a)}:null}
 function focusBack(m,force){const a=document.activeElement;if(!m||(!force&&a&&a!==document.body))return;
   const box=$(m.box),x=m.a.isConnected?m.a:box?[...box.querySelectorAll(m.a.tagName)].find(y=>focusSig(y)===m.sig):null;if(x&&!x.disabled&&x!==a)x.focus({preventScroll:true})}
+// 1.155.57 (its own review): what was touched last among the settings (10 s) keeps its place on the screen when they are drawn anew. The first
+// card switched off writes the list out — 当前 all, then 28 names: 83 px more over the chips on a phone — and the next tap, aimed at a chip
+// where it had stood, hit another card's: that one was switched off. Its card, once it is not there any more
+function spotMark(){const x=spot.x;if(!x||Date.now()-spot.at>1e4||!$("cards").contains(x))return null;
+  const r=x.getBoundingClientRect(),c=x.closest(".set");if(r.bottom<=0||r.top>=innerHeight)return null;  // (scrolled away since)
+  return {tag:x.tagName,sig:focusSig(x),y:r.top,key:c?c.dataset.key:null,cy:c?c.getBoundingClientRect().top:0}}
+function spotBack(m){if(!m)return;const box=$("cards"),seen=y=>y&&y.getClientRects().length>0;
+  const x=box.contains(spot.x)?spot.x:[...box.querySelectorAll(m.tag)].find(y=>focusSig(y)===m.sig);if(x)spot.x=x;
+  const on=seen(x)?x:m.key===null?null:[...box.querySelectorAll(".set")].find(y=>y.dataset.key===m.key);if(!seen(on))return;
+  const d=on.getBoundingClientRect().top-(on===x?m.y:m.cy);if(Math.abs(d)>=1)scrollBy(0,d)}
 // 1.155.27 (the seventh outside audit): the poll draws the settings and the records again only when what they show changed — their own
 // parts of the answer (setSig, recSig: taken when they are drawn). Every 5 s every setting's card and every record's row (690 of them where
 // measured: 0.11–0.15 s) were built anew for the same figures; a click, a tab, a search draws them at once, as before
 let setSig="",recSig="";
 const setSigNow=()=>JSON.stringify([data.settings,data.card_lines,data.catalog,data.enabled,data.preopen&&data.preopen.card_day,data.own_groups]);
 const recSigNow=()=>JSON.stringify([data.records,data.records_older,data.records_cap,!!data.live,data.enabled]);
-function render(){const fm=focusMark();
+function render(){if(holdDraw(2))return;const fm=focusMark(),sm=spotMark();
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("safebar").textContent=data.safe||"";$("safebar").hidden=!data.safe;  // 1.155.44
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
@@ -23895,7 +23945,7 @@ function render(){const fm=focusMark();
   renderChecks();renderChecksFold();
   $("posbox").style.display=L?"":"none";$("errbox").style.display=L?"":"none";$("jpos").hidden=$("jerr").hidden=!L;
   if(L){renderPositions(L);$("errors").textContent=L.errors.length?L.errors.join("\n"):"无";renderTest(L.last_test||"")}else renderTest("")
-  focusBack(fm)}
+  spotBack(sm);focusBack(fm)}
 // 挂单检查: a market a row — a card a market on a narrow screen, each cell named (1.154.89, R03: the table was 720 px in a 582 px column)
 const CHECK_LABELS=["市场","公平价 · 买1 / 卖1","开盘","积分","挂单","吃单"];
 function renderChecks(){const cb=$("checks");cb.replaceChildren();
@@ -23977,18 +24027,29 @@ function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.
 // chip it was made on — lit: off, not lit: on (``lit``: as it was drawn) — and brings the list it started from (``was``), which the server
 // compares with its own (control_moved): one changed elsewhere meanwhile is not overwritten
 function listNow(key){const v=String(settingOf(key).value||"");return new Set(v?v.split(","):[])}
-function pick(drawn,v,lit){
+// the markets such a list is chosen from, as the settings stand: [a kind, its name, its markets] — all but those left out (SIM_SKIP), where it names those a mode is for
+function listed(spec){const mk={options:[],value:"",...settingOf("SIM_MARKETS")},kinds=selected(mk),skip=listNow("SIM_SKIP");
+  return mk.options.filter(([k])=>kinds.has(k)&&(!spec.kinds||spec.kinds.includes(k)))
+    .map(([k,name])=>[k,name,(data.catalog||[]).filter(x=>x.kind===k&&(spec.mode==="exclude"||!skip.has(String(x.key).toUpperCase())))])}
+function listedKeys(spec){return new Set(listed(spec).flatMap(([,,its])=>its.map(x=>String(x.key).toUpperCase())))}
+function pick(drawn,v,lit,b){
   if(drawn.key==="LIVE")return data.live?switchMode(v):act({action:"set",values:{LIVE:v}});
-  const s=settingOf(drawn.key);
+  const s=settingOf(drawn.key),multi=s.kind==="multi",k=s.key+"|"+v,run=x=>pickNow(s.key,v,lit,x,k);
+  if(!multi&&busyOf&&busyOf.values&&s.key in busyOf.values)lit=false;  // (another value of its being saved: back to the one still drawn lit)
+  if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){tapped.k=k;return run(b)}  // (asked first: never one that waits)
+  if(!b)return run();  // (not by a button)
+  tapOne(k,multi?b.textContent:s.label+"："+b.textContent,b,run)}
+function pickNow(key,v,lit,b,k){const s=settingOf(key);
   if(s.kind==="multi"){const sel=selected(s);if(lit!==sel.has(v)){renderSettings(true);return}  // (so already: only drawn anew)
     if(lit){if(sel.size===1&&!s.none)return toast("至少保留一个市场",false);sel.delete(v)}else sel.add(v);
     const keys=s.options.map(o=>o[0]).filter(k=>sel.has(k));
-    return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none},was:{[s.key]:s.value}})}
+    return act({action:"set",values:{[s.key]:keys.length===s.options.length?"all":keys.length?keys.join(","):s.none},was:{[s.key]:s.value}},false,{btn:b,k})}
+  if(lit&&v!==s.value){renderSettings(true);return}  // (1.155.57, its own review: drawn in force, changed elsewhere since — the old value was saved over the new one)
   // (1.155.27, the seventh outside audit B4: a draft typed, a preset picked — saved, the draft and its 未保存 stood beside it)
   const n=(drafts[s.key]||{}).n;
   // (1.155.29, an outside UX audit: the preset in force picked over a draft — nothing to save, and the draft stood with its 未保存: dropped)
   if(v===s.value){if(drafts[s.key]){delete drafts[s.key];renderSettings(true)}return}
-  const body={action:"set",values:{[s.key]:v}},o={onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
+  const body={action:"set",values:{[s.key]:v}},o={btn:b,k,onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
   // 1.155.45: 开盘前预挂's and 规则吃单's 开 started real orders at one tap: asked first. Off (and paper) at once, as before — nothing stands
   // before a stop; no question either where it starts nothing: no real trading here, or the safe mode (the server refuses, and says why)
   if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){const name="开启“"+s.label.split("（")[0]+"”";
@@ -24027,7 +24088,7 @@ function card(s){
   c.append(hintEl(s));
   const sel=selected(s),o=el("div","opts");
   (s.kind==="number"||s.kind==="text"?s.presets.map(v=>[v,v===""?(s.empty||"清空"):fmt(s,v)+(s.zero&&v==="0"?"（"+s.zero+"）":"")+capOf(s,v)]):s.options).forEach(([v,cap])=>{
-    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v,sel.has(v)));o.append(b)});
+    const b=el("button","opt"+(sel.has(v)?" sel":""),cap);b.dataset.v=v;b.disabled=!data.enabled;b.addEventListener("click",()=>pick(s,v,sel.has(v),b));o.append(b)});
   c.append(o);
   if(s.kind==="multi"&&s.none){const a=el("div","opts");  // 1.136.0: every card on or off in one click (none = no card, the mode stays on)
     const on=el("button","opt","一键全开");on.disabled=!data.enabled||s.value==="all";on.addEventListener("click",()=>act({action:"set",values:{[s.key]:"all"}}));
@@ -24037,29 +24098,29 @@ function card(s){
     a.append(on,off);c.append(a)}
   const spec=DETAIL[s.key];
   if(spec){const open=!!detailOpen[s.key];const val=((data.settings.find(x=>x.key===spec.key)||{}).value||"");const list=new Set(val?val.split(","):[]);
-    const mk=data.settings.find(x=>x.key==="SIM_MARKETS")||{options:[],value:""};const kinds=selected(mk);
-    const skipv=((data.settings.find(x=>x.key==="SIM_SKIP")||{}).value||"");const skip=new Set(skipv?skipv.split(","):[]);
     const d=el("div","detail");const count=spec.mode==="exclude"?"已排除 "+list.size+" 个":(list.size?"只做 "+list.size+" 个":"全部市场");
     const tg=el("button","lnk",(open?"收起详细选项":"展开详细选项")+"（按市场逐个选，"+count+"）");
     tg.addEventListener("click",()=>{detailOpen[s.key]=!open;try{localStorage.setItem("ctldetail",JSON.stringify(detailOpen))}catch(e){}renderSettings()});d.append(tg);
-    if(open){const save=next=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")},was:{[spec.key]:settingOf(spec.key).value}});  // (1.155.57: from the list as it stands, listNow)
-      const groups=mk.options.filter(([k])=>kinds.has(k)&&(!spec.kinds||spec.kinds.includes(k)));
-      const items=k=>(data.catalog||[]).filter(x=>x.kind===k&&(spec.mode==="exclude"||!skip.has(String(x.key).toUpperCase())));
-      const all=new Set(groups.flatMap(([k])=>items(k).map(x=>String(x.key).toUpperCase())));let any=false;
-      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";b.addEventListener("click",()=>{if(listNow(spec.key).size)save(new Set())});row.append(b);d.append(row)}
+    if(open){const save=(next,b,K)=>act({action:"set",values:{[spec.key]:[...next].sort().join(",")},was:{[spec.key]:settingOf(spec.key).value}},false,{btn:b,k:spec.key+"|"+K});  // (1.155.57: from the list as it stands, listNow)
+      const tap=(b,K,name,run)=>{b.dataset.k=K;b.addEventListener("click",()=>tapOne(spec.key+"|"+K,name,b,run))};
+      const all=listedKeys(spec);let any=false;
+      if(spec.mode==="include"){const row=el("div","opts");const b=el("button","opt"+(list.size?"":" sel"),"全部市场");b.disabled=!data.enabled;b.title="all";tap(b,"*","全部市场",x=>{if(listNow(spec.key).size)save(new Set(),x,"*")});row.append(b);d.append(row)}
       const ds=data.settings.find(x=>x.key===spec.key)||{};
       if(ds.overridden&&ds.env){const back=el("button","lnk","恢复环境变量（"+ds.env+"）");back.disabled=!data.enabled;back.addEventListener("click",()=>backAct(spec.key));d.append(back)}
-      groups.forEach(([k,name])=>{const its=items(k);if(!its.length)return;any=true;d.append(el("div","grp",name));const row=el("div","opts");
+      listed(spec).forEach(([k,name,its])=>{if(!its.length)return;any=true;d.append(el("div","grp",name));const row=el("div","opts");
         its.forEach(it=>{const K=String(it.key).toUpperCase();const on=spec.mode==="exclude"?!list.has(K):(!list.size||list.has(K));
           const b=el("button","opt"+(on?" sel":spec.mode==="exclude"?" off":""),it.name+(spec.mode==="exclude"&&!on?"（不做）":""));b.disabled=!data.enabled;b.title=it.key;
-          b.addEventListener("click",()=>{const next=listNow(spec.key);if(spec.mode==="exclude"){if(on)next.add(K);else next.delete(K);save(next);return}
-            const cur=next.size?next:new Set(all);if(on)cur.delete(K);else cur.add(K);
+          tap(b,K,it.name,x=>{const next=listNow(spec.key);if(spec.mode==="exclude"){if(on)next.add(K);else next.delete(K);save(next,x,K);return}
+            const every=listedKeys(spec),cur=next.size?next:new Set(every);if(on)cur.delete(K);else cur.add(K);
             if(!cur.size){toast("至少保留一个市场；不想用这个模式就把它关掉",false);return}
-            save([...all].every(x=>cur.has(x))?new Set():cur)});row.append(b)});d.append(row)});
+            save([...every].every(y=>cur.has(y))?new Set():cur,x,K)});row.append(b)});d.append(row)});
       const extra=[...list].filter(k=>!all.has(k)).sort();
       if(extra.length){d.append(el("div","grp",spec.mode==="exclude"?"已排除、当前没列出的（点一下恢复）":"已选、当前没列出的（点一下去掉）"));const row=el("div","opts");
         extra.forEach(K=>{const b=el("button","opt"+(spec.mode==="exclude"?" off":" sel"),K+(spec.mode==="exclude"?"（不做）":""));b.disabled=!data.enabled;
-          b.addEventListener("click",()=>{const next=listNow(spec.key);next.delete(K);save(next)});row.append(b)});d.append(row)}
+          tap(b,K,K,x=>{const next=listNow(spec.key);next.delete(K);
+            // (1.155.57, its own review: the last one taken off left the list empty — every market, where one was chosen)
+            if(spec.mode==="include"&&!next.size){toast("至少保留一个市场：要做全部市场就点“全部市场”，不想用这个模式就把它关掉",false);return}
+            save(next,x,K)});row.append(b)});d.append(row)}
       if(!any&&!extra.length)d.append(el("div","mut","所选类型下还没有可列出的市场（等卡片加载后再看）"))}
     c.append(d)}
   const cu=el("div","custom");
@@ -24082,7 +24143,7 @@ function card(s){
 // a row a card (data.card_lines: every card the mode can quote — the ones it quotes now listed, the rest folded below): its settled P&L
 // today (data.preopen.card_day), the line it is held to and whose, today's stop or how far it is from one, and its own line chosen from
 // a list (跟所有卡一样 / 不停这张卡 / a sum) or typed (自定义…), saved at once; cards ticked — or a group at a tap — set together
-let clPick=new Set(),clCustom=new Set(),clMore=false,clBulk={v:"0",t:""};try{clMore=localStorage.getItem("ctlclmore")==="1"}catch(e){}
+let clPick=new Set(),clCustom=new Set(),clMore=false,clKeep=false,clBulk={v:"0",t:""};try{clMore=localStorage.getItem("ctlclmore")==="1"}catch(e){}
 const CL_GROUPS=[["crypto","加密"],["us","美股"],["other","其他"]],CL_KEY="PREOPEN_CARD_MAX_DAILY_LOSS_USD";
 // 1.155.29 (an outside UX audit, 12-17): the note at the screen's bottom (cards ticked) not while the bar that sets them is on the screen —
 // the two said the same, one under the other
@@ -24101,12 +24162,14 @@ function cardLines(s){
   const mineOf=v=>v!=="off"&&Number(v)>0,lineOf=r=>{const v=own(r);return v==="off"?0:mineOf(v)?Number(v):gen};
   // (1.155.27, the seventh outside audit B1: the search box finds the rows by the card's name — every row stood there, the one asked
   // for often in the closed fold)
-  const q=qNorm(setQ),named=q?rows.filter(r=>qNorm(r.name).includes(q)):[],only=named.length?named:rows;
-  const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on);
+  // (1.155.57, its own review: a card ticked stays listed whatever is searched for next — the bulk set goes to every one ticked, and one
+  // ticked in the search before was set unseen)
+  const q=qNorm(setQ),named=q?rows.filter(r=>qNorm(r.name).includes(q)):[],only=named.length?rows.filter(r=>named.includes(r)||clPick.has(r.key)):rows;
+  const on=only.filter(r=>r.on),rest=only.filter(r=>!r.on),also=named.length?only.length-named.length:0,hits=(named.length?named:rows).filter(r=>r.on);
   const box=el("div","cl");box.id="cardlines";
   const head=el("div","cl-head");head.append(el("b","","按市场设置"));
-  const nOwn=on.filter(r=>mineOf(own(r))).length,nOff=on.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
-  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张，":"")+on.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
+  const nOwn=hits.filter(r=>mineOf(own(r))).length,nOff=hits.filter(r=>own(r)==="off").length,nStop=rows.filter(r=>stops[r.card]&&!stops[r.card].half).length,nHalf=rows.filter(r=>stops[r.card]&&stops[r.card].half===true).length;
+  head.append(el("span","mut",[(named.length?"搜到 "+named.length+" 张"+(also?"（勾着的另外 "+also+" 张也列着）":"")+"，":"")+hits.length+" 张在挂",nOwn?nOwn+" 张用自己的线":"",nOff?nOff+" 张不停":"",nStop?"今天已停 "+nStop+" 张":"",nHalf?"今天减半 "+nHalf+" 张":""].filter(Boolean).join(" · ")));
   box.append(head);
   box.append(el("div","cl-note","没单独设的卡用上面这条共用的线（"+(gen?cap(gen):"现在不设")+"）。"+(data.enabled?"每张卡可以选：跟所有卡、不停这张卡、一个金额，或“自定义…”自己填——选了马上生效；勾几张卡可以一起设。"
     :"输入控制口令后才能改。")));
@@ -24137,15 +24200,16 @@ function cardLines(s){
     ap.append(bs,bi,go);bk.append(ap);box.append(bk)}
   const list=el("div","cl-list");on.forEach(r=>list.append(row(r)));
   // (1.155.29, an outside UX audit: a search that found only cards not on said 预挂 had none on)
-  if(!on.length)list.append(el("div","cl-empty mut",named.length?"搜到的卡现在都没在挂：在下面“没在挂的卡”里，点亮之后才挂":"预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
+  if(!hits.length)list.prepend(el("div","cl-empty mut",named.length?"搜到的卡现在都没在挂：在下面“没在挂的卡”里，点亮之后才挂":"预挂现在一张卡都没开：上面“挂哪些卡”点亮以后，这里列出在挂的卡"));
   box.append(list);
   // (1.155.57, an outside audit, 12-30: P1-10: open while a card in it is ticked — one ticked in a search's list was folded away with the search
-  // emptied, still ticked, and the bulk set changed it unseen)
-  if(rest.length){const auto=!!named.length,held=rest.some(r=>clPick.has(r.key)),d=el("details","cl-more");d.open=clMore||auto||held;
+  // emptied, still ticked, and the bulk set changed it unseen. clKeep, its own review: one was ticked in it — the fold snapped shut with the
+  // last tick taken back, the row gone from under the finger: left open till it is closed by hand, or the page opened anew)
+  if(rest.length){const auto=!!named.length,held=rest.some(r=>clPick.has(r.key)),d=el("details","cl-more");d.open=clMore||auto||held||clKeep;
     // (1.155.29, an outside UX audit: the toggle the line above queues — open set, its event comes after this listener is in — is no one's
     // choice: it wrote the fold open for good, and a search for a card not on left it open on every visit after. Opened by a search, kept
     // as the owner left it)
-    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto||held))return;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
+    d.addEventListener("toggle",()=>{if(d.open===(clMore||auto||held||clKeep))return;clKeep=false;if(!auto){clMore=d.open;try{localStorage.setItem("ctlclmore",clMore?"1":"0")}catch(e){}}
       // (1.155.27, the seventh outside audit B1: a card ticked in the fold, the fold closed — "已勾 1 张", nothing ticked to see, and
       // the bulk set changed it: unticked with it — 1.155.57: every one, not the first alone)
       if(!d.open&&rest.filter(r=>clPick.delete(r.key)).length)renderSettings(true)});
@@ -24164,7 +24228,7 @@ function cardLines(s){
     const it=el("div","cl-row"+(st?(st.half?" half":" stop"):"")+(mine||v==="off"?" own":"")+(typing?" typing":"")+(data.enabled?" tick":""));it.dataset.key=r.key;
     const nm=el("label","cl-name");
     if(data.enabled){const cb=el("input");cb.type="checkbox";cb.dataset.part="pick";cb.checked=clPick.has(r.key);cb.setAttribute("aria-label","勾选 "+r.name);
-      cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);renderSettings(true);clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
+      cb.addEventListener("change",()=>{if(cb.checked)clPick.add(r.key);else clPick.delete(r.key);if(!r.on)clKeep=true;renderSettings(true);clFocus('#cardlines .cl-row[data-key="'+r.key+'"] input[data-part="pick"]')});nm.append(cb)}
     // (1.155.27, the seventh outside audit C: "英伟达 15 分 / 钟" on a phone — the window's length kept on one line)
     const nmt=el("span"),nmm=/^(.*\S)\s+(\d+\s*(?:分钟|小时))$/.exec(r.name);if(nmm)nmt.append(nmm[1]+" ",el("span","nw",nmm[2]));else nmt.textContent=r.name;
     nm.append(nmt);it.append(nm);
@@ -24281,7 +24345,7 @@ function ladderCard(t){
   ta.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();go.click()}});
   const btns=el("div","opts");btns.append(go,fill,wipe);c.append(ta,pv,btns);show();return c}
 function renderSettings(force){if(!data)return;
-  const box=$("cards"),a=document.activeElement;
+  const box=$("cards"),a=document.activeElement,sm=spotMark();
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
   $("adv").textContent=hintsAll?"收起全部说明":"展开全部说明";
   // 1.154.88: a tab a group (its cards, how many changed here), 已改 (every card changed here), 全部; a search over every card
@@ -24297,7 +24361,7 @@ function renderSettings(force){if(!data)return;
   // keyboard, opened and dismissed) froze every card's figures until a tap elsewhere
   // (1.155.29, an outside UX audit: force — the owner's own tap in the list. Safari, Telegram's browser on iOS keep a field focused through
   // a tap on a button or a box: 在挂的全部, a box ticked, changed what was picked, and nothing showed it)
-  if(!force&&a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS))return;
+  if(!force&&a&&box.contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"&&Date.now()-selAt<SEL_HOLD_MS)){spotBack(sm);return}
   setSig=setSigNow();box.replaceChildren();  // (drawn: the poll draws them again when this changes — held above, it was not, and it will)
   const q=qNorm(setQ),many=!!q||setTab==="已改"||setTab==="全部";
   const want=s=>q?qNorm(s.label+" "+s.hint+" "+s.key).includes(q)||s.key===CL_KEY&&(data.card_lines||[]).some(r=>qNorm(r.name).includes(q))  // (1.155.25: a card's name finds its row)
@@ -24312,12 +24376,12 @@ function renderSettings(force){if(!data)return;
     if(document.getElementById("lad-ALL")){const l=el("a","","一次填好整组档位 ↓");l.href="#lad-ALL";l.addEventListener("click",e=>{e.preventDefault();document.getElementById("lad-ALL").scrollIntoView({block:"start"})});j.append(" · ",l)}
     box.prepend(j)}
   else if(!n)box.append(el("div","mut",setTab==="已改"?"还没有在这里改过的设置（都按环境变量或默认值运行）。":"这一组没有设置。"));
-  clWatch()}
+  spotBack(sm);clWatch()}
 // 1.155.57 (an outside audit, 12-30: P2-01): a button tapped leaves the field typed in. Safari, and Telegram's browser on an iPhone, give a button
 // no focus: the field kept it, and the settings stay as drawn while one is typed in (renderSettings) — every chip, a stop's 已停 and the tabs
-// with them, till the keyboard was put away. What was typed is kept, not saved (drafts, ladderDrafts, clBulk)
+// with them, till the keyboard was put away. What was typed is kept, not saved (drafts, ladderDrafts, clBulk). (A list left with the focus the same)
 $("settings").addEventListener("click",e=>{const a=document.activeElement;
-  if(a&&a!==e.target&&$("cards").contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA")&&e.target.closest("button"))a.blur()},true);
+  if(a&&a!==e.target&&$("cards").contains(a)&&(a.tagName==="INPUT"&&a.type!=="checkbox"||a.tagName==="TEXTAREA"||a.tagName==="SELECT")&&e.target.closest("button"))a.blur()},true);
 $("gtabs").addEventListener("click",e=>{const b=e.target.closest(".gtab");if(!b)return;setTab=b.dataset.tab;setQ="";$("setq").value="";
   try{localStorage.setItem("ctlsettab",setTab)}catch(e){}renderSettings();if($("settings").getBoundingClientRect().top<0)$("settings").scrollIntoView({block:"start"})});
 $("setq").addEventListener("input",()=>{setQ=$("setq").value.trim();renderSettings()});
@@ -24472,22 +24536,26 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   document.documentElement.style.setProperty("--barh",b.offsetHeight+"px")}  // (1.154.88: the settings' tabs stick under the bar)
 // the quick switches: the few settings that are turned on and off most, one tap each, their value from the cards below
 const QUICK_DEFAULT={SIM_TAKER_AFTER_HOURS_CENTS:"15",SIM_MAKER_AFTER_HOURS_CENTS:"10",SIM_MAKER_DEEP_CENTS:"25",SIM_QUIET_MINUTES:"15",SIM_LATE_EDGE_CENTS:"30"};
-function quickChip(label,on,key,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;b.addEventListener("click",fn);return b}
+// (``by``: the settings a tap on it goes by. 1.155.57, its own review: one of them other than as drawn by the time it is carried out — a save it
+// waited for, or whose answer came with the finger on it — and it is drawn anew, with a word, not carried out from the values before)
+function quickChip(label,on,key,by,fn,warn){const b=el("button","opt sw "+(warn?"warn":on?"on":"off"),label+(on?" · 开":" · 关")+(warn?"（"+warn+"）":""));b.dataset.q=key;b.title=key;b.disabled=!data.enabled;
+  const of=()=>by.map(k=>String(settingOf(k).value||"")).join("|"),was=of();
+  b.addEventListener("click",()=>tapOne("quick|"+key,label,b,()=>{if(of()!==was){drawSet();toast("“"+label+"”刚刚变过，没有执行：看清现在的状态，再点一次","info");return}fn()}));return b}
 function renderQuick(){const q=$("quickbtns");q.replaceChildren();if(!data||!data.settings)return;const v={};data.settings.forEach(s=>v[s.key]=s.value);
   const ways=v.SIM_WAYS||"taker";
   const setWays=(taker,maker)=>{if(!taker&&!maker){toast("吃单和挂单至少保留一种",false);return}act({action:"set",values:{SIM_WAYS:taker&&maker?"both":taker?"taker":"maker"}})};
-  q.append(quickChip("吃单",ways!=="maker","SIM_WAYS:taker",()=>setWays(ways==="maker",ways!=="taker")));
-  q.append(quickChip("挂单",ways!=="taker","SIM_WAYS:maker",()=>setWays(ways!=="maker",ways==="taker")));
+  q.append(quickChip("吃单",ways!=="maker","SIM_WAYS:taker",["SIM_WAYS"],()=>setWays(ways==="maker",ways!=="taker")));
+  q.append(quickChip("挂单",ways!=="taker","SIM_WAYS:maker",["SIM_WAYS"],()=>setWays(ways!=="maker",ways==="taker")));
   [["SIM_TAKER_SESSION","只在开盘时段吃单"],["SIM_MAKER_SESSION","只在开盘时段挂单"],["SIM_MAKER_POINTS","只挂积分已激活的"]].forEach(([k,lab])=>{
-    const on=v[k]==="on";q.append(quickChip(lab,on,k,()=>act({action:"set",values:{[k]:on?"off":"on"}})))});
+    const on=v[k]==="on";q.append(quickChip(lab,on,k,[k],()=>act({action:"set",values:{[k]:on?"off":"on"}})))});
   [["SIM_TAKER_AFTER_HOURS_CENTS","盘后吃单","¢"],["SIM_MAKER_AFTER_HOURS_CENTS","盘后挂单","¢"],["SIM_MAKER_DEEP_CENTS","低价挂单","¢"],["SIM_LATE_EDGE_CENTS","收盘前门槛","¢"],["SIM_QUIET_MINUTES","结束前不交易","分钟"]].forEach(([k,lab,unit])=>{
     const on=!!v[k]&&v[k]!=="0";let last="";try{last=localStorage.getItem("ctlq_"+k)||""}catch(e){}
     const needsMaker=MAKER_MODES.has(k)&&ways==="taker",needsTaker=k==="SIM_TAKER_AFTER_HOURS_CENTS"&&ways==="maker";  // a mode of a way that is off: say so, turning it on turns the way on too
     const noTime=k==="SIM_LATE_EDGE_CENTS"&&v.SIM_LATE_MINUTES==="0";  // 1.155.57 (an outside audit, 12-30: P2-15): its minutes set to 0 — off all the same, and it said 开
-    q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
+    q.append(quickChip(on?lab+" "+v[k]+unit:lab,on,k,[k,"SIM_WAYS","SIM_LATE_MINUTES"],()=>{if(on){try{localStorage.setItem("ctlq_"+k,v[k])}catch(e){}act({action:"set",values:{[k]:"0"}})}
       else act({action:"set",values:{[k]:last||QUICK_DEFAULT[k],...(needsMaker||needsTaker?{SIM_WAYS:"both"}:{}),...(noTime?{SIM_LATE_MINUTES:"60"}:{})}})},on&&needsMaker?"挂单没开，不生效":on&&needsTaker?"吃单没开，不生效":on&&noTime?"分钟数是 0，不生效":""));
     if(k==="SIM_MAKER_DEEP_CENTS"){const o=v.SIM_MAKER_DEEP_ONLY==="on";  // only the deep-bid orders: turning it on turns the mode (and 挂单) on too
-      q.append(quickChip("只挂低价挂单",o,"SIM_MAKER_DEEP_ONLY",()=>act({action:"set",values:{SIM_MAKER_DEEP_ONLY:o?"off":"on",...(!o&&!on?{SIM_MAKER_DEEP_CENTS:last||QUICK_DEFAULT[k]}:{}),...(!o&&ways==="taker"?{SIM_WAYS:"both"}:{})}}),
+      q.append(quickChip("只挂低价挂单",o,"SIM_MAKER_DEEP_ONLY",["SIM_MAKER_DEEP_ONLY",k,"SIM_WAYS"],()=>act({action:"set",values:{SIM_MAKER_DEEP_ONLY:o?"off":"on",...(!o&&!on?{SIM_MAKER_DEEP_CENTS:last||QUICK_DEFAULT[k]}:{}),...(!o&&ways==="taker"?{SIM_WAYS:"both"}:{})}}),
         o&&!on?"低价挂单没开，不生效":o&&ways==="taker"?"挂单没开，不生效":""))}})}
 function renderPresets(){const box=$("presetbtns");box.replaceChildren();if(!data||!data.presets)return;const v={},lab={};(data.settings||[]).forEach(s=>{v[s.key]=s.value;lab[s.key]=s.label});
   let current="";data.presets.forEach(p=>{const keys=Object.keys(p.values),match=keys.every(k=>(v[k]||"")===(p.values[k]||""));if(match)current=p.label;

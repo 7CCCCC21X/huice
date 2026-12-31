@@ -170,7 +170,7 @@ async def run():
     # 1.77.0: the stop is never held back by another request — 1.154.89 (an outside audit, 11-29: C02): counted on its own (stopping), and
     # an ordinary action that cannot go now is said before any question (canAct), never dropped without a word
     page = body.decode()
-    assert 'act({action:"stop"},true)' in page and "async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);if(!canAct(name,urgent))return false" in page
+    assert 'act({action:"stop"},true)' in page and "async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);\n  if(!canAct(name,urgent," in page
     assert 'if(urgent){if(stopping){' in page and page.index('if(urgent){if(stopping){') < page.index('if(busy){toast("正在执行“"+busy+"”'), "the stop is never held back by another request"
     assert s["SIM_SKIP"]["kind"] == "detail" and s["SIM_SKIP"]["value"] == ",".join(sorted(m.DEFAULT_SIM_SKIP)) and s["SIM_SKIP"]["group"] == "策略"
     assert isinstance(data["catalog"], list) and all({"kind", "key", "name", "skipped"} <= set(r) for r in data["catalog"]) and "展开详细选项" in body.decode()

@@ -10,6 +10,11 @@
 - 收盘前门槛 said 开 with its minutes set to 0 (P2-15), which leaves nothing of it.
 - A card's line raised: the page went on saying 已停 for up to 20 s after the stop was lifted.
 
+And what an independent review of the version found in the same places (the_hand): the first card switched off pushed the chips below down under the
+next tap, and another card's was hit; a tap too many undid the first; a chip tapped while a save was under way, or pressed across its answer, was
+lost, often without a word; a preset changed elsewhere was saved over; a card ticked in one search was set unseen in the next; the last market of a
+list taken off left every market.
+
 Offline. The page's part runs in Chromium when Playwright is there.
 
 Run: python tests/test_page_taps.py
@@ -146,8 +151,9 @@ async def the_page() -> None:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
 
-            async def opened(safari: bool = False, tab: str = "预挂", slow: float = 0.0):
-                """A phone's page, its requests to save collected; ``slow``: each read after the first answered so many seconds later."""
+            async def opened(safari: bool = False, tab: str = "预挂", slow: float = 0.0, gate: asyncio.Event | None = None):
+                """A phone's page, its requests to save collected; ``slow``: each read after the first answered so many seconds later;
+                ``gate``: what is sent to be done reaches the bot once it is open."""
                 web.cache.clear()
                 ctx = await browser.new_context(viewport={"width": 390, "height": 844})
                 page, sent, reads = await ctx.new_page(), [], []
@@ -163,6 +169,16 @@ async def the_page() -> None:
                         pass  # (the page closed meanwhile)
                 if slow:
                     await page.route(lambda u: "control.json" in u, lambda route: asyncio.create_task(late(route)))
+
+                async def held(route) -> None:
+                    if route.request.method == "POST":
+                        await gate.wait()
+                    try:
+                        await route.continue_()
+                    except Exception:
+                        pass
+                if gate is not None:
+                    await page.route(lambda u: u.endswith("/control"), lambda route: asyncio.create_task(held(route)))
                 await page.add_init_script((SAFARI if safari else "") + f"sessionStorage.setItem('ctlkey','{KEY}');localStorage.setItem('ctlsettab','{tab}')")
                 await page.goto(url)
                 await page.wait_for_selector("#cards .set", timeout=20000)
@@ -176,9 +192,15 @@ async def the_page() -> None:
                 await page.evaluate("load(true)")
                 await idle(page)
 
+            last: dict = {}
+
             async def tap(page, sent, where) -> None:
-                """A tap that saves, up to its answer (the read that follows it still under way)."""
-                n = len(sent)
+                """A tap that saves, up to its answer (the read that follows it still under way). The same button again: on purpose, so
+                more than half a second after the tap before (sooner they are one: the_hand)."""
+                n, since = len(sent), time.monotonic() - last.get("at", 0.0)
+                if last.get("where") == where and since < 0.55:
+                    await asyncio.sleep(0.55 - since)
+                last.update(where=where, at=time.monotonic())
                 await page.click(where)
 
                 async def gone() -> bool:
@@ -206,13 +228,13 @@ async def the_page() -> None:
                 await ctx.close()
                 # ...and the read after the save slow to come: what the save was answered for stands at once
                 bot.control_set({"PREOPEN_MARKETS": CARDS, "SIM_EDGE_CENTS": "15"})
-                ctx, page, sent = await opened(slow=2.0)
+                ctx, page, sent = await opened(slow=4.0)
                 began = time.monotonic()
                 await tap(page, sent, chip("PREOPEN_MARKETS", "eth"))
                 await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))
                 assert not await page.eval_on_selector(chip("PREOPEN_MARKETS", "bnb"), "e => e.classList.contains('sel')")
                 await tap(page, sent, chip("PREOPEN_MARKETS", "bnb"))  # (on again: the chip as it is drawn says what the tap means)
-                assert time.monotonic() - began < 2.0, "all three before the first read came back"
+                assert time.monotonic() - began < 4.0, "all three before the first read came back"
                 assert [x["values"]["PREOPEN_MARKETS"] for x in sent] == ["btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h", "btc,bnb,btc5,eth5,btc1h"], sent
                 assert [x["was"]["PREOPEN_MARKETS"] for x in sent] == [CARDS, "btc,bnb,btc5,eth5,btc1h", "btc,btc5,eth5,btc1h"], sent
                 assert value("PREOPEN_MARKETS") == "btc,bnb,btc5,eth5,btc1h"
@@ -383,6 +405,8 @@ async def the_page() -> None:
                 assert time.monotonic() - saved < 3.5, "read once more a second after the save, not at the poll after next"
                 assert await page.text_content(row + " .cl-line b") == "$5,000"
                 await ctx.close()
+
+                await the_hand(bot, opened, chip, idle, again, tap, value)
                 assert not errors, errors
             finally:
                 await browser.close()
@@ -390,6 +414,214 @@ async def the_page() -> None:
                 ctl.ledger.close()
                 bot.store.close()
     print("page ok")
+
+
+async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
+    """What a hand does on a phone, and what an independent review of 1.155.57 found of it."""
+    M, EDGE, POINTS = "PREOPEN_MARKETS", "SIM_EDGE_CENTS", "SIM_MAKER_POINTS"
+    quick = lambda key: f'#quickbtns button[data-q="{key}"]'
+    lit = lambda page, where: page.eval_on_selector(where, "e => e.classList.contains('sel')")
+    said = lambda page: page.evaluate("document.getElementById('toast').hidden ? '' : document.querySelector('#toast .msg').textContent")
+    spot = lambda page, where: page.eval_on_selector(where, "e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] }")
+    # a click so many ms after the tap before it, on whatever is drawn there by now
+    after = lambda page, where, ms: page.evaluate("([sel, ms]) => { tapped.at = Date.now() - ms; document.querySelector(sel).click() }", [where, ms])
+
+    def saves(sent: list, n: int, done):
+        """So many asked for since, and the last of them answered."""
+        async def test() -> bool:
+            return len(sent) >= n and await done()
+        return cl.until(test)
+
+    # --- the first card off writes the list out (当前 all, then 28 names): what was touched keeps its place, and the next tap finds its chip
+    bot.control_set({M: "all"})
+    ctx, page, sent = await opened(slow=1.2)
+    await page.eval_on_selector(chip(M, "eth"), "e => e.scrollIntoView({block: 'center'})")
+    tall = lambda: page.eval_on_selector(f'#cards .set[data-key="{M}"]', "e => e.offsetHeight")
+    aim, was = await spot(page, chip(M, "sndk")), await tall()
+    await tap(page, sent, chip(M, "eth"))
+    assert await tall() > was + 30, "the list written out over the chips"
+    assert abs((await spot(page, chip(M, "sndk")))[1] - aim[1]) < 2, "before the read that follows"
+    await page.mouse.click(*aim)
+    await saves(sent, 2, lambda: page.evaluate("!busy"))
+    off = {o[0] for o in m.CONTROL_FORMS[M]["options"]} - set(value(M).split(","))
+    assert off == {"eth", "sndk"}, off
+    await idle(page)  # (the read)
+    assert abs((await spot(page, chip(M, "sndk")))[1] - aim[1]) < 2 and not await lit(page, chip(M, "sndk"))
+    # ...left alone for a while, or scrolled away, nothing is moved
+    await page.evaluate("scrollTo(0, 0); spot.at = Date.now()")
+    bot.control_set({M: "all"})
+    await again(page)
+    assert await page.evaluate("scrollY") == 0 and await lit(page, chip(M, "eth"))
+    await ctx.close()
+
+    # --- one tap too many (0.2–0.45 s after the first, saved by then): one tap; half a second and more: another
+    bot.control_set({M: CARDS, "SIM_SKIP": "", POINTS: "off"})
+    bot.sim_catalog = lambda now_ms: [{"key": k, "name": k, "kind": "close"} for k in ("HSI", "SSE", "KOSPI")]
+    ctx, page, sent = await opened()
+    market = lambda k: f'#cards .set[data-key="SIM_MARKETS"] .detail button.opt[title="{k}"]'
+    for where, key, first, back in ((chip(M, "eth"), M, "btc,bnb,btc5,eth5,btc1h", CARDS), (market("HSI"), "SIM_SKIP", "HSI", ""), (quick(POINTS), POINTS, "on", "off")):
+        if key == "SIM_SKIP":
+            await page.evaluate("setTab='策略';detailOpen={SIM_MARKETS:true};renderSettings(true)")
+        n = len(sent)
+        await tap(page, sent, where)
+        assert value(key) == first, (key, value(key))
+        await after(page, where, 300)
+        await asyncio.sleep(0.25)
+        assert len(sent) == n + 1 and value(key) == first, "a tap too many"
+        await after(page, where, 600)
+        await saves(sent, n + 2, lambda: page.evaluate("!busy"))
+        assert value(key) == back, (key, value(key))
+    await ctx.close()
+
+    # --- tapped while a save is under way: it waits its turn, and is saved from the settings as they stand then
+    gate = asyncio.Event()
+    bot.control_set({M: CARDS, "SIM_WAYS": "taker"})
+    ctx, page, sent = await opened(gate=gate)
+    doing = lambda where: page.eval_on_selector(where, "e => e.classList.contains('doing')")
+    await page.click(chip(M, "eth"))
+    await page.click(chip(M, "bnb"))
+    assert (await said(page)).startswith("“BNB”排在后面") and await doing(chip(M, "bnb")), await said(page)
+    await page.click(quick(POINTS))
+    await page.click(chip(M, "bnb"))
+    assert await said(page) == "“BNB”正在保存，等它返回" and len(sent) == 1, (await said(page), sent)
+    gate.set()
+    await saves(sent, 3, lambda: page.evaluate("!busy&&!turns.length"))
+    assert [x["values"] for x in sent] == [{M: "btc,bnb,btc5,eth5,btc1h"}, {M: "btc,btc5,eth5,btc1h"}, {POINTS: "on"}], sent
+    assert value(M) == "btc,btc5,eth5,btc1h" and value(POINTS) == "on"
+    await idle(page)
+    assert not await doing(chip(M, "bnb")) and not await lit(page, chip(M, "bnb"))
+    # ...a quick switch whose setting the save before it changed: drawn anew, with a word — not carried out from what it said before
+    gate.clear()
+    await page.click(quick("SIM_WAYS:maker"))
+    await page.click(quick("SIM_WAYS:taker"))  # (drawn 吃单 · 开, the only one: 至少保留一种 — both are on by its turn)
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy&&!turns.length&&document.querySelector('#toast .msg').textContent.startsWith('“吃单”刚刚变过，没有执行')"))
+    assert len(sent) == 4 and value("SIM_WAYS") == "both", sent[3:]
+    await idle(page)
+    # ...the save before it not done (changed elsewhere meanwhile): those that waited are named, and not carried out
+    gate.clear()
+    await page.click(chip(M, "btc5"))
+    await page.click(chip(M, "eth5"))
+    await page.click(chip(M, "btc1h"))
+    bot.control_set({M: "btc,btc5,eth5,btc1h,xau"})
+    five = value(M)
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy&&!turns.length"))
+    words = await said(page)
+    assert words.startswith("没有执行：“预挂哪几张卡”刚在别处改过") and words.endswith("\n“ETH 5分”、“BTC 小时”没有执行：要的话再点一次"), words
+    await idle(page)
+    assert len(sent) == 5 and value(M) == five and await lit(page, chip(M, "xau")), sent[4:]
+    # ...another action than a save under way: refused with a word, and named again with its answer, which takes the words away
+    gate.clear()
+    await page.evaluate("void act({action:'pause'})")
+    await page.click(chip(M, "xau"))
+    assert (await said(page)).startswith("正在执行“"), await said(page)
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy"))
+    assert (await said(page)).endswith("\n“改预挂哪几张卡”没有执行：要的话再点一次") and value(M) == five, await said(page)
+    await idle(page)
+
+    # --- pressed before an answer came and let go after it: carried out — the chip was drawn anew under the finger, and no one got the tap
+    gate.clear()
+    await page.evaluate("setTab='预挂';renderSettings(true)")
+    await page.click(chip(M, "btc"))
+    n = len(sent)
+    await page.mouse.move(*await spot(page, chip(M, "xau")))
+    await page.mouse.down()
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy&&owed>0"))
+    assert await lit(page, chip(M, "btc")), "drawn once the finger is up"
+    await page.mouse.up()
+    await saves(sent, n + 1, lambda: page.evaluate("!busy&&!down"))
+    assert value(M) == "btc5,eth5,btc1h", value(M)
+    await cl.until(lambda: page.eval_on_selector(chip(M, "btc"), "e => !e.classList.contains('sel')"))
+    # ...the same across a read that found something changed; held on, the page is drawn all the same (1.5 s)
+    await idle(page)
+    await page.mouse.move(*await spot(page, chip(M, "btc5")))
+    await page.mouse.down()
+    bot.control_set({M: "btc5,eth5,btc1h,eth"})
+    await again(page)
+    assert await page.evaluate("owed") == 2 and not await lit(page, chip(M, "eth"))
+    await cl.until(lambda: page.eval_on_selector(chip(M, "eth"), "e => e.classList.contains('sel')"), 5)
+    await page.mouse.move(1, 1)
+    await page.mouse.up()
+    await ctx.close()
+
+    # --- drawn before a change elsewhere (a number being typed): a preset lit then is only drawn anew, not saved over the new value
+    bot.control_set({M: CARDS, EDGE: "15"})
+    ctx, page, sent = await opened(tab="策略")
+    await page.fill('#cards input[data-key="SIM_QUIET_MINUTES"]', "77")
+    bot.control_set({EDGE: "20"})
+    await again(page)
+    assert await lit(page, chip(EDGE, "15"))
+    await page.click(chip(EDGE, "15"))
+    await cl.until(lambda: page.eval_on_selector(chip(EDGE, "20"), "e => e.classList.contains('sel')"))
+    assert not sent and value(EDGE) == "20", sent
+    assert await page.input_value('#cards input[data-key="SIM_QUIET_MINUTES"]') == "77", "what was typed is kept"
+    await ctx.close()
+
+    # --- the last market of a list taken off: it stood for every market, where one had been chosen
+    bot.control_set({"SIM_MAKER_DEEP_CENTS": "25"})
+    for only, skip in (("OLD1", ""), ("KOSPI", "KOSPI"), ("HSI", "")):  # not listed any more; listed under those left out; an ordinary one
+        assert bot.control_set({"SIM_MAKER_DEEP_MARKETS": only, "SIM_SKIP": skip})["ok"]
+        ctx, page, sent = await opened(tab="策略")
+        await page.evaluate("detailOpen={SIM_MAKER_DEEP_CENTS:true};renderSettings(true)")
+        await page.click(f'#cards .set[data-key="SIM_MAKER_DEEP_CENTS"] .detail .opts button.opt >> text="{only}"')
+        assert (await said(page)).startswith("至少保留一个市场"), await said(page)
+        assert not sent and value("SIM_MAKER_DEEP_MARKETS") == only, sent
+        await ctx.close()
+
+    # --- cards ticked in one search are listed in the next (the bulk set goes to every one ticked); the fold stays open once one was ticked in it
+    bot.control_set({M: "btc,btc5"})
+    ctx, page, sent = await opened(safari=True)
+    names = lambda: page.eval_on_selector_all("#cardlines .cl-row", "els => els.filter(e => e.offsetParent).map(e => e.dataset.key)")
+    box = lambda key: f'#cardlines .cl-row[data-key="{LINE(key)}"] input[data-part=pick]'
+    await page.fill("#setq", "ETH")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===4"))
+    await page.click(box("ETH15"))
+    await page.fill("#setq", "BNB")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===5"))
+    assert LINE("ETH15") in await names(), await names()
+    assert "搜到 4 张（勾着的另外 1 张也列着）" in await page.text_content("#cardlines .cl-head"), await page.text_content("#cardlines .cl-head")
+    await page.fill("#setq", "")
+    await cl.until(lambda: page.evaluate("document.querySelectorAll('#cardlines .cl-row').length===29"))
+    y = (await spot(page, box("ETH15")))[1]
+    await page.click(box("ETH15"))  # the last tick taken back: the row stays where it is
+    y2 = (await spot(page, box("ETH15")))[1]
+    assert await page.evaluate("clPick.size===0&&document.querySelector('#cardlines .cl-more').open") and 0 < y2 < 844, (y, y2)
+    # a list left with the focus (a button tapped on an iPhone takes none): the settings are drawn all the same
+    await page.focus("#cardlines select[data-part=sel]")
+    await page.evaluate("selAt = Date.now()")
+    await tap(page, sent, chip(M, "btc"))
+    assert not await lit(page, chip(M, "btc")) and value(M) == "btc5"
+    await ctx.close()
+
+    # --- saved: 已保存 and 恢复环境变量 stand with the answer, nothing moves with the read — and what 恢复环境变量 goes back to is known at once
+    bot.control_set({EDGE: None, "PREOPEN_15M": None})
+    gate = asyncio.Event()
+    gate.set()
+    ctx, page, sent = await opened(tab="策略", slow=1.5, gate=gate)
+    new = next(v for v in await page.eval_on_selector_all(f'#cards .set[data-key="{EDGE}"] .opts button.opt:not(.sel)', "els => els.map(e => e.dataset.v)"))
+    now_is = lambda key: page.evaluate("k => { const c = document.querySelector('#cards .set[data-key=\"' + k + '\"]'), b = c.querySelector('.custom button.lnk');"
+                                       " return [c.querySelector('.now .badge').textContent, b ? b.textContent : '', c.offsetHeight] }", key)
+    await tap(page, sent, chip(EDGE, new))
+    first = await now_is(EDGE)
+    assert first[:2] == ["已保存", "恢复环境变量"] and await page.evaluate("loading"), first
+    await idle(page)
+    assert await now_is(EDGE) == first, (first, await now_is(EDGE))
+    await page.evaluate("setTab='预挂';renderSettings(true)")
+    gate.clear()
+    await page.click(chip("PREOPEN_15M", "off"))
+    gate.set()
+    await cl.until(lambda: page.evaluate("!busy"))
+    assert value("PREOPEN_15M") == "off" and await page.evaluate("loading")
+    n = len(sent)
+    await page.click('#cards .set[data-key="PREOPEN_15M"] .custom button.lnk')  # on again with the environment's: asked first
+    await page.wait_for_selector(".dlg", timeout=3000)
+    assert "恢复环境变量" in await page.text_content(".dlg") and len(sent) == n, await page.text_content(".dlg")
+    await ctx.close()
+    bot.control_set({"PREOPEN_15M": None, EDGE: None, M: CARDS})
+    print("hand ok")
 
 
 async def main() -> None:

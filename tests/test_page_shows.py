@@ -319,10 +319,30 @@ async def the_tally(opened, quiet) -> None:
     await until(lambda: page.evaluate("(tallyLast||{}).from==='2026-12-07'"), why=await tally())
     await page.click("#tallybody .tq[data-r=yesterday]")
     assert await lit() == ["昨天"], await lit()
-    # folded, a failed one is left alone till it is opened
-    await page.route(lambda u: "tally=" in u, lambda route: route.fulfill(status=500, body="down"))
+    # one refused for want of the key is asked for again with the page's next read — in quiet: what stands stays till the answer is here; one that
+    # failed for good stands till a tap (it was asked for again with every read, 读取中… and 读取失败 in turns)
+    answer = {"status": 403}
+    await page.route(lambda u: "tally=" in u, lambda route: route.fulfill(status=answer["status"], content_type="application/json", body="{}"))
     await page.click("#tallybody .tq[data-r=today]")
     await until(lambda: page.evaluate("document.getElementById('tally').textContent.startsWith('读取失败')"))
+    await page.evaluate("() => { const t = document.getElementById('tally'); window.words = []; new MutationObserver(() => words.push(t.textContent)).observe(t, {childList: true}) }")
+    for status, n in ((403, 1), (500, 2), (500, 2)):
+        answer["status"] = status
+        if n == 1:
+            asked.clear()
+        await page.evaluate("load()")
+        await quiet(page)
+        await asyncio.sleep(0.2)
+        assert len(asked) == n, (status, asked)
+    words = await page.evaluate("words")
+    assert words == ["读取失败：HTTP 403", "读取失败：HTTP 500"], words
+    await page.click("#tallybody .tq[data-r=today]")
+    await until(lambda: page.evaluate("words.length===4"))
+    assert (await page.evaluate("words"))[2:] == ["读取中…", "读取失败：HTTP 500"] and len(asked) == 3, await page.evaluate("words")
+    # folded, a failed one is left alone till it is opened
+    answer["status"] = 403
+    await page.click("#tallybody .tq[data-r=today]")
+    await until(lambda: page.evaluate("words.length===6"))
     await page.click("#tallyhd")
     asked.clear()
     await page.evaluate("load()")
@@ -360,19 +380,20 @@ async def the_exports(opened) -> None:
     await until(came, why="the file")
     await asyncio.sleep(0.3)
     assert len(asked) == len(files) == 1, (asked, files)
-    await tap()  # (下载准备中 still said, its file just come: a tap too many)
-    await asyncio.sleep(0.7)
-    assert len(asked) == len(files) == 1, (asked, files)
-    # the eight seconds of 下载准备中 over before the file is there: still the one
-    await page.evaluate("delete document.getElementById('mcsv').dataset.busy")
+    # its file come: the button says 导出 again, and the next one (other filters picked meanwhile) is asked for at once
+    word = lambda: page.text_content("#exports summary")
+    assert await word() == "导出 ▾", await word()
     await tap()
-    await page.evaluate("delete document.getElementById('mcsv').dataset.busy")
+    assert len(asked) == 2 and await word() == "下载准备中…", (asked, await word())
+    # the eight seconds of 下载准备中 over before the file is there: still the one, and still said
+    await page.evaluate("expDone(document.getElementById('mcsv'))")
+    assert await word() == "下载准备中…", await word()
     await tap()
-    await asyncio.sleep(0.8)
-    assert len(asked) == 2 and len(files) == 2, (asked, files)
+    await until(lambda: asyncio.sleep(0, len(files) == 2), why="the second file")
+    await asyncio.sleep(0.3)
+    assert len(asked) == 2 and len(files) == 2 and await word() == "导出 ▾", (asked, files, await word())
     # refused: the words say to tap again — it is asked for
     answer["status"] = 500
-    await page.evaluate("delete document.getElementById('mcsv').dataset.busy")
     await tap()
     await until(lambda: page.evaluate("!!document.getElementById('jtoast')&&document.getElementById('jtoast').textContent.includes('导出失败')"))
     answer["status"] = 200
