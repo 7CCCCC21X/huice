@@ -10,7 +10,8 @@ to the next (Ledger.sheet, touch). A figure kept a moment too long would be a wr
   * a build made in slices stands for the records as they were listed, and one that ends late does not put its sums over a newer build's;
   * records that are no ledger's (a test's, an export's) are summed for the call;
   * outside a build the sums are asked for only where they stand (Ledger.summed): the hourly check of the model after a start waits for them;
-  * and seven records summed by hand: the figures themselves, which the comparisons above — the same sums twice — would not see go wrong.
+  * and seven records summed by hand: the figures themselves, which the comparisons above — the same sums twice — would not see go wrong;
+  * (1.155.59) for the rounds of every line — resting, waiting for a result, settled, won, lost — a second count, made here from the records.
 
 Offline. Run: python tests/test_review_sums.py
 """
@@ -146,8 +147,48 @@ def tables(rows, now: int, old, span: tuple, since: int, week: str, scope: str, 
             "bets": by(P.ev_bets(rows)), "waits": by(P.ev_pending(rows))}
 
 
+def rounds(quotes: list[dict]) -> dict:
+    """The rounds of a line's records: those with one resting, one filled, one waiting for the result, one settled — won or lost by what all of a
+    round's settled records made together."""
+    lots: dict[str, list] = {}
+    for q in quotes:
+        lots.setdefault(q["window"], []).append(q)
+    made = [sum(q["pnl"] for q in lot if q["settled"]) for lot in lots.values() if any(q["settled"] for q in lot)]
+    have = lambda what: sum(any(q[what] for q in lot) for lot in lots.values())
+    return {"windows_resting": have("active"), "windows_filled": have("filled"), "windows_pending": have("pending"), "windows_settled": len(made),
+            "windows_won": sum(x > 1e-9 for x in made), "windows_lost": sum(x < -1e-9 for x in made), "windows_tied": sum(abs(x) <= 1e-9 for x in made)}
+
+
+def rounds_told(rows: list[dict], got: dict, span: tuple, week: str, since: int, scope: str) -> int:
+    """The review's lines, and a card's of 按市场 (its levels by the price alone), against ``rounds``."""
+    quotes, n = [q for q in map(P.quote_made, rows) if any(q["sent"].values())], 0  # (a record nothing of which was ever placed is none)
+
+    def told(line: dict, some: list[dict]) -> None:
+        nonlocal n
+        want = rounds(some)
+        assert {k: line[k] for k in want} == want, (line, want)
+        assert line["windows_settled"] <= line["settled"] and line["windows_resting"] <= line["resting"] and line["windows_pending"] <= line["pending"], line
+        n += 1
+    review = got["review"]
+    told(review["total"], quotes)
+    for r in review["days"]:
+        told(r, [q for q in quotes if q["date"] == r["date"]])
+    for r in review["cards"]:
+        told(r, [q for q in quotes if q["card"] == r["name"]])
+    for r in review["levels"]:
+        told(r, [q for q in quotes if (q["price"], q["shares"]) == (r["price"], r["size"])])
+    for r, weekend in zip(review["weekly"], (True, False)):
+        told(r, [q for q in quotes if P.on_weekend(q["start_ms"]) == weekend])
+    if not (week or since or scope):
+        for card in got["cards"]:
+            of = [q for q in quotes if q["card"] == card["card"] and span[0] <= q["date"] <= span[1]]
+            for r in card["diag"]["levels"]:
+                told(r, [q for q in of if q["price"] == r["price"]])
+    return n
+
+
 def random_ledgers(seeds: range, budget: float) -> None:
-    began, n, kept_shifts, moved, shares = time.monotonic(), 0, 0, 0, 0
+    began, n, kept_shifts, moved, shares, told = time.monotonic(), 0, 0, 0, 0, 0
     with tempfile.TemporaryDirectory() as tmp:
         for seed in seeds:
             c = Changes(str(pathlib.Path(tmp) / f"{seed}.sqlite3"), seed)
@@ -169,12 +210,14 @@ def random_ledgers(seeds: range, budget: float) -> None:
                 for name in want:
                     assert json.dumps(got[name], default=repr) == json.dumps(want[name], default=repr), (seed, turn, name, asked[2:])
                     n += 1
+                told += rounds_told(rows, got, asked[2], asked[4], asked[3], asked[5])
             moved += c.moved
             c.ledger.close()
             if time.monotonic() - began > budget:
                 break
         assert n >= 100 and kept_shifts >= 100 and moved >= 20 and shares >= 5, ("the sums did stand from one build to the next, with an archive beside them", n, kept_shifts, moved, shares)
-    print(f"random ledgers ok ({n} tables, {kept_shifts} shifts' sums kept, {moved} records archived)")
+        assert told >= 500, told
+    print(f"random ledgers ok ({n} tables, {kept_shifts} shifts' sums kept, {moved} records archived, the rounds of {told} lines counted again)")
 
 
 # --- each way of changing a record ---------------------------------------------------------------------------------------------------
@@ -501,7 +544,9 @@ def by_hand() -> None:
         r = P.review(lot, NOW)
         got = r["total"]
         want = {"records": 7, "windows": 3, "resting": 3, "filled_windows": 4, "windows_filled": 3, "filled": 110.0, "volume": 53.1, "withdrawn": 1, "pending": 2, "settled": 2, "wins": 1,
-                "losses": 1, "ties": 0, "pnl": 11.4}
+                "losses": 1, "ties": 0, "pnl": 11.4,
+                # 1.155.59: ten o'clock's round — a level won, a level lost, +11.40 of the two — is one, and won
+                "windows_resting": 1, "windows_pending": 2, "windows_settled": 1, "windows_won": 1, "windows_lost": 0, "windows_tied": 0}
         assert {k: got[k] for k in want} == want, got
         assert r["resting_usd"] == 133.6 and r["ev"]["ev"] == 1.4, (r["resting_usd"], r["ev"])  # (toss prices: 50 × 1¢ + 30 × 3¢)
         assert [(x["name"], x["records"], x["windows"], x["filled"], x["resting"], x["withdrawn"]) for x in r["levels"]] == [

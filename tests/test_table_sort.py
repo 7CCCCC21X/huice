@@ -49,7 +49,7 @@ if shutil.which("node"):  # the keys a cell sorts by
                     "盘中 ≤60¢"], keys
     # 1.155.55: a day of the pre-open tables is its whole date's cell (sk); one without a date (an hour, a card) its text
     prog = (js_fn(page, "cellKey") + "\n" + js_fn(page, "poTable") + "\n" + re.search(r"^const sk=.*?,whenK=", page, re.M).group(0).removesuffix(",whenK=") + ";"
-            "const num=x=>x,usd=x=>x,money=x=>x,poPn=x=>x,poWl=r=>'—',table=(head,rows)=>rows.map(r=>r[0]&&typeof r[0]==='object'?cellKey({textContent:r[0].t,dataset:{k:r[0].k}}):cellKey({textContent:r[0]}));"
+            "const num=x=>x,usd=x=>x,money=x=>x,poPn=x=>x,poRw=r=>'—',table=(head,rows)=>rows.map(r=>r[0]&&typeof r[0]==='object'?cellKey({textContent:r[0].t,dataset:{k:r[0].k}}):cellKey({textContent:r[0]}));"
             "console.log(JSON.stringify(poTable([{name:'01-01',date:'2027-01-01'},{name:'12-31',date:'2026-12-31'},{name:'12-30'},{name:'BTC 5 分钟'}],'days')))")
     keys = json.loads(subprocess.run(["node", "-e", prog], capture_output=True, text=True, check=True).stdout)
     assert keys == ["2027-01-01", "2026-12-31", "12-30", "BTC 5 分钟"], keys
