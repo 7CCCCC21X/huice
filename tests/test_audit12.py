@@ -344,7 +344,7 @@ async def web() -> None:
             import gzip
             page = gzip.decompress(page)
         scripts = re.findall(r"(?s)<script>(.*?)</script>", page.decode("utf-8"))
-        assert len(scripts) == 2, len(scripts)
+        assert len(scripts) == 3, len(scripts)  # (the theme; 1.155.58: a remembered device's key card; the page's own)
         for s in scripts:
             assert "'sha256-" + base64.b64encode(hashlib.sha256(s.encode("utf-8")).digest()).decode() + "'" in script_src
         assert re.search(r"(?im)^Strict-Transport-Security: max-age=31536000\r?$", headers), headers

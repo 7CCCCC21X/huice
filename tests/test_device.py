@@ -270,6 +270,8 @@ async def the_pages() -> None:
                 page.sent = []
                 page.on("pageerror", lambda e: errors.append(str(e)))
                 page.on("request", lambda r: page.sent.append((r.method, r.headers.get("x-control-key", ""), r.post_data)) if ".json" in r.url or r.method == "POST" else None)
+                # (whether the key's field shows, each time the page has grown by a part — the first before the script at its end runs)
+                await page.add_init_script("window.field=[];new MutationObserver(()=>{const k=document.getElementById('key');if(k)field.push(!!k.offsetParent)}).observe(document,{childList:true,subtree:true})")
                 await page.goto(base + path)
                 return page
 
@@ -296,6 +298,8 @@ async def the_pages() -> None:
             gate = asyncio.Event()
             other = await tab(ctx, "/control", gate)
             assert not await other.is_visible("#key") and await other.inner_text("#keysaid") == "✓ 这台设备已记住", "nor does its empty field stand there until the data is in"
+            was = await other.evaluate("field")
+            assert was and not any(was), f"...nor while the page itself is still coming, its script at its end (a slow network's phone): {was}"
             gate.set()
             await other.wait_for_function(shown)
             assert not await other.is_visible("#key") and all(k == "" for _, k, _ in other.sent), other.sent

@@ -23839,7 +23839,7 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button type="button" id="theme" title="切换主题">◐ 自动</button><button id="reload">刷新</button></div></header>
 <div class="bar" id="bar"><span class="mut">加载中…</span></div><div id="stale" hidden></div><div id="safebar" role="alert" hidden></div>
 <nav class="jump acct" id="jump" aria-label="跳到"><a href="#exbox">待处理</a><a href="#posbox" id="jpos">Predict 持仓</a><a href="#errbox" id="jerr">最近错误</a><a href="#recbox">订单与持仓</a><a href="#checksbox">挂单检查</a><a href="#quick">常用开关</a><a href="#cardlines" id="jcl">每张卡止损线</a><a href="#settings">参数设置</a></nav>
-<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok" id="keysaid">✓ 口令正确</span></span></label><button type="button" class="lnk" id="keyedit">更换口令</button><button type="button" class="lnk" id="keyout" aria-label="退出这台设备">退出</button><button type="button" class="lnk" id="keyoutall">全部设备退出</button><input type="password" id="key" autocomplete="current-password" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember" checked> 在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）</label></small></div><p class="mut" id="authnote"></p></section>
+<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok" id="keysaid">✓ 口令正确</span></span></label><script>try{if(localStorage.getItem("ctldev")==="1"){document.getElementById("keycard").classList.add("keyok","device");document.getElementById("keysaid").textContent="✓ 这台设备已记住"}}catch(e){}</script><button type="button" class="lnk" id="keyedit">更换口令</button><button type="button" class="lnk" id="keyout" aria-label="退出这台设备">退出</button><button type="button" class="lnk" id="keyoutall">全部设备退出</button><input type="password" id="key" autocomplete="current-password" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember" checked> 在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）</label></small></div><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
 <div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off" disabled>off 只记账</button><button data-mode="pause" disabled>pause 登录不开仓</button><button data-mode="on" disabled>on 真实下单</button></div></div>
@@ -23915,8 +23915,8 @@ function tookKey(r,k){let d=false;try{d=r.headers.get("X-Control-Device")==="1"}
   if(!d){noMark=k&&k===key&&r.ok&&keyAsks()?noMark+1:0;if(noMark===1)again=true}  // (its next request says whether this browser keeps the mark: asked at once)
   else if(k&&k===key)keyGo();
   if(d!==device)try{localStorage.setItem("ctldev",d?"1":"0")}catch(e){}device=d}
-// (...and a device remembered last time: its card as such from the start — the empty field stood there until the first answer, as if asking)
-try{if(!key&&localStorage.getItem("ctldev")==="1"){$("keycard").classList.add("keyok","device");$("keysaid").textContent="✓ 这台设备已记住"}}catch(e){}
+// (...and a device remembered last time: its card as such from the start — the empty field stood there until the first answer, as if asking. By the
+// script beside its label: the page shows as it comes, this one stands at its end — a slow network's phone showed the field meanwhile)
 async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;let sent=false;
   // (noted for this browser's other tabs as it goes out — its answer may be lost — and again once it is through: they hide what they show, and ask)
   const note=()=>{sent=true;try{sessionStorage.removeItem("jrnlast");localStorage.setItem("jrnout",Date.now())}catch(e){}};
