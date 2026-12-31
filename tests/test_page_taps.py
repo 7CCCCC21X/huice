@@ -530,6 +530,7 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     gate = asyncio.Event()
     bot.control_set({M: CARDS, "SIM_WAYS": "taker"})
     ctx, page, sent = await opened(gate=gate)
+    await page.evaluate("canPoll=()=>false")  # (no read but those that follow a save: one of every five seconds, answered while a save is out, draws the chips anew unmarked)
     doing = lambda where: page.eval_on_selector(where, "e => e.classList.contains('doing')")
     await page.click(chip(M, "eth"))
     await page.click(chip(M, "bnb"))
@@ -606,9 +607,8 @@ async def the_hand(bot, opened, chip, idle, again, tap, value) -> None:
     await cl.until(lambda: page.evaluate("!busy&&!down"))
     assert value(M) == "btc5,eth5,btc1h", value(M)
     await cl.until(lambda: page.eval_on_selector(chip(M, "btc"), "e => !e.classList.contains('sel')"))
-    # ...the finger moved off it and let go elsewhere: nothing carried out, and the page drawn as it stands by now (no other read here)
+    # ...the finger moved off it and let go elsewhere: nothing carried out, and the page drawn as it stands by now
     await idle(page)
-    await page.evaluate("canPoll=()=>false")
     gate.clear()
     n = await out_and_held(page, sent, chip(M, "eth5"))
     await page.mouse.move(*await spot(page, chip(M, "xau")))

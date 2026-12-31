@@ -1676,7 +1676,11 @@ async def loop_not_started():
         bot.live_notify = lambda text, key="": seen.append((key or text, bot.live_redeem_loop_task))
         bot.LIVE_REDEEM_TICK_SECONDS = 0.01
         runner = asyncio.create_task(bot.run())
-        await asyncio.sleep(0.1)
+        for _ in range(500):  # (on a busy machine a start takes longer than a tenth of a second)
+            if any(k == "start" for k, _ in seen):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
         assert seen[0] == ("prepare", None) and ("start", bot.live_redeem_loop_task) in seen[1:] and bot.live_redeem_loop_task is not None, seen
         assert sum(1 for k, _ in seen if k == "start") == 1, seen
         bot.stopping.set()
