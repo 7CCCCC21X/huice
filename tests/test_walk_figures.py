@@ -476,6 +476,7 @@ async def what_fits() -> None:
     assert abs(one["price"] - (0.45 + m.taker_fee(0.45, one["live"]["want"]["fee_bps"]))) < 1e-9 and one["price"] > 0.45 and one["cost_read"]["fee"] is None
     assert says(100, 45, 0.0, fee_bps=None)["price"] == 0.45 and says(100, 45, None, fee_bps=None)["price"] == 0.45  # (no rate stated: no fee)
     assert says(100, 45, 100.0)["shares"] == 100.0 and says(100, 45, 99.0)["shares"] == 1.0
+    assert says(100, 45, 100.0)["price"] == says(100, 45, None)["price"] and says(100, 45, 100.0)["cost_read"]["fee"] is None  # (no fee either: the formula's)
     one = says(100, 45, None)  # not stated in shares, nothing cut yet: left to the positions check, or the settlement
     assert one["shares"] == 100.0 and one["cost_confirmed"] is True and "fee_calc" not in one
     one = says(100, 45)
@@ -597,6 +598,26 @@ async def fees_of_before() -> None:
     for at in (500_000, 600_000):
         await read(make, TNOW + at)
     assert "还有" not in make.live_cost_line() and "另有" not in make.live_cost_line() and late["shares"] == 98.0 and make.live_cost_waits, make.live_cost_line()
+    make.live_cost_next_ms = TNOW + 10_000
+    make.live_cost_tick(TNOW + 610_000)  # (not due again yet: looked through, counted by neither)
+    assert make.live_cost_waits and (make.live_cost_open_n, make.live_cost_apart_n) == (0, 0), (make.live_cost_open_n, make.live_cost_apart_n)
+    # one that lost: no money in it, and no word of it; one whose fee was never cut, cut now as stated, is no order costed anew
+    both = (("ba", 0.0, 0.0), ("bb", 1.0, 2.0))
+    for tid, up, fee in both:
+        one = m.json.loads(raw)
+        one["live"].update(hash="0x" + tid, order_id=tid)
+        one.update(status="filled", opened=TNOW)
+        before(one, 0.50, 0.50, up)
+        if fee:
+            one.update(shares=100.0, price=0.50, fee_calc=None)
+            one.pop("fee_shares")
+        make.sim_save([(tid, one)])
+    matched(make, *(event(leg("0x" + tid, 100, 0.50, fee)) for tid, _, fee in both))
+    for at in (700_000, 800_000):
+        await read(make, TNOW + at)
+    trades, kept = make.sim_trades(), make.store.get(make.LIVE_COST_KEY)
+    assert [(trades[tid]["shares"], trades[tid]["cost_read"]["fee"]) for tid, _, _ in both] == [(100.0, 0.0), (98.0, 2.0)] and len(notes) == 1, notes
+    assert (kept["n"], kept["fees"], kept["free"], kept["free_told"]) == (900, 800, 4, 4), kept
     print("FEES_OF_BEFORE_OK")
 
 
@@ -871,12 +892,12 @@ async def rule_taker() -> None:
         assert (round(won["pnl"], 6), round(lost["pnl"], 6)) == (56.0, -42.0), (won, lost)
         # 1.155.57 (P1-08): the fee as the matches state it — none for an order that stood on the book and was sold into, part for one that did
         # for a part; by the formula where they state none in shares, and for shares read after
-        for i, (fee, kept) in enumerate(((0.0, 100.0), (0.5, 99.5), (None, 98.0))):
+        for i, (fee, kept) in enumerate(((0.0, 100.0), (0.5, 99.5), (None, 98.0), (100.0, 98.0))):  # (the last took everything: no fee anybody takes)
             rec = window(t, f"m{i}", rule_order(t, f"0xm{i}"))
             events[:] = [event(leg(f"0xm{i}", 100, 0.45, fee))]
             await t.settle()
             o = rec["orders"][0]
-            assert o["fee_taken"] == fee and abs(R.kept_shares(o) - kept) < 1e-9 and abs(rec["pnl"] - (kept - 45)) < 1e-6, (fee, o, rec["pnl"])
+            assert o["fee_taken"] == (fee if fee != 100 else None) and abs(R.kept_shares(o) - kept) < 1e-9 and abs(rec["pnl"] - (kept - 45)) < 1e-6, (fee, o, rec["pnl"])
             assert abs(R.kept_shares({**o, "filled": 150.0}) - (kept + 49)) < 1e-9
         # ...the windows of 1.155.50–56, their orders costed at the very price they were signed at (a maker's fill is): read once more
         def told(slug: str, avg: float, **more) -> dict:

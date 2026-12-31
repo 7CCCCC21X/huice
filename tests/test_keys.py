@@ -328,7 +328,8 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
             seen_leave.append(lent.leave)
             return await real_orders(status)
         lent.orders = slow_orders
-        kept_min, p.LEND_YIELD_MIN_S, ctl.account_pages = p.LEND_YIELD_MIN_S, 0.02, 0
+        # (1.155.57: the pages read there are the legacy list's alone, however many the new protocol's own read takes on the mode's key)
+        kept_min, p.LEND_YIELD_MIN_S, ctl.account_pages, ctl.account_pages_v2 = p.LEND_YIELD_MIN_S, 0.02, 240, 240
         try:
             await ctl.account()
         finally:
@@ -341,7 +342,7 @@ class KeyTests(unittest.IsolatedAsyncioTestCase):
         async def never(status="OPEN"):
             await asyncio.sleep(3600)
         lent.orders = never
-        kept_floor, p.LEND_SNAPSHOT_MIN_S, ctl.account_pages = p.LEND_SNAPSHOT_MIN_S, 0.05, 0
+        kept_floor, p.LEND_SNAPSHOT_MIN_S, ctl.account_pages, ctl.account_pages_v2 = p.LEND_SNAPSHOT_MIN_S, 0.05, 240, 240
         own_reads, at = len(api.sent), ctl.account_at
         try:
             began = time.monotonic()

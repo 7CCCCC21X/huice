@@ -521,6 +521,27 @@ async def feed_hsi(clock) -> None:
         first = next(n for n, (price, _) in enumerate(told) if price > 24800)
         assert all(price > 24800 for price, _ in told[first:]), told
         assert hsi.quote.last == D(future) and hsi.quote.water is None and hsi.spot_error == "" and hsi.error == "", hsi.quote  # (the futures are the page's)
+    # ...and the other way about: the page without an index asks the timed feed itself, a moment after the round beside it, and is told a newer one
+    bot, w = fresh(clock)
+    hsi = bot.hsi
+    w.say(页=("24650", "24750.09"), 恒指新浪="24760", 恒指腾讯=None)
+    await hsi.refresh(w.now, True)
+    await hsi.refresh_spot(w.now)
+    w.on(200)  # (the one in hand too old to stand)
+    hsi.refreshed = hsi.spot_refreshed = -1e9
+    w.say(页=("24655", ""), 恒指新浪=("24765", w.now - 10_000), 恒指腾讯=None)
+    w.slow.update({"页": 0.01, "恒指新浪": 0.03})
+    told, plain = [], w.get
+
+    async def then_newer(url, *args, **kw):
+        answer = asyncio.ensure_future(plain(url, *args, **kw))
+        await asyncio.sleep(0)  # (asked: what it says now is taken)
+        if "rt_hkHSI" in url:
+            w.say(恒指新浪=("24768", w.now))
+        return await answer
+    m.http_get, hsi.on_quote = then_newer, lambda: told.append(int(hsi.quote.spot))
+    await hsi.refresh(w.now)
+    assert told == [24765, 24768] and (hsi.quote.spot_time, hsi.quote.last) == (w.now, D("24655")), (told, hsi.quote)
     # the timed feeds failing right after a far print (they are asked again half a minute later): the card stands still meanwhile, until the
     # page's own index, some seconds behind, bears it out — or is still at the old price, and Sina has not said it again for ten seconds
     for level, how in ((24938, "etnet 也是 24,938"), (24761, "")):

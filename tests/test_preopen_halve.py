@@ -1245,6 +1245,26 @@ async def kept_in_part() -> None:
         await minutes(ctl, clock, 2)
         assert rests(ctl, api, EVENING[2]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"
         await finish(ctl)
+    # what comes back goes by its place, as the levels of any round do: the deeper ones once it is near (PREOPEN_DEEP_AHEAD_MINUTES)
+    with tempfile.TemporaryDirectory() as folder:
+        db = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}
+        ctl, api, clock, notes = controller(evening, now=E, **HALF, **db)
+        await quote_all(ctl)
+        await finish(ctl)
+        ctl, api, clock, notes = next_start(api, clock, db, evening, PREOPEN_LEVELS="48x30,44x40", PREOPEN_DEEP_AHEAD_MINUTES="30", **KEEP)
+        lose(ctl, clock)
+        await minutes(ctl, clock, 3)
+        window, half = slug("btc", EVENING[3]), "49¢×10、47¢×20、45¢×20"
+        assert rests(ctl, api, EVENING[3]) == half
+        set_lines(ctl, 60)
+        ctl.check_card_stops(clock.ms)
+        assert ctl.own_left(window) == (True, {1: (P.D("0.48"), P.D(10)), 3: (P.D("0.46"), P.D(20))}), ctl.own_left(window)
+        while clock.ms < EVENING[3] - 32 * 60_000:
+            await minutes(ctl, clock)
+            assert rests(ctl, api, EVENING[3]) == half, (EVENING[3] - clock.ms) / 60_000
+        await minutes(ctl, clock, 4)
+        assert rests(ctl, api, EVENING[3]) == "49¢×10、48¢×10、47¢×20、46¢×20、45¢×20"
+        await finish(ctl)
     # one emptied by a pause, the settings' again, beside one that is not: half of the settings' size, and the whole of it later — not the size it had
     with tempfile.TemporaryDirectory() as folder:
         db, one = {"STATE_DB": str(pathlib.Path(folder) / "state.sqlite3")}, {"PREOPEN_LEVELS": "", "PREOPEN_SHARES": "30"}
