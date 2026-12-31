@@ -476,7 +476,8 @@ async def browser_check() -> None:
     for f in t["fonts"]:
         assert f["n"] == 8 and f["bad"] == [] and f["y"][0] == f["y"][1] and len(f["tall"]) == 1 and near(f["h"] - f["tall"][0], 13), f
     high = {f["name"]: f["h"] for f in t["fonts"]}
-    assert near(high["lists taller"], 47) and high["much taller"] > 55 and high["chips taller"] > 55 and high["chips lower"] < 46, high
+    # (1.155.59: lower chips leave the bar no higher — how high that is goes by the font: 47 px with an outside check's, Noto Sans CJK)
+    assert near(high["lists taller"], 47) and high["much taller"] > 55 and high["chips taller"] > 55 and high["chips lower"] <= high["as it is"] + 0.6, high
     rows = result["boardRows"]
     assert rows["coarse"] and rows["rows"] >= 2 and rows["pairs"] >= 3 and rows["bad"] == [], rows
     tb = result["boardTablet"]  # the bar in rows: 3 px past a chip's edge, so two rows' chips (7 px apart) never take each other's taps
