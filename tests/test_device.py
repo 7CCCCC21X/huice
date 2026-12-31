@@ -598,9 +598,24 @@ async def the_pages() -> None:
             await review.wait_for_function("() => !!data && !load.busy")
             await review.wait_for_function("() => !!keepTrust.dev", timeout=3000)  # (asked at once, not at its next read)
             assert await review.evaluate(kept) == [None, None] and [k for _, k, _ in review.sent][-1] in ("", KEY)
-            page = await tab(ctx, "/control")
-            await page.wait_for_function(shown)
-            assert all(k == "" for _, k, _ in page.sent)
+
+            async def known(ctx, why: str):
+                """The console opened after it: 已记住 from its first moment, its empty field never there, though its figures are not in yet."""
+                gate = asyncio.Event()
+                page = await tab(ctx, "/control", gate)
+                assert not await page.is_visible("#key") and await page.inner_text("#keysaid") == "✓ 这台设备已记住" and not any(await page.evaluate("field")), why
+                gate.set()
+                await page.wait_for_function(shown)
+                assert all(k == "" for _, k, _ in page.sent)
+            await known(ctx, "typed on the review page")
+            await ctx.close()
+            ctx = await phone()
+            odds = await tab(ctx, "")
+            await odds.evaluate("keyHold(%s)" % json.dumps(KEY))
+            assert await odds.evaluate("whyFetch().then(x => x[0])") == 200
+            await odds.wait_for_function("() => !!keepTrust.dev", timeout=3000)
+            assert await odds.evaluate(kept) == [None, None], "nothing of the key left in it either"
+            await known(ctx, "typed on the odds page")
             await ctx.close()
             ctx = await phone()
             review = await tab(ctx, "/journal")

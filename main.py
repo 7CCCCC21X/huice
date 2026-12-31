@@ -21161,7 +21161,8 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
 // 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
 // and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
-// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies. (ctldev: the console, opened
+// next, stands as 已记住 from its first moment — typed here, it showed its empty field until its first answer)
 function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
 // (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
 // one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
@@ -21171,7 +21172,7 @@ function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setIte
 function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
 // (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
 // its tab until the tab's next read, minutes later)
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev)return keyDrop();
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev){keyDrop();return localStorage.setItem("ctldev","1")}
   const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
   keepTrust.asked=at;fetch(location.pathname.replace(/\\/$/,"")+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
@@ -23162,7 +23163,8 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
 // 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
 // and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
-// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies. (ctldev: the console, opened
+// next, stands as 已记住 from its first moment — typed here, it showed its empty field until its first answer)
 function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
 // (its own review: 退出 is noted for every tab of this browser with its time (jrnout) — a key typed before it is let go wherever a tab still holds
 // one: such a tab signed the device in again with its next read. A time ahead of the clock — set back since — is none)
@@ -23172,7 +23174,7 @@ function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setIte
 function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
 // (the answer to a key typed brings the mark; whether this browser keeps it its next request says — asked at once, once a key: the key stood in
 // its tab until the tab's next read, minutes later)
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev)return keyDrop();
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";if(keepTrust.dev){keyDrop();return localStorage.setItem("ctldev","1")}
   const at=r.ok&&sessionStorage.getItem("ctlkeep")==="1"&&sessionStorage.getItem("ctlkeyat");if(!at||at===keepTrust.asked)return;
   keepTrust.asked=at;fetch(base+"/device.json",{cache:"no-store"}).then(keepTrust,()=>{})}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
