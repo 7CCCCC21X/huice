@@ -13228,7 +13228,7 @@ class LiveBot(core.Bot):
             rows = self.preopen_rows() if ledger is not None and self.review_held() is None and not ledger.summed() else self.preopen_rows_held()
             return (ev_bets(rows), ev_pending(rows)) if rows else ([], [])
         bets, pending = self.preopen_part(("ev",), make)
-        return [dict(b) for b in bets], [dict(p) for p in pending]
+        return [dict(b) for b in core.paced(bets)], [dict(p) for p in core.paced(pending)]  # (twenty thousand copies: 20 ms in one stretch)
 
     EV_WAIT_SECONDS = 900.0  # the first EV check after a start waits this long at the most for the review's first list (sim_ev_waits)
 

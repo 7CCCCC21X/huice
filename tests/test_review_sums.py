@@ -449,6 +449,37 @@ def the_twins() -> None:
     print("the twins ok")
 
 
+def the_turns() -> None:
+    """A table made of sums that stand asks for the event loop's turn at every line it adds up, not once at its end: the review's own were
+    26–39 ms in one stretch with an owner's ledger — and the EV's bets are copied a lot at a time."""
+    def slices(make) -> tuple[int, object]:
+        work, n = P.core.Steps(make), 1
+        while not work.step(0):
+            n += 1
+        return n, work.value if work.error is None else work.error
+    text = lambda x: json.dumps(x, default=repr, sort_keys=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Changes(str(pathlib.Path(tmp) / "x.sqlite3"), 31)
+        while len(c.ledger.rows) < 300:
+            c.change()
+        sheet = c.ledger.sheet()
+        want = P.review(sheet, c.now)  # (every sum made)
+        lines = sum(len(want[k]) for k in ("days", "cards", "levels", "hours", "sides", "weekly"))
+        n, got = slices(lambda: P.review(c.ledger.sheet(), c.now))
+        assert text(got) == text(want) and lines > 60 and n > lines, (n, lines)
+        bets, pace = [{"n": i} for i in range(60)], P.core.PACE
+        bot = types.SimpleNamespace(preopen_part=lambda key, make: (bets, bets[:20]))
+        try:
+            P.core.PACE = 10
+            import live
+            n, got = slices(lambda: live.LiveBot.preopen_ev(bot))
+        finally:
+            P.core.PACE = pace
+        assert got == (bets, bets[:20]) and got[0][0] is not bets[0] and n == 9, (n, got)
+        c.ledger.close()
+    print("the turns ok")
+
+
 def by_hand() -> None:
     """Two rounds of one card and a third of another, seven records: every figure of the tables worked out by hand."""
     BJ = lambda d, h: int(dt.datetime(2026, 12, d, h, 0, tzinfo=core.BEIJING).timestamp() * 1000)
@@ -498,6 +529,7 @@ def run() -> None:
     any_records()
     the_check()
     the_twins()
+    the_turns()
     print("REVIEW_SUMS_OK")
 
 

@@ -3643,6 +3643,7 @@ def review(rows: Iterable[dict], now_ms: int, old: ArchiveShare | None = None) -
         dates.setdefault(shift.date, []).append(card)
         cards.setdefault(card.card, []).append(card)
         weeks[shift.weekend].append(card)
+    pause()
     levels = gathered(LineSum, [card.levels for _, card in spanned])
     many = len(cards.keys() | set(old.lines["card"] if old is not None else ())) > 1
     hours = gathered(LineSum, [{(card.card if many else "", hour): line for hour, line in card.hours.items()} for _, card in spanned])
@@ -4150,6 +4151,7 @@ class CutSum(NamedTuple):
 
 def folded(kind: Any, sums: list) -> Any:
     """Several sums of a ``kind`` as one; its nothing where there are none."""
+    pause()  # (thousands of them a table: 26–39 ms in one stretch where measured, the whole list's)
     if len(sums) == 1:
         return sums[0]
     return kind._make(map(sum, zip(*sums))) if sums else kind()
@@ -4453,6 +4455,7 @@ class Sheet:
 
     def recent(self, spanned: list[tuple[Shift, CardShift]], n: int) -> list[dict]:
         """The last ``n`` records with a fill of those ``spanned``, the newest window first (RECENT_SHOWN of each)."""
+        pause()
         lots: dict[int, list] = {}
         for shift, card in spanned:
             if card.filled:
