@@ -210,10 +210,10 @@ async def key_dialog(page, label):
         b.focus(); window.__opener = b; window.__kd = undefined; keyDialog('口令？').then(v => { window.__kd = v }); return b.textContent }""")
     await page.wait_for_function("document.activeElement && document.activeElement.classList.contains('kin')")
     seen = []
-    for _ in range(4):
+    for _ in range(5):
         await page.keyboard.press("Tab")
         seen.append(await page.evaluate("document.activeElement.closest('.kbox') ? (document.activeElement.textContent || document.activeElement.type) : 'outside'"))
-    assert seen == ["checkbox", "取消", "确定", "password"], (label, seen)
+    assert seen == ["checkbox", "checkbox", "取消", "确定", "password"], (label, seen)  # (1.155.58: 在这台设备上记住, 显示)
     await page.keyboard.press("Shift+Tab")
     assert await page.evaluate("document.activeElement.textContent") == "确定", label
     assert await page.evaluate("document.querySelector('.wrap').inert === true"), label

@@ -1,0 +1,359 @@
+"""1.155.58 — a device remembered (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码").
+
+The control key typed lived in its tab alone, the control page's not even there unless a box was ticked: a phone's browser loads a page it had put
+aside anew, a link opened from Telegram is a new tab, and each asked for the key again. Now:
+
+  * the right key typed with 在这台设备上记住 ticked (as it is) is answered with a mark, a cookie no script reads, that stands for the key in the
+    requests of the control page, the review page and the odds page — thirty days from its last use, made anew once a day;
+  * nothing of the key is in it; a new WEB_CONTROL_KEY ends every mark, 退出这台设备 one device's, 全部设备退出 all of them;
+  * a mark is no guess: the locks for wrong keys do not hold it, it is no answer to them either; one that no longer holds is not counted as a
+    wrong key; a key typed is judged as ever, whatever mark came with it;
+  * nothing can be done with it from another web page; the owner's private chat is told of every new device;
+  * with the box not ticked, or in a browser that keeps no cookies, all goes as it did — and the control page says so.
+
+Offline. The pages' part runs in Chromium when Playwright is there. Run: python tests/test_device.py
+"""
+import asyncio
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+import offline  # noqa: F401,E402  (blocks real HTTP)
+import main as m  # noqa: E402
+import test_card_lines as cl  # noqa: E402  (its live bot: a real account behind the data)
+
+TOKEN, KEY = cl.TOKEN, cl.KEY
+DAY = 86_400
+ASKS = "需要控制口令"
+
+
+async def ask(port: int, path: str, headers: dict | None = None, body: dict | None = None, kind: str = "application/json") -> tuple[int, list, dict]:
+    """One request: (status, the answer's header lines, its JSON — {} for another body)."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    data = json.dumps(body).encode() if body is not None else b""
+    lines = [f"{'GET' if body is None else 'POST'} /p/{TOKEN}/{path} HTTP/1.1", "Host: x", *(f"{k}: {v}" for k, v in (headers or {}).items())]
+    if body is not None:
+        lines += [f"Content-Type: {kind}", f"Content-Length: {len(data)}"]
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + data)
+    raw = await asyncio.wait_for(reader.read(), 60)
+    writer.close()
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    try:
+        said = json.loads(rest)
+    except ValueError:
+        said = {}
+    return int(lines[0].split()[1]), lines[1:], said if isinstance(said, dict) else {}
+
+
+def value(lines: list, name: str) -> str:
+    return next((x.partition(": ")[2] for x in lines if x.lower().startswith(name.lower() + ":")), "")
+
+
+def mark_in(lines: list) -> str:
+    found = re.match(r"ctldevice=([^;]*);", value(lines, "Set-Cookie"))
+    return found[1] if found else ""
+
+
+async def the_server() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        bot, _, _ = await cl.live_bot(tmp)
+        told: list[str] = []  # (of the devices alone: a setting saved is told as well)
+        bot.key_notice = lambda text: told.append(text) if "口令" in text else None
+        web = m.WebServer(bot, 0, TOKEN)
+        bot.web = web
+        port = await web.start()
+        by = lambda mark, **more: {"Cookie": f"a=1; ctldevice={mark}; b=2", **more}
+        keyed, asked = {"X-Control-Key": KEY}, {"X-Control-Key": KEY, "X-Control-Remember": "1"}
+
+        # --- given with the right key and the box ticked, never otherwise
+        for headers, status in (({}, 403), ({"X-Control-Remember": "1"}, 403), (keyed, 200), ({**keyed, "X-Control-Remember": "0"}, 200),
+                                ({"X-Control-Key": "wrong-key-000000", "X-Control-Remember": "1"}, 403)):
+            st, lines, _ = await ask(port, "control.json", headers)
+            assert (st, value(lines, "Set-Cookie"), value(lines, "X-Control-Device")) == (status, "", ""), (headers, st, lines)
+        web.control_failures.clear()
+        told.clear()
+        st, lines, _ = await ask(port, "control.json", asked)
+        first = mark_in(lines)
+        assert st == 200 and re.fullmatch(r"\d{10}\.[0-9a-f]{16}\.[0-9a-f]{64}", first), lines
+        assert value(lines, "Set-Cookie") == f"ctldevice={first}; Path=/p/{TOKEN}; Max-Age=2592000; HttpOnly; SameSite=Strict", lines
+        assert KEY not in "\n".join(lines) and value(lines, "X-Control-Device") == "", "the first answer brings it: it has not come back yet"
+        st, lines, _ = await ask(port, "control.json", {**asked, "X-Forwarded-Proto": "https"})
+        assert value(lines, "Set-Cookie").endswith("; HttpOnly; SameSite=Strict; Secure"), "over HTTPS: for HTTPS alone"
+        assert web.devices() == {} and told == [], "one that never comes back is no device"
+
+        # --- it stands for the key in all three pages' requests
+        web.cache.clear()  # (the page's data is kept for a second)
+        st, lines, said = await ask(port, "control.json", by(first, **{"X-Forwarded-For": "203.0.113.9"}))
+        assert st == 200 and value(lines, "X-Control-Device") == "1" and value(lines, "X-Control-Trust") and said["devices"] == 1, (st, lines)
+        assert value(lines, "Set-Cookie") == "", "given today: not made anew"
+        assert len(told) == 1 and told[0].startswith("🔑 控制台：有一台设备记住了口令（北京时间 ") and "现在一共 1 台），30 天内打开控制台和复盘页不用再输。" in told[0], told
+        assert "全部设备退出" in told[0] and "WEB_CONTROL_KEY" in told[0]
+        for path in ("journal.json", "journal.json?tally=1", "why.json", "journal.csv", "summary.csv"):
+            assert (await ask(port, path))[0] == 403, path
+            st, lines, _ = await ask(port, path, by(first))
+            assert st == 200 and value(lines, "X-Control-Device") == "1", (path, st, lines)
+        assert len(told) == 1, "told once"
+        saved = lambda: bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"]
+        act = {"key": "", "action": "set", "values": {"PREOPEN_MAX_DAILY_LOSS_USD": "700"}}
+        # ...but not from another web page: the page's own requests alone, as with the key
+        for headers, kind in ((by(first, **{"Sec-Fetch-Site": "cross-site"}), "application/json"), (by(first, **{"Sec-Fetch-Site": "same-site"}), "application/json"),
+                              (by(first), "text/plain")):
+            st, _, said = await ask(port, "control", headers, act, kind)
+            assert st == 403 and said["message"] == "只接受控制台页面自己发出的请求" and saved() != "700", (st, said)
+        st, lines, said = await ask(port, "control", by(first, **{"Sec-Fetch-Site": "same-origin"}), act)
+        assert st == 200 and said["ok"] and saved() == "700" and value(lines, "X-Control-Device") == "1", (st, said)
+
+        # --- one that does not hold: asked for the key, no wrong key counted, nobody told
+        issued, device, sign = first.split(".")
+        made = lambda at, number=device: (lambda body: f"{body}.{web.device_sign(body)}")(f"{int(at)}.{number}")
+        assert (await ask(port, "control.json", by(made(time.time() - 29.9 * DAY))))[0] == 200
+        for bad in (f"{issued}.{device}.{'0' * 64}", f"{int(issued) + 1}.{device}.{sign}", f"{issued}.{'0' * 16}.{sign}", made(time.time() - 30.1 * DAY),
+                    made(time.time() + DAY), "", "x", first[:-1], first + "0"):
+            st, lines, said = await ask(port, "control.json", by(bad))
+            assert (st, value(lines, "X-Control-Device"), value(lines, "X-Control-Trust")) == (403, "", "") and said["message"].startswith(ASKS), (bad, st, said)
+            st, _, said = await ask(port, "control", by(bad), {"key": "", "action": "set", "values": {"PREOPEN_MAX_DAILY_LOSS_USD": "1"}})
+            assert st == 403 and said["message"].startswith(ASKS), (bad, st, said)
+        assert saved() == "700" and web.control_failures == {} and len(told) == 1, (web.control_failures, told)
+        assert (await ask(port, "control.json", {"Cookie": f"notctldevice={first}; ctldevice2={first}"}))[0] == 403, "another cookie's value"
+
+        # --- the wrong keys are counted beside it: it neither answers for them nor is held by their locks
+        for i in range(5):
+            st, _, said = await ask(port, "control.json", by(first, **{"X-Control-Key": "wrong-key-000000"}))
+            assert st == 403 and said["message"] == "口令错误", (i, st, said)
+            assert (await ask(port, "control.json", by(first)))[0] == 200, "a mark's request between them does not forget them"
+        st, _, said = await ask(port, "control.json", keyed)
+        assert st == 429 and "秒后再试" in said["message"], "the address is locked for keys typed, the right one too, as ever"
+        assert (await ask(port, "control.json", by(first)))[0] == 200 and (await ask(port, "control", by(first), act))[0] == 200
+        web.control_known.clear()
+        web.control_lock_until.clear()
+        web.control_global_lock_until = time.monotonic() + 600
+        assert (await ask(port, "control.json", keyed))[0] == 429 and (await ask(port, "control.json", by(first)))[0] == 200, "nor by the lock for all"
+        web.control_global_lock_until = 0.0
+        web.control_failures.clear()
+
+        # --- made anew once a day, the same device
+        told.clear()
+        for age, anew in ((0.9, False), (1.1, True), (20, True)):
+            st, lines, _ = await ask(port, "control.json", by(made(time.time() - age * DAY)))
+            mark = mark_in(lines)
+            assert st == 200 and bool(mark) == anew, (age, lines)
+            if anew:
+                assert mark.split(".")[1] == device and time.time() - int(mark.split(".")[0]) < 60 and (await ask(port, "control.json", by(mark)))[0] == 200
+        assert told == [] and list(web.devices()) == [device], "no new device"
+        st, lines, _ = await ask(port, "control", by(made(time.time() - 2 * DAY)), act)
+        assert st == 200 and mark_in(lines), "an action's answer renews it as well"
+
+        # --- signed out: this device alone, then all
+        second = mark_in((await ask(port, "journal.json", asked))[1])
+        assert (await ask(port, "control.json", by(second)))[0] == 200 and len(web.devices()) == 2 and "现在一共 2 台" in told[-1], told
+        st, lines, said = await ask(port, "control", by(first), {"key": "", "action": "device_forget"})
+        assert st == 200 and said == {"ok": True, "message": "这台设备已退出：下次打开要重新输入口令"} and value(lines, "X-Control-Device") == "", (st, said, lines)
+        assert value(lines, "Set-Cookie").startswith(f"ctldevice=; Path=/p/{TOKEN}; Max-Age=0; "), lines
+        assert (await ask(port, "control.json", by(first)))[0] == 403 and (await ask(port, "control.json", by(made(time.time()))))[0] == 403, "every mark of its"
+        assert (await ask(port, "control.json", by(second)))[0] == 200 and list(web.devices()) == [second.split(".")[1]]
+        st, lines, said = await ask(port, "control", keyed, {"key": KEY, "action": "device_forget"})
+        assert st == 200 and "没有记住口令" in said["message"] and len(web.devices()) == 1
+        third = mark_in((await ask(port, "control.json", asked))[1])
+        st, _, said = await ask(port, "control", keyed, {"key": KEY, "action": "devices_forget"})
+        assert st == 200 and said["message"] == "已让所有设备退出（1 台）：每台设备都要重新输入口令" and web.devices() == {}, said
+        assert [(await ask(port, "control.json", by(x)))[0] for x in (first, second, third)] == [403] * 3 and (await ask(port, "control.json", keyed))[0] == 200
+        log = [e["action"] for e in bot.store.get("control:log")]
+        assert log[-3:] == ["device_forget", "device_forget", "devices_forget"], log
+        fourth = mark_in((await ask(port, "control.json", asked))[1])
+        assert (await ask(port, "control.json", by(fourth)))[0] == 200, "remembered again after it"
+
+        # --- a restart keeps them; another key ends them; what the list or the notice fails at never holds an answer up
+        again = m.WebServer(bot, 0, TOKEN)
+        assert again.key_check(f"Cookie: ctldevice={fourth}\r\n\r\n", "-") is None
+        bot.config = m.dataclasses.replace(bot.config, web_control_key="another-key-9876")
+        assert (await ask(port, "control.json", by(fourth)))[0] == 403
+        bot.config = m.dataclasses.replace(bot.config, web_control_key=KEY)
+        fifth = mark_in((await ask(port, "control.json", asked))[1])
+
+        def broken(text: str) -> None:
+            raise RuntimeError("no Telegram")
+        bot.key_notice = broken
+        assert (await ask(port, "control.json", by(fifth)))[0] == 200
+        # --- while the bot stops nothing is changed, this neither
+        bot.stopping.set()
+        st, _, said = await ask(port, "control", by(fifth), {"key": "", "action": "devices_forget"})
+        assert st == 503 and "正在停止" in said["message"] and web.device_of(f"Cookie: ctldevice={fifth}\r\n") == fifth, (st, said)
+        bot.stopping.clear()
+        await web.stop()
+    print("the server: the mark given, held, refused, made anew, signed out OK")
+
+
+async def the_pages() -> None:
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        async_playwright = None
+    chrome = next((p for p in [os.environ.get("CHROMIUM_PATH", ""), "/opt/pw-browsers/chromium-1194/chrome-linux/chrome"] if p and os.path.exists(p)), "")
+    if async_playwright is None or not (chrome or os.environ.get("PLAYWRIGHT_BROWSERS_PATH")):
+        print("browser check skipped (no Playwright/Chromium)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        bot, _, _ = await cl.live_bot(tmp)
+        bot.key_notice = lambda text: None
+        web = m.WebServer(bot, 0, TOKEN)
+        bot.web = web
+        port = await web.start()
+        base, errors = f"http://127.0.0.1:{port}/p/{TOKEN}", []
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
+
+            async def tab(ctx, path: str, gate: asyncio.Event | None = None):
+                """A new tab of this phone: a page loaded anew keeps nothing of the one before but what the browser itself keeps. ``gate``: its
+                data comes once it is open."""
+                page = await ctx.new_page()
+
+                async def held(route) -> None:
+                    await gate.wait()
+                    await route.continue_()
+                if gate is not None:
+                    await page.route(lambda u: "control.json" in u, held)
+                page.sent = []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("request", lambda r: page.sent.append((r.method, r.headers.get("x-control-key", ""), r.post_data)) if ".json" in r.url or r.method == "POST" else None)
+                await page.goto(base + path)
+                return page
+
+            phone = lambda: browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            shown = "() => !document.body.classList.contains('locked') && !!data"
+            kept = "() => ['ctlkey', 'ctlkeep'].map(k => sessionStorage.getItem(k))"
+
+            # --- the key typed once: no tab asks again, nothing of the key is left in the page
+            ctx = await phone()
+            page = await tab(ctx, "/control")
+            await page.wait_for_selector("body.locked #key")
+            assert await page.is_checked("#remember") and "30 天" in await page.inner_text("#keycard small"), "ticked as it is"
+            assert not await page.is_visible("#keyout") and not await page.is_visible("#keyoutall")
+            await page.fill("#key", KEY)
+            await page.press("#key", "Enter")
+            await page.wait_for_function(shown)
+            await page.evaluate("load(true)")
+            await page.wait_for_selector("#keycard.keyok.device")
+            assert await page.evaluate(kept) == [None, None] and await page.evaluate("[key, document.getElementById('key').value, document.cookie]") == ["", "", ""]
+            assert await page.inner_text("#keysaid") == "✓ 这台设备已记住" and not await page.is_visible("#key") and not await page.is_visible("#keyedit")
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            gate = asyncio.Event()
+            other = await tab(ctx, "/control", gate)
+            assert not await other.is_visible("#key") and await other.inner_text("#keysaid") == "✓ 这台设备已记住", "nor does its empty field stand there until the data is in"
+            gate.set()
+            await other.wait_for_function(shown)
+            assert not await other.is_visible("#key") and all(k == "" for _, k, _ in other.sent), other.sent
+            review = await tab(ctx, "/journal")
+            await review.wait_for_function("() => !!data")
+            odds = await tab(ctx, "")
+            assert await odds.evaluate("whyFetch().then(x => x[0])") == 200
+            for x in (review, odds):
+                assert await x.query_selector(".kdlg") is None and all(k == "" for _, k, _ in x.sent), x.sent
+            # ...the review page's files too: fetched as with the key, not opened as a page
+            async with review.expect_download() as got:
+                await review.evaluate("document.getElementById('csv').click()")
+            assert (await got.value).suggested_filename.endswith(".csv")
+            # ...and what is done on the page
+            assert await other.evaluate("act({action:'set',values:{PREOPEN_MAX_DAILY_LOSS_USD:'650'}})") is True and bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"] == "650"
+            assert json.loads([p for m_, _, p in other.sent if m_ == "POST"][-1])["key"] == ""
+
+            # --- an action that meets a mark no longer good: not done, said, no wrong key counted, and the page asks for the key
+            gone = await tab(ctx, "/control")
+            await gone.wait_for_function(shown)
+            token = web.device_secret()
+            bot.store.put("web:device_secret", "0" * 64)
+            assert await gone.evaluate("act({action:'set',values:{PREOPEN_MAX_DAILY_LOSS_USD:'1'}})") is False
+            assert "需要控制口令" in await gone.inner_text("#toast") and "没有执行" in await gone.inner_text("#toast") and bot.control_values()["PREOPEN_MAX_DAILY_LOSS_USD"] == "650"
+            await gone.evaluate("load(true)")
+            await gone.wait_for_selector("body.locked #key", state="visible")
+            assert web.control_failures == {}, web.control_failures
+            bot.store.put("web:device_secret", token)
+            await gone.close()
+
+            # --- signed out: asked first, then every tab wants the key
+            await page.click("#keyout")
+            await page.wait_for_selector(".dlg")
+            assert "都要重新输入口令" in await page.inner_text(".dlg")
+            await page.click(".dlg button.pri")
+            await page.wait_for_selector("body.locked #key", state="visible")
+            assert not await page.is_visible("#keyout") and "这台设备已退出" in await page.inner_text("#toast")
+            await other.evaluate("load(true)")
+            await other.wait_for_selector("body.locked #key", state="visible")
+            await review.evaluate("void load()")
+            await review.wait_for_selector(".kdlg")
+            await ctx.close()
+
+            # --- the review page's own dialog remembers as well; not ticked, the key is its tab's alone, and the next page has the box so
+            ctx = await phone()
+            review = await tab(ctx, "/journal")
+            await review.wait_for_selector(".kdlg")
+            assert await review.is_checked(".kdlg .kkeep") and "别人的手机、电脑请取消勾选" in await review.inner_text(".kdlg")
+            await review.fill(".kdlg input.kin", KEY)
+            await review.press(".kdlg input.kin", "Enter")
+            await review.wait_for_function("() => !!data")
+            await review.evaluate("load()")
+            await review.wait_for_function("() => !!keepTrust.dev")
+            assert await review.evaluate(kept) == [None, None]
+            page = await tab(ctx, "/control")
+            await page.wait_for_function(shown)
+            assert all(k == "" for _, k, _ in page.sent)
+            await ctx.close()
+            ctx = await phone()
+            review = await tab(ctx, "/journal")
+            await review.wait_for_selector(".kdlg")
+            await review.uncheck(".kdlg .kkeep")
+            await review.fill(".kdlg input.kin", KEY)
+            await review.press(".kdlg input.kin", "Enter")
+            await review.wait_for_function("() => !!data")
+            await review.evaluate("load()")
+            assert await ctx.cookies() == [] and (await review.evaluate(kept))[0] == KEY and not await review.evaluate("!!keepTrust.dev")
+            page = await tab(ctx, "/control")
+            await page.wait_for_selector("body.locked #key", state="visible")
+            assert not await page.is_checked("#remember"), "as it was left"
+            await page.fill("#key", KEY)
+            await page.press("#key", "Enter")
+            await page.wait_for_function(shown)
+            await page.evaluate("load(true)")
+            assert await page.inner_text("#keysaid") == "✓ 口令正确" and await page.is_visible("#keyedit") and await page.evaluate(kept) == [None, None] and await ctx.cookies() == []
+            await ctx.close()
+
+            # --- a browser that keeps no cookies: as before, in its tab — and the card says why it will ask again
+            ctx = await phone()
+
+            async def dropped(route) -> None:
+                got = await route.fetch()
+                await ctx.clear_cookies()  # (route.fetch shares the browser's own)
+                await route.fulfill(response=got, headers={k: v for k, v in got.headers.items() if k.lower() != "set-cookie"})
+            await ctx.route(lambda u: "control.json" in u, dropped)
+            page = await tab(ctx, "/control")
+            await page.wait_for_selector("body.locked #key", state="visible")
+            await page.fill("#key", KEY)
+            await page.press("#key", "Enter")
+            await page.wait_for_function(shown)
+            assert await page.inner_text("#keysaid") == "✓ 口令正确"
+            await page.evaluate("load(true)")
+            await page.wait_for_function("() => document.getElementById('keysaid').textContent.includes('这个浏览器不保存登录')")
+            assert (await page.evaluate(kept)) == [KEY, "1"] and await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            await page.reload()
+            await page.wait_for_function(shown)
+            await ctx.close()
+            await browser.close()
+        await web.stop()
+        assert errors == [], errors
+    print("the pages: typed once, no tab asks again; signed out, every tab asks; not ticked or no cookies: as before OK")
+
+
+async def main() -> None:
+    await the_server()
+    await the_pages()
+
+
+asyncio.run(main())
+print("test_device OK")

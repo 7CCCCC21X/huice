@@ -20774,7 +20774,7 @@ button.tog{font-family:inherit;padding:4px 11px}.tog.on{border-color:var(--best)
 @media(max-width:560px){.wrap{padding:10px 16px 24px}header{padding:2px 0 4px}h1{font-size:19px}.grid{gap:10px}.card{padding:10px 12px 8px;gap:6px}.card.hot{padding:9px 11px 7px}body.olddata .card.hot{padding:10px 12px 8px}
 h2{margin:12px 2px 6px}.legend{margin-bottom:4px}.edge{min-height:40px}.pb{padding-top:6px}.odds{margin-top:0}.tag,.cd{padding:1px 7px}.quote a.open{padding:3px 10px}.skel{height:150px}}
 #fsent{height:1px;margin-top:-1px}
-.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
+.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kkeep{flex:none}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
 #empty,.emptyc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;font-size:13px;line-height:1.5;color:var(--text);box-shadow:var(--shadow)}
 #empty b,.emptyc b{font-weight:650}.grid>.emptyc{grid-column:1/-1;margin:0}h2 .peekn{font-weight:400;color:var(--warn);letter-spacing:0}.whyerr{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 /* a touch screen (1.154.89, an outside audit, 11-29: UI-P1-12): last, so no later rule of the same weight undoes it — the grips, edge chips
@@ -21099,23 +21099,30 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
+// and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0")}catch(e){}}
+function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";
+  if(keepTrust.dev){sessionStorage.removeItem("ctlkey");sessionStorage.removeItem("ctlkeep")}}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
-  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
+  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
+    kb.type="checkbox";kb.className="kkeep";kb.checked=keyKeep();kl.append(kb,"在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
     // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
-    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();keyKeep(kb.checked);end(inp.value)});no.addEventListener("click",()=>end(null));
     const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
       else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
-    box.append(p,inp,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    box.append(p,inp,kl,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function whyAsk(msg){const k=await keyDialog(msg+"\\n下单情况里有实盘账户的挂单和持仓，需要控制口令（环境变量 WEB_CONTROL_KEY）：");
-  if(k===null||!k.trim()){whyKeyBad=true;return false}try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}whyKeyBad=false;return true}
+  if(k===null||!k.trim()){whyKeyBad=true;return false}keyHold(k.trim());whyKeyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-11): a read is cut off after WHY_TIMEOUT_MS (it waited for ever, and no other read went out
 // meanwhile); an answer whose reasons are the same as the last one's moves its time in place, nothing rebuilt; a refused key is typed
 // again with the row's own button (the words said to tap the title, which folds the row away)
@@ -21878,7 +21885,7 @@ footer{margin-top:20px;padding-top:12px;border-top:1px solid var(--line);color:v
   .tdots .tdot{width:18px;height:18px}.trow .tcells{gap:6px}.trow .tl{line-height:18px}.rowbtn{min-height:28px}}.tbl tr.tot td b{font-weight:inherit}.evpts{margin:6px 0}.evpts>summary{cursor:pointer;color:var(--best);font-size:13px}.evnote{margin:6px 0}.evnote .lnk{margin-left:4px}
 .ulist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:2px 12px}.ulist .urow{padding:8px 0;border-bottom:1px solid var(--line2);font-size:13px;line-height:1.5}.ulist .urow:last-child{border-bottom:0}.ulist .urow>a,.ulist .urow>span{overflow-wrap:anywhere}.ulist .urow .small{margin-top:2px}
 details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;list-style:none;user-select:none;padding:2px 0}details.hint>summary::-webkit-details-marker{display:none}details.hint>summary:before{content:"ⓘ"}details.hint>summary:after{content:"▸";font-size:10px}details.hint[open]>summary:after{content:"▾"}details.hint[open]>summary{color:var(--text)}details.hint>p{margin:3px 0 0;font-size:12.5px;color:var(--muted);line-height:1.6}details.fold{border-top:1px solid var(--line2)}details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0;user-select:none}details.fold>summary::-webkit-details-marker{display:none}details.fold>summary:before{content:"▸";color:var(--muted);font-size:11px;width:10px;flex:0 0 auto}details.fold[open]>summary:before{content:"▾"}details.fold>summary h3{margin:0;font-size:13.5px;color:var(--text)}details.fold[open]{padding-bottom:10px}details.fold.sub{border-top:0}details.fold.sub>summary{padding:6px 0 4px;font-size:12px;color:var(--muted);font-weight:600}details.fold.sub[open]{padding-bottom:4px}details.cust{display:contents}details.cust>summary{list-style:none;display:inline-flex;align-items:center;cursor:pointer;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}details.cust>summary::-webkit-details-marker{display:none}details.cust>summary:after{content:" ▾";font-size:10px}details.cust[open]>summary{border-color:var(--best);color:var(--best)}details.cust .tcust{flex-basis:100%}details.menu{display:inline-block;position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}details.menu .mlist{position:absolute;z-index:8;top:calc(100% + 4px);left:0;display:flex;flex-direction:column;gap:2px;min-width:200px;width:max-content;max-width:min(320px,calc(100vw - 32px));padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow2)}details.menu .mlist a{padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}details.menu .mlist a:hover{background:var(--chip)}details.menu .mlist a small{display:block;margin-top:1px;font-size:11.5px;color:var(--muted);white-space:normal;line-height:1.4}details.menu .mlist .mnote{margin:4px 10px 2px;font-size:11.5px;color:var(--warn);line-height:1.45;white-space:normal}.tbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}.tbar .tq.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}.tbar .tver{max-width:230px}.tbar .tver.on{border-color:var(--best);color:var(--best);background:var(--best-bg)}ul.notes{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.55}ul.notes li{margin:2px 0}.tbar select,.tbar input,.tbar button{font:inherit;font-size:12.5px;padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text)}.tbar button{cursor:pointer}.tcust{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}.tsum{font-size:13px;margin:2px 0 4px}.tcu{color:var(--rise)}.tcd{color:var(--fall)}.tdots{display:flex;flex-direction:column;gap:3px;margin:10px 0 6px}.trow{display:flex;align-items:flex-start;gap:8px;font-size:11px;color:var(--muted)}.trow .tl{width:70px;flex:none;font-variant-numeric:tabular-nums;line-height:13px}.trow .tcells{display:flex;flex-wrap:wrap;gap:3px}.tdot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none;vertical-align:-2px;box-sizing:border-box}button.tdot{padding:0;margin:0;border:0;background:transparent;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}.tdot.u{background:var(--rise)}.tdot.d{background:var(--fall)}.tdot.f{background:var(--faint)}.tdot.n{opacity:.42}.tdot.x{border:1.5px solid var(--line)}.tdot.bad{box-shadow:0 0 0 2px var(--warn)}.tlegend .tdot{margin:0 4px 0 8px}.tdots .tdot{cursor:pointer}.tdot.sel{outline:2px solid var(--text);outline-offset:1px}button.tdot:focus-visible{outline:2px solid var(--best);outline-offset:2px}.tdet{font-size:12.5px;background:var(--chip);border-radius:10px;padding:7px 10px;margin:4px 0}.tdays tr.pick{cursor:pointer}.tbl.tdays tr.on td{background:var(--best-bg)}
-.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
+.kdlg{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px}.kbox{background:var(--card);color:var(--text);border-radius:14px;padding:16px;width:min(380px,100%);box-shadow:0 8px 30px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:12px}.kbox p{margin:0;white-space:pre-line;font-size:14px;line-height:1.5}.kbox input.kin{font:inherit;font-size:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);width:100%}.kbox .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.kbox label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}.kbox .kkeep{flex:none}.kbox .kbtns{display:flex;gap:8px;margin-left:auto}.kbox button{font:inherit;font-size:14px;padding:8px 18px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);cursor:pointer}.kbox button[type=submit]{background:var(--best);border-color:var(--best);color:var(--on-accent);font-weight:600}
 /* 1.154.89 (an outside audit, 11-29: J12): a record opened in a table of records (recTable) — its row a table row again (tr.det took the
    list's .det, display:flex: the row went into an anonymous cell of the first column, 95px to 543px on a phone), the detail as wide as the
    table's visible part (100cqw of .rtbl, a size container) and pinned to its left edge: the columns keep their widths */
@@ -22948,23 +22955,30 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
-function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a key typed with 在这台设备上记住 ticked is answered with a mark the browser keeps
+// and sends by itself (a cookie no script reads, thirty days from its last use): no tab asks again. Until an answer says the mark came
+// back (X-Control-Device) the key stays in its tab, as it did — and goes on doing so in a browser that keeps no cookies
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+function keyHold(k){try{sessionStorage.setItem("ctlkey",k);sessionStorage.setItem("ctlkeep",keyKeep()?"1":"0")}catch(e){}}
+function keyHeads(k){let keep=false;try{keep=sessionStorage.getItem("ctlkeep")==="1"}catch(e){}return k?{"X-Control-Key":k,...(keep?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
+function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t);keepTrust.dev=r.headers.get("X-Control-Device")==="1";
+  if(keepTrust.dev){sessionStorage.removeItem("ctlkey");sessionStorage.removeItem("ctlkeep")}}catch(e){}}
 function keyDialog(msg){  // the control key asked for in the page (1.154.36): prompt() has no password mode — on a phone it showed the key as it was typed
-  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button");
+  return new Promise(done=>{const el=t=>document.createElement(t),back=el("div"),box=el("form"),p=el("p"),inp=el("input"),row=el("div"),show=el("label"),eye=el("input"),btns=el("div"),ok=el("button"),no=el("button"),kl=el("label"),kb=el("input");
     back.className="kdlg";box.className="kbox";box.setAttribute("role","dialog");box.setAttribute("aria-modal","true");box.setAttribute("aria-label","控制口令");
     p.textContent=msg;inp.type="password";inp.className="kin";inp.autocomplete="current-password";inp.placeholder="控制口令";inp.setAttribute("aria-label","控制口令");
     eye.type="checkbox";eye.addEventListener("change",()=>{inp.type=eye.checked?"text":"password";inp.focus()});show.append(eye,"显示");
+    kb.type="checkbox";kb.className="kkeep";kb.checked=keyKeep();kl.append(kb,"在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）");
     ok.type="submit";ok.textContent="确定";no.type="button";no.textContent="取消";row.className="krow";btns.className="kbtns";btns.append(no,ok);row.append(show,btns);
     // 1.155.10 (outside audits, 12-04: B P2-13): as the console's ask() — Tab stays in the box, the page behind it inert, the focus back where it was
     const prev=document.activeElement,wrap=document.querySelector(".wrap");
     // 1.155.57 (an outside audit, 12-30: P3-04): the page's own listener — a click on the grey part took the focus out, and Escape with it
-    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();end(inp.value)});no.addEventListener("click",()=>end(null));
+    const end=v=>{document.removeEventListener("keydown",onKey,true);back.remove();if(wrap)wrap.inert=false;if(prev&&prev.focus&&document.contains(prev))prev.focus();done(v)};box.addEventListener("submit",e=>{e.preventDefault();keyKeep(kb.checked);end(inp.value)});no.addEventListener("click",()=>end(null));
     const onKey=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();end(null)}
       else if(e.key==="Tab"){const f=[...box.querySelectorAll("button,input")],i=f.indexOf(document.activeElement);e.preventDefault();f[i<0?(e.shiftKey?f.length-1:0):(i+(e.shiftKey?f.length-1:1))%f.length].focus()}};
-    box.append(p,inp,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
+    box.append(p,inp,kl,row);back.append(box);document.body.append(back);document.addEventListener("keydown",onKey,true);if(wrap)wrap.inert=true;setTimeout(()=>inp.focus(),0)})}
 async function askKey(msg){const k=await keyDialog(msg+"\n这是实盘账户的交易记录，需要控制口令（环境变量 WEB_CONTROL_KEY）：");if(k===null||!k.trim()){load.keyBad=true;return false}
-  try{sessionStorage.setItem("ctlkey",k.trim())}catch(e){}load.keyBad=false;return true}
+  keyHold(k.trim());load.keyBad=false;return true}
 // 1.154.89 (an outside audit, 11-29: UI-P1-09): the dialog cancelled (or the key refused), 刷新 was stopped by keyBad without a word — the line
 // now has 输入口令, and 刷新 asks again (not where no key is configured: noKey, nothing to type)
 function keyBtn(){const b=$("button","lnk","输入口令");b.type="button";b.id="keybtn";
@@ -23043,7 +23057,7 @@ async function load(){  // the list: light rows, the open trades and the last fe
 // the first, other filters picked meanwhile, was dropped without a word); one still being made (up to a minute) goes on saying so
 function expDone(a){if(a.dataset.wait)return;clearTimeout(a.expT);delete a.dataset.busy;const m=document.getElementById("exports");
   if(!m.querySelector("a[data-busy]"))m.querySelector("summary").textContent="导出 ▾"}
-["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{const key=ctlKey();if(!key)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
+["csv","scsv","json","mcsv"].forEach(id=>{const a=document.getElementById(id);a.addEventListener("click",async e=>{if(!ctlKey()&&!keepTrust.dev)return;e.preventDefault();  // with a key: fetched with it, saved as a file (1.154.78: 模型样本 too — with the key a forced one is built now)
   if(a.dataset.busy||a.dataset.wait)return;a.dataset.wait="1";  // 1.155.57 (an outside audit, 12-30: P2-10): tapped again before it came — one file, not three
   // (1.155.10, B P2-12 / P2-13: a minute for the answer to begin — a forced 模型样本 is built first; a failure said in the page, not by alert())
   try{const u=URL.createObjectURL(await fetchTimed(a.href,async r=>{if(!r.ok)throw await oops(r);return r.blob()},60000,true));
@@ -23486,6 +23500,8 @@ button.lnk{border:none;background:none;color:var(--best);padding:4px 6px;box-sha
    sentence, the cards changed here marked, a number's own value typed beside its presets; the live rows' buttons wrap beside their label */
 .rb{display:flex;flex-wrap:wrap;gap:8px;flex:1;min-width:0}.row>.lbl{align-self:flex-start;padding-top:7px}
 #keyedit{display:none;justify-self:start}#keycard.keyok:not(.edit) #keyedit{display:inline-flex}#keycard.keyok:not(.edit) #key{display:none}  /* 1.155.29: the field behind 更换口令 */
+#keyout,#keyoutall{display:none;justify-self:start}#keycard.keyok.device:not(.edit) #keyout,#keycard.keyok.many:not(.edit) #keyoutall{display:inline-flex}#keycard.keyok.device:not(.edit) #keyedit{display:none}  /* 1.155.58 */
+#keycard .lnk{font-size:13px;margin-left:-8px}#keycard.keyok:not(.edit) .f label{margin:0;padding:0;line-height:20px}
 #keycard.keyok:not(.edit) .f{display:flex;align-items:center;flex-wrap:wrap;gap:2px 12px;margin:2px 0}  /* (…on the line of 控制口令 ✓, a phone's too) */
 #keycard.keyok{padding:8px 16px}#keycard.keyok small,#keycard.keyok #authnote{display:none}#keycard .ok{display:none;color:var(--down);font-size:13px;margin-left:6px}#keycard.keyok .ok{display:inline}
 .setnav{position:sticky;top:var(--barh,44px);z-index:4;background:var(--card);margin:6px -16px 0;padding:8px 16px 4px;border-bottom:1px solid var(--line)}
@@ -23599,7 +23615,7 @@ button.danger{background:var(--up);border-color:var(--up);color:var(--on-accent)
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="journal" href="#">复盘页</a><button type="button" id="theme" title="切换主题">◐ 自动</button><button id="reload">刷新</button></div></header>
 <div class="bar" id="bar"><span class="mut">加载中…</span></div><div id="stale" hidden></div><div id="safebar" role="alert" hidden></div>
 <nav class="jump acct" id="jump" aria-label="跳到"><a href="#exbox">待处理</a><a href="#posbox" id="jpos">Predict 持仓</a><a href="#errbox" id="jerr">最近错误</a><a href="#recbox">订单与持仓</a><a href="#checksbox">挂单检查</a><a href="#quick">常用开关</a><a href="#cardlines" id="jcl">每张卡止损线</a><a href="#settings">参数设置</a></nav>
-<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok">✓ 口令正确</span></span></label><button type="button" class="lnk" id="keyedit">更换口令</button><input type="password" id="key" autocomplete="off" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember"> 在这个标签页保留口令（关闭标签页即清除）</label></small></div><p class="mut" id="authnote"></p></section>
+<section class="card" id="keycard"><div class="f"><label for="key"><span>控制口令<span class="ok" id="keysaid">✓ 口令正确</span></span></label><button type="button" class="lnk" id="keyedit">更换口令</button><button type="button" class="lnk" id="keyout" aria-label="退出这台设备">退出</button><button type="button" class="lnk" id="keyoutall">全部设备退出</button><input type="password" id="key" autocomplete="current-password" enterkeyhint="go" placeholder="环境变量 WEB_CONTROL_KEY（输完按回车）"><small><label><input type="checkbox" id="remember" checked> 在这台设备上记住，30 天内不用再输（别人的手机、电脑请取消勾选）</label></small></div><p class="mut" id="authnote"></p></section>
 <div class="cols"><div class="col">
 <section class="card acct" id="live"><h2>真实交易 <span class="state" id="livestate"></span></h2>
 <div class="row" id="modebtns"><span class="lbl">模式</span><div class="rb"><button data-mode="off" disabled>off 只记账</button><button data-mode="pause" disabled>pause 登录不开仓</button><button data-mode="on" disabled>on 真实下单</button></div></div>
@@ -23634,7 +23650,13 @@ function ctlTrust(){try{return localStorage.getItem("ctltrust")||""}catch(e){ret
 // 1.155.18 (the sixth outside audit, P2-15): the server's trust mark for this browser (given with a right key), sent with the key — the
 // console's lock for all after many wrong keys lets it by whatever the address
 function trustHead(){const t=ctlTrust();return t?{"X-Control-Trust":t}:{}}
-function keyHeads(k){return k?{"X-Control-Key":k,...trustHead()}:{}}
+// 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): this device remembered — the odds page's words on it. ``device``: the last answer
+// came by the browser's own mark, no key in the page at all; ``noMark``: answers to a key sent with the box ticked that came without
+// it (the first always does: it brings the mark) — from the second on the browser keeps none, and the card says so
+let device=false,noMark=0;
+function keyKeep(v){try{if(v===undefined)return localStorage.getItem("ctlkeep")!=="0";localStorage.setItem("ctlkeep",v?"1":"0")}catch(e){}return true}
+function keyAsks(){try{return sessionStorage.getItem("ctlkeep")==="1"}catch(e){return false}}
+function keyHeads(k){return k?{"X-Control-Key":k,...(keyAsks()?{"X-Control-Remember":"1"}:{}),...trustHead()}:{}}
 function keepTrust(r){try{const t=r.headers.get("X-Control-Trust");if(t)localStorage.setItem("ctltrust",t)}catch(e){}}
 const $=id=>document.getElementById(id);
 $("back").href=base;$("journal").href=base+"/journal";
@@ -23657,14 +23679,24 @@ const MAKER_MODES=new Set(["SIM_MAKER_AFTER_HOURS_CENTS","SIM_MAKER_DEEP_CENTS"]
 // 1.154.89 (an outside audit, 11-29: UI-P0-02): the key the requests carry is the one submitted (Enter, leaving the field: its change),
 // never one half typed — that went out with the five-second poll, each try counted towards the five that lock this address out for
 // ten minutes. The field's own value is only what is being typed
-let key="";try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;$("remember").checked=true;key=k.trim()}}catch(e){}
-function keep(){try{if($("remember").checked)sessionStorage.setItem("ctlkey",key);else sessionStorage.removeItem("ctlkey")}catch(e){}}
+let key="";$("remember").checked=keyKeep();try{const k=sessionStorage.getItem("ctlkey");if(k){$("key").value=k;key=k.trim()}}catch(e){}
+function keep(){const on=$("remember").checked;keyKeep(on);noMark=0;try{if(on&&key){sessionStorage.setItem("ctlkey",key);sessionStorage.setItem("ctlkeep","1")}else ["ctlkey","ctlkeep"].forEach(k=>sessionStorage.removeItem(k))}catch(e){}}
+// (1.155.58: an answer to a request sent with ``k`` — by the device's mark: the key typed is let go, unless another was typed since)
+function tookKey(r,k){let d=false;try{d=r.headers.get("X-Control-Device")==="1"}catch(e){}
+  if(!d)noMark=k&&k===key&&r.ok&&keyAsks()?noMark+1:0;else if(k&&k===key){key="";if(document.activeElement!==$("key"))$("key").value="";try{["ctlkey","ctlkeep"].forEach(x=>sessionStorage.removeItem(x))}catch(e){}}
+  if(d!==device)try{localStorage.setItem("ctldev",d?"1":"0")}catch(e){}device=d}
+// (...and a device remembered last time: its card as such from the start — the empty field stood there until the first answer, as if asking)
+try{if(!key&&localStorage.getItem("ctldev")==="1"){$("keycard").classList.add("keyok","device");$("keysaid").textContent="✓ 这台设备已记住"}}catch(e){}
+async function signOut(all){const t=all?"全部设备退出":"退出这台设备",n=data&&data.devices||0;
+  return askAct({action:all?"devices_forget":"device_forget"},all?"记住过口令的设备（现在 "+n+" 台"+(device?"，包括这台":"")+"）都要重新输入口令。机器人照常运行，不受影响。\n如果口令已经被别人知道，光退出不够：要在 Railway 把 WEB_CONTROL_KEY 换成新的。"
+    :"这台设备再打开控制台和复盘页，都要重新输入口令。机器人照常运行，不受影响。",{title:t+"？",ok:"退出",label:t})}
 let keyBad=false;  // the poll stops re-sending a key the server refused: five tries lock the client out for ten minutes
 function commitKey(again){const v=$("key").value.trim();if(v===key&&!again)return;key=v;keyBad=false;keyGen++;keep();if(ctlRead)ctlRead.abort();load(true)}
 $("remember").addEventListener("change",keep);$("key").addEventListener("change",()=>commitKey());
 $("key").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commitKey(true)}});
 // 1.155.29 (an outside UX audit, 12-17): the key taken, the card one line — the field (72 px; a quarter of a phone held sideways) behind 更换口令
 $("keyedit").addEventListener("click",()=>{$("keycard").classList.add("edit");$("key").focus()});
+$("keyout").addEventListener("click",()=>signOut(false));$("keyoutall").addEventListener("click",()=>signOut(true));
 $("key").addEventListener("blur",()=>setTimeout(()=>{if(document.activeElement!==$("key"))$("keycard").classList.remove("edit")},300));
 // 1.154.89 (an outside audit, 11-29: A06, UI-P1-03): a failure stays until closed (it went in 7 s, its lines run together, nothing read
 // out); its lines kept, a long one scrolls; a success (or a note: "info") read out as a status and gone after a few seconds, a failure as an alert
@@ -23723,9 +23755,9 @@ async function read(){const k=key,kg=keyGen,ag=actGen,from=Date.now();if(from<lo
     if(kg!==keyGen)return false;  // the key was changed meanwhile: this is the old key's answer and must not overwrite the view
     if(r.status===404){const e=await oops(r);if(e.down)throw e;if(kg!==keyGen)return false;  // (1.155.48: the proxy's, while the bot restarts)
       gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");$("meta").textContent="HTTP 404：页面链接已失效";showStale();return false}
-    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;refused(r.status,j.message,k);return false}
+    if(r.status===403||r.status===429){let j={};try{j=await r.json()}catch(e){}if(kg!==keyGen)return false;device=false;refused(r.status,j.message,k);return false}
     if(!r.ok)throw await oops(r);
-    const j=await r.json();if(kg!==keyGen)return false;
+    const j=await r.json();if(kg!==keyGen)return false;tookKey(r,k);
     if(ag!==actGen&&again)return false;  // begun before an action answered, with a read after it to follow: this one shows the state before
     data=j;keyBad=false;failMsg="";failSoft=false;downAt=0;okMs=Date.now();okFrom=from;okAt=bjTime();lockView(false);render();showStale();return true}  // (1.155.10: barStop in renderBar)
   catch(e){if(kg!==keyGen)return false;failMsg=(e.name==="AbortError"?"请求超时（"+READ.ms/1000+" 秒没有回应）":e.message||String(e))+downFor(e);failSoft=!!e.starting;
@@ -23798,7 +23830,7 @@ function nextTurn(){while(turns.length&&!busy)turns.shift().run()}
 function canAct(name,urgent,more){  // (more: what to call it once the action under way has answered, when that is why it is refused)
   if(gone){toast("页面链接已失效：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接",false);return false}
   if(!data){toast("还没有读到账户状态：等页面读到数据再操作",false);return false}
-  if(!key){toast("请先输入控制口令（输完按回车）",false);return false}
+  if(!key&&!device){toast("请先输入控制口令（输完按回车）",false);return false}
   if(keyBad){toast("口令被拒绝：请重新输入口令后按回车",false);return false}
   if(Date.now()<lockUntil){toast(lockMsg+"：还要等 "+Math.ceil((lockUntil-Date.now())/1000)+" 秒才能操作",false);return false}
   if(urgent){if(stopping){toast("紧急停止正在执行，等它返回（不会重复发送）","info");return false}return true}
@@ -23823,7 +23855,8 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
   let ok=false,lost="",reload=false;
   try{const r=await fetch(base+"/control",{method:"POST",headers:{"Content-Type":"application/json",...trustHead()},body:JSON.stringify({key,...body}),signal:ctl.signal});keepTrust(r);
     let j=null,t="";try{t=await r.text();j=JSON.parse(t)}catch(e){}
-    if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else keyBad=true;  // nothing done: the same key is not sent again
+    if(device&&r.status===200)tookKey(r,"");  // (1.155.58: signed out by it — the read that follows asks for the key)
+    if(r.status===403||r.status===429){if(r.status===429)lockFor(j&&j.message);else if(key)keyBad=true;else device=false;  // nothing done: the same key is not sent again
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":"")+left(false),false);showStale()}
     else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接"+left(false),false)}
     else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次"+left(false),false);  // (1.155.48: turned away at the door — never sent again by itself)
@@ -23928,7 +23961,9 @@ function render(){if(holdDraw(2))return;const fm=focusMark(),sm=spotMark();
   $("meta").textContent="v"+data.version+"｜"+data.generated_at+(data.enabled?"":"｜网页控制未开启");
   $("safebar").textContent=data.safe||"";$("safebar").hidden=!data.safe;  // 1.155.44
   $("authnote").textContent=data.enabled?"每次操作都会带上口令；口令只在环境变量里，页面不显示。":"未设置 WEB_CONTROL_KEY：只能查看，不能操作。";
-  $("keycard").classList.toggle("keyok",!!data.enabled&&!!key);  // (1.154.88: the key taken — the card shrinks to its field)
+  $("keycard").classList.toggle("keyok",!!data.enabled&&(!!key||device));  // (1.154.88: the key taken — the card shrinks to its field)
+  $("keycard").classList.toggle("device",device);$("keycard").classList.toggle("many",device||data.devices>0);  // 1.155.58
+  $("keysaid").textContent=device?"✓ 这台设备已记住":noMark>1?"✓ 口令正确（这个浏览器不保存登录，重新打开还要再输）":"✓ 口令正确";
   const L=data.live;
   const liveOn=!!L&&L.mode!=="off";
   // 1.150.0: a pause and today's loss stop side by side — the pause alone was shown, and 恢复, clicked to end it, lifts the stop as well
@@ -24736,6 +24771,11 @@ class WebBusy(Exception):
 WEB_FORCE: contextvars.ContextVar[bool] = contextvars.ContextVar("web_force", default=False)
 # 1.155.18 (the sixth outside audit, P2-15): the trust mark the request's answer carries (WebServer.control_key_ok: a right key), "" for none
 CONTROL_TRUST_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_trust_give", default="")
+# 1.155.58, a device remembered (WebServer.DEVICE_COOKIE) — CONTROL_DEVICE_GIVE: the Set-Cookie line the request's answer carries (a mark to
+# keep, or one taken away), "" for none; CONTROL_DEVICE_SEEN: the request came with a good mark (the answer says X-Control-Device: 1, and the
+# page lets the key typed go)
+CONTROL_DEVICE_GIVE: contextvars.ContextVar[str] = contextvars.ContextVar("control_device_give", default="")
+CONTROL_DEVICE_SEEN: contextvars.ContextVar[bool] = contextvars.ContextVar("control_device_seen", default=False)
 # 1.155.25, a request's own as WEB_FORCE is — WEB_KEPT: the seconds its review body stays kept (WebServer.cached: asking again before
 # then brings the same one; the answer's X-Kept-Seconds, by which the page times its next read), -1.0 for an answer that is none;
 # WEB_KEPT_FIRST: the body's name when what is kept of it is to be served as it is, the new one being made behind it (warm_for:
@@ -24842,6 +24882,19 @@ class WebServer:
     CONTROL_TOLD = {"pause": "暂停开新仓", "resume": "恢复", "stop": "紧急停止", "cancel": "撤单", "release": "释放",
                     "mode": "切换真实交易模式", "test": "挂单测试", "redeem": "领取已结算"}
     CONTROL_LOG_KEEP = 500
+    # 1.155.58 (the owner, 12-31: "用手机打开控制台 一切换又要重新输入密码"): a device remembered. The key typed lived in its tab alone (sessionStorage —
+    # the control page's not even there unless a box was ticked): a phone's browser loads a page it had put aside anew, a link opened
+    # from Telegram is a new tab, and each asked for the key again. Now the right key, typed with 在这台设备上记住 ticked, is answered with a
+    # mark: a cookie no script reads (HttpOnly), sent to this server's pages alone and by them alone (Path, SameSite=Strict), that stands
+    # for the key in the three pages' requests for DEVICE_SECONDS from its last use (made anew once a day). It is the time it was given, the
+    # device's number and their HMAC under a secret of this server's and the key itself: nothing of the key can be read out of it, and a
+    # new WEB_CONTROL_KEY ends every one. 退出这台设备 ends one device's (its number kept until its last mark has run out), 全部设备退出 all (a
+    # new secret). The owner's private chat is told of each device that comes with a mark for the first time
+    DEVICE_COOKIE = "ctldevice"
+    DEVICE_SECONDS = 30 * 86_400
+    DEVICE_RENEW_SECONDS = 86_400
+    DEVICES_KEEP = 200  # the devices listed, and the numbers signed out, at most: the oldest go
+    DEVICE_ACTIONS = {"device_forget": "退出这台设备", "devices_forget": "全部设备退出"}
     STREAM_SECONDS = 1.0        # an event stream looks for a change this often
     STREAM_PING_SECONDS = 20    # a comment keeps a quiet stream (and any proxy in front of it) open
     STREAM_LIFE_SECONDS = 3600  # then the stream ends; the browser's EventSource reconnects by itself
@@ -25552,19 +25605,121 @@ class WebServer:
             return None if not self.account_private() else (
                 403, "未设置 WEB_CONTROL_KEY：实盘账户的数据（账户、订单、持仓、交易记录）不对外显示，请在环境变量设置 WEB_CONTROL_KEY（12～64 个字符）后重启")
         now = time.monotonic()
+        match = re.search(r"(?im)^x-control-key:[ \t]*(\S+)[ \t]*\r?$", head)
+        key = match.group(1) if match else ""
+        mark = self.device_of(head)
+        if mark and not key:  # 1.155.58: a device remembered — nothing guessed, so no lock for wrong keys holds it. (A key typed is judged as ever)
+            self.device_used(mark, client, head)
+            return None
         if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
             return 429, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试"
         if now < self.control_lock_until.get(client, 0.0):
             return 429, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试"
-        match = re.search(r"(?im)^x-control-key:[ \t]*(\S+)[ \t]*\r?$", head)
-        key = match.group(1) if match else ""
         if not key:
             return 403, "需要控制口令：输入口令后才显示账户、订单、持仓和设置"
         if not key.isascii() or not hmac.compare_digest(key, configured):
             self.control_key_failed(client, now)
             return 403, "口令错误"
         self.control_key_ok(client, now)
+        if mark:
+            self.device_used(mark, client, head)
+        elif re.search(r"(?im)^x-control-remember:[ \t]*1[ \t]*\r?$", head):  # (1.155.58: the page's box ticked)
+            CONTROL_DEVICE_GIVE.set(self.device_cookie(self.device_mark(), head))
         return None
+
+    # --- 1.155.58: a device remembered (DEVICE_COOKIE) ---------------------------------------------------------------------------
+    def device_secret(self, new: bool = False) -> str:
+        """The secret the devices' marks are made under, kept in the store (a restart keeps it); ``new``: another one — no mark holds any more."""
+        secret = "" if new else str(self.bot.store.get("web:device_secret") or "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.bot.store.put("web:device_secret", secret)
+        return secret
+
+    def device_sign(self, body: str) -> str:
+        return hmac.new(self.device_secret().encode(), f"control-device:{self.bot.config.web_control_key}:{body}".encode(), "sha256").hexdigest()
+
+    def device_mark(self, device: str = "") -> str:
+        """A mark given now, for ``device`` (its number: a remembered one's mark made anew) or for a new one."""
+        body = f"{int(time.time())}.{device or secrets.token_hex(8)}"
+        return f"{body}.{self.device_sign(body)}"
+
+    def device_of(self, head: str) -> str:
+        """The good mark a request carries, "" for none: ours by its HMAC, not older than DEVICE_SECONDS, its device not signed out."""
+        if not self.bot.config.web_control_key:
+            return ""
+        for line in re.findall(r"(?im)^cookie:[ \t]*([^\r\n]*)", head):
+            for part in line.split(";")[:100]:
+                name, _, value = part.strip().partition("=")
+                found = re.fullmatch(r"(\d{9,12})\.([0-9a-f]{16})\.([0-9a-f]{64})", value.strip()) if name == self.DEVICE_COOKIE else None
+                if found is None or not -300 <= time.time() - int(found[1]) <= self.DEVICE_SECONDS:
+                    continue
+                if (hmac.compare_digest(found[3], self.device_sign(f"{found[1]}.{found[2]}"))
+                        and found[2] not in (self.bot.store.get("web:device_gone") or {})):
+                    return found[0]
+        return ""
+
+    def device_cookie(self, mark: str, head: str) -> str:
+        """The Set-Cookie line that keeps ``mark`` in the browser; "" takes it away. Secure wherever the page came over HTTPS (Railway's proxy
+        says so): a page opened over plain HTTP — a machine of one's own — could not keep it otherwise."""
+        secure = (bool(re.search(r"(?im)^x-forwarded-proto:[ \t]*https\b", head)) or str(getattr(self.bot.config, "web_base", "")).startswith("https://"))
+        return (f"{self.DEVICE_COOKIE}={mark}; Path=/p/{self.token}; Max-Age={self.DEVICE_SECONDS if mark else 0}; HttpOnly; SameSite=Strict"
+                + ("; Secure" if secure else ""))
+
+    def devices(self) -> dict[str, list]:
+        """The devices remembered: number -> [when it was first seen, when its mark was last made anew (s), from which address] — those
+        whose marks can still hold."""
+        kept = self.bot.store.get("web:devices")
+        now = time.time()
+        return {k: v for k, v in kept.items() if isinstance(v, list) and len(v) == 3 and now - float(v[1]) <= self.DEVICE_SECONDS + self.DEVICE_RENEW_SECONDS
+                } if isinstance(kept, dict) else {}
+
+    def device_used(self, mark: str, client: str, head: str) -> None:
+        """A request that came with a good mark: its address trusted as one the key came from (control_trust: its wrong keys stay counted, a
+        mark is no answer to them), the mark made anew once a day, and a device seen for the first time listed and told to the owner — once
+        it comes back with its mark, not when that is given: a browser that keeps no cookies would be told of at every read."""
+        issued, device, _ = mark.split(".")
+        now = time.time()
+        self.control_trust(client, time.monotonic())
+        CONTROL_DEVICE_SEEN.set(True)
+        renew = now - int(issued) > self.DEVICE_RENEW_SECONDS
+        if renew:
+            CONTROL_DEVICE_GIVE.set(self.device_cookie(self.device_mark(device), head))
+        try:
+            known = self.devices()
+            if device in known and not renew:
+                return
+            new = device not in known
+            known[device] = [known[device][0] if not new else now, now, client]
+            self.bot.store.put("web:devices", dict(sorted(known.items(), key=lambda x: x[1][1])[-self.DEVICES_KEEP:]))
+            if new:
+                at = dt.datetime.fromtimestamp(now, BEIJING).strftime("%m-%d %H:%M:%S")
+                self.bot.key_notice(f"🔑 控制台：有一台设备记住了口令（北京时间 {at}，地址 {client}；现在一共 {len(known)} 台），"
+                                    f"{self.DEVICE_SECONDS // 86_400} 天内打开控制台和复盘页不用再输。不是你自己的设备的话：在控制台最上面点“全部设备退出”，"
+                                    "再到 Railway 把 WEB_CONTROL_KEY 换成新的。")
+        except Exception as error:  # (the list and the notice are beside the request: its answer never waits on them)
+            self.bot.log_limited("web-device", f"记住的设备没记下来：{clean_error(error) or type(error).__name__}")
+
+    def device_forget(self, everyone: bool, mark: str, head: str) -> str:
+        """退出这台设备 / 全部设备退出: what was done, in words. The browser is told to drop its mark as well."""
+        CONTROL_DEVICE_SEEN.set(False)
+        CONTROL_DEVICE_GIVE.set(self.device_cookie("", head))
+        known = self.devices()
+        if everyone:
+            self.device_secret(new=True)
+            self.bot.store.put("web:devices", {})
+            self.bot.store.put("web:device_gone", {})
+            return f"已让所有设备退出（{len(known)} 台）：每台设备都要重新输入口令"
+        if not mark:
+            return "这台设备没有记住口令，不用退出"
+        device, now = mark.split(".")[1], time.time()
+        gone = self.bot.store.get("web:device_gone") or {}
+        gone = {k: v for k, v in gone.items() if now - float(v) <= self.DEVICE_SECONDS}
+        gone[device] = now
+        self.bot.store.put("web:device_gone", dict(sorted(gone.items(), key=lambda x: x[1])[-self.DEVICES_KEEP:]))
+        known.pop(device, None)
+        self.bot.store.put("web:devices", known)
+        return "这台设备已退出：下次打开要重新输入口令"
 
     def journal_refused(self, head: str, client: str) -> tuple[int, str, bytes] | None:
         """The refusal of a keyed read whose key does not check (key_check: counted there), or None."""
@@ -25647,6 +25802,10 @@ class WebServer:
         """The right key from ``client``: its wrong ones forgotten, the address trusted (control_trusted) from now on — and the answer
         carries the trust mark (X-Control-Trust, 1.155.18: the browser's own, whatever its address later)."""
         self.control_failures.pop(client, None)
+        self.control_trust(client, now)
+
+    def control_trust(self, client: str, now: float) -> None:
+        """An address the right key — or a device's mark (1.155.58) — came from (control_trusted)."""
         self.control_known[client] = now
         CONTROL_TRUST_GIVE.set(self.control_trust_mark())
         if len(self.control_known) > 64:  # (only the right key adds one: the owner's few addresses; the oldest go)
@@ -25745,7 +25904,7 @@ class WebServer:
         answer = lambda status, message: (status, "application/json; charset=utf-8",
                                           self.json_body({"ok": False, "locked": True, "message": message}))
         full = lambda: (200, "application/json; charset=utf-8", self.cached(
-            "control.json", lambda: self.json_body(self.with_start(self.bot.control_payload()))))
+            "control.json", lambda: self.json_body({**self.with_start(self.bot.control_payload()), "devices": len(self.devices())})))
         if not self.bot.config.web_control_key and not self.account_private():
             return full()  # no key configured and no real account behind it: the page is view-only and says so
         if failed := self.key_check(head, client):
@@ -25782,21 +25941,33 @@ class WebServer:
                 or (site and site.group(1).strip().lower() not in {"same-origin", "none"})):
             return answer(403, False, "只接受控制台页面自己发出的请求")
         now = time.monotonic()
-        if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
-            return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
-        if now < self.control_lock_until.get(client, 0.0):
-            return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
-        key = str(data.get("key") or "")
-        if not key.isascii() or not hmac.compare_digest(key, configured):
-            self.control_key_failed(client, now)
-            return answer(403, False, "口令错误")
-        self.control_key_ok(client, now)
+        key, mark = str(data.get("key") or ""), self.device_of(head)
+        if not key and mark:  # 1.155.58: a device remembered (key_check says it the same way). The request is the page's own: checked just above, and
+            self.device_used(mark, client, head)  # the mark is sent by this server's own pages alone (SameSite=Strict)
+        else:
+            if now < self.control_global_lock_until and not self.control_trusted(client, now, head):
+                return answer(429, False, f"口令错误次数过多（全站），{int(self.control_global_lock_until - now) + 1} 秒后再试")
+            if now < self.control_lock_until.get(client, 0.0):
+                return answer(429, False, f"口令错误次数过多，{int(self.control_lock_until[client] - now) + 1} 秒后再试")
+            if not key:  # (no guess: a device whose mark has run out or was signed out — not counted, the owner not told of a wrong key)
+                return answer(403, False, "需要控制口令：这台设备没有记住口令，或者已经退出、过期")
+            if not key.isascii() or not hmac.compare_digest(key, configured):
+                self.control_key_failed(client, now)
+                return answer(403, False, "口令错误")
+            self.control_key_ok(client, now)
+            if mark:
+                self.device_used(mark, client, head)
         stopping = getattr(self.bot, "stopping", None)
         held = stopping is not None and stopping.is_set()
         if held and str(data.get("action") or "") not in self.CONTROL_WHILE_STOPPING:
             # 1.155.10 (outside audits, 12-04: B P1-11): nothing is changed while the bot stops (a redeploy, a restart) — an action taken
             # then ran beside the stop, the loops that carry it out already cancelled and the store about to close
             return answer(503, False, "机器人正在停止（重新部署或重启），这次操作没有执行；等它重新启动后再试")
+        if (act := str(data.get("action") or "")) in self.DEVICE_ACTIONS:  # 1.155.58: this server's own matter, not the bot's
+            said = self.device_forget(act == "devices_forget", mark, head)
+            self.control_logged(act, client, said)
+            self.cache.pop("control.json", None)
+            return answer(200, True, said)
         if doing := self.starting():
             # 1.155.48: the page is open while the bot still starts: what takes risk off is done now as ever (once the records are read, a
             # moment — START_STOP_WAIT_S at the most), anything else once it runs: an order test, a redeem or a switch of the mode ran
@@ -25817,6 +25988,8 @@ class WebServer:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
+        CONTROL_DEVICE_GIVE.set("")  # (...and these two, 1.155.58: a device remembered)
+        CONTROL_DEVICE_SEEN.set(False)
         WEB_KEPT.set(-1.0)          # (...and these two, 1.155.25: its review body's — cached, warm_for)
         WEB_KEPT_FIRST.set("")
         try:
@@ -25876,6 +26049,8 @@ class WebServer:
         kept = WEB_KEPT.get() if status == 200 else -1.0
         headers = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{encoding}"
                    + (f"X-Control-Trust: {trust}\r\n" if trust else "")
+                   + (f"Set-Cookie: {cookie}\r\n" if (cookie := CONTROL_DEVICE_GIVE.get()) else "")
+                   + ("X-Control-Device: 1\r\n" if CONTROL_DEVICE_SEEN.get() else "")
                    + (f"X-Kept-Seconds: {math.ceil(kept)}\r\n" if kept >= 0 else "")
                    + ("X-Warming: 1\r\n" if kept >= 0 and WEB_KEPT_FIRST.get() else "") +
                    "Vary: Accept-Encoding\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"

@@ -303,6 +303,12 @@ async def review_desk(browser, url: str, jbot) -> None:
         window.load.asked = false; b.click(); const v = asked; window.load = f; load.asked = false; return v }""")
     assert r is True, r
     # exports: closed, said, a second tap not sent; the date bar among what does not apply; "/" and Esc; dates closed by a tap elsewhere
+    gate = asyncio.Event()  # (1.155.58: the file held back — answered before the next look, 下载准备中 was gone already)
+
+    async def held(route) -> None:
+        await gate.wait()
+        await route.continue_()
+    await page.route(lambda u: "samples.csv" in u, held)
     await page.click("#exports > summary")
     assert "顶部选的日子" in await page.text_content("#exnote")
     await page.evaluate("document.querySelector('#mcsv').addEventListener('click', e => e.preventDefault())")  # (nothing downloaded here)
@@ -311,6 +317,7 @@ async def review_desk(browser, url: str, jbot) -> None:
     assert r == [False, "下载准备中…", "1"], r
     r = await page.evaluate("(() => { const e = new MouseEvent('click', {cancelable: true, bubbles: true}); document.getElementById('mcsv').dispatchEvent(e); return e.defaultPrevented })()")
     assert r is True
+    gate.set()
     await page.evaluate("document.activeElement && document.activeElement.blur(); scrollTo(0, 0)")
     await page.keyboard.press("/")
     assert await page.evaluate("document.activeElement && document.activeElement.id") == "q"

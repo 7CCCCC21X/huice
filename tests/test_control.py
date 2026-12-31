@@ -195,7 +195,8 @@ async def run():
     st, _, _ = await request(port, f"GET /p/{'u' * 20}/control.json HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 404
     st, _, _ = await request(port, f"POST /p/{TOKEN}/journal HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405
     st, _, _ = await request(port, f"POST /p/{'u' * 20}/control HTTP/1.1\r\nHost: x\r\n\r\n".encode()); assert st == 405
-    st, j = await post(port, {"action": "set", "values": {"SIM_EDGE_CENTS": "12"}}); assert (st, j) == (403, {"ok": False, "message": "口令错误"})
+    st, j = await post(port, {"action": "set", "values": {"SIM_EDGE_CENTS": "12"}})  # (1.155.58: none sent is no wrong one — tests/test_device.py)
+    assert (st, j) == (403, {"ok": False, "message": "需要控制口令：这台设备没有记住口令，或者已经退出、过期"})
     st, j = await post(port, {"key": "wrong-key-123456", "action": "set"}); assert st == 403 and j["message"] == "口令错误"
     st, j = await post(port, b"not json"); assert st == 400 and "JSON" in j["message"]
     st, j = await post(port, b"[1,2]"); assert st == 400
