@@ -8087,7 +8087,7 @@ class LiveBot(core.Bot):
         #   on the other side — is no longer on the account, and taking its fills off would hide this order's own fill.
         # Either way the record waits, reserved: for the ledger to read the order, else for Predict's word or an operator
         # (/live release) — never a guess in either direction. Without the mode's fills or orders here nothing changes.
-        busy, po = self.side_unverified(), self.side_filled()
+        busy, po = self.side_unverified(), self.side_filled({mid})
         if (mid, index_set) in busy:
             self.live_positions_busy = "这一边有开盘前预挂订单的成交还没读完，多出的份数可能是它的：读完再核对"
             return None
@@ -8131,9 +8131,8 @@ class LiveBot(core.Bot):
             # itself: only a redeem empties the sides, and one booked or out ends it above. A 5- or 15-minute market's result comes
             # within minutes, before many a release's first look: no verdict seen then, a fill merged away was "filled nothing")
             recorded[key(other)[1]] = recorded.get(key(other)[1], 0.0) + float(other.get("shares") or 0)
-        for (m_id, j), shares in self.side_filled().items():
-            if m_id == mid:
-                recorded[j] = recorded.get(j, 0.0) + shares
+        for (_, j), shares in self.side_filled({mid}).items():
+            recorded[j] = recorded.get(j, 0.0) + shares
         held: dict[int, float] = {}
         for row in rows:
             m_id, j = position_side(row)
@@ -11979,17 +11978,18 @@ class LiveBot(core.Bot):
     SIDE_LOOK_MS = 10_000  # position_lines: what the other strategies hold, looked up again after this long (the control page builds every few seconds)
     side_seen: tuple | None = None
 
-    def side_look(self, now_ms: int) -> tuple[dict[str, dict[tuple[str, int], float]], set, str]:
+    def side_look(self, now_ms: int, markets: set[str]) -> tuple[dict[str, dict[tuple[str, int], float]], set, str]:
         """(strategy -> outcome -> shares, the outcomes with fills not read yet, why the pre-open's are not all known): what the pre-open
-        mode's and the rule taker's own records explain of the account's positions (side_filled, side_unverified), for position_lines."""
-        if self.side_seen is None or not 0 <= now_ms - self.side_seen[0] < self.SIDE_LOOK_MS:
+        mode's and the rule taker's own records explain of the account's positions (side_filled, side_unverified), for position_lines —
+        on the ``markets`` listed (1.155.58: preopen_filled)."""
+        if self.side_seen is None or not 0 <= now_ms - self.side_seen[0] < self.SIDE_LOOK_MS or not markets <= self.side_seen[1]:
             import rules
             try:
-                held = {"预挂": self.preopen_filled(), "规则吃单": rules.filled_by_outcome(self.rules_records(), now_ms)}
-                self.side_seen = (now_ms, held, self.side_unverified(), self.preopen_fills_unknown())
+                held = {"预挂": self.preopen_filled(markets=markets), "规则吃单": rules.filled_by_outcome(self.rules_records(), now_ms)}
+                self.side_seen = (now_ms, markets, held, self.side_unverified(), self.preopen_fills_unknown())
             except Exception as error:  # (a position's line is no place to fail)
-                self.side_seen = (now_ms, {}, set(), f"预挂和规则吃单的记录没读到：{core.clean_error(error) or type(error).__name__}")
-        return self.side_seen[1:]
+                self.side_seen = (now_ms, markets, {}, set(), f"预挂和规则吃单的记录没读到：{core.clean_error(error) or type(error).__name__}")
+        return self.side_seen[2:]
 
     def position_lines(self, rows: list[dict], trades: dict, now_ms: int, whole: list[dict] | None = None) -> list[str]:
         """Predict's positions, each against the bot's records on its outcome token (1.118.2): the records holding it
@@ -12038,7 +12038,7 @@ class LiveBot(core.Bot):
             own = sum(float(t["shares"]) for _, t in held)
             words = [f"记录 {len(held)} 笔 {own:g} 份（{'、'.join(tag(tid, t) for tid, t in held[:5])}）"] if held else []
             k = position_side(r)
-            others, unread, blind = self.side_look(now_ms) if all(k) else ({}, set(), "")
+            others, unread, blind = self.side_look(now_ms, markets) if all(k) else ({}, set(), "")
             more = {name: n for name, by in others.items() if (n := by.get(k, 0.0)) > 1e-9}
             words += [f"{name}成交 {n:g} 份" for name, n in more.items()]
             if words:
@@ -13460,12 +13460,18 @@ class LiveBot(core.Bot):
             return "预挂的账本打不开"
         return "预挂的账本换过新文件，旧账本里的成交不在记录里" if self.market.now_ms() < int(note.get("until") or 0) else ""
 
-    def preopen_filled(self, days: int = 30) -> dict[tuple[str, int], float]:
+    def preopen_filled(self, days: int = 30, markets: set[str] | None = None) -> dict[tuple[str, int], float]:
         """The pre-open mode's fills by outcome (preopen.fills_by_outcome): recorded shares to the positions reconciliation —
         the controller's ledger, or the file while the mode is off or stopped (1.131.2: whatever the mode's state, its fill
         is never a position for the model trader to book onto one of its own orders). The windows of the last ``days``
-        days (1.131.3: 30, was 3 — an older fill still held, unredeemed or lost, read as a position nobody recorded)."""
+        days (1.131.3: 30, was 3 — an older fill still held, unredeemed or lost, read as a position nobody recorded).
+        ``markets`` (1.155.58): those market ids' alone — off their own records where the mode is there (Controller.filled_in)."""
         from preopen import fills_by_outcome
+        if markets is not None:
+            if callable(some := getattr(self.preopen, "filled_in", None)):
+                self.preopen_fills_why = ""
+                return some(markets, days)
+            return {k: shares for k, shares in self.preopen_filled(days).items() if k[0] in markets}
         self.preopen_fills_why = ""
         if self.preopen is not None:
             return dict(self.review_part(("filled", days), lambda: self.preopen.filled_by_outcome(days), stepped=True))  # its ledger, running or stopped
@@ -13783,13 +13789,15 @@ class LiveBot(core.Bot):
         """The day's P&L of the strategies beside the model trader: the pre-open mode's and the rule taker's (1.153.0)."""
         return self.preopen_pnl() + self.rules_pnl()
 
-    def side_filled(self) -> dict[tuple[str, int], float]:
+    def side_filled(self, markets: set[str] | None = None) -> dict[tuple[str, int], float]:
         """The shares the other strategies' records explain, by (market id, index set): the pre-open mode's fills and the rule
-        taker's real ones (1.153.0) — the positions check counts them as recorded, never adopts them onto the model trader's."""
+        taker's real ones (1.153.0) — the positions check counts them as recorded, never adopts them onto the model trader's.
+        ``markets`` (1.155.58): those market ids' alone (preopen_filled)."""
         import rules
-        out = dict(self.preopen_filled())
+        out = dict(self.preopen_filled(markets=markets))
         for k, shares in rules.filled_by_outcome(self.rules_records(), self.market.now_ms()).items():
-            out[k] = out.get(k, 0.0) + shares
+            if markets is None or k[0] in markets:
+                out[k] = out.get(k, 0.0) + shares
         return out
 
     def side_cost(self, k: tuple[str, int], days: int = 30) -> float:

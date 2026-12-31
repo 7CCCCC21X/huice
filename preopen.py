@@ -572,13 +572,14 @@ class Ledger:
             self.reindex()
         return list(self.unsure.values())
 
-    def filled_rows(self) -> list[dict]:
+    def filled_rows(self, markets: Any = None) -> list[dict]:
         """The records an order of which had filled something when last saved or has had a fill written onto it since
         (note_filled), in the order ``rows`` holds them: fills_by_outcome over them sums what it summed over every record,
-        term for term."""
+        term for term. ``markets`` (1.155.58): those market ids' alone."""
         if not self.in_step():
             self.reindex()
-        return [row for _, row in sorted(self.filled.items(), key=lambda kv: self.seq[kv[0]])]
+        held = self.filled.items() if markets is None else [kv for kv in self.filled.items() if str(kv[1].get("market_id") or "") in markets]
+        return [row for _, row in sorted(held, key=lambda kv: self.seq[kv[0]])]
 
     def unindex(self, slug: str, row: dict) -> None:
         """A record leaving ``rows`` (deleted, renamed, archived): its entries in by_hash go with it."""
@@ -7810,6 +7811,13 @@ class Controller:
         """The shares this mode's orders filled, by (market id, index set), for the windows of the last ``days`` days: the
         model trader's positions reconciliation counts them as recorded, not as fills of its own orders to adopt."""
         return fills_by_outcome(self.ledger.filled_rows(), self.now(), days)  # 1.154.22: over the records that filled anything, not every record
+
+    def filled_in(self, markets: Any, days: int = 3) -> dict[tuple[str, int], float]:
+        """filled_by_outcome's entries of some markets (their ids: 1.155.58), off their records alone: the same figures. The model trader asks
+        for one market's of each record of its own it looks for (LiveBot.live_merged_away, live_unexplained) — with 57,000 records every
+        one's fills were added up for each, 0.26 s of the event loop where measured, and forty such records looked for in a row held it
+        for ten seconds — and for the listed positions' (LiveBot.side_look), every ten seconds with the control page open."""
+        return fills_by_outcome(self.ledger.filled_rows(markets), self.now(), days)
 
     def unverified_outcomes(self, days: int = 3) -> set[tuple[str, int]]:
         """The outcomes where an order of this mode was sent and its fills are not known for certain (unverified_outcomes), over

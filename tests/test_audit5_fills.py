@@ -494,7 +494,55 @@ async def flip_gaps() -> None:
     assert fm.history.get("kind") == "clear" and fm.history["through"] == start + H and "缺" not in fm.error, (fm.history, fm.error)
 
 
+async def one_market_asked_for() -> None:
+    """1.155.58: the look at an order that cannot be found asks the pre-open mode for its fills of that market alone (filled_in) — every
+    record's fills were added up for each such order, 0.26 s of the event loop apiece with 57,000 records, and the review page waited —
+    and decides as it did when it asked for them all: a mode that has no filled_in (a stand-in) gives the whole's entries of the market."""
+    asked: list = []
+    every: dict = {}
+    whole = lambda days=30: asked.append(("all", days)) or dict(every)
+    one = lambda markets, days=3: asked.append((*markets, days)) or {k: v for k, v in every.items() if k[0] in markets}
+    said = []
+    for own in ({"filled_in": one}, {}):
+        bot, t = await taker()
+        t["live"].update(state="unknown", unknown_since=TNOW, unknown_misses=5)
+        every.clear()
+        every.update({("101", 2): 60.0, ("555", 2): 900.0, ("1012", 1): 40.0})
+        bot.preopen = types.SimpleNamespace(filled_by_outcome=whole, unverified_outcomes=lambda days=3: set(), **own)
+        asked.clear()
+        # nothing on the account: the mode's 60 跌 shares are gone — merged with 60 涨 of this order (the other markets' fills: not its business)
+        positions(bot, 0, 0)
+        first = (await bot.live_unexplained(t), t["live"].get("merged_seen"), bot.live_positions_busy)
+        assert first[:2] == (None, 60.0) and "少 60 份" in first[2], first
+        # they are all there: this order filled nothing
+        positions(bot, 0, 60)
+        second = (await bot.live_unexplained(t), t["live"].get("merged_seen"), bot.live_positions_busy)
+        assert second == (0.0, None, ""), second
+        # 30 涨 beyond the records: 20 of them are the mode's own fills there, 10 this order's — with fills of it on the other side
+        # as well nobody can tell (Predict merges the two sides)
+        every[("101", 1)] = 20.0
+        positions(bot, 30, 60)
+        third = (await bot.live_unexplained(t), bot.live_positions_busy)
+        assert third[0] is None and "开盘前预挂在这一边成交了 20 份" in third[1], third
+        del every[("101", 2)]
+        positions(bot, 30, 0)
+        bot.preopen_fills_why = "database is locked"  # the mode's file did not read once, while it was off: over, the mode is there
+        fourth = (await bot.live_unexplained(t), bot.live_positions_busy)
+        assert fourth == (10.0, ""), fourth
+        said.append((first, second, third, fourth))
+        assert asked and all(a == (("101", 30) if own else ("all", 30)) for a in asked), asked
+        assert bot.side_filled({"101"}) == {("101", 1): 20.0} and bot.side_filled() == every and bot.side_filled({"777"}) == bot.side_filled(set()) == {}
+        # the rule taker's fills count with them: this market's, not another's
+        taken = lambda mid, n: {"mode": "on", "start_ms": TNOW, "market_id": mid, "index_set": 1, "orders": [{"state": "final", "filled": n, "limit": 0.5}]}
+        bot.rules = types.SimpleNamespace(recs={"a": taken("101", 4.0), "b": taken("555", 7.0)})
+        here, both = bot.side_filled({"101"}), bot.side_filled()
+        assert list(here) == [("101", 1)] and here[("101", 1)] == both[("101", 1)] > 23 and both[("555", 1)] > 6.5, (here, both)
+        bot.rules = None
+    assert said[0] == said[1], said
+
+
 async def run() -> None:
+    await one_market_asked_for()
     await fee_after_trim()
     await no_price_later()
     await taker_unread()

@@ -21925,7 +21925,7 @@ th{color:var(--muted);font-weight:600;font-size:11.5px;letter-spacing:.03em;back
 .tag{font-size:10.5px;border-radius:6px;padding:0 5px;background:var(--chip2);color:var(--muted);font-weight:600;vertical-align:1px;white-space:nowrap}
 .morebar{display:flex;justify-content:center;margin:12px 0}
 .det{border-top:1px solid var(--line2);padding:10px 14px 14px;display:flex;flex-direction:column;gap:14px;min-width:0}
-.sec h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;color:var(--text)}.sec h3:before{content:"";width:3px;height:14px;border-radius:2px;background:var(--best)}
+.sec h3{font-size:13px;margin:0 0 6px;display:flex;align-items:center;gap:8px;color:var(--text)}.sec h3:before{content:"";width:3px;height:14px;border-radius:2px;background:var(--best)}.sec h3.acts{flex-wrap:wrap;gap:0 8px}.sec h3.acts:before{content:none}.sec h3.acts>span{display:flex;align-items:center;gap:8px;min-width:0}.sec h3.acts>span:before{content:"";flex:none;width:3px;height:14px;border-radius:2px;background:var(--best)}
 .sec .sub{font-size:12px;color:var(--muted);margin:8px 0 4px}
 dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:0;font-size:12.5px;padding:8px 11px;background:var(--chip);border-radius:10px}dt{color:var(--muted);white-space:nowrap}
 dd{margin:0;word-break:break-word;font-variant-numeric:tabular-nums}
@@ -22530,9 +22530,12 @@ function cardMark(ct){  // the line opened, marked where it stands (1.155.58: th
     tr.title=open?"收起":tr.dataset.pre?"点开看钱亏在哪：只成交一边时那边赢几成，按开始时间、按成交时距开场、按方向和价格档":"点开看这个市场这段时间的每一笔：已结算的盈亏和确认状态、持仓、挂单"})}
 const itemLess=(it,name)=>{it=it||"";const s=name&&it.startsWith(name)?it.slice(name.length).replace(/^[\s｜|·]+/,""):it;return s||it||"—"};  // an item less its card's name (a window, a day); the whole item when nothing is left
 function panelQuery(parts){const q=["rows=1","lean=1",...parts];if(kindF!=="all")q.push("kind="+encodeURIComponent(kindF));if(wayF!=="all")q.push("way="+encodeURIComponent(wayF));return q.join("&")}
+// the title of an opened line or day and its buttons (1.155.58: below it where both do not fit — on a phone the title was left a column one or two words
+// wide, and a pre-open line's link past the edge made the whole page wider than the screen)
+function headOf(title,...buttons){const h=$("h3","acts");h.append($("span","",title),...buttons);return h}
 function panel(el,title,buttons,q,note,grp,empty){  // one records panel (a card's today, a day's): the heading with its buttons, the line over every record (listed or not), the note, the table of the settled / open / resting ones — read from the server by q, again after each refresh
   const c=rowsCache[q];DRAWN.delete(el.id);el.hidden=false;if(!c||c.at!==okAt)loadRows(q);
-  const h=$("h3","",title);h.append(...buttons);const kids=[h];
+  const h=headOf(title,...buttons),kids=[h];
   if(!c||!c.rows)kids.push($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));
   else{const ts=c.rows.trades||[],total=c.rows.total||{},rest=(total.records||0)-ts.length;
     const line=$("div","day");line.append(totalLine(total));kids.push(line);
@@ -22561,7 +22564,7 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
   go.addEventListener("click",()=>openAnaFold("preopen"));  // (1.155.29: opened — it landed on the folded title)
   // 1.155.29 (an outside UX audit, 12-17): where the money went, and the card's settings a tap away — the console searched for it
   const cfg=$("a","lnk","去控制台调这张卡 →");cfg.href=base+"/control?q="+encodeURIComponent(String(r.name).replace(/\s*·.*$/,"").replace(/涨跌$/,"").trim());
-  const h=$("h3","",r.name+" · "+span+"：钱亏在哪");h.append(fold,go,cfg);const kids=[h],d=r.diag;
+  const h=headOf(r.name+" · "+span+"：钱亏在哪",fold,go,cfg),kids=[h],d=r.diag;
   if(!d){kids.push($("p","small mut","没有明细"));return kids}
   if((d.notes||[]).length){const ul=$("ul","notes");d.notes.forEach(n=>ul.append($("li","",n)));kids.push(ul)}
   const o=d.one||{},b=d.both||{};

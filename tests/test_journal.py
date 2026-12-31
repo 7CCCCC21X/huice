@@ -800,6 +800,19 @@ async def browser_check(bot, data):
         await po_line.locator("td").first.click()
         await page.wait_for_selector("#s-detail ul.notes")
         assert (await po_line.inner_text()).startswith("▾ ") and "BTC 15分涨跌 · 开盘前预挂 · 今天：钱亏在哪" in await page.inner_text("#s-detail h3")
+
+        async def head_fits(box: str):
+            """1.155.58: on a phone the title of an opened line or day is read on one line, two at most, with its buttons below it where both do
+            not fit — it was left a column one or two words wide, and the pre-open line's link stood past the edge: the page grew wider than the screen."""
+            for w in (390, 320):
+                await page.set_viewport_size({"width": w, "height": 900})
+                wide, high, right = await page.evaluate("""d => {const h = document.querySelector('#' + d + ' h3'), t = h.querySelector('span').getBoundingClientRect();
+                    return [document.documentElement.scrollWidth, t.height, Math.max(...[...h.children].map(e => e.getBoundingClientRect().right))]}""", box)
+                assert wide == w and high < (24 if w == 390 else 44) and right <= w - 15, (box, w, wide, high, right)
+            bars = await page.evaluate("d => {const h = document.querySelector('#' + d + ' h3'); return [h, h.firstChild].map(e => getComputedStyle(e, '::before').content)}", box)
+            assert bars == ["none", '""'], ("one bar, the title's", bars)
+            await page.set_viewport_size({"width": 390, "height": 900})
+        await head_fits("s-detail")
         text = await page.inner_text("#s-detail")
         for want in ("亏损集中在 06:00（北京时间）开始的场次", "成交那边赢 0 场（0%，五五开该一半，偏离 −1.4σ）", "按开始时间", "开场前 6 小时以上", "按方向",
                      "按价格档：预期（按五五开）对实际", "+3.0¢ → −47.0¢", "+$0.60", "−$10.00（−1.4σ）", "0/2（0%，保本 47%）",  # 1.154.34
@@ -818,6 +831,7 @@ async def browser_check(bot, data):
         await hs_line.locator("td").first.click()
         await page.wait_for_selector("#s-detail table tr.rec")
         assert (await hs_line.inner_text()).startswith("▾ 恒生指数") and "恒生指数 · 今天的每一笔" in await page.inner_text("#s-detail h3")
+        await head_fits("s-detail")
         assert await page.locator("#s-detail tr.rec").count() == 2 and "2 笔" in await page.inner_text("#s-detail .day") and "已结算" in await page.inner_text("#s-detail .day")
         # 1.114.1: one compact table — the record's market (the day), time, side, price, shares, cost, result, P&L, state, order id;
         # one market today, so no subtotal; the total line adds the two up to the card's line; a row opens the whole record

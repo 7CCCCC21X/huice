@@ -1277,6 +1277,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctl.filled_by_outcome(30), p.fills_by_outcome(rows(), ctl.now(), 30), note)
                 self.assertEqual(list(ctl.filled_by_outcome(30).items()), list(p.fills_by_outcome(rows(), ctl.now(), 30).items()), note)
                 self.assertEqual(ctl.unverified_outcomes(), p.unverified_outcomes(rows(), ctl.now()), note)
+                for mid in {str(r["market_id"]) for r in rows()}:  # (1.155.58: one market's, what is asked for each record looked for)
+                    self.assertEqual(ctl.filled_in({mid}, 30), {k: v for k, v in ctl.filled_by_outcome(30).items() if k[0] == mid}, note)
             same("four resting pairs")
             self.assertEqual((ctl.filled_by_outcome(30), len(ctl.unverified_outcomes()) > 0, len(ctl.ledger.unsure)), ({}, True, 4))
             # the cancellation loop's read of one side: filled whole, read final — and the other side's read still to come (monitor_pair)
@@ -2707,6 +2709,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctl.filled_by_outcome(), {("123", 2): 20.})
         clock.ms = c["start_ms"] + 4 * 86_400_000
         self.assertEqual(ctl.filled_by_outcome(), {}, "windows older than three days: redeemed or settled by then")
+        # (1.155.58: one market's, asked for as many days as the whole)
+        self.assertEqual((ctl.filled_in({"123"}), ctl.filled_in({"9", "123"}, 30), ctl.filled_in({"12"}, 30), ctl.filled_in(set(), 30)), ({}, {("123", 2): 20.}, {}, {}))
         self.assertTrue(ctl.settings.exclusive is False and p.Settings.from_config(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_EXCLUSIVE": "on"})).exclusive)
         await self.finish(ctl)
 

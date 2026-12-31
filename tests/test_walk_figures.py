@@ -1315,9 +1315,9 @@ async def whose_position() -> None:
     held_r = R.filled_by_outcome(recs, now)[("904", 1)]
     looks: list = []
 
-    def fills(days=30):
-        looks.append(days)
-        return dict(filled)
+    def fills(days=30, markets=None):
+        looks.append((days, markets))
+        return {k: shares for k, shares in filled.items() if k[0] in markets}  # (1.155.58: the listed markets' alone are asked for)
     bot.preopen_filled, bot.preopen_unverified, bot.rules_records = fills, lambda: set(unsure), lambda: recs
     bot.preopen_fills_unknown = lambda: ""
     tail = lambda row, *more: bot.position_lines([row, *more], bot.sim_trades(), now)[0].split("份", 1)[1]
@@ -1368,19 +1368,27 @@ async def whose_position() -> None:
     bot.side_seen = None
     for at in (now, now + 5_000, now + 9_999, now + 10_000):
         bot.position_lines([position(900 + i, 2, 5.0) for i in range(8)], bot.sim_trades(), at)
+    eight = {str(900 + i) for i in range(8)}
+    assert looks == [(30, eight), (30, eight)], looks
+    # ...but at once for a market that look was not made for (1.155.58: a position more on the list), and then for all of them
+    at = now + 12_000
+    bot.position_lines([position(901, 2, 5.0)], bot.sim_trades(), at)
     assert len(looks) == 2, looks
+    bot.position_lines([position(901, 2, 5.0), position(908, 2, 5.0)], bot.sim_trades(), at)
+    bot.position_lines([position(908, 2, 5.0)], bot.sim_trades(), at)
+    assert looks[2:] == [(30, {"901", "908"})], looks
     # the head's counts; the page's colours come of the same words (main.py posTone)
     unsure.discard(("901", 2))
     bot.side_seen = None
     text = bot.positions_text([position(901, 2, 20.0), position(900, 2, 3.0), position(903, 2, 9.0), position(905, 2, 9.0), position(904, 1, 1.0)], now)
     assert text.split("\n")[0] == "Predict 上的持仓 5 个：2 个与记录一致，1 个份数不符，1 个无记录，1 个无法核对", text
     # the pre-open's ledger unreadable: said, not "hand-bought"
-    bot.preopen_filled, bot.preopen_fills_unknown = lambda days=30: {}, lambda: "预挂的账本打不开"
+    bot.preopen_filled, bot.preopen_fills_unknown = lambda days=30, markets=None: {}, lambda: "预挂的账本打不开"
     bot.side_seen = None
     assert tail(position(901, 2, 20.0)) == "｜记录？（预挂的账本打不开，无法对照）"
 
     for error, why in ((RuntimeError("disk"), "disk"), (RuntimeError(), "RuntimeError")):
-        def broken(days=30):
+        def broken(days=30, markets=None):
             raise error
         bot.preopen_filled = broken
         bot.side_seen = None
