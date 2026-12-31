@@ -24103,7 +24103,7 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
       toast(((j&&j.message)||"HTTP "+r.status)+"：“"+name+"”没有执行"+(r.status===403?"。请重新输入口令后按回车":"")+left(false),false);showStale()}
     else if(r.status===405||r.status===404&&t.trim()==="not found"){gone=true;data=null;lockView(true,"页面链接已失效，已停止刷新");showStale();toast("页面链接已失效（HTTP "+r.status+"）：“"+name+"”没有执行。请在 Telegram 重新发 /web 打开新的链接"+left(false),false)}
     else if(j&&j.busy)toast(j.message+"：“"+name+"”没有执行，请马上再点一次"+left(false),false);  // (1.155.48: turned away at the door — never sent again by itself)
-    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&body.action==="set")took(body.values);if(ok&&o.onOk)o.onOk();if(ok&&body.action==="set")drawSet();
+    else if(j&&typeof j.ok==="boolean"){ok=j.ok;reload=true;if(ok&&body.action==="set")took(body.values,j.inforce);if(ok&&o.onOk)o.onOk();if(ok&&body.action==="set")drawSet();
       toast((j.message||("HTTP "+r.status))+left(ok),ok)}
     else lost="HTTP "+r.status+"，不是机器人的回执"}
   catch(e){lost=e.name==="AbortError"?ms/1000+" 秒内没有收到回执":"连接中断（"+(e.message||e)+"）"}
@@ -24121,10 +24121,13 @@ async function act(body,urgent,o){o=o||{};const name=o.label||actName(body);
 // before the read that follows: until it came (a second on a phone) the next tap went by the values before, and a preset tapped back was taken
 // for the one in force. The read brings the server's own writing of them, and what follows from them. (Its own review: that it is saved with
 // them — 已保存 and 恢复环境变量 came with the read, a line that pushed the cards below down under the next tap; ``restored``: what stood
-// before the first save is the environment's; a card's own no longer goes by every card's: inforce)
-function took(values){const R=data?data.restored=data.restored||{}:{};Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(!s)return;
+// before the first save is the environment's; a card's own no longer goes by every card's: inforce. 1.155.58: the answer brings what holds now
+// for every card's own left at 0 / empty — ``inforce``, by setting: one set back to 0 or to the environment's read 当前 0 秒 until the read
+// that follows, and with every card's value changed the cards that follow it read the one before)
+function took(values,inforce){const R=data?data.restored=data.restored||{}:{};Object.entries(values||{}).forEach(([k,v])=>{const s=((data&&data.settings)||[]).find(x=>x.key===k);if(!s)return;
   const t=v===null?backTo(s):String(v);if(v===null)delete R[k];else if(!s.saved&&!s.overridden&&!(k in R)&&t!==s.value)R[k]=s.value;
-  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env);if(v!==null&&t!==""&&t!=="0")delete s.inforce})}
+  s.value=t;s.saved=v===null?"":t;s.overridden=v!==null&&(t!==""||!!s.env);if(v!==null&&t!==""&&t!=="0")delete s.inforce});
+  if(inforce&&data)(data.settings||[]).forEach(s=>{if(inforce[s.key])s.inforce=inforce[s.key];else delete s.inforce})}
 function drawSet(){if(!data||holdDraw(1))return;const m=focusMark(),sm=spotMark();renderSettings();renderQuick();renderPresets();spotBack(sm);focusBack(m)}
 // what the state read after an answer went missing shows of the action (C04)
 function same(s,v){if(!s)return false;if(v===null)return !s.overridden;const a=String(v).trim(),c=String(s.value);
@@ -26258,9 +26261,10 @@ class WebServer:
     async def control(self, reader: asyncio.StreamReader, head: str, client: str = "-") -> tuple[int, str, bytes]:
         """POST /p/<token>/control: a JSON body with the control key and an action. The key is compared in constant
         time; CONTROL_TRIES wrong keys lock the route for CONTROL_LOCK_SECONDS (CONTROL_GLOBAL_TRIES from every address
-        together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"}."""
-        answer = lambda status, ok, message: (status, "application/json; charset=utf-8",
-                                              self.json_body({"ok": ok, "message": message}))
+        together: for all but an address the key came from within CONTROL_TRUST_SECONDS). Answers are JSON {"ok", "message"} — a save's
+        with "inforce" too (1.155.58: Bot.control_in_force)."""
+        answer = lambda status, ok, message, **more: (status, "application/json; charset=utf-8",
+                                                      self.json_body({"ok": ok, "message": message, **more}))
         match = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
         length = int(match.group(1)) if match else 0
         if length > self.CONTROL_BODY_MAX:
@@ -26326,7 +26330,8 @@ class WebServer:
             result = {**result, "message": f"{result.get('message') or ''}\n（机器人正在重新部署或重启：暂停在重新启动后仍然有效）"}
         self.cache.pop("control.json", None)  # the page's next poll shows the change, not a copy built just before it
         self.cache.pop("live.json", None)
-        return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""))
+        return answer(200 if result.get("ok") else 400, bool(result.get("ok")), str(result.get("message") or ""),
+                      **({"inforce": result["inforce"]} if "inforce" in result else {}))  # (1.155.58: a save's — control_action)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         CONTROL_TRUST_GIVE.set("")  # (this request's own: set by a right key, written into its answer below)
@@ -38582,8 +38587,7 @@ class Bot:
         now_ms = self.market.now_ms()
         saved = self.store.get("control:env") or {}
         totals = control_totals(list(self.sim_trades().values()))  # (1.154.89: sim_stats' figures the page shows, the real and paper apart)
-        in_force = preopen_own_in_force(self.config.preopen, lambda value: f"{value:.10g}")  # 1.155.6: a card's own left at 0 / empty — what holds for it
-        in_force.update(preopen_own_loss_in_force(self.config, lambda value: f"{value:.10g}"))  # 1.155.24: ...its daily loss line too
+        in_force = self.control_in_force()
         # 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): the cards picked to have settings of their own (PREOPEN_OWN_MARKETS) — theirs
         # are shown, each card's in a group of its own (own_groups: [group, title, tab], in the table's order); a card not picked, none
         picked = self.config.preopen.own_picked
@@ -38615,15 +38619,22 @@ class Bot:
                 # every record ("sim", as before), and (1.154.89, C05) the real orders' and the paper records' apart (control_totals)
                 "sim": totals["sim"], "real": totals["real"], "paper": totals["paper"]}
 
+    def control_in_force(self) -> dict[str, dict]:
+        """1.155.6: what holds for each card's own pre-open setting left at 0 / empty, and whose it is — {setting: {"value", "of"}}
+        (preopen_own_in_force; 1.155.24: its daily loss line too): the page's settings carry it, and (1.155.58) the answer to a save."""
+        plain = lambda value: f"{value:.10g}"
+        return {**preopen_own_in_force(self.config.preopen, plain), **preopen_own_loss_in_force(self.config, plain)}
+
     async def control_action(self, data: dict) -> dict:
-        """One request from the control page (its key already checked): {"ok", "message"}."""
+        """One request from the control page (its key already checked): {"ok", "message"} (1.155.58: a save's with "inforce", control_in_force)."""
         action = str(data.get("action") or "")
         if self.config.safe and action in {"set", "reset", "preset"}:
             return {"ok": False, "message": SAFE_NO_SAVE}  # 1.155.44
         if action == "set":
             if why := self.control_moved(data):
                 return {"ok": False, "message": why}
-            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
+            result = await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
+            return {**result, "inforce": self.control_in_force()} if result.get("ok") else result
         if action == "reset":
             before, after = self.control_values(), Config.from_env(self.config.env)
             if why := self.control_unasked(data, after):

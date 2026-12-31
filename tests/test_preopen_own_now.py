@@ -6,9 +6,12 @@ quoted and timed by instead, and whose it is: 当前 49¢（跟所有卡一样�
   5-minute's whole ladder of 1.154.37 where one is set; none where there is no deeper level;
 - the control page's data: "inforce" on those settings alone, the setting's own value as it was (the button 0 = 跟所有卡一样 stays the one
   marked); it follows a save — the card's own (gone), the general one (the new value), back to the environment's;
+- 1.155.58: the answer to a save from the page brings it too ("inforce"), the page's settings drawn with it at once: set back to 0 or to the
+  environment's, the line read 当前 0 秒 until the read that follows, and the cards following every card's value read the one before;
 - what 当前 says of each of the six cards' seven is what the mode quotes and times that card by (candidate, wanted_levels);
 - in a browser (skipped without Node's Playwright): the line as it reads, a card's own as before, a ladder of sixteen levels does not
-  widen the page (the general group's card did: 869px on a phone), a save and its undo from the page.
+  widen the page (the general group's card did: 869px on a phone), a save and its undo from the page (every read after a save held back:
+  what the line reads is the answer's).
 
 Run: python tests/test_preopen_own_now.py
 """
@@ -133,6 +136,48 @@ def the_pages_data() -> None:
     bot.store.close()
 
 
+async def the_answer_says_what_holds() -> None:
+    """1.155.58: a save from the page is answered with what holds now for every card's own setting left at 0 / empty — as the page's data
+    says it a moment later — whichever it changed: a card's own, every card's, BTC 5-minute's whole ladder. Nothing with a refusal."""
+    key, token = "secret-key-12345", "t" * 20
+    bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", **BASE, **OWN, "LIVE": "off",
+                                   "WEB_CONTROL_KEY": key}), m.Store(":memory:"), FM(NOW), None)
+    web = m.WebServer(bot, 0, token)
+    port = await web.start()
+
+    async def post(**body) -> tuple[int, dict]:
+        raw = json.dumps({"key": key, **body}).encode()
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"POST /p/{token}/control HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
+        await w.drain()
+        head, _, out = (await r.read()).partition(b"\r\n\r\n")
+        w.close()
+        return int(head.split(b" ")[1]), json.loads(out)
+    at = lambda stem, part: f"PREOPEN_{stem}_{part}"
+    try:
+        for values, now in (({at("BTC15", "CANCEL_SECONDS"): "60"}, {at("BTC15", "CANCEL_SECONDS"): None, at("ETH15", "CANCEL_SECONDS"): ("25", ALL)}),
+                            ({at("BTC15", "CANCEL_SECONDS"): "0"}, {at("BTC15", "CANCEL_SECONDS"): ("25", ALL)}),  # its own taken back: every card's
+                            ({at("ETH15", "PRICE_CENTS"): "45"}, {at("ETH15", "PRICE_CENTS"): None}),
+                            ({at("ETH15", "PRICE_CENTS"): None}, {at("ETH15", "PRICE_CENTS"): ("47", ALL)}),
+                            ({"PREOPEN_CANCEL_SECONDS": "30"}, {at("BTC15", "CANCEL_SECONDS"): ("30", ALL), at("BNB5", "CANCEL_SECONDS"): ("30", ALL)}),
+                            ({"PREOPEN_BTC5_LEVELS": "46x10,42x40"}, {at("BTC5", "PRICE_CENTS"): ("46", WHOLE), at("BTC5", "DEEP_LEVELS"): ("42x40", WHOLE)}),
+                            ({"PREOPEN_BTC5_LEVELS": None}, {at("BTC5", "PRICE_CENTS"): ("47", ALL), at("BTC5", "DEEP_LEVELS"): ("43x160,40x80", ALL)}),
+                            ({"PREOPEN_CARD_MAX_DAILY_LOSS_USD": "300"}, {at("ETH5", "MAX_DAILY_LOSS_USD"): ("300", ALL)})):
+            status, answer = await post(action="set", values=values)
+            assert status == 200 and answer["ok"] and set(answer) == {"ok", "message", "inforce"}, (values, status, answer)
+            said = {k: (answer["inforce"][k]["value"], answer["inforce"][k]["of"]) if k in answer["inforce"] else None for k in now}
+            assert said == now, (values, said, now)
+            assert answer["inforce"] == {s["key"]: s["inforce"] for s in bot.control_payload()["settings"] if "inforce" in s}, values
+        # refused: nothing of it (the page keeps what it has) — nor with any other action's answer
+        status, answer = await post(action="set", values={"PREOPEN_CANCEL_SECONDS": "abc"})
+        assert status == 400 and set(answer) == {"ok", "message"} and not answer["ok"], (status, answer)
+        status, answer = await post(action="preset", name="没有的")
+        assert status == 400 and set(answer) == {"ok", "message"}, (status, answer)
+    finally:
+        await web.stop()
+        bot.store.close()
+
+
 async def what_is_shown_is_what_is_quoted() -> None:
     """Each of the six cards' seven as the page reads them — a card's own, or what holds for it — against what the mode does with a
     window of that card: its ladder (wanted_levels), its cancel time and signed expiry (candidate), its entry cut-off and horizon."""
@@ -176,6 +221,8 @@ const { chromium } = require('playwright');
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
     page.on('dialog', d => d.accept());
+    let hold = 0;
+    await page.route('**/control.json*', async r => { if (hold) await new Promise(f => setTimeout(f, hold)); await r.continue().catch(() => {}); });
     await page.addInitScript(k => sessionStorage.setItem('ctlkey', k), key);
     await page.goto(url);
     await page.waitForSelector('#gtabs .gtab', { timeout: 15000 });
@@ -194,7 +241,22 @@ const { chromium } = require('playwright');
     r.deep = await page.$eval('#cards .set[data-key="PREOPEN_BTC15_DEEP_LEVELS"]', e => { const b = e.querySelector('.ttl .now > b'), box = e.getBoundingClientRect(), now = b.getBoundingClientRect();
       return { breaks: b.querySelectorAll('wbr').length, inside: now.left >= box.left - 0.5 && now.right <= box.right + 0.5,
                sel: [...e.querySelectorAll('.opts button.opt.sel')].map(x => x.textContent), lines: Math.round(now.height / parseFloat(getComputedStyle(b).lineHeight) || 0) } });
-    // a save from the page: the card's own, shown as before; its undo: what holds again
+    // a save from the page: the card's own, shown as before; its undo: what holds again (1.155.58: with the answer — the reads that
+    // follow a save are held back from here on, 3 s each: what a line reads is not theirs)
+    hold = 3000;
+    const lad = () => page.$eval('#cards .set.lad .ttl .now', e => e.textContent);
+    await tab('预挂E15');
+    r.lad = [await lad()];
+    const shares = '#cards .set[data-key="PREOPEN_ETH15_SHARES"]';
+    await page.click(shares + ' .opts button.opt[data-v="30"]');
+    await page.waitForSelector(shares + '.changed', { timeout: 8000 });
+    r.lad.push(await lad());
+    await page.click(shares + ' .opts button.opt[data-v="0"]');
+    await page.waitForSelector(shares + ' .opts button.opt.sel[data-v="0"]', { timeout: 8000 });
+    r.lad.push(await lad()); r.zero = await line('PREOPEN_ETH15_SHARES');
+    await page.click(shares + ' button.lnk:has-text("恢复环境变量")');
+    await page.waitForSelector(shares + ':not(.changed)', { timeout: 8000 });
+    await tab('预挂15');
     const card = '#cards .set[data-key="PREOPEN_BTC15_CANCEL_SECONDS"]';
     await page.click(card + ' .opts button.opt[data-v="60"]');
     await page.waitForSelector(card + '.changed', { timeout: 8000 });
@@ -285,6 +347,9 @@ async def browser_check() -> None:
         assert sum("（跟所有卡一样）" in line for line in g["全部"]["now"]) == 42 - 4 - 2 and sum("（按“整串价格档位”）" in line for line in g["全部"]["now"]) == 2, name
         assert r["sel"] == ["0¢（跟所有卡一样）"] and r["deep"]["sel"] == ["跟所有卡一样"], (name, r["sel"], r["deep"])
         assert r["deep"]["breaks"] == LONG.count(",") and r["deep"]["inside"], (name, r["deep"])
+        # (the import box's line, 1.155.58: the first level's shares its own, then back to 0 — every card's at once, not a ladder without its first)
+        assert r["lad"][0] == r["lad"][2] and r["lad"][0].startswith("当前 49x320, 48x160, ") and "（16 档，" in r["lad"][0] and r["lad"][1].startswith("当前 49x30, 48x160, "), (name, r["lad"])
+        assert r["zero"] == "当前 320 份（跟所有卡一样） 已保存", (name, r["zero"])
         assert r["saved"] == "当前 60 秒 已保存" and r["undone"] == "当前 25 秒" + a, (name, r["saved"], r["undone"])
         assert r["followed"] == ["当前 30 秒" + a, "当前 60 秒" + env(60)] and r["back"] == "当前 25 秒" + a, (name, r["followed"], r["back"])
         assert r["alone"] == "当前 只挂第一档" + w and r["again"] == "当前 43x40" + w, (name, r["alone"], r["again"])
@@ -297,6 +362,7 @@ async def browser_check() -> None:
 async def main() -> None:
     what_holds_where_a_card_has_none_of_its_own()
     the_pages_data()
+    await the_answer_says_what_holds()
     await what_is_shown_is_what_is_quoted()
     await browser_check()
     print("PREOPEN_OWN_NOW_OK")
