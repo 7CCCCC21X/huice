@@ -5535,6 +5535,12 @@ class Reconcile:
 # the card at its loss line. A stop only the owner lifts would be found on Monday, two days old, over a take that touched nothing; it
 # is counted and said (``spared``). Predict not answering is no stop either — the card is quoted on, and the owner told once no poll
 # has been answered for WATCH_FAIL_TELL_S.
+# 1.155.62 — lifted by itself (PREOPEN_BTC5_WATCH_RESUME_MINUTES). The owner, 01-02, shown the live bot's own line — the address watched had
+# taken 1,703 orders in the card's rounds in under two and a half hours of a weekend night, so a stop only the owner lifts would hold
+# the card most of the week —: "加自动恢复选项". With so many minutes set (0, the default: as before) a stop is lifted once every address
+# watched is known to have taken nothing in the card's rounds for that long (Watch.quiet, auto_resume): from its last take seen, each
+# later one beginning the count anew. Known — the lists read up to there with nothing left out: the time a list is not answered is
+# not quiet, and what was taken meanwhile is read once it answers. What an address takes after that stops the card again.
 WATCH_KEY = "btc5_watch"          # the ledger's kept value: {"hit": the stop in force or None, "since": {address: from when its fills count}}
 WATCH_EVERY_S = 1.0               # an address is asked for this often (stopped too: a round it takes in farther off than any before goes as well)
 WATCH_TICK_S = 0.1                # the loop's own step
@@ -5671,6 +5677,8 @@ class Watch:
         self.spared: list[int] = [0, 0]              # takes seen with nothing of the card's near (Controller.watch_armed): how many, the last one's time
         self.took: dict[str, dict[str, float]] = {}  # a maker order's hash -> what each match of a watched address took of it, by the match (took_whole)
         self.polls = 0                               # polls answered since this start
+        self.unsure = 0                              # 1.155.62: when the latest match that could not be judged executed, or was left unread (ms: quiet)
+        self.lifted: tuple[str, str] | None = None   # ...a stop lifted by itself whose notice no chat took: its words and key (told again from turn)
         self.dirty, self.saved_at = False, 0.0
 
     # --- what is set ----------------------------------------------------------------------------------------------------------------
@@ -5703,6 +5711,80 @@ class Watch:
     def far_ms(self) -> int:
         """While stopped: the start of the farthest round the address was seen to take in (0: not stopped)."""
         return int((self.hit or {}).get("far") or 0)
+
+    def resume_ms(self) -> int:
+        """PREOPEN_BTC5_WATCH_RESUME_MINUTES (1.155.62) in ms: how long every watched address must have taken nothing in the card's rounds for a
+        stop to be lifted by itself; 0 — the default — for a stop the owner alone lifts."""
+        return max(0, int(getattr(self.settings(), "watch_resume_minutes", 0) or 0)) * 60_000
+
+    def until_words(self) -> str:
+        """Until when a stop holds: 停到你手动恢复 — or, with the minutes set: 停到它连续 10 分钟没再在 BTC 5 分钟吃单（那时自动恢复）或你手动恢复."""
+        minutes = self.resume_ms() // 60_000
+        return f"停到它连续 {minutes} 分钟没再在 BTC 5 分钟吃单（那时自动恢复）或你手动恢复" if minutes else "停到你手动恢复"
+
+    def quiet(self, now: int) -> tuple[int, int] | None:
+        """1.155.62 — while stopped: the span over which every watched address is known to have taken nothing in the card's rounds, (from,
+        to) in ms; None while that is not known. From: the last take seen (the stop's ``last``) — or, later than that, where a list began
+        to be read (a controller made anew reads WATCH_RESTART_BACK_MS back and no farther; an address added is watched from then) or
+        the last match that could not be judged (``unsure``). To: where every list has been read — the start of its last answered
+        poll, less what a poll reads back (overlap_ms: a match is listed seconds after it executed, and one not listed yet is not known
+        of). A list not answered moves nothing on: the time it is dark is not quiet, and what was taken meanwhile is read when it answers
+        again (read: from its last answered poll on). Not known at all while a list has not been read once, a poll left matches unread
+        (``over``) or a new-protocol match still waits for its market (``owing``). With nobody watched any more (the addresses emptied
+        while stopped): up to now."""
+        hit = self.hit
+        if hit is None:
+            return None
+        feeds = self.feeds(self.watched())
+        if any(feed not in self.polled or self.over.get(feed) or self.owing.get(feed) for feed in feeds):
+            return None
+        start = max(int(hit.get("last") or hit.get("at") or 0), self.unsure, *(self.from_.get(feed, 0) for feed in feeds))
+        reach = min(self.polled[feed] for feed in feeds) - self.overlap_ms() if feeds else now
+        return start, max(start, reach)
+
+    def auto_resume(self, now: int) -> bool:
+        """1.155.62 — PREOPEN_BTC5_WATCH_RESUME_MINUTES: the stop lifted by itself once every watched address is known to have taken nothing in
+        the card's rounds for that long (quiet); whether it was. As the owner's own resume lifts it, but for where the addresses' times
+        go: not to now — to the second after the last take seen. Nothing taken since is known of, and a take of just before this moment
+        that Predict lists just after it (seconds late, as every match is) is one to stop the card for again: nobody was told of it.
+        Told to the owner; a notice no chat took is said again from turn (``lifted``)."""
+        need = self.resume_ms()
+        if self.hit is None or not need:
+            return False
+        span = self.quiet(now)
+        if span is None or span[1] - span[0] < need:
+            return False
+        hit, self.hit = self.hit, None
+        last = int(hit.get("last") or hit.get("at") or 0)
+        for a in list(self.since):
+            self.since[a] = max(self.since[a], last + 1000)
+            self.floor[a] = max(self.floor.get(a, 0), last + 1000)
+        self.save()
+        minutes, again = need // 60_000, int(hit.get("again") or 0)
+        LOG.warning("开盘前预挂：盯的地址 %s 起没有再在 BTC 5 分钟吃单，满了 %d 分钟，BTC 5 分钟自动恢复", day_hms(last, now), minutes)
+        text = (f"▶️ BTC 5 分钟“指定地址出现就停”自动恢复了：盯的地址最后一次在 BTC 5 分钟吃单是 {day_hms(last, now)}，之后连续 {minutes} 分钟没有再吃"
+                f"（“它多少分钟没再吃单就自动恢复”设的是 {minutes} 分钟）。这次是 {day_hms(int(hit['at']), now)} 停的，停了 {span_words(max(0, now - int(hit['at'])) / 1000)}"
+                + (f"，停着的时候又看到它吃单 {again} 笔" if again else "") + f"。{self.again_words()}。它再在 BTC 5 分钟吃单，会再停")
+        key = f"{WATCH_NOTE_KEY}:auto:{now}"
+        self.tell_tried = time.monotonic()
+        self.lifted = None if self.ctl.notify(text, key=key) else (text, key)
+        return True
+
+    def auto_words(self, now: int) -> str:
+        """While stopped, what lifts the stop by itself, for /preopen and the control page: "" with the minutes 0; else 它连续 10 分钟没再在
+        BTC 5 分钟吃单就自动恢复（最早约 23:31:38） — or why that is not known now (quiet); 已经安静够久 where the quiet known is that long
+        already (the minutes set, or made fewer, while stopped: lifted at the loop's next step)."""
+        need = self.resume_ms()
+        if self.hit is None or not need:
+            return ""
+        text = f"它连续 {need // 60_000} 分钟没再在 BTC 5 分钟吃单就自动恢复"
+        span = self.quiet(now)
+        if self.dark(time.monotonic(), 10.0):
+            return text + "（现在查不到它的成交记录，查不到的这段时间不算数，查得到以后接着算）"
+        if span is None:
+            return text + "（它的成交记录现在没读全，读全以前不会自动恢复）"
+        due = span[0] + need + max(0, now - span[1])  # (as late as the reading is behind what is known: overlap_ms, and a poll)
+        return text + (f"（最早约 {day_hms(due, now)}）" if due > now else "（已经安静够久，马上恢复）")
 
     def own(self) -> str:
         """This account's own address (its own takes are the model trader's and the rule taker's: never watched)."""
@@ -5756,10 +5838,12 @@ class Watch:
         and each list of theirs that is due asked for — a task each, so that one left unanswered keeps no other waiting."""
         now, mono = self.ctl.now(), time.monotonic()
         if not self.on():
+            self.lifted = None  # (1.155.62: a lift by itself not told yet — the switch is off, and said days later it would be news of nothing)
             if self.hit is not None or self.since or self.began:
                 self.off(now)
             return
         if not self.quoted():
+            self.lifted = None  # (...the card no longer quoted: the same)
             return
         addresses = self.watched()
         changed = False
@@ -5783,6 +5867,11 @@ class Watch:
             self.tell_stop(now)  # (no chat took the stop's notice: said again till one does)
             if self.dirty:
                 self.save()      # (taken now: kept at once — a controller made anew meanwhile said it a second time)
+        if self.lifted is not None and mono - self.tell_tried >= WATCH_TELL_AGAIN_S:  # 1.155.62 (auto_resume's notice: as the stop's own)
+            self.tell_tried = mono
+            if self.hit is not None or self.ctl.notify(self.lifted[0], key=self.lifted[1]):  # (stopped again meanwhile: that notice says where things are)
+                self.lifted = None
+        self.auto_resume(now)
         if not feeds:
             return
         self.every = self.pace_every(len(feeds))
@@ -5978,8 +6067,11 @@ class Watch:
         for e in events:
             if e["window"] is not None:
                 ready.append(e)
-            elif e["key"] not in self.seen and e["key"] not in owing and len(owing) < WATCH_OWING:
-                owing[e["key"]] = [e, mono]
+            elif e["key"] not in self.seen and e["key"] not in owing:
+                if len(owing) < WATCH_OWING:
+                    owing[e["key"]] = [e, mono]
+                else:  # (1.155.62: not kept — more of them than are held: not judged, and nothing is known quiet up to it — quiet)
+                    self.unsure = max(self.unsure, int(e["executed"]))
         looked: dict[str, str | None] = {}
         failed = ""
         for key, (e, since) in list(owing.items()):
@@ -6005,6 +6097,7 @@ class Watch:
             elif mono - since >= WATCH_OWING_S:
                 del owing[key]
                 self.seen[key] = e["executed"]  # (given up: not kept anew by the poll that reads it again)
+                self.unsure = max(self.unsure, int(e["executed"]))  # (1.155.62: never judged — it may have been a take in the card's rounds: quiet)
                 self.lost[feed] = (self.lost.get(feed, (0, 0.0))[0] + 1, mono)
         if looked:
             self.lookup_error = failed
@@ -6036,6 +6129,7 @@ class Watch:
             return out
         if more:
             self.over[feed] = len(out)
+            self.unsure = max(self.unsure, self.ctl.now())  # (1.155.62: what it left unread is never read: nothing is known quiet up to here — quiet)
             if feed not in self.over_told and self.ctl.notify(
                     f"⚠️ BTC 5 分钟“指定地址出现就停”：{self.feed_words([feed], whole=False)}"
                     f"一次往回读超过 {WATCH_PAGE * WATCH_PAGES} 笔，没读完的那些里要是有它在 BTC 5 分钟的吃单，这一轮没有算。"
@@ -6179,7 +6273,9 @@ class Watch:
                     "matches": len(fresh), "shares": shares, "again": 0, "last": max(e["executed"] for e, _ in fresh),
                     "far": min(max(s for _, s in fresh), now + WATCH_FAR_MS), "lag": self.lag_ms(first["executed"], now), "told": False}
         self.dirty = True
-        LOG.warning("开盘前预挂：盯的地址 %s 在 BTC 5 分钟吃单（%s，成交后约 %.1f 秒看到），BTC 5 分钟停到手动恢复", address, first["window"], self.hit["lag"] / 1000)
+        self.lifted = None  # (1.155.62: a lift by itself not told yet — this stop's notice says where things are)
+        LOG.warning("开盘前预挂：盯的地址 %s 在 BTC 5 分钟吃单（%s，成交后约 %.1f 秒看到），BTC 5 分钟%s", address, first["window"], self.hit["lag"] / 1000,
+                    self.until_words().replace("你", ""))
         try:
             self.ctl.check_watch(now)  # (the withdrawal first: its requests are on their way before anything is written or said)
         except Exception:  # (a fault in beginning it undoes no stop: the cancellation loop begins it again at its next turn)
@@ -6195,10 +6291,10 @@ class Watch:
         self.tell_tried = time.monotonic()
         told = self.ctl.notify(
             f"⛔ 盯的地址出现了：{hit['address']}\n{self.took_words(hit, now)}，成交后约 {int(hit.get('lag') or 0) / 1000:.1f} 秒看到。\n"
-            f"BTC 5 分钟预挂已停，停到你手动恢复：{self.range_words()}现在撤掉、不再挂"
+            f"BTC 5 分钟预挂已停，{self.until_words()}：{self.range_words()}现在撤掉、不再挂"
             + ("，临近开场的先撤（已经看到有一边全部成交的档，另一边留着）。" if self.every_round() else
                f"（已经看到有一边全部成交的档，另一边留着）；更远的场次留着排队位置，进到 {minutes} 分钟以内再撤。")
-            + f"别的卡不受影响。\n恢复：{WATCH_RESUME}。", key=f"{WATCH_NOTE_KEY}:stop:{hit['at']}")
+            + f"别的卡不受影响。\n{'手动' if self.resume_ms() else ''}恢复：{WATCH_RESUME}。", key=f"{WATCH_NOTE_KEY}:stop:{hit['at']}")
         if told and not hit.get("told"):
             hit["told"] = True
             self.dirty = True
@@ -6252,7 +6348,9 @@ class Watch:
         """Why a round near its start is not quoted (before_send, a withdrawal's reason), "" while the card is not stopped."""
         if not self.holding():
             return ""
-        return f"盯的地址 {short_address(str(self.hit.get('address') or ''))} {hms(int(self.hit['at']))} 出现，BTC 5 分钟停到手动恢复"
+        minutes = self.resume_ms() // 60_000  # (1.155.62)
+        return (f"盯的地址 {short_address(str(self.hit.get('address') or ''))} {hms(int(self.hit['at']))} 出现，BTC 5 分钟停到"
+                + (f"它 {minutes} 分钟没再吃单或手动恢复" if minutes else "手动恢复"))
 
     def mark(self) -> tuple:
         """What tells whether the stop was tripped or lifted since (Controller.stops_mark: the control page's copy goes by it)."""
@@ -6268,6 +6366,8 @@ class Watch:
         if self.hit is not None:
             out["stopped"] = {"at": int(self.hit["at"]), "address": str(self.hit.get("address") or ""), "words": self.took_words(self.hit, now),
                               "since": self.since_words(self.hit, now), "range": self.range_words(), "held": self.held_words()}
+            if auto := self.auto_words(now):  # (1.155.62: what lifts it by itself — left out while the owner alone does)
+                out["stopped"]["auto"] = auto
         if why := self.trouble():
             out["trouble"] = why
         return out
@@ -6332,9 +6432,9 @@ class Watch:
         if self.hit is not None:
             text += (f"\n⛔ BTC 5 分钟现在停着：{self.hit.get('address')} {self.took_words(self.hit, now)}（{day_hms(int(self.hit['at']), now)} 看到，"
                      f"已停 {span_words(max(0, now - int(self.hit['at'])) / 1000)}）；{self.held_words()}；"
-                     f"{self.since_words(self.hit, now)}。恢复：{WATCH_RESUME}")
+                     f"{self.since_words(self.hit, now)}。" + (f"{auto}；手动恢复：" if (auto := self.auto_words(now)) else "恢复：") + WATCH_RESUME)
         elif watched:
-            text += "；出现后停到手动恢复，" + ("BTC 5 分钟的单全部撤掉" if self.every_round() else f"撤开场前 {minutes} 分钟以内的场次")
+            text += f"；出现后{self.until_words().replace('你', '')}，" + ("BTC 5 分钟的单全部撤掉" if self.every_round() else f"撤开场前 {minutes} 分钟以内的场次")
             if self.spared[0]:
                 text += (f"；{'BTC 5 分钟没有你的单挂着' if self.every_round() else '临近的场次里没有你的单'}的时候（周末不挂、暂停、止损停着）它吃单 {self.spared[0]} 笔，没有因此停"
                          f"（最近一笔 {day_hms(self.spared[1], now)}）")

@@ -1052,6 +1052,11 @@ PREOPEN_SURGE_S, PREOPEN_SURGE_S_MIN, PREOPEN_SURGE_S_MAX = 90, 5, 300  # (the m
 PREOPEN_WATCH_CARD = "BTC-5M"
 PREOPEN_WATCH_MAX = 3  # addresses at the most: each is asked for once a second, on the key's order reads
 PREOPEN_WATCH_MIN, PREOPEN_WATCH_MIN_MIN, PREOPEN_WATCH_MIN_MAX = 1440, 1, 1440  # (the most, and the default: every round the mode quotes — none starts more than a day ahead, ahead_minutes)
+# 1.155.62 (the owner, 01-02, shown that the address watched took 1,703 orders in two and a half hours of a night with nothing of the
+# card's on the book — a stop only the owner lifts would hold most of the time: "加自动恢复选项"): PREOPEN_BTC5_WATCH_RESUME_MINUTES — a stop
+# lifted by itself once every address watched is known to have taken nothing in the card's rounds for so many minutes (preopen.Watch.quiet).
+# 0, the default: as before, the owner's alone to lift
+PREOPEN_WATCH_RESUME, PREOPEN_WATCH_RESUME_MAX = 0, 1440
 PREOPEN_WATCH_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
@@ -1184,7 +1189,8 @@ def preopen_surge_of(e: Mapping) -> dict[str, Any]:
 
 
 def preopen_watch_of(e: Mapping) -> dict[str, Any]:
-    """1.155.60: 指定地址出现就停 as set — PreopenSettings' watch, watch_addresses (lower case, each once, in the order given) and watch_minutes.
+    """1.155.60: 指定地址出现就停 as set — PreopenSettings' watch, watch_addresses (lower case, each once, in the order given), watch_minutes
+    and (1.155.62) watch_resume_minutes.
     On with no address is read as it stands (each is saved by itself on the page, in either order): it watches nobody, and /preopen says so."""
     on = str(e.get("PREOPEN_BTC5_WATCH", "off")).strip().lower() in {"on", "1", "true", "yes"}
     head = "BTC 5 分钟“指定地址出现就停”："
@@ -1206,7 +1212,14 @@ def preopen_watch_of(e: Mapping) -> dict[str, Any]:
         minutes = 0
     if not PREOPEN_WATCH_MIN_MIN <= minutes <= PREOPEN_WATCH_MIN_MAX:
         raise ValueError(f"{head}停的时候撤开场前几分钟以内的场次（PREOPEN_BTC5_WATCH_MINUTES）要填 {PREOPEN_WATCH_MIN_MIN}～{PREOPEN_WATCH_MIN_MAX} 的整数，现在是“{text[:24]}”")
-    return {"watch": on, "watch_addresses": tuple(addresses), "watch_minutes": minutes}
+    text = str(e.get("PREOPEN_BTC5_WATCH_RESUME_MINUTES", "")).strip()  # 1.155.62
+    try:
+        back = int(text) if text else PREOPEN_WATCH_RESUME
+    except ValueError:
+        back = -1
+    if not 0 <= back <= PREOPEN_WATCH_RESUME_MAX:
+        raise ValueError(f"{head}它多少分钟没再吃单就自动恢复（PREOPEN_BTC5_WATCH_RESUME_MINUTES）要填 0～{PREOPEN_WATCH_RESUME_MAX} 的整数（0 = 不自动恢复），现在是“{text[:24]}”")
+    return {"watch": on, "watch_addresses": tuple(addresses), "watch_minutes": minutes, "watch_resume_minutes": back}
 
 
 STATE_EXAMPLE = "要写到文件，例如 /data/bot.sqlite3"
@@ -1322,6 +1335,7 @@ class PreopenSettings:
     watch: bool = dataclasses.field(default=False, compare=False)
     watch_addresses: tuple = dataclasses.field(default=(), compare=False)
     watch_minutes: int = dataclasses.field(default=PREOPEN_WATCH_MIN, compare=False)
+    watch_resume_minutes: int = dataclasses.field(default=PREOPEN_WATCH_RESUME, compare=False)  # 1.155.62: PREOPEN_BTC5_WATCH_RESUME_MINUTES (0: the owner's alone to lift)
 
     @property
     def surge_clash(self) -> str:
@@ -2042,13 +2056,19 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_BTC5_WATCH", "BTC 5 分钟：指定地址出现就停", "下面填的地址只要在 BTC 5 分钟任何一场主动吃单（不管吃的是谁的单），BTC 5 分钟预挂就停，一直停到你点“恢复 BTC 5 分钟”"
      "或发 /preopen resume。只管 BTC 5 分钟卡，别的卡照常；默认关（1.155.60）。停的时候：BTC 5 分钟的单全部撤掉、不再挂，临近开场的先撤（下面第三项可以改成只撤开场前若干分钟以内的场次，"
      "更远的留着排队、进到这个范围再撤）；已经看到有一边全部成交的那一档，另一边留着（它成交了就锁定差价）。只能靠成交认出它：Predict 上挂着没成交的单看不到是谁的，"
-     "成交后大约 2～4 秒才查得到，所以它已经吃到的那一笔救不回来，省的是之后的。查不到成交记录（Predict 出错、被限流）时照常挂，并提醒你。改了马上生效；关掉这个开关等于恢复"),
+     "成交后大约 2～4 秒才查得到，所以它已经吃到的那一笔救不回来，省的是之后的。查不到成交记录（Predict 出错、被限流）时照常挂，并提醒你。改了马上生效；关掉这个开关等于恢复。"
+     "下面第四项可以设成它隔多久没再吃单就自动恢复（默认不自动恢复，1.155.62）"),
     ("PREOPEN_BTC5_WATCH_ADDRESSES", "BTC 5 分钟：盯哪些地址", f"Predict 账户地址（0x 开头，一共 42 个字符），最多 {PREOPEN_WATCH_MAX} 个，用逗号隔开；“指定地址出现就停”开着才用（1.155.60）。"
      "要填它在 Predict 上的账户地址——个人主页、成交记录里显示的那个，不是它登录用的钱包。保存后发 /preopen 看“BTC 5 分钟指定地址出现就停”那一行：写着每个地址最近一笔成交是什么时候；"
      "写“查不到它的任何成交”多半是抄错了。每个地址每秒查一次。改了马上生效，新加的地址从保存那一刻起算，之前的成交不算"),
     ("PREOPEN_BTC5_WATCH_MINUTES", "BTC 5 分钟：停的时候撤开场前几分钟以内的场次", "“指定地址出现就停”停着的时候，开场前这么多分钟以内的场次撤掉、不再挂；更远的留着排队位置，"
      f"进到这个范围再撤（1.155.60）。默认 {PREOPEN_WATCH_MIN} = 全部撤掉：停着时 BTC 5 分钟一张单都不留，恢复以后要全部重挂、重新排队，单多的时候要几分钟到十几分钟才挂完。"
      f"想留着排队位置就填小一些，例如 10：按 11-30～12-29 的真实成交，99.3% 的份数是开场前 10 分钟内成交的。{PREOPEN_WATCH_MIN_MIN}～{PREOPEN_WATCH_MIN_MAX}。改了马上生效"),
+    ("PREOPEN_BTC5_WATCH_RESUME_MINUTES", "BTC 5 分钟：它多少分钟没再吃单就自动恢复", "“指定地址出现就停”停着的时候，盯的每个地址都连续这么多分钟没有再在 BTC 5 分钟吃单，"
+     f"BTC 5 分钟就自动恢复、按设置重新挂，并私聊告诉你（1.155.62）。默认 {PREOPEN_WATCH_RESUME} = 不自动恢复，停到你点“恢复 BTC 5 分钟”。从它最后一次在 BTC 5 分钟吃单算起，停着时它每吃一笔都重新算；"
+     "成交记录查不到（Predict 出错、被限流）的那段时间不算数，查得到以后把那一段补读完再接着算——不会因为查不到就当成它走了。自动恢复以后它再吃单会再停，每次停、每次恢复都私聊通知。"
+     "要用它，建议把上面一项（停的时候撤开场前几分钟以内的场次）填小一些，例如 10：默认的“全部撤掉”每恢复一次都要把全部单重挂一遍、重新排队。"
+     f"0～{PREOPEN_WATCH_RESUME_MAX}。改了马上生效：停着的时候改，已经安静够久的当场恢复"),
     *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
     *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),
     *preopen_own_control_keys("BNB15", "BNB 15 分钟", "1.155.5"),
@@ -13841,6 +13861,7 @@ def preopen_own_setting_cards() -> dict[str, str]:
     out["PREOPEN_BTC5_LEVELS"] = "BTC-5M"
     out.update(dict.fromkeys(("PREOPEN_BTC5_SURGE", "PREOPEN_BTC5_SURGE_PCT", "PREOPEN_BTC5_SURGE_SECONDS"), PREOPEN_SURGE_CARD))  # 1.155.53
     out.update(dict.fromkeys(("PREOPEN_BTC5_WATCH", "PREOPEN_BTC5_WATCH_ADDRESSES", "PREOPEN_BTC5_WATCH_MINUTES"), PREOPEN_WATCH_CARD))  # 1.155.60
+    out["PREOPEN_BTC5_WATCH_RESUME_MINUTES"] = PREOPEN_WATCH_CARD  # 1.155.62
     return out
 
 
@@ -17383,6 +17404,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_BTC5_WATCH": {"kind": "choice", "group": "预挂5", "options": [["off", "off 不盯"], ["on", "on 盯着：它一吃单就停 BTC 5 分钟"]]},  # 1.155.60
     "PREOPEN_BTC5_WATCH_ADDRESSES": {"kind": "text", "group": "预挂5", "presets": [""], "unit": "", "empty": "一个都不盯"},
     "PREOPEN_BTC5_WATCH_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["5", "10", "30", "60", "1440"], "unit": "分钟", "captions": {"1440": "全部撤掉"}},
+    "PREOPEN_BTC5_WATCH_RESUME_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["0", "5", "10", "30", "60"], "unit": "分钟", "zero": "不自动恢复"},  # 1.155.62
     "PREOPEN_BTC5_MAX_DAILY_LOSS_USD": preopen_own_loss_form("预挂5"),  # 1.155.24
     **preopen_own_forms("ETH5", "预挂E5"), **preopen_own_forms("ETH15", "预挂E15"),  # 1.154.75: ETH 5- and 15-minute's own, each a group
     **preopen_own_forms("BTC15", "预挂15"), **preopen_own_forms("BNB5", "预挂B5"), **preopen_own_forms("BNB15", "预挂B15"),  # 1.155.5: BTC 15-minute's, BNB 5- and 15-minute's
@@ -24850,7 +24872,7 @@ function renderExceptions(L,liveOn){const box=$("exlist");box.replaceChildren();
     // 1.155.60: 指定地址出现就停 — BTC 5-minute stopped by it, with the button that lifts the stop (the owner's alone to lift); and what keeps it from watching
     const pw=(data.preopen&&data.preopen.watch)||null;
     if(pw&&pw.stopped){const d=el("div");d.append(el("b","","BTC 5 分钟预挂停着：盯的地址出现了"),
-        el("div","why",pw.stopped.address+"｜"+pw.stopped.words+"｜"+pw.stopped.since+"｜"+pw.stopped.held+"｜停到你点恢复（别的卡不受影响）"));
+        el("div","why",pw.stopped.address+"｜"+pw.stopped.words+"｜"+pw.stopped.since+"｜"+pw.stopped.held+(pw.stopped.auto?"｜"+pw.stopped.auto+"，也可以现在点恢复":"｜停到你点恢复")+"（别的卡不受影响）"));  // (1.155.62: auto — lifted by itself too)
       const b=el("button","pri","恢复 BTC 5 分钟");b.disabled=!data.enabled;
       b.addEventListener("click",()=>askAct({action:"watch_resume"},"恢复 BTC 5 分钟预挂？\n\n"+pw.stopped.address+"\n"+pw.stopped.words+"；"+pw.stopped.since+"。\n\n恢复后按设置重新挂；这个地址之后再在 BTC 5 分钟吃单，会再停。",{ok:"恢复 BTC 5 分钟"}));
       d.append(b);items.push(["bad",d])}
@@ -24990,7 +25012,7 @@ function resumeText(L,fresh){const cap=L.caps&&L.caps.daily_loss,lines=[];
     +(pstop?"\n\n开盘前预挂不会因此恢复——"+pstop+"。":"")
     +(cstop.length?"\n\n开盘前预挂的 "+cstop.join("、")+" 也不会因此恢复——各自亏到了这张卡的当日止损线：把它的线改大就恢复，不改的话北京时间 0 点恢复。":"")
     +(chalf.length?"\n\n开盘前预挂的 "+chalf.join("、")+" 今天到了自己的当日止损线，"+(pstop?"等预挂恢复以后按约一半份数挂":"仍按约一半份数挂")+"：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复。":"")
-    +(wstop?"\n\n开盘前预挂的 BTC 5 分钟也不会因此恢复——盯的地址出现过，它停到你在“待处理”里点“恢复 BTC 5 分钟”（或发 /preopen resume）。":"")
+    +(wstop?"\n\n开盘前预挂的 BTC 5 分钟也不会因此恢复——盯的地址出现过，它停到你在“待处理”里点“恢复 BTC 5 分钟”（或发 /preopen resume）"+(wstop.auto?"，或者"+wstop.auto:"")+"。":"")
     +(fresh?"":"\n\n⚠️ 刚才没读到最新状态（"+(failMsg||"读取没有返回")+"）：以上是 "+okAt+" 的数据。服务端会再核对，状态变了会拒绝，请你重新确认。")+"\n\n继续？"}
 async function resumeAsk(){if(!canAct("恢复"))return;toast("正在读取最新状态，读到后列出这次会解除什么……","info");
   const fresh=await reread(),L=data&&data.live;if(!L||asking||!canAct("恢复"))return;  // (another question opened meanwhile — the stop's: it stays)
@@ -38550,6 +38572,7 @@ class Bot:
                   "PREOPEN_BTC5_SURGE_SECONDS": str(c.preopen.surge_seconds),
                   "PREOPEN_BTC5_WATCH": flag(c.preopen.watch), "PREOPEN_BTC5_WATCH_ADDRESSES": ",".join(c.preopen.watch_addresses),  # 1.155.60
                   "PREOPEN_BTC5_WATCH_MINUTES": str(c.preopen.watch_minutes),
+                  "PREOPEN_BTC5_WATCH_RESUME_MINUTES": str(c.preopen.watch_resume_minutes),  # 1.155.62
                   **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
                   "PREOPEN_MAX_DAILY_LOSS_USD": plain(c.preopen_max_daily_loss_usd),
