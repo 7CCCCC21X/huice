@@ -40,6 +40,7 @@ exec(compile(_src, "test_trading_head", "exec"), TR)  # (its make_bot; it runs a
 S = 1000
 START = int(dt.datetime(2026, 11, 9, 23, 30, tzinfo=m.BEIJING).timestamp() * 1000)  # a Monday night's round, the first of those looked at
 WHO, ALSO, THIRD = ("0x" + pair * 20 for pair in ("ab", "cd", "ef"))  # made up
+OWN = "0x" + "11" * 20  # the account's own, as the test wallet has it
 ON = {"PREOPEN_BTC5_WATCH": "on", "PREOPEN_BTC5_WATCH_ADDRESSES": WHO}
 BASE = {"PREOPEN_MARKETS": "btc5", "PREOPEN_LEVELS": "48x20,47x30", "PREOPEN_SHARES": "10", "PREOPEN_CANCEL_SECONDS": "3", "PREOPEN_EXPIRY_SECONDS": "1"}
 wei = lambda n: str(L.to_wei(n))
@@ -64,12 +65,17 @@ class Feed:
         self.clock, self.rows, self.new, self.asked, self.down, self.deaf, self.answers, self.markets = clock, [], [], [], None, False, [], {}
         self.slow, self.down_new = 0.0, None  # seconds an answer takes; what the new protocol's list alone raises
 
-    def add(self, taker: str, window: str, executed: int, shares: float = 100, listed: int | None = None, market: int = 301, makers: tuple = (ALSO,)) -> dict:
+    def add(self, taker: str, window: str, executed: int, shares: float | None = None, listed: int | None = None, market: int = 301, makers: tuple = (ALSO,),
+            took: tuple = ()) -> dict:
+        """``took``: the orders of this account's it took, each (hash, shares) — the match's makers then, and what it filled their sum unless
+        ``shares`` says another (a match whose entries do not add up)."""
         n = len(self.rows) + len(self.new) + 1
+        shares = (sum(q for _, q in took) if took else 100) if shares is None else shares
         row = {"market": {"id": market, "categorySlug": window, "title": window}, "executedAt": iso(executed), "transactionHash": "0x" + f"{n:064x}",
                "amountFilled": wei(shares), "priceExecuted": wei(0.48),
                "taker": {"quoteType": "Bid", "amount": wei(shares), "price": wei(0.48), "signer": taker, "hash": "0x" + f"{n:02x}" * 32, "outcome": {"indexSet": 1}},
-               "makers": [{"quoteType": "Ask", "amount": wei(shares), "price": wei(0.48), "signer": who, "hash": "0x" + "ee" * 32} for who in makers]}
+               "makers": [{"quoteType": "Bid", "amount": wei(q), "price": wei(0.52), "signer": OWN, "hash": str(digest).upper().replace("0X", "0x")} for digest, q in took]
+               or [{"quoteType": "Ask", "amount": wei(shares), "price": wei(0.48), "signer": who, "hash": "0x" + "ee" * 32} for who in makers]}
         self.rows.append({"listed": self.clock.ms if listed is None else listed, "row": row})
         return row
 
@@ -500,7 +506,7 @@ async def the_stop() -> None:
     assert [(x["phase"], x["reason"], x.get("free")) for x in pairs(ctl, 0)] == [("closed", "盯的地址 0xabab…abab 23:20:05 出现，BTC 5 分钟停到手动恢复", True)] * 3, pairs(ctl, 0)
     assert [resting(ctl, k) for k in range(4)] == [0, 3, 3, 3] and not any(p.counts_against(x) for x in pairs(ctl, 0)), "no strike against the round"
     stop = ("⛔ 盯的地址出现了：0xabababababababababababababababababababab\n23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份，成交后约 2.5 秒看到。\n"
-            "BTC 5 分钟预挂已停，停到你手动恢复：开场前 10 分钟以内的场次现在撤掉、不再挂（已经有一边全部成交的档，另一边留着）；"
+            "BTC 5 分钟预挂已停，停到你手动恢复：开场前 10 分钟以内的场次现在撤掉、不再挂（已经看到有一边全部成交的档，另一边留着）；"
             "更远的场次留着排队位置，进到 10 分钟以内再撤。别的卡不受影响。\n恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume。")
     assert ctl.told[-1] == (f"preopen:watch:stop:{t0 + 5 * S}", stop), ctl.told[-1]
     assert L.LiveBot.live_note_must(types.SimpleNamespace(LIVE_NOTE_MUST=L.LiveBot.LIVE_NOTE_MUST, LIVE_NOTE_MUST_AS=L.LiveBot.LIVE_NOTE_MUST_AS), ctl.told[-1][0]), "said whatever LIVE_NOTIFY says"
@@ -572,6 +578,54 @@ async def which_orders_go() -> None:
     assert ctl.line_holds(whole, resting=True) == "" and ctl.line_holds(whole) == ctl.watch.stop_words() == ctl.line_holds(part, resting=True)
     assert all(x["phase"] == "active" for x in ctl.ledger.window_rows(slug(0, "btc-updown-15m", 900))) and not set(other) & set(api.batches[0][1])
     await finish(ctl)
+    # ...nor one the address itself has just filled so: its own matches name the orders it took and the shares of each, seconds before
+    # this account's reads show the fill (the demonstration of 01-01: the other side of the very fill that stopped the card went with the rest)
+    ctl, api, clock, feed = await book(rounds=2, **ON)
+    await step(ctl)
+    whole, part, twice = pairs(ctl, 0)
+    size = lambda x: float(p.pair_quote(x)[1])
+    assert not any(float(o["filled"] or 0) for x in (whole, part, twice) for o in x["orders"].values()), "nothing of it read by the account yet"
+    clock.ms += 4 * S
+    feed.add(WHO, slug(0), clock.ms - 2 * S, took=((whole["orders"]["up"]["hash"], size(whole)), (part["orders"]["up"]["hash"], size(part) - 1.0),
+                                                 (twice["orders"]["down"]["hash"], 4.0)))
+    feed.add(WHO, slug(0), clock.ms - 2 * S, took=((twice["orders"]["down"]["hash"], size(twice) - 4.0),))  # ...the rest of that one in a match of its own
+    await step(ctl)
+    assert ctl.watch.hit and ctl.watch.hit["matches"] == 2 and ctl.watch.took_whole(whole) and ctl.watch.took_whole(twice) and not ctl.watch.took_whole(part)
+    gone = sorted((o["id"] for o in part["orders"].values()), key=int)
+    assert [sorted(b, key=int) for _, b in api.batches] == [gone], "the levels it filled whole — in one match, or in two — keep their other side; the one it took a share short of goes"
+    assert whole["phase"] == twice["phase"] == "active" and part["phase"] != "active" and resting(ctl, 1) == 3, "the next round is not within ten minutes: it rests"
+    assert ctl.line_holds(whole, resting=True) == ctl.line_holds(twice, resting=True) == "" and ctl.line_holds(whole) == ctl.watch.stop_words() == ctl.line_holds(part, resting=True)
+    ctl.check_watch(clock.ms)
+    assert not ctl.asides and len(api.batches) == 1, "nothing more of it at the turns after"
+    # ...the account's own read of that fill, when it comes, changes nothing of it (the same fill is not counted beside itself)
+    whole["orders"]["up"]["filled"] = size(whole)
+    assert p.whole_side_filled(whole) and ctl.watch.took_whole(whole)
+    ctl.check_watch(clock.ms)
+    assert not ctl.asides and len(api.batches) == 1
+    await finish(ctl)
+    # ...a match whose entries do not add up to what it filled is not read that way (were an entry its order's size, a level part filled would
+    # be kept resting): every level goes. Nor is one match counted twice for being listed twice (the new protocol's list beside the old)
+    ctl, api, clock, feed = await book(**ON)
+    await step(ctl)
+    first, second, third = pairs(ctl, 0)
+    clock.ms += 4 * S
+    feed.add(WHO, slug(0), clock.ms - 2 * S, shares=4.0, took=((first["orders"]["up"]["hash"], size(first)),))          # its size named, 4 shares filled
+    row = feed.add(WHO, slug(0), clock.ms - 2 * S, took=((second["orders"]["up"]["hash"], size(second) / 2),))           # half of it...
+    ctl.watch.take(WHO, [{**p.watch_event(row, WHO), "key": "v2|" + p.watch_event(row, WHO)["key"]}], steady=False)      # ...listed once more
+    await step(ctl)
+    assert ctl.watch.hit and not any(ctl.watch.took_whole(x) for x in (first, second, third)) and resting(ctl, 0) == 0
+    assert sorted(x for _, b in api.batches for x in b) == sorted(ids(ctl, 0)), api.batches
+    await finish(ctl)
+    # ...and an order known by the hash Predict gives it (api_hash) where that is not the signed one
+    ctl, api, clock, feed = await book(**ON)
+    await step(ctl)
+    named = pairs(ctl, 0)[0]
+    named["orders"]["down"]["api_hash"] = "0x" + "9c" * 32
+    clock.ms += 4 * S
+    feed.add(WHO, slug(0), clock.ms - 2 * S, took=(("0x" + "9c" * 32, size(named)),))
+    await step(ctl)
+    assert ctl.watch.took_whole(named) and named["phase"] == "active" and resting(ctl, 0) == 1
+    await finish(ctl)
     # the whole mode withdrawing (a pause, a loss line): its own pass takes every pair — no second request beside it
     ctl, api, clock, feed = await book(**ON)
     await step(ctl)
@@ -636,7 +690,18 @@ def the_event() -> None:
     """A row of Predict's as the watch goes by it; one that does not read, or that the address did not take, is none."""
     row = {"market": {"id": 301, "categorySlug": slug(0)}, "executedAt": "2026-11-09T15:20:02.000Z", "transactionHash": "0xABC", "amountFilled": wei(7),
            "taker": {"signer": WHO.upper().replace("0X", "0x"), "hash": "0xDEF", "amount": wei(150)}, "makers": [{"signer": ALSO}]}
-    assert p.watch_event(row, WHO) == {"key": f"0xabc|0xdef|{wei(150)}", "executed": START - 598 * S, "window": slug(0), "market": "301", "tx": "0xabc", "shares": 150.0}
+    assert p.watch_event(row, WHO) == {"key": f"0xabc|0xdef|{wei(150)}", "executed": START - 598 * S, "window": slug(0), "market": "301", "tx": "0xabc", "shares": 150.0,
+                                       "makers": ()}, "a maker entry that names no order: none of them gone by"
+    # the maker orders it took from, each the shares of this match — gone by where they add up to what the match filled, and there alone
+    two = [{"signer": OWN, "hash": "0xAA", "amount": wei(3)}, {"signer": ALSO, "hash": "0xbb", "amount": wei(4)}]
+    assert p.watch_event({**row, "makers": two}, WHO)["makers"] == (("0xaa", 3.0), ("0xbb", 4.0)), "3 + 4 shares of the 7 filled"
+    for makers, filled in ((two, wei(8)), (two, wei(6.999)), (two, "0"), (two[:1], wei(7)), ([*two, {"signer": ALSO}], wei(7)), ([*two, "x"], wei(7)), ("x", wei(7)), (None, wei(7)),
+                           ([{**two[0], "amount": wei(30)}, two[1]], wei(7)), ([{**two[0], "amount": None}, two[1]], wei(7))):
+        assert p.watch_event({**row, "makers": makers, "amountFilled": filled}, WHO)["makers"] == (), (makers, filled)
+    assert p.watch_event({**row, "makers": two, "amountFilled": None, "taker": {**row["taker"], "amount": wei(7)}}, WHO)["makers"] == (("0xaa", 3.0), ("0xbb", 4.0)), \
+        "no amountFilled: by the taker's own amount"
+    assert p.watch_event({**row, "makers": [{"signer": OWN, "hash": "0xAA", "amount": wei(4.9)}, {"signer": OWN, "hash": "0xcc", "amount": wei(0.1)}], "amountFilled": wei(5)},
+                         WHO)["makers"] == (("0xaa", 4.9), ("0xcc", 0.1)), "amounts that are no round binary numbers add up all the same"
     assert p.watch_event({**row, "taker": {**row["taker"], "amount": None}}, WHO)["shares"] == 7.0, "the order's own amount, else what filled"
     for bad in (None, "x", [], {}, {**row, "taker": None}, {**row, "taker": "x"}, {**row, "executedAt": "soon"}, {**row, "executedAt": None},
                 {**row, "taker": {**row["taker"], "signer": ALSO}}, {**row, "taker": {**row["taker"], "signer": None}}):
@@ -645,7 +710,10 @@ def the_event() -> None:
     assert p.watch_event({**row, "market": None}, WHO)["window"] == "" and p.watch_event({**row, "market": "x"}, WHO)["market"] == ""
     # the new protocol's: its market by id alone
     new = {"marketId": 77, "executedAt": "2026-11-09T15:20:02.000Z", "transactionHash": "0xABC", "taker": {"signer": WHO, "hash": "0xDEF", "amount": wei(3)}}
-    assert p.watch_event(new, WHO, {"77": slug(1)}) == {"key": f"v2|0xabc|0xdef|{wei(3)}", "executed": START - 598 * S, "window": slug(1), "market": "77", "tx": "0xabc", "shares": 3.0}
+    assert p.watch_event(new, WHO, {"77": slug(1)}) == {"key": f"v2|0xabc|0xdef|{wei(3)}", "executed": START - 598 * S, "window": slug(1), "market": "77", "tx": "0xabc", "shares": 3.0,
+                                                        "makers": ()}
+    assert p.watch_event({**new, "amountFilled": wei(3), "makers": [{"signer": OWN, "hash": "0xAA", "amount": wei(3), "side": "BID", "positionId": "256"}]}, WHO, {"77": slug(1)})["makers"] \
+        == (("0xaa", 3.0),), "the new protocol's entries likewise"
     assert p.watch_event(new, WHO, {})["window"] is None, "not known yet: looked up"
     assert p.short_address(WHO) == "0xabab…abab" and p.short_address("0x12") == "0x12"
 

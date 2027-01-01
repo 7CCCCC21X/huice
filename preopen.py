@@ -5566,7 +5566,10 @@ def short_address(address: str) -> str:
 def watch_event(row: Any, address: str, windows: Mapping[str, str] | None = None) -> dict | None:
     """A match event as the watch goes by it — GET /v1/orders/matches', which carries its market; with ``windows`` (market id -> category
     slug) /v2's, which names the market by id alone (its window None while that id is not known). None for one ``address`` did not take:
-    asked for with isSignerMaker=false, and looked at all the same — a filter Predict left out of an answer must stop nothing."""
+    asked for with isSignerMaker=false, and looked at all the same — a filter Predict left out of an answer must stop nothing. ``makers``:
+    the maker orders it took from, each its hash (lower case) and the shares this match took of it. An entry's amount is that, not its
+    order's size (own_fills reads it so; Predict's testnet, 01-01: one maker order in two matches, 4.9 shares in each) — and is gone by
+    only where the entries add up to what the match filled: () for a match whose entries do not, or one of which names no order."""
     if not isinstance(row, dict):
         return None
     taker = row.get("taker") if isinstance(row.get("taker"), dict) else {}
@@ -5580,14 +5583,20 @@ def watch_event(row: Any, address: str, windows: Mapping[str, str] | None = None
     else:
         head, market_id = "v2|", str(row.get("marketId") or "")
         window = windows.get(market_id)
+    makers = row.get("makers") if isinstance(row.get("makers"), list) else []
+    took = tuple((str(x["hash"]).lower(), wei_units(x.get("amount"))) for x in makers if isinstance(x, dict) and x.get("hash"))
+    filled = wei_units(row.get("amountFilled") if row.get("amountFilled") is not None else taker.get("amount"))
+    sound = bool(took) and len(took) == len(makers) and filled > 0 and abs(sum(q for _, q in took) - filled) <= 1e-9 * max(1.0, filled)
     return {"key": f"{head}{tx}|{str(taker.get('hash') or '').lower()}|{taker.get('amount') or ''}", "executed": executed, "window": window,
-            "market": market_id, "tx": tx, "shares": wei_units(taker.get("amount") if taker.get("amount") is not None else row.get("amountFilled"))}
+            "market": market_id, "tx": tx, "shares": wei_units(taker.get("amount") if taker.get("amount") is not None else row.get("amountFilled")),
+            "makers": took if sound else ()}
 
 
 def whole_side_filled(pair: dict) -> bool:
     """Whether one side of a pair has filled whole: what rests of the pair is then the other side of that fill alone — taken, it makes
     the pair (two sides for less than a dollar between them), and adds nothing to what is at risk. A side filled in part is not that: the
-    rest of it can still be taken, and as much of the other side would stand alone."""
+    rest of it can still be taken, and as much of the other side would stand alone. By the record's own figures: what this account's reads
+    have shown (Watch.took_whole: what a watched address's own matches say it took, seconds before those reads)."""
     shares = pair_quote(pair)[1]
     return shares > 0 and any(float(o.get("filled") or 0) >= shares - 1e-9 for o in (pair.get("orders") or {}).values())
 
@@ -5635,6 +5644,7 @@ class Watch:
         self.windows_at = -1e9                       # ...when this mode's own records were last read into it (monotonic)
         self.pulling: asyncio.Task | None = None     # the withdrawal of the near rounds under way (Controller.check_watch)
         self.spared: list[int] = [0, 0]              # takes seen with nothing of the card's near (Controller.watch_armed): how many, the last one's time
+        self.took: dict[str, dict[str, float]] = {}  # a maker order's hash -> what each match of a watched address took of it, by the match (took_whole)
         self.polls = 0                               # polls answered since this start
         self.dirty, self.saved_at = False, 0.0
 
@@ -5897,8 +5907,13 @@ class Watch:
                 self.dirty = True
             if (start := rolling.start_of(e["window"])) is not None:
                 fresh.append((e, start))
+                for digest, shares in e.get("makers") or ():  # (before the stop it may trip: check_watch goes by them — took_whole)
+                    # (by the match — its transaction and the taker's order —: one listed twice, the new protocol's list beside the old, is one)
+                    self.took.setdefault(digest, {})[str(e["key"]).removeprefix("v2|")] = float(shares or 0)
         while len(self.seen) > WATCH_SEEN:
             del self.seen[next(iter(self.seen))]
+        while len(self.took) > WATCH_SEEN:
+            del self.took[next(iter(self.took))]
         if not fresh:
             return
         last, far = max(e["executed"] for e, _ in fresh), max(start for _, start in fresh)
@@ -5911,6 +5926,22 @@ class Watch:
             self.trip(address, fresh, now)
         else:  # nothing of the card's near, nor in the rounds it took in: no stop for it
             self.spared = [self.spared[0] + len(fresh), max(self.spared[1], last)]
+
+    def took_whole(self, pair: dict) -> bool:
+        """Whether the watched addresses' own matches say they took one side of this pair whole. The stop comes seconds after such a take, and
+        this account's reads (a snapshot of several thousand resting orders: a quarter of a minute a round) have mostly not shown the fill
+        by then: the pair was withdrawn with the rest, the other side of the very fill that stopped the card with it (seen in the offline
+        demonstration, 01-01) — where the notice says it stays. An order's hash as Predict names it (api_hash) or as signed; the shares of
+        several matches of one order add up; nothing is added to what the record itself shows (the same fill, read later, is not two: a
+        side part filled by others before and the rest by the address is not known whole here, and goes with the rest)."""
+        if not self.took:
+            return False
+        shares = pair_quote(pair)[1]
+        for order in (pair.get("orders") or {}).values():
+            took = max((sum(self.took.get(str(order[k]).lower(), {}).values()) for k in ("hash", "api_hash") if order.get(k)), default=0.0)
+            if shares > 0 and took >= shares - 1e-9:
+                return True
+        return False
 
     @staticmethod
     def lag_ms(executed: int, now: int) -> int:
@@ -5937,7 +5968,7 @@ class Watch:
         self.tell_tried = time.monotonic()
         told = self.ctl.notify(
             f"⛔ 盯的地址出现了：{hit['address']}\n{self.took_words(hit, now)}，成交后约 {int(hit.get('lag') or 0) / 1000:.1f} 秒看到。\n"
-            f"BTC 5 分钟预挂已停，停到你手动恢复：{self.range_words()}现在撤掉、不再挂（已经有一边全部成交的档，另一边留着）；"
+            f"BTC 5 分钟预挂已停，停到你手动恢复：{self.range_words()}现在撤掉、不再挂（已经看到有一边全部成交的档，另一边留着）；"
             f"更远的场次留着排队位置，进到 {minutes} 分钟以内再撤。别的卡不受影响。\n恢复：{WATCH_RESUME}。", key=f"{WATCH_NOTE_KEY}:stop:{hit['at']}")
         if told and not hit.get("told"):
             hit["told"] = True
@@ -7493,7 +7524,7 @@ class Controller:
             return self.card_stop_text(key)
         # 1.155.60: ...or a watched address's stop holds its round (watch_stops) — but for one resting with a side filled whole: its other side
         # is that fill's (whole_side_filled: check_watch leaves it too)
-        if self.watch_stops(key, int(pair.get("start_ms") or 0)) and not (resting and whole_side_filled(pair)):
+        if self.watch_stops(key, int(pair.get("start_ms") or 0)) and not (resting and (whole_side_filled(pair) or self.watch.took_whole(pair))):
             return self.watch.stop_words()
         return f"{card_name(key)}今天的减半已解除：这一档按原来的份数重新挂" if pair.get("half") and self.half_over(pair) else ""
 
@@ -7549,8 +7580,9 @@ class Controller:
         at every turn of the cancellation loop, so that each later round goes as it comes that near — free, beside the loop as a stock card's
         hold's (check_cards), the soonest round first and a stopped
         card's batch at a time (card_stop_batch). Not a pair with a side filled whole (whole_side_filled: what rests of it is that fill's other
-        side), nor one at its cancel time (the loop's own: due) or still being placed (place_pair withdraws that one itself: line_holds). Nothing
-        while the whole mode withdraws (withdrawing: due takes every pair)."""
+        side — nor one the address's own matches say it has just filled so, Watch.took_whole), nor one at its cancel time (the loop's own: due)
+        or still being placed (place_pair withdraws that one itself: line_holds). Nothing while the whole mode withdraws (withdrawing: due
+        takes every pair)."""
         watch = self.watch
         if watch.hit is None or (watch.pulling is not None and not watch.pulling.done()) or self.withdrawing():
             return
@@ -7558,7 +7590,8 @@ class Controller:
         take: list[dict] = []
         for start in range(now - now % rolling.window_ms + rolling.window_ms, max(now + watch.near_ms(), watch.far_ms()) + 1, rolling.window_ms):
             take += [p for p in self.ledger.window_rows(rolling.slug_of(start))
-                     if p["phase"] == "active" and now < int(p["cancel_ms"]) and p["slug"] not in self.placing and not whole_side_filled(p)]
+                     if p["phase"] == "active" and now < int(p["cancel_ms"]) and p["slug"] not in self.placing
+                     and not whole_side_filled(p) and not watch.took_whole(p)]
         if not take:
             return
         take.sort(key=lambda p: (int(p["cancel_ms"]), str(p["slug"])))
@@ -7571,7 +7604,7 @@ class Controller:
         pairs = [p for p in pairs if p["phase"] == "active" and p["slug"] not in self.placing]
         if not pairs:
             return {}
-        LOG.info("开盘前预挂：%s，撤 %s 的 %d 档", why, rounds_text(map(record_key, pairs)), len(pairs))
+        LOG.info("开盘前预挂：%s，撤 %s", why, rounds_text(map(record_key, pairs)))
         try:
             return await self.cancel_many(pairs, why, free=True, patient=False)
         except asyncio.CancelledError:
