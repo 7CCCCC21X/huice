@@ -5548,6 +5548,7 @@ WATCH_DEEP_POLLS = 10             # ...and one poll in so many reads what is old
 WATCH_FAR_MS = 86_400_000 + 600_000  # no round the address took in counts as farther ahead than this (a day: what is listed, and a little)
 WATCH_RESTART_BACK_MS = 300_000   # a start counts what an address took this long before it at the most (a redeploy's gap; nothing older stops the card)
 WATCH_FAIL_TELL_S = 60.0          # no poll answered for this long: the owner told, and again once one is
+WATCH_FAIL_NEAR_S = 10.0          # ...and the lists not answered for this much less are named in the same notice
 WATCH_BACKOFF_S = (2.0, 30.0)     # after a poll that failed: this long, doubling up to that
 WATCH_REFUSED_S = (20.0, 600.0)   # ...and after one Predict refused (a 429: the watch's own — Controller.watch_api)
 WATCH_TELL_AGAIN_S = 30.0         # the stop's notice, when no chat took it, is said again this often till one does
@@ -5812,8 +5813,11 @@ class Watch:
 
     def tell_dark(self, mono: float) -> None:
         """The owner told of the feeds not answered for WATCH_FAIL_TELL_S — those not told of yet, by name where others are answered — and
-        (tell_back) once they are answered again."""
-        new = [(feed, gone) for feed, gone in self.dark(mono, WATCH_FAIL_TELL_S) if feed not in self.dark_told]
+        (tell_back) once they are answered again. Named with them: those not answered for nearly as long (WATCH_FAIL_NEAR_S less). Three
+        addresses are asked for a fraction of a second apart, and are that far apart in this too: in the offline demonstration, 01-01,
+        with every list refused the notice named the first address alone, as if the other two were answered."""
+        due = [feed for feed, _ in self.dark(mono, WATCH_FAIL_TELL_S) if feed not in self.dark_told]
+        new = [(feed, gone) for feed, gone in self.dark(mono, WATCH_FAIL_TELL_S - WATCH_FAIL_NEAR_S) if feed not in self.dark_told] if due else []
         if new and mono - self.fail_tried >= WATCH_FAIL_TELL_S:
             self.fail_tried = mono
             every = set(feed for feed, _ in new) >= set(self.began)
@@ -6245,17 +6249,18 @@ class Watch:
             out["trouble"] = why
         return out
 
-    def trouble(self) -> str:
+    def trouble(self, listed: bool = False) -> str:
         """What keeps it from watching now, "" for nothing: no address set, one that is this account's own, one Predict lists no match
-        of, a list not answered (whose, where the others are), more matches than a poll reads, a new-protocol match whose market is not
-        known, matches seen so late that what is read back is near its limit, a fault of the loop itself."""
+        of (left out where the addresses are ``listed`` with that said beside each: /preopen's line said it twice), a list not answered
+        (whose, where the others are), more matches than a poll reads, a new-protocol match whose market is not known, matches seen so
+        late that what is read back is near its limit, a fault of the loop itself."""
         set_ = tuple(getattr(self.settings(), "watch_addresses", ()))
         mono, said = time.monotonic(), []
         if not set_:
             said.append("还没填要盯的地址，现在谁也没盯")
         if self.own() and self.own() in set_:
             said.append(f"{short_address(self.own())} 是这个账户自己的地址，不盯")
-        if none := [a for a in self.watched() if a in self.known and self.known[a] is None]:
+        if not listed and (none := [a for a in self.watched() if a in self.known and self.known[a] is None]):
             said.append("、".join(short_address(a) for a in none) + " 在 Predict 上查不到任何成交，多半是抄错了")
         if dark := self.dark(mono, 10.0):
             said.append(f"{self.dark_words(dark)}，这段时间照常挂")
@@ -6299,7 +6304,7 @@ class Watch:
             if self.lags:
                 lags = sorted(self.lags)
                 text += f"，它成交后中位约 {lags[len(lags) // 2] / 1000:.1f} 秒、最慢约 {lags[-1] / 1000:.1f} 秒被看到（最近 {len(lags)} 笔）"
-        if why := self.trouble():
+        if why := self.trouble(listed=bool(watched)):
             text += f"；⚠️ {why}"
         if self.hit is not None:
             text += (f"\n⛔ BTC 5 分钟现在停着：{self.hit.get('address')} {self.took_words(self.hit, now)}（{day_hms(int(self.hit['at']), now)} 看到，"

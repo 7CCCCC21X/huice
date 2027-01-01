@@ -353,6 +353,9 @@ async def what_is_asked() -> None:
     assert notes(ctl, "unknown") == [f"⚠️ BTC 5 分钟“指定地址出现就停”盯的 {WHO} 在 Predict 上查不到任何成交。多半是地址抄错了——要填它的 Predict 账户地址"
                                      "（个人主页、成交记录里显示的那个），不是它登录用的钱包。它要是真的还没成交过，成交以后这里会自己认出来。"], ctl.told
     assert f"{WHO}（⚠️ Predict 上查不到它的任何成交，核对有没有抄错）" in ctl.watch.line() and "多半是抄错了" in ctl.watch.state()["trouble"]
+    # (beside the address itself in /preopen's line, and not a second time after it: the offline demonstration, 01-01 — with two such
+    # addresses the line said of each twice. The page and the check-up, which list no addresses, are told by name)
+    assert ctl.watch.line().count("查不到") == 1 and "多半是抄错了" not in ctl.watch.line() and "多半是抄错了" in ctl.watch.trouble()
     for k in (1, 2, 3):
         clock.ms = t0 + k * S
         await step(ctl)
@@ -778,7 +781,7 @@ async def the_stop() -> None:
     await step(ctl)
     mark = ctl.stops_mark()
     assert ctl.watch.line() == (f"BTC 5 分钟指定地址出现就停：开着，盯 1 个地址：{WHO}（⚠️ Predict 上查不到它的任何成交，核对有没有抄错）；每个每秒查一次它吃的单；"
-                                "⚠️ 0xabab…abab 在 Predict 上查不到任何成交，多半是抄错了；出现后停到手动恢复，撤开场前 10 分钟以内的场次\n"), ctl.watch.line()
+                                "出现后停到手动恢复，撤开场前 10 分钟以内的场次\n"), ctl.watch.line()
     clock.ms = t0 + 5 * S
     feed.add(WHO, slug(0), t0 + 2 * S, shares=150)
     first, second = ids(ctl, 0), ids(ctl, 1)
@@ -1520,6 +1523,55 @@ async def in_the_dark() -> None:
     await step(ctl)
     assert notes(ctl, "back") == ["✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"] and not ctl.watch.dark_told
     assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and ctl.watch.trouble() == ""
+    await finish(ctl)
+    # every list not answered, the addresses asked for a fraction of a second apart as they are: one notice, of every list — not of the
+    # one that came to its minute first, as if the others were answered (the offline demonstration, 01-01: three addresses, all of them
+    # refused; the notice, and the word that it was over, named the first alone)
+    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
+    t0 = clock.ms
+    for a in (WHO, ALSO, THIRD):
+        feed.add(a, "another-market", t0 - 60 * S)
+    await step(ctl)
+    for a in (WHO, ALSO, THIRD):
+        feed.down_for[a] = m.RemoteError("HTTP 429: Too Many Requests")
+    clock.ms = t0 + S
+    await step(ctl)
+    assert set(ctl.watch.errors) == {one(WHO), one(ALSO), one(THIRD)} and not ctl.told
+    for a, gone in ((WHO, 60.2), (ALSO, 59.9), (THIRD, 59.6)):
+        ctl.watch.answered[one(a)] -= gone
+    ctl.watch.tell_dark(time.monotonic())
+    assert [key for key, _ in ctl.told] == ["preopen:watch:dark:" + "+".join(sorted(a[-6:] for a in (WHO, ALSO, THIRD)))], ctl.told
+    assert re.fullmatch(r"⚠️ BTC 5 分钟“指定地址出现就停”开着，但已经 1 分(?: \d+ 秒)?查不到 Predict 的成交记录（HTTP 429: Too Many Requests）。"
+                        r"查不到的时候照常挂单，这段时间里地址出现了也不会停；查得到以后自动接着盯。", ctl.told[0][1]), ctl.told
+    assert ctl.watch.dark_told == {one(WHO), one(ALSO), one(THIRD)}
+    for a in (WHO, ALSO, THIRD):
+        del feed.down_for[a]
+    for feed_ in list(ctl.watch.next_at):
+        ctl.watch.next_at[feed_] = 0.0
+    clock.ms = t0 + 2 * S
+    await step(ctl)
+    assert notes(ctl, "back") == ["✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"] and not ctl.watch.dark_told, ctl.told
+    await finish(ctl)
+    # ...one not answered for far less than the others is not named with them: it is answered, for all that is known, till its own minute
+    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
+    t0 = clock.ms
+    for a in (WHO, ALSO):
+        feed.add(a, "another-market", t0 - 60 * S)
+    await step(ctl)
+    for a in (WHO, ALSO):
+        feed.down_for[a] = m.RemoteError("HTTP 500: Internal Server Error")
+    clock.ms = t0 + S
+    await step(ctl)
+    ctl.watch.answered[one(WHO)] -= 60.2
+    ctl.watch.answered[one(ALSO)] -= p.WATCH_FAIL_TELL_S - p.WATCH_FAIL_NEAR_S - 2
+    ctl.watch.tell_dark(time.monotonic())
+    assert [key for key, _ in ctl.told] == [f"preopen:watch:dark:{WHO[-6:]}"] and "查不到 " + p.short_address(WHO) + " 的成交记录" in ctl.told[0][1], ctl.told
+    assert "这部分里的吃单这段时间看不到" in ctl.told[0][1] and ctl.watch.dark_told == {one(WHO)}
+    # (and none is told of before one of them has its whole minute)
+    ctl.told.clear(); ctl.watch.dark_told.clear(); ctl.watch.fail_tried = -1e9
+    ctl.watch.answered[one(WHO)] += 1.0
+    ctl.watch.tell_dark(time.monotonic())
+    assert not ctl.told and not ctl.watch.dark_told
     await finish(ctl)
     # a fault in taking an answer in is a poll failed: nothing of it is marked as seen, the next poll reads it again, and it is said (the
     # independent review, 01-01: the matches were marked first — a fault after that left them seen and never judged, and no word of it)
