@@ -482,6 +482,26 @@ async def the_mode(tmp: str) -> tuple:
     assert (pre["settled"], pre["pnl"]) == (8, 16.6) and (control["money"]["settled"], control["money"]["pnl"]) == (16, 24.6), control["money"]
     assert (t["total"], t["today"]) == ({"settled": 16, "pnl": 24.6}, {"settled": 9, "pnl": 2.9}) and round(control["live"]["day_pnl"], 2) == 2.9, (t, control["live"]["day_pnl"])
     assert t["parts"]["预挂"]["today"]["losses"] == 2 and t["parts"]["预挂"]["open"] == 0
+    # 1.155.62 (the independent review, 01-02): the review page's own read of the pre-open records fails — its tiles are without them. Both
+    # pages said their figures were the other's all the same; now the review page holds a part with no figure (``short``: said there)
+    # and the control page says which page is without, from its next asking on — until a build of the review page reads them again
+    sheet = bot.preopen_sheet
+
+    def broken():
+        raise OSError("disk I/O error")
+    bot.preopen_sheet = broken
+    try:
+        journal = json.loads(json.dumps(bot.journal_payload(), default=str))
+        assert bot.preopen_review_fault == "disk I/O error" and journal["real_more"][0] == {"name": "预挂", "short": True}, journal["real_more"][0]
+        assert [p["name"] for p in journal["real_more"]] == ["预挂", "规则吃单"] and journal["real"]["total"]["settled"] == 4
+        control, _ = pages(bot)
+    finally:
+        bot.preopen_sheet = sheet
+    money = control["money"]
+    assert money["note"] == "复盘页上一次没读出预挂的记录，那边的数这时不含预挂" and (money["settled"], money["pnl"]) == (16, 24.6), money
+    control, journal = pages(bot)  # (the control page is asked first: the review page's build after it reads them again)
+    assert bot.preopen_review_fault == "" and journal["real_more"][0]["name"] == "预挂" and "short" not in journal["real_more"][0]
+    assert pages(bot)[0]["money"]["note"] == ""
     return bot, ctl
 
 
@@ -575,7 +595,35 @@ async def the_pages(bot) -> None:
                 data={...keep,real_more:keep.real_more.map(p=>p.name==='预挂'?{...p,by:'window'}:p)};tiles();out.window=document.getElementById('tilenote').textContent;
                 data={...keep,live:null};tiles();out.paper=document.getElementById('tilehint').hidden;
                 data=keep;tiles();out.back=document.getElementById('tilehint').hidden;return out})()""")
-            assert shown["window"].endswith("预挂的入账日现在读不出来，这里的“今天”“近 7 天”暂时按场次开场那天算。") and shown["paper"] is True and shown["back"] is False, shown
+            assert shown["window"] == ("今天、近 7 天、累计都按结算入账那天算（原策略、预挂、规则吃单一样）。"
+                                       "下面“按市场”和按天的表按下单那天分（预挂按场次开场那天），所以同一天的数可以和这里不一样：0 点前开场、0 点后才结算的场次，这里算在结算那天。"
+                                       "预挂的入账日现在读不出来，这里的“今天”“近 7 天”暂时按场次开场那天算，和控制台的“今日”可以不一样。"), shown["window"]
+            assert shown["paper"] is True and shown["back"] is False, shown
+            # 1.155.62 (the independent review, 01-02): the page says its figures are the control page's only where they are —
+            # not with a part whose records did not read, and not where that page shows neither figure
+            said = await phone.js("""(()=>{const keep=data,out={};const note=()=>document.getElementById('tilenote').textContent,text=()=>document.getElementById('tiles').innerText;
+                data={...keep,real_more:[{name:'预挂',short:true}].concat(keep.real_more.filter(p=>p.name!=='预挂'))};tiles();out.gap=[note(),text()];
+                data={...keep,live_mode:'off'};tiles();out.off=note();
+                data={...keep,live_mode:'off',real:null};tiles();out.none=[note(),document.getElementById('tilehint').hidden];
+                const zero={settled:0,wins:0,losses:0,ties:0,pnl:0,rebate:0};
+                const late=(pnl,own)=>({...keep,real:{...keep.real,recent:keep.real.recent.map(r=>r.name==='今天'?{...r,...own}:r)},
+                    real_more:keep.real_more.map(p=>p.name==='预挂'?{...p,today:{...zero,pnl}}:{...p,today:zero})});
+                data=late(-4.7,zero);tiles();out.late=text();
+                data=late(-4.7,{settled:1,wins:1,losses:0,ties:0,pnl:153});tiles();out.both=text();
+                data=late(0.004,zero);tiles();out.dust=text();
+                data=keep;tiles();out.back=note();return out})()""")
+            assert said["gap"][0] == ("今天、近 7 天、累计都按结算入账那天算（原策略、预挂、规则吃单一样）。"
+                                      "下面“按市场”和按天的表按下单那天分（预挂按场次开场那天），所以同一天的数可以和这里不一样：0 点前开场、0 点后才结算的场次，这里算在结算那天。"
+                                      "预挂的记录这次没读出来，这几个数先不含预挂，和控制台顶上的数可以不一样。"), said["gap"][0]
+            assert "预挂" not in said["gap"][1].split("进行中")[0] and "累计 · 真实\n+$8.00\n已结算 8 笔" in said["gap"][1], said["gap"][1]
+            assert "，累计和控制台顶上的“已结算”是同一个数（真实交易现在关着，控制台不显示“今日”）。下面“按市场”" in said["off"] and "同一套数" not in said["off"], said["off"]
+            assert said["none"][1] is False and "规则吃单一样）。真实交易现在关着，控制台顶上不显示这几个数。下面“按市场”" in said["none"][0], said["none"]
+            assert "同一套数" not in said["none"][0] and "同一个数" not in said["none"][0], said["none"][0]
+            assert "同一套数" in said["back"]
+            # ...and a day whose money is a change learned today of a record accounted before it, nothing settled on it: the money, not "—"
+            assert said["late"].startswith("今天 · 真实\n−$4.70\n没有新结算的交易 · 是以前结算的后来有更正（算在更正那天）\n预挂 −$4.70\n"), said["late"][:120]
+            assert said["both"].startswith("今天 · 真实\n+$148.30\n已结算 1 笔 · 赢 1 输 0\n原策略 +$153.00 · 预挂 −$4.70\n"), said["both"][:120]
+            assert said["dust"].startswith("今天 · 真实\n—\n没有结算的交易\n"), said["dust"][:80]
             review = {"total": text.split("累计 · 真实\n")[1].split("\n")[0], "today": text.split("今天 · 真实\n")[1].split("\n")[0]}
             await phone.ctx.close()
             # the control page on the same phone
@@ -605,13 +653,23 @@ async def the_pages(bot) -> None:
             assert seen["all"].split(" 笔 ")[1] == review["total"] == "+$24.60" and seen["day"].split(" ")[1] == review["today"] == "+$2.90", (seen["all"], seen["day"], review)
             # what is left out is said where the sum is, and the bar's chip warns of nothing by itself; without the sum: as before
             more = await page.evaluate("""(()=>{const keep=data,out={};const row=()=>{let v='';document.querySelectorAll('#livelines dt, #livelines .k').forEach(k=>{if(k.textContent.trim()==='累计')v=k.nextElementSibling.textContent.trim()});return v};
-                data={...keep,money:{...keep.money,note:'预挂的记录现在读不出来，这个合计先不含预挂'}};render();out.note=[row(),document.querySelector('#bar [data-k=all]').title];
+                data={...keep,money:{...keep.money,note:'预挂的记录现在读不出来，这个合计先不含预挂'}};render();
+                out.note=[row(),document.querySelector('#bar [data-k=all]').title,document.querySelector('#bar [data-k=day]').title,document.querySelector('#bar .who').title];
+                data={...keep,live:{...keep.live,day_note:'预挂没在运行：它今天赚的 +$13.00 不算进这个数'},money:{...keep.money,note:'复盘页上一次没读出预挂的记录，那边的数这时不含预挂'}};render();
+                out.both=document.querySelector('#bar [data-k=day]').title;
                 data={...keep,money:{settled:4,pnl:12,parts:[{name:'原策略',settled:4,pnl:12}],note:''}};render();out.alone=[row(),document.querySelector('#bar [data-k=all]').title];
                 data={...keep,money:{settled:9,pnl:-35.5,parts:[{name:'原策略',settled:4,pnl:12},{name:'预挂',settled:5,pnl:-47.5}],note:''}};render();
                 out.loss=[row(),document.querySelector('#bar [data-k=all]').className,document.querySelector('#bar [data-k=all]').innerText.replace(/\\s+/g,' ')];
                 data={...keep,money:null};render();out.none=[row(),!!document.querySelector('#bar [data-k=all]'),document.getElementById('bar').innerText.replace(/\\s+/g,' '),document.getElementById('simline').innerText,document.querySelector('#bar .who').title];
                 data=keep;render();return out})()""")
-            assert more["note"][0].endswith("是同一个数；预挂的记录现在读不出来，这个合计先不含预挂") and more["note"][1].endswith("；预挂的记录现在读不出来，这个合计先不含预挂"), more["note"]
+            # (the independent review, 01-02: both went on saying 是同一个数 with a part left out — and the day's chip too)
+            gone = "预挂的记录现在读不出来，这个合计先不含预挂（和复盘页的“累计 · 真实”这时可以不一样）"
+            assert more["note"][0] == f"已结算盈亏 +$24.60（16 笔：原策略 +$12.00 + 预挂 +$16.60 + 规则吃单 −$4.00）；{gone}", more["note"][0]
+            assert more["note"][1] == f"累计已结算盈亏：原策略 +$12.00 + 预挂 +$16.60 + 规则吃单 −$4.00。{gone}", more["note"][1]
+            assert more["note"][2].endswith("亏损停机按这个数；和复盘页的“今天 · 真实”：有记录现在读不出来，两边这时可以不一样（见下面“累计”一行）"), more["note"][2]
+            assert more["note"][3] == f"真实的钱：持仓、挂单中是原策略在 Predict 下的单；已结算是原策略、预挂、规则吃单的累计，{gone}", more["note"][3]
+            assert all("同一个数" not in x for x in more["note"]), more["note"]
+            assert more["both"].endswith("和复盘页的“今天 · 真实”差在：预挂没在运行：它今天赚的 +$13.00 不算进这个数；另外有记录现在读不出来，两边这时可以不一样（见下面“累计”一行）"), more["both"]
             assert more["alone"] == ["已结算盈亏 +$12.00（4 笔），和复盘页的“累计 · 真实”是同一个数", "累计已结算盈亏。和复盘页的“累计 · 真实”是同一个数"], more["alone"]
             assert more["loss"] == ["已结算盈亏 −$35.50（9 笔：原策略 +$12.00 + 预挂 −$47.50），和复盘页的“累计 · 真实”是同一个数", "chip bad", "已结算 9 笔 −$35.50"], more["loss"]
             assert more["none"][:2] == ["", False] and "已结算 4 笔 +$12.00" in more["none"][2] and more["none"][3].startswith("真实：记录 4 笔｜已结算 4 笔，盈亏 +$12.00｜"), more["none"]

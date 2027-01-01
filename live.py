@@ -12223,13 +12223,18 @@ class LiveBot(core.Bot):
         return out
 
     def preopen_review_build(self, archive_share: Any, read_archive: Any, review: Any) -> dict | None:
+        # 1.155.62 (the independent review, 01-02): ``preopen_review_fault`` — why this build has no figures, "" when it has or there is
+        # nothing to have. The tiles went without the pre-open's money and the control page said its figures were theirs (real_more,
+        # control_money say it now)
+        self.preopen_review_fault = ""
         try:
             if self.preopen is not None:
                 rows, old = self.preopen_sheet(), self.preopen.ledger.archived()
             else:
                 rows, old = self.preopen_file_rows(), read_archive(self.config.preopen.db)
         except Exception as error:
-            LOG.warning("预挂复盘读取失败：%s", core.clean_error(error) or type(error).__name__)
+            self.preopen_review_fault = core.clean_error(error) or type(error).__name__
+            LOG.warning("预挂复盘读取失败：%s", self.preopen_review_fault)
             return None
         now_ms = self.market.now_ms()
         why = "preparing"
@@ -12272,7 +12277,8 @@ class LiveBot(core.Bot):
                 failed.append(error)
         out = review(every(), now_ms)
         if failed:
-            LOG.warning("预挂复盘读取失败（归档）：%s", core.clean_error(failed[0]) or type(failed[0]).__name__)
+            self.preopen_review_fault = core.clean_error(failed[0]) or type(failed[0]).__name__
+            LOG.warning("预挂复盘读取失败（归档）：%s", self.preopen_review_fault)
             return None
         return out if rows or more[0] else None
 
@@ -13234,6 +13240,8 @@ class LiveBot(core.Bot):
             notes.append("预挂的记录现在读不出来，这个合计先不含预挂")
         elif money["total"]["settled"]:
             parts.append({"name": "预挂", "settled": int(money["total"]["settled"]), "pnl": round(float(money["total"]["pnl"]), 4)})
+            if getattr(self, "preopen_review_fault", ""):  # (the review page's own read of them failed at its last build: it is the one without)
+                notes.append("复盘页上一次没读出预挂的记录，那边的数这时不含预挂")
         held, now, day = self.__dict__.get("control_money_held"), time.monotonic(), core.beijing_day(now_ms / 1000)
         if held is None or held[0] != day or now - held[1] >= self.MONEY_SECONDS:
             part, note = None, ""
@@ -13971,6 +13979,15 @@ class LiveBot(core.Bot):
     def rules_review(self) -> dict | None:
         import rules
         return rules.review(self.rules_records(), self.config.rules, self.market.now_ms())
+
+    def real_more(self, now_ms: int) -> list[dict]:
+        """1.155.62 (the independent review, 01-02): ...and where the review's own read of the pre-open records failed (preopen_review_fault)
+        the part is not there — said, with a part that holds no figure (``short``): the tiles are without the pre-open's money, and the
+        page no longer says they are the control page's."""
+        out = super().real_more(now_ms)
+        if getattr(self, "preopen_review_fault", "") and not any(p.get("name") == "预挂" for p in out):
+            out.insert(0, {"name": "预挂", "short": True})
+        return out
 
     def rules_money(self, now_ms: int) -> dict | None:
         """The rule taker's real windows for the review page's tiles (core.Bot.real_more, 1.155.2): rules.tile_money."""

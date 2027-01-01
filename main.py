@@ -23029,10 +23029,12 @@ function tables(){  // 复盘分析: per setting, per underlying, per net edge a
 function realView(){  // 1.155.2 (a check of the review page, 12-02): the live mode's real money in all — 原策略's real orders (data.real), 预挂's quotes and
   // 规则吃单's real windows (data.real_more) — each a part with its today, last 7 days, lifetime and what it holds open; the model trader's paper records
   // apart (模拟另计). null outside the live mode or with no real money at all: the tiles are then the records', as before
-  if(!data||!data.live)return null;const mt=data.real||null,more=(data.real_more||[]).filter(Boolean);if(!mt&&!more.length)return null;
+  // 1.155.62 (the independent review, 01-02): ``gap`` — a part whose records did not read this time (real_more: ``short``); none of its figures is here
+  if(!data||!data.live)return null;const mt=data.real||null,all=(data.real_more||[]).filter(Boolean),gap=all.find(p=>p.short)||null,more=all.filter(p=>!p.short);
+  if(!mt&&!more.length)return null;
   const none={settled:0,wins:0,losses:0,ties:0,pnl:0},rec=n=>(mt.recent||[]).find(r=>r.name===n)||none;
   const parts=(mt?[{name:"原策略",today:rec("今天"),week:rec("近 7 天"),total:mt.total,open:mt.total.open,open_cost:mt.total.open_cost,resting:mt.total.resting}]:[]).concat(more);
-  return {mt,parts,paper:mt?data.paper:data}}
+  return {mt,parts,paper:mt?data.paper:data,gap}}
 // 1.155.16: a tile's line, each part between the dots a piece of its own (.sg) — a narrow tile broke "赢 74 输 / 56" and "预挂 / +$264.10" apart; a
 // piece moves to the next line whole (one wider than the tile still wraps inside, as it did); a remark in brackets after it a piece too
 const seg=(box,text)=>{String(text).split(" · ").forEach((p,i)=>{if(i)box.append(" · ");p.split(/(?=（)/).forEach(q=>box.append($("span","sg",q)))});return box};
@@ -23053,10 +23055,15 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   const parts=V?V.parts:[{name:"",today:rc("今天"),week:rc("近 7 天"),total:data.total,open:data.total.open,open_cost:data.total.open_cost,resting:data.total.resting}];
   const P=V?V.paper:null,pc={};((P&&P.recent)||[]).forEach(r=>{pc[r.name]=r});
   const several=!!V&&(V.parts.length>1||V.parts[0].name!=="原策略");  // (the model trader's real orders alone: no line of parts, as before)
-  const split=pick=>{if(!several)return "";const xs=V.parts.filter(p=>pick(p)&&pick(p).settled);if(!xs.length)return "";
+  // 1.155.62 (the independent review, 01-02): a day whose money is a change learned today of a record accounted on an earlier day — nothing
+  // settled on it — read "— / 没有结算的交易" beside the control page's 今日 −$4.70, and with another part's trade settled the day's sum was
+  // right and the part that made it less was not in the line: a part is one with money as well as one with a trade settled (has)
+  const has=r=>!!r&&(!!r.settled||!!Math.round((Number(r.pnl)||0)*100));
+  const split=pick=>{if(!several)return "";const xs=V.parts.filter(p=>has(pick(p)));if(!xs.length)return "";
     const s=$("div","s");xs.forEach((p,i)=>{if(i)s.append(" · ");const g=$("span","sg");g.append(p.name+" ",pn(pick(p).pnl));s.append(g)});return s};
   const recent=(name,pick)=>{const r=add(parts.map(pick)),more=paper(pc[name]);
-    return r.settled?tile(name+tag,money(r.pnl),tone(r.pnl),"已结算 "+r.settled+" 笔 · "+wl(r),split(pick),reb(r),more):tile(name+tag,"—","","没有结算的交易",more)};  // (1.155.29: tone — −$0.004 said +$0.00 in red)
+    return r.settled?tile(name+tag,money(r.pnl),tone(r.pnl),"已结算 "+r.settled+" 笔 · "+wl(r),split(pick),reb(r),more)  // (1.155.29: tone — −$0.004 said +$0.00 in red)
+      :has(r)?tile(name+tag,money(r.pnl),tone(r.pnl),"没有新结算的交易 · 是以前结算的后来有更正（算在更正那天）",split(pick),reb(r),more):tile(name+tag,"—","","没有结算的交易",more)};
   const s=add(parts.map(p=>p.total)),mt=V?V.mt:data,t0=mt?mt.total:null;  // (t0: the model trader's records', for what only they have)
   const pct=s.cost?(s.pnl/s.cost*100).toFixed(1).replace(/^-(0\.0)$/,"$1"):"";
   const sub=seg($("div","s"),"已结算 "+s.settled+" 笔 · "+wl(s)+" · 成本 "+usd(s.cost)+(s.cost?" · "+(pct[0]==="-"?"":"+")+pct+"%":""));
@@ -23070,10 +23077,15 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
   place(el,now.map((x,i)=>{const was=el.children[i];return was&&was.isEqualNode(x)?was:x}));  // (1.155.58: one that says the same stands)
   // 1.155.62 (the owner, 01-02: "为什么控制台跟复盘页显示的盈亏不一样" — "改成一致"): what the tiles count by, said — the day the money came in, every
   // strategy's (the pre-open's was its windows' day: real_more), the control page's figures; the tables below by the day traded
+  // (the independent review, 01-02: ...said to be the control page's figures only where they are — not with a part that did not read, here
+  // (V.gap) or by its day (by "window"), and not where that page shows neither: 今日 with real trading on, 已结算 with it on or a real order on record)
   const hint=document.getElementById("tilehint"),pre=V&&V.parts.find(p=>p.name==="预挂");hint.hidden=!V;
-  if(V)document.getElementById("tilenote").textContent="今天、近 7 天、累计都按结算入账那天算（原策略、预挂、规则吃单一样），和控制台顶上的“今日”“已结算”是同一套数。"
-    +"下面“按市场”和按天的表按下单那天分（预挂按场次开场那天），所以同一天的数可以和这里不一样：0 点前开场、0 点后才结算的场次，这里算在结算那天。"
-    +(pre&&pre.by==="window"?"预挂的入账日现在读不出来，这里的“今天”“近 7 天”暂时按场次开场那天算。":"")}
+  if(V){const on=!!data.live_mode&&data.live_mode!=="off",shown=on||!!(V.mt&&V.mt.total&&V.mt.total.trades);
+    const off=V.gap?"预挂的记录这次没读出来，这几个数先不含预挂，和控制台顶上的数可以不一样。"
+      :pre&&pre.by==="window"?"预挂的入账日现在读不出来，这里的“今天”“近 7 天”暂时按场次开场那天算，和控制台的“今日”可以不一样。":"";
+    document.getElementById("tilenote").textContent="今天、近 7 天、累计都按结算入账那天算（原策略、预挂、规则吃单一样）"
+      +(off?"。":on?"，和控制台顶上的“今日”“已结算”是同一套数。":shown?"，累计和控制台顶上的“已结算”是同一个数（真实交易现在关着，控制台不显示“今日”）。":"。真实交易现在关着，控制台顶上不显示这几个数。")
+      +"下面“按市场”和按天的表按下单那天分（预挂按场次开场那天），所以同一天的数可以和这里不一样：0 点前开场、0 点后才结算的场次，这里算在结算那天。"+off}}
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -24918,7 +24930,8 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
       +(chalf.length?"（今天减半 "+chalf.join("、")+"："+(pstop||L.paused||L.killed||L.preopen_paused?"预挂现在停着，恢复以后按约一半份数挂":"按约一半份数接着挂")+"）":""):""),tonePnl(day.total)));
   // 1.155.62: the real money settled in all, its parts named — the bar's 已结算, the review page's 累计 · 真实 (moneyOf)
   const M=moneyOf(data);
-  if(M)box.append(...kvRow("累计","已结算盈亏 "+money(M.pnl)+"（"+M.settled+" 笔"+(M.words?"："+M.words:"")+"），和复盘页的“累计 · 真实”是同一个数"+(M.note?"；"+M.note:""),M.note?"warn":tonePnl(M.pnl)));
+  // (the independent review, 01-02: ...said to be that page's figure only while every part reads — M.note: what does not, here or there)
+  if(M)box.append(...kvRow("累计","已结算盈亏 "+money(M.pnl)+"（"+M.settled+" 笔"+(M.words?"："+M.words:"")+"）"+(M.note?"；"+M.note+"（和复盘页的“累计 · 真实”这时可以不一样）":"，和复盘页的“累计 · 真实”是同一个数"),M.note?"warn":tonePnl(M.pnl)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   const ph=pre&&pre.health;  // 1.155.27 (B3): the pre-open mode in a line — what holds it, its last error, the reconciliation's last pass
   if(ph&&(ph.alive||ph.winding||ph.error)){const rc=ph.reconcile||{};
@@ -24955,13 +24968,17 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   // 1.155.62 (the owner, 01-02: "为什么控制台跟复盘页显示的盈亏不一样" — "改成一致"): 已结算 the real money settled in all (moneyOf: 原策略, 预挂, 规则吃单
   // — the review page's 累计 · 真实), where it was the model trader's orders alone beside a 今日 of all three; 持仓 and 挂单中 stay that list's
   const M=moneyOf(data);
-  if(split&&M){const g=el("span","who","真实");g.title="真实的钱：持仓、挂单中是原策略在 Predict 下的单；已结算是原策略、预挂、规则吃单的累计，和复盘页的“累计 · 真实”是同一个数";
-    const all=chip("已结算",M.settled+" 笔 "+money(M.pnl),tonePnl(M.pnl),"累计已结算盈亏"+(M.words?"："+M.words:"")+"。和复盘页的“累计 · 真实”是同一个数"+(M.note?"；"+M.note:""));all.dataset.k="all";
+  const same=M&&M.note?M.note+"（和复盘页的“累计 · 真实”这时可以不一样）":"和复盘页的“累计 · 真实”是同一个数";  // (the independent review, 01-02: see the 累计 line)
+  if(split&&M){const g=el("span","who","真实");g.title="真实的钱：持仓、挂单中是原策略在 Predict 下的单；已结算是原策略、预挂、规则吃单的累计，"+same;
+    const all=chip("已结算",M.settled+" 笔 "+money(M.pnl),tonePnl(M.pnl),"累计已结算盈亏"+(M.words?"："+M.words:"")+"。"+same);all.dataset.k="all";
     b.append(g,chip("持仓",R.open),chip("挂单中",R.resting),all)}
   else if(split){const g=el("span","who","真实");g.title="真实订单：原策略在 Predict 下的单（预挂和规则吃单的累计在复盘页）";b.append(g,...totals(R,true))}
   else b.append(...totals(data.sim,false));
   if(liveOn){const day=dayParts(L).total;
-    const dayChip=chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，按结算入账那天算，亏损停机按这个数；和复盘页的“今天 · 真实”"+(L.day_note?"差在："+L.day_note:"是同一个数"));dayChip.dataset.k="day";  // (1.155.16: first on a phone)
+    // (the independent review, 01-02: ...nor the day's, with a part that does not read — that page's 今天 is then without it, or by its windows' days)
+    const gone=(data.money&&data.money.note)?"有记录现在读不出来，两边这时可以不一样（见下面“累计”一行）":"";
+    const dayChip=chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，按结算入账那天算，亏损停机按这个数；和复盘页的“今天 · 真实”"
+      +(L.day_note?"差在："+L.day_note+(gone?"；另外"+gone:""):gone?"："+gone:"是同一个数"));dayChip.dataset.k="day";  // (1.155.16: first on a phone)
     b.append(dayChip,chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
       chip("未确认",L.unconfirmed,L.unconfirmed?"warn":""),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—",toneSync(L.sync_age_s)))}
   if(split&&P.trades){const g=el("span","who","模拟另计");g.title="只记账的模拟记录，不是账户的钱";b.append(g,chip("持仓",P.open));if(P.resting)b.append(chip("挂单中",P.resting));b.append(chip("已结算",P.settled+" 笔 "+money(P.pnl)))}
