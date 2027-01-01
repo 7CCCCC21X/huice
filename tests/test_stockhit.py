@@ -6,6 +6,7 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 D = m.D
 import retired  # the STRC line, as main listed it through 1.112.2
+retired.december()  # 1.155.61: the long-running cards over since are off main's tables; this suite's bots list them
 m.STOCK_HIT_MARKETS = retired.STOCK_HIT_MARKETS
 STRC, = m.STOCK_HIT_MARKETS
 utc = lambda *a: int(dt.datetime(*a, tzinfo=dt.timezone.utc).timestamp() * 1000)

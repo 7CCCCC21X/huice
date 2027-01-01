@@ -6,6 +6,8 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 D = m.D
+import retired
+retired.december()  # 1.155.61: the long-running cards over since are off main's tables; this suite's bots list them
 BNB = m.touch_spec("BNB")
 m.TOUCH_MARKETS = (BNB, *m.TOUCH_MARKETS)  # BNB 先触 700/900 (decided, taken off in 1.101.1) listed again: this suite's touch market
 H = 3_600_000

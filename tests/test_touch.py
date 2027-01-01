@@ -7,8 +7,11 @@ retired.install()
 D = m.D
 BNB, SOL, BTC, ETH = m.TOUCH_MARKETS
 # 1.132.0: BTC 先触 70k/90k to May 2027, under its own key — the earlier one (to 10-25) stays "BTC" for the trades bought on it
-# 1.155.51: ...and so is this one, $70,000 first on 11-13 — ETH's alone is listed (1.154.10: BNB 600/800 and NVIDIA 160/210 taken off; SOL: $60 first, 12-04)
-assert [s.key for s in retired.LIVE["TOUCH_MARKETS"]] == ["ETH"] and [s.key for s in retired.NOVEMBER["TOUCH_MARKETS"]] == ["SOL", "ETH", "BTC-2027"]
+# 1.155.51: ...and so is this one, $70,000 first on 11-13 — ETH's alone was listed (1.154.10: BNB 600/800 and NVIDIA 160/210 taken off; SOL: $60 first, 12-04)
+# 1.155.61: ...to its deadline, 12-31 23:59 ET (by the rules 50/50 when neither line was hit): none is listed now, ETH's lines kept with the others'
+assert retired.LIVE["TOUCH_MARKETS"] == () and [s.key for s in retired.DECEMBER["TOUCH_MARKETS"]] == ["ETH"] and [s.key for s in retired.NOVEMBER["TOUCH_MARKETS"]] == ["SOL", "ETH", "BTC-2027"]
+assert ETH in m.TOUCH_SETTLED and [s.key for s in m.TOUCH_SETTLED] == ["BNB", "BTC", "BNB-2027", "NVDA-2027", "SOL", "BTC-2027", "ETH"]
+assert (ETH.slug, ETH.symbol, ETH.low, ETH.high, ETH.deadline_ms, ETH.fixed_start) == ("will-ethereum-hit-1k-or-3k-first", "ETHUSDT", D("1000"), D("3000"), m.TOUCH_DEADLINE_MS, False)
 # 1.132.2: BNB 先触 600/800 to May 2027, from the market's creation (Predict's time), under its own key: the decided 700/900 stays "BNB"
 NEW_BNB = m.touch_spec("BNB-2027")  # 1.154.10: off the page (its book answered 404), kept to settle the trades bought on it
 assert NEW_BNB in m.TOUCH_SETTLED
@@ -16,6 +19,7 @@ assert NEW_BNB.slug == "will-bnb-hit-600-or-800-first" and NEW_BNB.symbol == "BN
 assert not NEW_BNB.fixed_start and NEW_BNB.created_ms == 0 and NEW_BNB.deadline_ms == int(dt.datetime(2027, 5, 6, 3, 59, tzinfo=dt.timezone.utc).timestamp() * 1000)
 m.TOUCH_MARKETS, kept = retired.LIVE["TOUCH_MARKETS"], m.TOUCH_MARKETS  # main's own tables for a moment: a record keyed "BNB" still finds the 700/900 lines
 assert m.touch_spec("BNB").slug == "will-bnb-hit-700-or-900" and m.touch_spec("BNB-2027") is NEW_BNB and m.touch_spec("BTC").slug == "will-btc-hit-70000-or-90000-first"
+assert m.TOUCH_MARKETS == () and m.touch_spec("ETH") is ETH  # (1.155.61: with none listed, ETH's lines are found the same way)
 m.TOUCH_MARKETS = kept
 NEW_BTC = m.touch_spec("BTC-2027")
 assert NEW_BTC in m.TOUCH_SETTLED and SOL in m.TOUCH_SETTLED and m.touch_spec("SOL") is SOL

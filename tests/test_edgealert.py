@@ -291,11 +291,11 @@ async def run():
     r = await ask("/edge 清空"); assert "已取消全部单独门槛" in r and abot.settings()["edge_bars"] == {} and abs(abot.edge_bar(mk_hsi) - 0.10) < 1e-12
     assert abs(abot.edge_default() - 0.10) < 1e-12
     # 1.95.0: the examples /help and /edge give name what the bot lists (牛来 went with the ladders that ended 10-31)
-    with retired.live():
+    with retired.live(retired.DECEMBER):  # (1.155.61: the tables through 1.155.60, the last with a price ladder listed)
         lbot = m.Bot(acfg, m.Store(":memory:"), FM(NOW), AnyTelegram())
         assert [lbot.edge_target(words.split()) for words in ("价格阶梯", "恒指", "BTC 2027前 150k")] == [
             ("group:levels", "价格阶梯"), ("key:HSI", "恒生指数"), ("level:BTC-HIT-2027|150k", "BTC 2027前价格 150k")]
-        assert "/edge 恒指 4" in lbot.edge_text() and "/edge BTC 2027前 150k 3" in lbot.edge_text() and "牛来" not in lbot.edge_text()
+        assert "/edge 恒指 4" in lbot.edge_text() and "/edge 卡名 150k 3" in lbot.edge_text() and "牛来" not in lbot.edge_text() and "2027前" not in lbot.edge_text()
         # 1.155.51: a bar set on a card that is off the page since: still listed, and taken off by the name it was saved under or its code
         say = lambda words: lbot.cmd_edge(m.Request("edge", words.split(), 1, 0, 7))
         for words in ("ETH 11月价格 4500", "eth-hit-11 4.5k"):
@@ -325,8 +325,33 @@ async def run():
                 assert why in str(error) and set(lbot.edge_bars()[0]) == set(names), (words, error)
         assert say("btc 11月 off").startswith("✅ 已取消 BTC 11月价格 的单独门槛。") and set(lbot.edge_bars()[0]) == set(names) - {"key:BTC-HIT-11"}
         assert say("11月 off").startswith("✅ 已取消 ETH 11月价格 4500 的单独门槛。") and "11月" not in lbot.edge_text(), "one alone has it now"
+    # 1.155.61: the two "before 2027" ladders and ETH 先触 1k/3k are off the page as well (over on 12-31). A bar saved on one of them is listed as standing
+    # for nothing and is taken off by its name or code; none can be set on them any more; the examples name a section that has cards and no card
+    with retired.live():
+        jbot = m.Bot(acfg, m.Store(":memory:"), FM(NOW), AnyTelegram())
+        say = lambda words: jbot.cmd_edge(m.Request("edge", words.split(), 1, 0, 7))
+        names = {"level:BTC-HIT-2027|150k": "BTC 2027前价格 150k", "key:ZEC-HIT-2027": "ZEC 2027前价格", "key:ETH": "ETH 先触 1k/3k", "key:HSI": "恒生指数", "group:levels": "价格阶梯"}
+        jbot.update_settings(edge_bars=dict.fromkeys(names, 6.0), edge_names=dict(names))
+        assert [jbot.edge_gone(key) for key in names] == [True, True, True, False, False]
+        assert {line for line in jbot.edge_text().splitlines() if line.startswith("· ")} == {
+            f"· {name}：≥6¢" + (off if name[:3] in ("BTC", "ZEC", "ETH") else "") for name in names.values()}, jbot.edge_text()
+        for words, why in (("BTC 2027前 150k 3", "对应不止一个市场"), ("ZEC 2027前价格 3", "找不到市场或栏目"), ("ETH 先触 3", "对应不止一个市场"), ("先触 3", "找不到市场或栏目")):
+            try:  # (BTC and ETH have their daily, 15- and 5-minute cards: the name picks none of them)
+                raise AssertionError(say(words))
+            except ValueError as error:
+                assert why in str(error) and jbot.edge_bars() == (dict.fromkeys(names, 6.0), names), (words, error)
+        assert say("BTC 2027前价格 150k off").startswith("✅ 已取消 BTC 2027前价格 150k 的单独门槛。")
+        assert say("zec-hit-2027 off").startswith("✅ 已取消 ZEC 2027前价格 的单独门槛。")
+        assert say("先触 off").startswith("✅ 已取消 ETH 先触 1k/3k 的单独门槛。") and set(jbot.edge_bars()[0]) == {"key:HSI", "group:levels"}
+        told = jbot.edge_text()
+        assert "/edge 加密 6" in told and "/edge 恒指 4" in told and "/edge 卡名 150k 3" in told and "2027前" not in told and off not in told, told
+        assert jbot.edge_target(["加密"]) == ("group:crypto", "加密") and any(i["group"] == "crypto" for i in jbot.odds_payload()["items"])  # (the section of the example has cards)
+        try:
+            raise AssertionError(say("恒指 abc"))
+        except ValueError as error:
+            assert "/edge 加密 6" in str(error) and "2027前" not in str(error), error
     edge_cmd = next(c for c in m.COMMANDS if c.name == "edge")
-    assert edge_cmd.example == "恒指 4" and "/edge BTC 2027前 150k 3" in edge_cmd.note and "牛来" not in edge_cmd.help_line()
+    assert edge_cmd.example == "恒指 4" and "/edge 加密 6" in edge_cmd.note and "/edge 卡名 150k 3" in edge_cmd.note and "牛来" not in edge_cmd.help_line() and "2027前" not in edge_cmd.help_line()
 
 
 asyncio.run(run())

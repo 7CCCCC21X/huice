@@ -34,6 +34,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401  (blocks real HTTP)
 import main as m
+import retired
+retired.december()  # 1.155.61: the long-running cards over since are off main's tables; this suite's bots list them
 import live as L
 import preopen as P
 import rules as R

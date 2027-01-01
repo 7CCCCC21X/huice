@@ -4,8 +4,10 @@ they were decided early (BNB 先触 700 / 900, 1.101.1), kept as they were liste
 They are the suites' fixtures: the market-cap ladders, the flip and the monthly up/down have no market open now, and the
 suites test those kinds of cards (and a 先触 window the rules date, and the October price ladders) through these lines.
 ``install()`` puts main's tables back as they stood in 1.94.1; ``LIVE`` keeps the tables main itself lists, for the
-checks on what the bot runs with. Each line is also an example of its kind for the next market to add. The two touch
-markets are main's own lines in TOUCH_SETTLED (kept there to read Predict's results of the trades bought on them)."""
+checks on what the bot runs with. Each line is also an example of its kind for the next market to add. The touch
+markets are main's own lines in TOUCH_SETTLED (kept there to read Predict's results of the trades bought on them), and the
+two "before 2027" ladders its lines in RANGE_SETTLED (1.155.61: the last long-running cards, over at 12-31 23:59 ET — main lists
+no first touch and no price ladder since; ``DECEMBER`` is its tables as they stood until then)."""
 import contextlib
 
 import main as m
@@ -19,6 +21,10 @@ LIVE = {name: getattr(m, name) for name in ("TOUCH_MARKETS", "UPDOWN_MARKETS", "
 # first (11-04), its 12-31 deadline still ahead. 1.155.51: SOL ($60 first, 12-04) and the BTC of November ($70,000 first, 11-13)
 BTC_TOUCH, BNB_TOUCH, SOL_TOUCH, BTC27_TOUCH = (m.touch_spec(key) for key in ("BTC", "BNB", "SOL", "BTC-2027"))
 assert {BTC_TOUCH, BNB_TOUCH, SOL_TOUCH, BTC27_TOUCH} <= set(m.TOUCH_SETTLED) and BTC_TOUCH.fixed_start
+# 1.155.61: ETH 1k/3k (over at 12-31 23:59 ET; the window opened at the market's creation) and the two "before 2027" ladders
+ETH_TOUCH, RANGE_2027 = m.touch_spec("ETH"), m.RANGE_SETTLED
+assert ETH_TOUCH in m.TOUCH_SETTLED and not ETH_TOUCH.fixed_start and [s.key for s in RANGE_2027] == ["BTC-HIT-2027", "ZEC-HIT-2027"]
+assert LIVE["TOUCH_MARKETS"] == () and LIVE["RANGE_MARKETS"] == ()
 
 UPDOWN_MARKETS = (
     # "the Binance 1 minute candle for BTC/USDT Sep 30 '26 11:59 PM in the ET timezone" against the one for
@@ -120,8 +126,10 @@ RANGE_NOVEMBER = (
 
 # main's tables of the long-running cards as they stood until 1.155.50, for live(NOVEMBER): the checks of those cards on a bot built as
 # the deployed one was
-NOVEMBER = {"TOUCH_MARKETS": (SOL_TOUCH, *LIVE["TOUCH_MARKETS"], BTC27_TOUCH), "FLIP_MARKETS": FLIP_DECEMBER,
-            "RANGE_MARKETS": (*RANGE_NOVEMBER, *LIVE["RANGE_MARKETS"])}
+NOVEMBER = {"TOUCH_MARKETS": (SOL_TOUCH, ETH_TOUCH, BTC27_TOUCH), "FLIP_MARKETS": FLIP_DECEMBER,
+            "RANGE_MARKETS": (*RANGE_NOVEMBER, *RANGE_2027)}
+# ...and as they stood from 1.155.51 until 1.155.60 (the three left: over at 12-31 23:59 ET, taken off in 1.155.61), for live(DECEMBER)
+DECEMBER = {"TOUCH_MARKETS": (ETH_TOUCH,), "RANGE_MARKETS": RANGE_2027}
 
 STOCK_HIT_MARKETS = (
     # "any TradingView 1 minute candle for STRC between market creation and the listed date, 11:59 PM ET, has a final
@@ -138,15 +146,13 @@ def install() -> None:
     so are the daily up/down cards (1.97.0; tests/test_daily.py tests them) and the 15-minute ones (1.102.0;
     tests/test_window.py). The STRC stock card (over since 1.112.3) is put back: tests/test_stockhit.py, test_tuning
     and test_risk read it."""
-    touch = {s.key: s for s in LIVE["TOUCH_MARKETS"]}
-    ranges = {s.key: s for s in LIVE["RANGE_MARKETS"]}
-    m.TOUCH_MARKETS = (BNB_TOUCH, SOL_TOUCH, BTC_TOUCH, touch["ETH"])
+    m.TOUCH_MARKETS = (BNB_TOUCH, SOL_TOUCH, BTC_TOUCH, ETH_TOUCH)
     m.UPDOWN_MARKETS = UPDOWN_MARKETS
     m.DAILY_UPDOWN_MARKETS = ()
     m.WINDOW_UPDOWN_MARKETS = ()
     m.FLIP_MARKETS = FLIP_MARKETS
     m.CAP_MARKETS = CAP_MARKETS
-    m.RANGE_MARKETS = (*RANGE_OCTOBER, ranges["BTC-HIT-2027"], ranges["ZEC-HIT-2027"])
+    m.RANGE_MARKETS = (*RANGE_OCTOBER, *RANGE_2027)
     m.STOCK_HIT_MARKETS = STOCK_HIT_MARKETS
 
 
@@ -157,11 +163,18 @@ def november() -> None:
         setattr(m, name, table)
 
 
+def december() -> None:
+    """main's tables of the long-running cards as they stood from 1.155.51 until 1.155.60 (DECEMBER: the ETH first touch and the two
+    "before 2027" ladders), from here on in this process: for the suites written on bots that listed them."""
+    for name, table in DECEMBER.items():
+        setattr(m, name, table)
+
+
 @contextlib.contextmanager
 def live(others: dict = {}):
     """main's own tables for the length of a with block, the suite's fixtures back after it: a bot built and asked inside
     it runs as the deployed one does (the tables are read whenever a bot is built or lists its markets). ``others`` stand in
-    place of main's (NOVEMBER)."""
+    place of main's (NOVEMBER, DECEMBER)."""
     saved = {name: getattr(m, name) for name in LIVE}
     for name, table in {**LIVE, **others}.items():
         setattr(m, name, table)

@@ -4,7 +4,7 @@ import offline  # noqa: F401  (blocks real HTTP)
 import main as m
 import retired  # 1.95.0: the October ladders left main's table when their window ended; they stay this suite's examples
 D = m.D
-LIVE = retired.LIVE["RANGE_MARKETS"]  # what main lists: the two "before 2027" (1.155.51: November's four over too, retired.RANGE_NOVEMBER)
+LIVE = retired.RANGE_2027  # the two "before 2027", listed through 1.155.60 (over on 12-31 and off main's table in 1.155.61: main.RANGE_SETTLED; November's four in 1.155.51: retired.RANGE_NOVEMBER)
 retired.install()
 BTC, ETH, SOL, HYPE, BTC27, ZEC27 = m.RANGE_MARKETS
 H = 3_600_000
@@ -977,16 +977,17 @@ async def november():
 
 
 async def december():
-    """1.155.51 (the owner, 12-25: the ended long-running cards off the page): the bot of main's own tables — of the long-running
-    cards the ETH first touch and the two "before 2027" ladders; nothing of the seven asked of Predict, Binance or Hyperliquid, shown,
-    traded, or offered as a chip; HYPE's own Binance pair and the flip's Hyperliquid coins go with them."""
+    """1.155.51 (the owner, 12-25: the ended long-running cards off the page): the bot of main's tables from then through 1.155.60
+    (retired.DECEMBER) — of the long-running cards the ETH first touch and the two "before 2027" ladders; nothing of the seven asked of
+    Predict, Binance or Hyperliquid, shown, traded, or offered as a chip; HYPE's own Binance pair and the flip's Hyperliquid coins go
+    with them."""
     now = utc(2026, 12, 25, 4)
 
     class FakeMarket:
         def __init__(self): self.config = None
         def now_ms(self): return now
 
-    with retired.live():
+    with retired.live(retired.DECEMBER):
         bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "PREDICT_FOLLOW_UNTRADED": "off"}),
                     m.Store(":memory:"), FakeMarket(), None)
         gone = {s.key for table in retired.NOVEMBER.values() for s in table} - {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"}
@@ -1006,9 +1007,98 @@ async def december():
     print("DECEMBER_OK")
 
 
+async def january():
+    """1.155.61 (the owner, 01-01: "拿掉"): the three over at 12-31 23:59 ET — ETH 先触 1k/3k and the two "before 2027" price ladders —
+    off the page as well. The bot of main's own tables lists no first touch and no price ladder: nothing of theirs is asked of Predict
+    or Binance, shown, traded or offered as a chip, neither kind has a reading job, and ZEC's pair (no other card's) is not streamed.
+    Their lines are kept (TOUCH_SETTLED, RANGE_SETTLED) for what was bought on them: its coin's group, its card's name."""
+    import live as L
+    now = utc(2027, 1, 1, 13)
+
+    class FakeMarket:
+        def __init__(self): self.config, self.paths = None, []
+        def now_ms(self): return now
+        async def get(self, path, **params):
+            self.paths.append((path, params))
+            raise AssertionError((path, params))
+
+    assert retired.LIVE["TOUCH_MARKETS"] == () and retired.LIVE["RANGE_MARKETS"] == () and m.RANGE_SETTLED == LIVE
+    eth = m.touch_spec("ETH")
+    assert eth in m.TOUCH_SETTLED and (eth.slug, eth.symbol, eth.low, eth.high, eth.deadline_ms) == (
+        "will-ethereum-hit-1k-or-3k-first", "ETHUSDT", D("1000"), D("3000"), m.TOUCH_DEADLINE_MS)
+    assert [(s.key, s.slug, s.symbol, s.venue, s.name, s.end_ms) for s in m.RANGE_SETTLED] == [
+        ("BTC-HIT-2027", "what-price-will-bitcoin-hit-before-2027", "BTCUSDT", "spot", "BTC 2027前价格", utc(2027, 1, 1, 4, 59)),
+        ("ZEC-HIT-2027", "what-price-will-zcash-hit-before-2027", "ZECUSDT", "spot", "ZEC 2027前价格", utc(2027, 1, 1, 4, 59))]
+    assert m.TOUCH_DEADLINE_MS == utc(2027, 1, 1, 4, 59) and now > m.TOUCH_DEADLINE_MS  # all three were over when they were taken off
+    with retired.live():
+        market = FakeMarket()
+        bot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "PREDICT_FOLLOW_UNTRADED": "off"}),
+                    m.Store(":memory:"), market, None)
+        gone = {s.key for table in retired.NOVEMBER.values() for s in table}
+        assert len(gone) == 10 and {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"} <= gone
+        assert not (bot.touches or bot.flips or bot.ranges or bot.caps), (bot.touches, bot.ranges)
+        assert not gone & {*bot.card_names(), *bot.predict_targets(now), *bot.predict.ladder_keys}
+        slugs = {eth.slug, *(s.slug for s in m.RANGE_SETTLED)}
+        assert not slugs & (set(bot.predict_targets(now).values()) | bot.predict.want_info)
+        shown = [(i["group"], i["name"]) for i in bot.odds_payload()["items"] if i["group"] in {"crypto", "levels", "ladder"}]
+        assert shown == [("crypto", "BTC 01-01 涨跌"), ("crypto", "ETH 01-01 涨跌"), ("crypto", "BNB 01-01 涨跌")], shown
+        m.json.dumps(bot.odds_payload())
+        assert not {r["key"] for r in bot.sim_catalog(now) if r["kind"] in {"touch", "flip", "range", "ladder"}}
+        spot = bot.binance_streams["spot"].symbols()
+        assert "ZECUSDT" not in spot and {"BTCUSDT", "ETHUSDT", "BNBUSDT"} <= set(spot) and ("spot", "ZECUSDT") not in bot.pair_markets  # (the daily cards' pairs stay)
+        assert [rm.spec.key for rm in bot.pair_markets[("spot", "BTCUSDT")]] == ["BTC-DAY", "BTC-15M", "BTC-5M"]
+        assert [rm.spec.key for rm in bot.pair_markets[("spot", "ETHUSDT")]] == ["ETH-DAY", "ETH-15M", "ETH-5M"]
+        jobs = [name for name, _ in bot.reference_jobs()]
+        assert "涨跌市场" in jobs and not {"先触市场", "价格阶梯", "反超市场", "市值阶梯"} & set(jobs), jobs
+        for refresh in (bot.refresh_touch, bot.refresh_ranges, bot.refresh_flip):  # (nothing to do, nothing asked, nothing said)
+            await refresh(now)
+        assert market.paths == []
+        # what was bought on them keeps its coin's group (the group limit counts it with the coin's other cards) and its card's name in the messages
+        assert [m.market_driver(kind, key) for kind, key in (("touch", "ETH"), ("range", "BTC-HIT-2027"), ("range", "ZEC-HIT-2027"))] == [
+            ("ETHUSDT", "ETH"), ("BTCUSDT", "BTC"), ("ZECUSDT", "ZEC")]
+        btc, zec = m.RANGE_SETTLED
+        assert L.market_said({"title": "↑ $150,000", "question": "Will BTC hit $150,000 before 2027?", "categorySlug": btc.slug}) == "BTC 2027前价格 ↑ $150,000"
+        assert L.market_said({"title": "↓ $200", "question": "", "categorySlug": zec.slug}) == "ZEC 2027前价格 ↓ $200"
+        # a card left out by a saved choice that is off the page now: the choice reads on, nothing refused
+        kept = m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "SIM_SKIP": "ETH,BTC-HIT-2027,ZEC-HIT-2027,HSI"})
+        assert kept.sim_skip == {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027", "HSI"}
+        # the page of that bot: 加密 holds the three daily cards; 价格阶梯, with no card, is not drawn (as 市值阶梯 since its last card went) while 自定义
+        # still offers it among the sections; nothing is thrown
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            async_playwright = None
+        chrome = next((p for p in [os.environ.get("CHROMIUM_PATH", ""), "/opt/pw-browsers/chromium-1194/chrome-linux/chrome"] if p and os.path.exists(p)), "")
+        if async_playwright is None or not (chrome or os.environ.get("PLAYWRIGHT_BROWSERS_PATH")):
+            print("browser check skipped (no Playwright/Chromium)")
+        else:
+            web = m.WebServer(bot, 0, "t" * 20); web.CACHE_SECONDS = {}; port = await web.start()
+            thrown = []
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(**({"executable_path": chrome} if chrome else {}))
+                page = await browser.new_page(viewport={"width": 390, "height": 900})
+                page.on("pageerror", lambda error: thrown.append(str(error)))
+                await page.add_init_script("if(!localStorage.getItem('levelsDefault')){localStorage.setItem('hideSec','[]');localStorage.setItem('levelsDefault','1')}")  # (no section hidden by choice)
+                await page.goto(f"http://127.0.0.1:{port}/p/{'t' * 20}")
+                await page.wait_for_selector("#g-crypto .card")
+                assert await page.locator("#g-crypto .card .name").all_inner_texts() == ["BTC 01-01 涨跌", "ETH 01-01 涨跌", "BNB 01-01 涨跌"]
+                assert not await page.locator("#h-crypto").is_hidden() and await page.inner_text("#h-crypto .hn") == "加密"
+                for section in ("levels", "ladder"):
+                    assert await page.locator(f"#h-{section}").is_hidden() and await page.locator(f"#g-{section} .card").count() == 0, section
+                await page.locator("button", has_text="自定义").first.click()
+                await page.wait_for_selector("#secs input[data-sec=levels]", state="attached")
+                assert await page.locator("#secs input[data-sec=levels]").is_checked() and "价格阶梯" in await page.inner_text("#secs")
+                assert await page.locator("#h-levels").is_hidden(), "no card: not drawn while arranging either"
+                assert thrown == [], thrown
+                await browser.close()
+            await web.stop()
+    print("JANUARY_OK")
+
+
 bot = asyncio.run(run())
 asyncio.run(browser_check(bot))
 asyncio.run(creation_window())
 asyncio.run(november())
 asyncio.run(december())
+asyncio.run(january())
 print("RANGE_OK")
