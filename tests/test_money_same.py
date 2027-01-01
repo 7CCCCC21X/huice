@@ -283,8 +283,9 @@ def tiles(journal: dict) -> dict:
     none = {"settled": 0, "wins": 0, "losses": 0, "ties": 0, "pnl": 0}
     mt = journal.get("real")
     recent = {r["name"]: r for r in (mt or {}).get("recent") or []}
-    parts = ([{"name": "原策略", "today": recent.get("今天", none), "week": recent.get("近 7 天", none), "total": mt["total"]}] if mt else []) + list(journal.get("real_more") or [])
-    out = {"parts": {p["name"]: p for p in parts}}
+    more = list(journal.get("real_more") or [])
+    parts = ([{"name": "原策略", "today": recent.get("今天", none), "week": recent.get("近 7 天", none), "total": mt["total"]}] if mt else []) + [p for p in more if not p.get("short")]
+    out = {"parts": {p["name"]: p for p in parts}, "gap": next((p["name"] for p in more if p.get("short")), None)}  # (a part that did not read: none of its figures — realView)
     for k in ("today", "week", "total"):
         out[k] = {"settled": sum(int(p[k]["settled"]) for p in parts), "pnl": round(sum(float(p[k]["pnl"]) for p in parts), 2)}
     return out
@@ -556,6 +557,8 @@ async def the_mode(tmp: str) -> tuple:
     finally:
         bot.preopen_share_now, bot.preopen_archive_rows, ctl.ledger.archived = kept
     assert bot.preopen_review_fault == "database disk image is malformed" and journal["real_more"][0] == {"name": "预挂", "short": True}
+    t = tiles(journal)
+    assert t["gap"] == "预挂" and list(t["parts"]) == ["原策略", "规则吃单"] and t["total"] == {"settled": 8, "pnl": 8.0}, t
     assert pages(bot)[1]["real_more"][0].get("by") == "accounted" and bot.preopen_review_fault == ""
     return bot, ctl
 
