@@ -502,6 +502,18 @@ async def the_mode(tmp: str) -> tuple:
     control, journal = pages(bot)  # (the control page is asked first: the review page's build after it reads them again)
     assert bot.preopen_review_fault == "" and journal["real_more"][0]["name"] == "预挂" and "short" not in journal["real_more"][0]
     assert pages(bot)[0]["money"]["note"] == ""
+    # ...the archive's records failing as the review walks them (a small archive, read record by record): the same
+    def torn():
+        yield from ()
+        raise OSError("database disk image is malformed")
+    kept = (bot.preopen_share_now, bot.preopen_archive_rows, ctl.ledger.archived)
+    bot.preopen_share_now, bot.preopen_archive_rows, ctl.ledger.archived = (lambda rows: None), (lambda: 1), torn
+    try:
+        journal = json.loads(json.dumps(bot.journal_payload(), default=str))
+    finally:
+        bot.preopen_share_now, bot.preopen_archive_rows, ctl.ledger.archived = kept
+    assert bot.preopen_review_fault == "database disk image is malformed" and journal["real_more"][0] == {"name": "预挂", "short": True}
+    assert pages(bot)[1]["real_more"][0].get("by") == "accounted" and bot.preopen_review_fault == ""
     return bot, ctl
 
 
