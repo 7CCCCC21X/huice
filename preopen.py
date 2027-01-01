@@ -5755,9 +5755,12 @@ class Watch:
                             + (f"，{self.again_words()}。" if self.quoted() else "。"), key=f"{WATCH_NOTE_KEY}:off:{now}")
 
     def again_words(self) -> str:
-        """What a lifted stop brings back."""
+        """What a lifted stop brings back — and how soon: a record withdrawn is quoted again once its last read is in (a minute after the
+        withdrawal: supersedable) and the discovery re-reads what it knows, which it does not while a card's next listing is due (sprinting:
+        the new round's place in the queue comes first; in the offline demonstration, 01-01, a round lifted 300 s before its start waited
+        that out and was then past the entry cut-off). An old rule, left as it is: the words say it."""
         cutoff = int(self.ctl.settings.timing(core.PREOPEN_WATCH_CARD).entry_cutoff)
-        return f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队），更近的这一场不挂了"
+        return f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队；一般几秒到一分钟，正赶上新场次发布的那一阵要等它过去，最多两三分钟），等到不足 {cutoff} 秒的那一场不挂了"
 
     async def ask(self, address: str) -> None:
         """One poll of an address: what it has taken since the last one, and (once, and again while there is none) whether Predict lists a
@@ -5774,8 +5777,8 @@ class Watch:
             if "限流冷却中" in text:  # this client's own cooldown after a refusal (PredictApi.call: nothing was sent): waited out, no new failure
                 pause = max(after, 1.0)
             else:
-                # Predict's own refusal of this poll (a 429) is asked again far less often: each one is counted against the key's pace
-                # (PredictApi.send: note_429), and a watch refused over and over would slow the mode's own reads of its orders
+                # Predict's own refusal of this poll (a 429) is asked again far less often: Predict has said the pace is too much. (It is the
+                # watch's own — its client notes none against the key's pace, and shares no cooldown: Controller.watch_api.)
                 low, high = WATCH_REFUSED_S if text.startswith("HTTP 429") else WATCH_BACKOFF_S
                 self.wait[address] = min(high, max(low, self.wait.get(address, 0.0) * 2))
                 pause = max(self.wait[address], after)
@@ -6283,8 +6286,11 @@ class Controller:
         self.first_api.gate = asyncio.Semaphore(FIRST_PARALLEL)  # (1.154.59: the key's whole bucket of orders at a listing, side by side)
         # 1.155.60: 指定地址出现就停 (Watch) asks for its addresses' fills on a client of its own on the mode's key — its slots and its cooldown its
         # own: a 429 of its own holds no order, cancel or read of the mode's back (the mode's cooldown keeps it quiet: watch_cooling).
-        # Nothing goes out on it while the switch is off
+        # Nor is such a 429 noted against the key's pace (counts_refusals): in the offline demonstration of 01-01 three of them cut the
+        # mode's orders' pace from 1,360 a minute to 1,088 until a restart, and where the order reads have a pace of their own (4,000 a
+        # minute, production) one would have taken that from them for an hour. Nothing goes out on it while the switch is off
         self.watch_api = safe_api(live.API_BASES[owner.config.live_chain], key, owner.live.wallet)
+        self.watch_api.counts_refusals = False
         self.watch = Watch(self)
         # ...and the rule taker's own key, borrowed while that taker is idle (lender): a second budget for this mode's reads, its
         # snapshot and its placements. Only a key that is the rule taker's alone (not this mode's, not the bot's)

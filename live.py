@@ -1254,6 +1254,10 @@ class PredictApi:
     #                        the pre-open mode's placements and re-reads, behind its account snapshot's pages
     leave = 0.0            # 1.154.21: ...and this many tokens more: the pre-open mode's snapshot on a borrowed key, behind what else is borrowed there
     relief: Any = None     # 1.154.45: the bot's own client's alone (ReadRelief) — another key for its reads while its own has no token for them
+    counts_refusals = True  # 1.155.60: a 429 answered to this client is noted against its key's pace (core.PredictPacer.note_429) — what the
+    #                        pre-open mode cuts its pace by (fast_watch: a fifth off its orders' pace until a restart; its order reads' own
+    #                        pace given up for an hour). False on a client whose refusals say nothing of that pace: the watched addresses'
+    #                        polls (preopen.Watch) — a read of another account's fills, refused, is no word on this key's orders
     AUTH_EDGE_S = 5        # a token with less than this to go is not used any more: the next request signs in first (usable)
     AUTH_FRESH_S = 300     # ...with less than this it is renewed beside the requests, which go on with it (fresh, ensure_auth)
     AUTH_AHEAD_S = 900     # ...and whoever keeps a client's sign-in (sign_ahead) has it renewed from this long before its end on
@@ -1405,7 +1409,8 @@ class PredictApi:
                 self.note_bucket(kind, until)  # (1.155.18, P1-01: shared where the cooldown is — safe_api, LentApi)
                 if http_status(error) == 429:
                     self.limited.append(time.monotonic())
-                    core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
+                    if self.counts_refusals:
+                        core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
             raise
 
     async def authed(self, method: str, path: str, payload: dict | None = None, timeout: int = API_TIMEOUT, priority: bool = False) -> Any:

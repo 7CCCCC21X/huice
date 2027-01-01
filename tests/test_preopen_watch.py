@@ -686,6 +686,53 @@ async def which_orders_go() -> None:
     await finish(ctl)
 
 
+async def its_refusals_are_its_own() -> None:
+    """A 429 answered to the watch's own client is the watch's alone. Noted against the key's pace, as any other client's is, one would cut
+    the mode's orders' pace by a fifth until a restart (fast_watch; the offline demonstration of 01-01: 1,360 a minute to 1,088 after three)
+    and, where the order reads have a pace of their own, take that from them for an hour (core.preopen_orders_pace). Nor does it begin a
+    cooldown for any client of the mode's."""
+    ctl, api, clock, feed = await book(**ON)
+    own = ctl.watch_api
+    assert own.counts_refusals is False and L.PredictApi.counts_refusals is True and own is not ctl.api
+    key = own.api_key
+    sent, real = [], m._http_get
+
+    def refused(url, payload=None, timeout=15, headers=None):
+        sent.append(url)
+        raise m.RemoteError("HTTP 429: Too Many Requests")
+
+    m._http_get = refused
+    try:
+        path = "/orders/matches?signerAddress=" + WHO
+        pacers = [m.predict_pacer_for(key, "GET", path), m.predict_pacer(key, True), m.predict_pacer(key)]
+        for n in range(3):
+            own.blocked_until = 0.0
+            own.__dict__.pop("orders_until", None)
+            try:
+                await own.call("GET", path)
+                raise AssertionError("no 429")
+            except m.RemoteError as error:
+                assert str(error).startswith("HTTP 429"), error
+        assert len(sent) == 3 and len(own.limited) == 3 and not any(x.limits for x in pacers), "answered three times; nothing noted against the key"
+        assert own.cooling("GET", path) > 15, "its own cooldown: it asks nothing meanwhile"
+        sibling = p.safe_api(own.base, key, None)  # (a client of the mode's on the same key, as its snapshot's or its placements')
+        assert sibling.cooling("GET", "/orders") <= 0 and sibling.cooling("POST", "/orders") <= 0 and sibling.cooling("POST", "/orders/remove") <= 0, \
+            "no read, order or cancel of the mode's is held by it"
+        assert sibling.counts_refusals is True, "the mode's other clients (safe_api) count theirs"
+        # ...where any other client's refusal is noted, as it always was
+        try:
+            await sibling.call("GET", path)
+            raise AssertionError("no 429")
+        except m.RemoteError:
+            pass
+        assert len(pacers[0].limits) == 1, "a client that counts its refusals: noted"
+    finally:
+        m._http_get = real
+        for x in pacers:
+            x.limits.clear()
+    await finish(ctl)
+
+
 def the_event() -> None:
     """A row of Predict's as the watch goes by it; one that does not read, or that the address did not take, is none."""
     row = {"market": {"id": 301, "categorySlug": slug(0)}, "executedAt": "2026-11-09T15:20:02.000Z", "transactionHash": "0xABC", "amountFilled": wei(7),
@@ -812,7 +859,7 @@ async def the_resume() -> None:
     ctl, api, clock, feed = await book(**ON)
     t0 = clock.ms
     cutoff = int(ctl.settings.timing("BTC-5M").entry_cutoff)
-    again = f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队），更近的这一场不挂了"
+    again = f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队；一般几秒到一分钟，正赶上新场次发布的那一阵要等它过去，最多两三分钟），等到不足 {cutoff} 秒的那一场不挂了"
     await step(ctl)
     assert ctl.watch_resume() == "" == ctl.watch_held(), "nothing to lift"
     clock.ms = t0 + 5 * S
@@ -1369,7 +1416,7 @@ async def the_page() -> None:
 async def main() -> None:
     the_settings()
     the_event()
-    for case in (off_asks_nothing, what_is_asked, the_pages, what_counts, not_with_nothing_near, the_stop, which_orders_go, the_resume, across_a_restart,
+    for case in (off_asks_nothing, what_is_asked, the_pages, what_counts, not_with_nothing_near, the_stop, which_orders_go, the_resume, across_a_restart, its_refusals_are_its_own,
                  in_the_dark, cooling_and_refused, told_till_a_chat_takes_it, new_protocol, the_loop, the_bot, the_page):
         await case()
     print("PREOPEN_WATCH_OK")
