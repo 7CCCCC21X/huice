@@ -42,6 +42,9 @@ START = int(dt.datetime(2026, 11, 9, 23, 30, tzinfo=m.BEIJING).timestamp() * 100
 WHO, ALSO, THIRD = ("0x" + pair * 20 for pair in ("ab", "cd", "ef"))  # made up
 OWN = "0x" + "11" * 20  # the account's own, as the test wallet has it
 ON = {"PREOPEN_BTC5_WATCH": "on", "PREOPEN_BTC5_WATCH_ADDRESSES": WHO}
+# ...with the stop reaching ten minutes ahead, as most groups look at it: the rounds farther off resting on. Left as it comes it reaches
+# every round (1440 — the owner's choice of 01-01, 全部撤掉): every_round_by_default, the_page
+TEN = {**ON, "PREOPEN_BTC5_WATCH_MINUTES": "10"}
 BASE = {"PREOPEN_MARKETS": "btc5", "PREOPEN_LEVELS": "48x20,47x30", "PREOPEN_SHARES": "10", "PREOPEN_CANCEL_SECONDS": "3", "PREOPEN_EXPIRY_SECONDS": "1"}
 wei = lambda n: str(L.to_wei(n))
 bound = lambda ms: ms - ms % 1000 - 1  # what a poll asks for as executedAfter: a millisecond before the second its floor falls in (Watch.read)
@@ -263,13 +266,23 @@ async def finish(ctl) -> None:
 def the_settings() -> None:
     env = lambda **kw: m.Config.from_env({"TELEGRAM_BOT_TOKEN": "offline", "STATE_DB": ":memory:", "PREOPEN_15M": "on", **kw}).preopen
     off = env()
-    assert (off.watch, off.watch_addresses, off.watch_minutes) == (False, (), 10) == (False, (), m.PREOPEN_WATCH_MIN), "off, nobody, ten minutes"
+    assert (off.watch, off.watch_addresses, off.watch_minutes) == (False, (), 1440) == (False, (), m.PREOPEN_WATCH_MIN), "off, nobody, every round"
+    assert m.PREOPEN_WATCH_MIN == m.PREOPEN_WATCH_MIN_MAX, "the default is the most there are: 全部撤掉 (the owner's choice of 01-01)"
     assert m.PREOPEN_WATCH_CARD == "BTC-5M" and m.PREOPEN_WATCH_MAX == 3
     s = env(PREOPEN_BTC5_WATCH="ON", PREOPEN_BTC5_WATCH_ADDRESSES=f" {WHO.upper().replace('0X', '0x')}，{ALSO}\n{WHO} ; ", PREOPEN_BTC5_WATCH_MINUTES=" 30 ")
     assert (s.watch, s.watch_addresses, s.watch_minutes) == (True, (WHO, ALSO), 30), "lower case, each once, in the order typed; a comma of either kind, a space, a line"
     assert env(PREOPEN_BTC5_WATCH="on", PREOPEN_BTC5_WATCH_ADDRESSES=f"{WHO}、{ALSO};{THIRD}").watch_addresses == (WHO, ALSO, THIRD)
     assert env(PREOPEN_BTC5_WATCH="on").watch_addresses == (), "on with nobody to watch is a setting that stands (said where it is shown)"
-    assert [env(PREOPEN_BTC5_WATCH_MINUTES=v).watch_minutes for v in ("1", "1440", "")] == [1, 1440, 10]
+    assert [env(PREOPEN_BTC5_WATCH_MINUTES=v).watch_minutes for v in ("1", "10", "1440", "")] == [1, 10, 1440, 1440]
+    # ...and that is every round there is: none is quoted farther ahead than a day, whichever setting says how far (Controller.watch_stops)
+    for name in ("PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_BTC5_AHEAD_MINUTES"):
+        assert env(**{name: str(m.PREOPEN_WATCH_MIN_MAX)}).timing("BTC-5M").ahead_minutes == m.PREOPEN_WATCH_MIN_MAX, name
+        try:
+            env(**{name: str(m.PREOPEN_WATCH_MIN_MAX + 1)})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{name}: a round quoted farther ahead than the widest stop reaches")
 
     def refused(words: str, **kw) -> None:
         try:
@@ -285,7 +298,7 @@ def the_settings() -> None:
         refused("1～1440", PREOPEN_BTC5_WATCH_MINUTES=bad)
     # a setting of the card's own: unread while the card has none (PREOPEN_OWN_MARKETS), as its others are
     s = env(PREOPEN_OWN_MARKETS="btc", PREOPEN_BTC5_WATCH="on", PREOPEN_BTC5_WATCH_ADDRESSES="nonsense", PREOPEN_BTC5_WATCH_MINUTES="0")
-    assert (s.watch, s.watch_addresses, s.watch_minutes) == (False, (), 10)
+    assert (s.watch, s.watch_addresses, s.watch_minutes) == (False, (), 1440)
     # ...and none of the three makes the mode another: a save of them starts nothing again (Settings' comparison)
     assert env(**ON, PREOPEN_BTC5_WATCH_MINUTES="60") == env() and hash(env(**ON)) == hash(env())
     # the control page: after the card's surge in its own group, the addresses a text that can be emptied, the minutes with "all"
@@ -300,6 +313,10 @@ def the_settings() -> None:
     assert "默认关" in hint["PREOPEN_BTC5_WATCH"] and "一直停到你点“恢复 BTC 5 分钟”或发 /preopen resume" in hint["PREOPEN_BTC5_WATCH"], hint["PREOPEN_BTC5_WATCH"]
     assert "“BTC 5 分钟指定地址出现就停”那一行" in hint["PREOPEN_BTC5_WATCH_ADDRESSES"], "the line as /preopen heads it"
     assert "0x" in hint["PREOPEN_BTC5_WATCH_ADDRESSES"] and "最多 3 个" in hint["PREOPEN_BTC5_WATCH_ADDRESSES"], hint["PREOPEN_BTC5_WATCH_ADDRESSES"]
+    # what a stop withdraws as it comes — everything — and how to keep the places in the queue of the rounds farther off
+    assert "停的时候：BTC 5 分钟的单全部撤掉、不再挂，临近开场的先撤（下面第三项可以改成只撤开场前若干分钟以内的场次" in hint["PREOPEN_BTC5_WATCH"], hint["PREOPEN_BTC5_WATCH"]
+    assert "默认 1440 = 全部撤掉：停着时 BTC 5 分钟一张单都不留，恢复以后要全部重挂、重新排队" in hint["PREOPEN_BTC5_WATCH_MINUTES"], hint["PREOPEN_BTC5_WATCH_MINUTES"]
+    assert "想留着排队位置就填小一些，例如 10" in hint["PREOPEN_BTC5_WATCH_MINUTES"] and "1～1440。改了马上生效" in hint["PREOPEN_BTC5_WATCH_MINUTES"]
 
 
 # --- off --------------------------------------------------------------------------------------------------------------------------------
@@ -322,7 +339,7 @@ async def off_asks_nothing() -> None:
     ctl, api, clock, feed = await book(PREOPEN_BTC5_WATCH="on")
     await step(ctl)
     assert feed.asked == [] and ctl.watch.line() == "BTC 5 分钟指定地址出现就停：开着；⚠️ 还没填要盯的地址，现在谁也没盯\n", ctl.watch.line()
-    assert ctl.watch.state() == {"on": True, "minutes": 10, "addresses": 0, "trouble": "还没填要盯的地址，现在谁也没盯"}
+    assert ctl.watch.state() == {"on": True, "minutes": 1440, "addresses": 0, "trouble": "还没填要盯的地址，现在谁也没盯"}  # (the minutes as they come: every round)
     own = ctl.owner.live.wallet.maker
     env_of(ctl, PREOPEN_BTC5_WATCH_ADDRESSES=f"{own},{WHO}")
     feed.add(own, slug(0), clock.ms)
@@ -341,7 +358,7 @@ async def off_asks_nothing() -> None:
 # --- what is asked ------------------------------------------------------------------------------------------------------------------
 async def what_is_asked() -> None:
     """Each address once a second: what it took since the last poll began, less a quarter of a minute; once, whether Predict knows it."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     assert ctl.watch_client() is api, "the tests' client stands for the watch's own"
     await step(ctl)
@@ -390,7 +407,7 @@ async def what_is_asked() -> None:
     assert f"{WHO}（它最近一笔成交 {p.hms(clock.ms - 2 * S)}）" in ctl.watch.line(), ctl.watch.line()
     await finish(ctl)
     # three addresses: a poll each a turn, each its own
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
     feed.add(THIRD, "x", clock.ms - 9 * S)  # (known to Predict: no look-up's second answer to count)
     await step(ctl)
     assert [q["signerAddress"] for q in feed.queries()] == [WHO, ALSO, THIRD] and set(ctl.watch.since) == {WHO, ALSO, THIRD}
@@ -411,7 +428,7 @@ async def what_is_asked() -> None:
 
 async def the_pages() -> None:
     """A hundred matches a request, and every page of the span read back — six at the most: more than that is said, not passed over."""
-    ctl, api, clock, feed = await book(rounds=0, **ON)
+    ctl, api, clock, feed = await book(rounds=0, **TEN)
     t0 = clock.ms
     await step(ctl)
     for k in range(250):
@@ -466,7 +483,7 @@ async def late_behind_newer() -> None:
     alone (the independent review, 01-01: with ten newer ones — all of them seen at the poll before — the first page was full of known
     ones and the reading ended there; its take in BTC 5-minute behind them was never seen, and the card never stopped)."""
     for newer in (9, 10, 14, 120):
-        ctl, api, clock, feed = await book(**ON)
+        ctl, api, clock, feed = await book(**TEN)
         t0 = clock.ms
         await step(ctl)
         for _ in range(newer):
@@ -480,7 +497,7 @@ async def late_behind_newer() -> None:
         assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and resting(ctl, 0) == 0, f"behind {newer} newer"
         await finish(ctl)
     # ...and after a stretch without answers: what it took in it, behind hundreds newer (there thirty were enough: three pages of ten)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     feed.down = m.RemoteError("HTTP 500: x")
@@ -503,7 +520,7 @@ async def older_than_the_span() -> None:
     — fifteen seconds, until a slower one has been seen — is seen so, and is the span's measure from then on. Without it such a one was
     never read, and the span never grew: blind for good to an address whose matches Predict lists that late, with no word."""
     assert p.WATCH_DEEP_POLLS == 10 and p.WATCH_OVERLAP_MAX_MS == 120_000
-    ctl, api, clock, feed = await book(rounds=6, **ON)
+    ctl, api, clock, feed = await book(rounds=6, **TEN)
     t0 = clock.ms
 
     def gone(seconds: float = 1.0) -> None:  # (that long since the older ones were last asked for: the suite's turns take no time)
@@ -582,7 +599,7 @@ async def older_than_the_span() -> None:
         assert ctl.watch.over == {} and notes(ctl, "over") == [] and "往回读超过" not in ctl.watch.line()
     await finish(ctl)
     # a list asked less often (a small pace) asks for the older ones as much less often: one poll in ten still
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     ctl.watch_pace = lambda: 220.0
     await step(ctl)
     every = ctl.watch.every
@@ -600,7 +617,7 @@ async def as_far_back_as_it_is_late() -> None:
     """A poll reads back a quarter of a minute before the last one — or three times the slowest a match was seen after it executed and two
     seconds, up to two minutes (the independent review, 01-01: a quarter of a minute was a hard limit — a match listed sixteen seconds
     after it executed was never read)."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     assert ctl.watch.overlap_ms() == 15_000 == p.WATCH_OVERLAP_MS
@@ -634,7 +651,7 @@ async def the_pace() -> None:
     """All its polls a minute are 15% at the most of the pace they draw from: where that is small, each list is asked less often than a
     second apart — and /preopen says how often, and why (the independent review, 01-01: on a key paced at 220 a minute three addresses'
     polls left the mode's backlog of placements none, and on one of 1,408 an eighth less)."""
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
     assert p.WATCH_SHARE == 0.15 and ctl.watch.pace_every(6) == 1.0, "no pace known (a client put in from outside): a second"
     # (66 a minute a list: its poll of every second, and the one in ten that asks for the older ones too — read_older)
     for pace, feeds, every in ((1600, 1, 1.0), (1600, 3, 1.0), (1600, 4, 264 / 240), (1600, 6, 396 / 240), (1360, 3, 1.0), (1360, 6, 396 / 204),
@@ -666,7 +683,7 @@ async def the_pace() -> None:
     assert list(ctl.watch.lags) == [2500], "...and one after a gap is not"
     await finish(ctl)
     # the pace it asks of is the order reads' (core.predict_pacer_for: their own where they have one, else the orders' and cancels')
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     fake, ctl.api, pacing = ctl.api, ctl.api_made, m.PREDICT_PACING
     try:
         assert ctl.watch_pace() == 0.0, "nothing is paced (the offline tests): no pace to keep a share of"
@@ -681,7 +698,7 @@ async def the_pace() -> None:
 # --- what counts --------------------------------------------------------------------------------------------------------------------
 async def what_counts() -> None:
     """An order the address takes in a BTC 5-minute round, from the moment it is watched: whoever made it. Nothing else."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     feed.add(WHO, slug(0), t0 - 5 * S)                            # before it was watched
     feed.add(WHO, slug(0), t0 - 1)                                # ...the millisecond before its second
@@ -714,7 +731,7 @@ async def what_counts() -> None:
     # in the very second it began to be watched: counts. Predict dates a match by its second; one taken in that second just after the
     # address was set is not told apart from one just before, and a stop too many is the side to err on (the independent review, 01-01:
     # one taken in the second of a resume, after it, was passed by)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     clock.ms += 400                                               # (watched from the middle of a second)
     t0 = clock.ms
     await step(ctl)
@@ -726,7 +743,7 @@ async def what_counts() -> None:
     await finish(ctl)
     # a round a year ahead (a slug so dated: none is listed that far) is no range to walk: the farthest counts as a day off at the most —
     # at the stop, and while stopped (the independent review, 01-01: the withdrawal walked every five minutes up to it, at each turn)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     clock.ms = t0 + 5 * S
@@ -746,7 +763,7 @@ async def what_counts() -> None:
     assert p.Watch(ctl).hit["far"] == clock.ms + p.WATCH_FAR_MS, "...and one kept so, as a start finds it"
     await finish(ctl)
     # several at once: the first names the stop, all of them are counted
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     clock.ms += 6 * S
     for k, shares in ((1, 40), (0, 60), (0, 25.5)):
@@ -757,7 +774,7 @@ async def what_counts() -> None:
     assert ctl.watch.took_words(hit, clock.ms) == f"{p.hms(clock.ms - 3 * S)} 在 BTC 5 分钟 23:30 开场的那一场吃单 3 笔、共 125.5 份"
     await finish(ctl)
     # listed late and out of order: a match listed four seconds after a newer one was read is still seen (the overlap)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     feed.add(WHO, "eth-updown-5m-9", t0 + 5 * S, listed=t0 + 6 * S)
@@ -776,7 +793,7 @@ async def what_counts() -> None:
 async def the_stop() -> None:
     """The rounds that start within the minutes set go at once, in one request, and are not quoted; the later ones rest on, each going as
     it comes that near. The owner is told, the stop is written down, /preopen and the page say it."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     mark = ctl.stops_mark()
@@ -806,7 +823,7 @@ async def the_stop() -> None:
     assert "它成交后中位约 2.5 秒、最慢约 2.5 秒被看到（最近 1 笔）" in line and line in ctl.status() and line.strip() in ctl.check(), line
     assert ctl.watch.state() == {"on": True, "minutes": 10, "addresses": 1, "stopped": {
         "at": t0 + 5 * S, "address": WHO, "words": "23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份", "since": "之后没有再看到它在 BTC 5 分钟吃单",
-        "range": "开场前 10 分钟以内的场次"}}, ctl.watch.state()
+        "range": "开场前 10 分钟以内的场次", "held": "开场前 10 分钟以内的场次不挂，更远的留着、进到 10 分钟以内再撤"}}, ctl.watch.state()
     # nothing is placed there again while it holds; the later rounds are (a new listing's levels rest with the others)
     api.markets["310"] = TP.market(at=START + 4 * 300 * S, mid=310, minutes=5)
     sent = len(api.sent)
@@ -839,6 +856,130 @@ async def the_stop() -> None:
     await aside(ctl)
     assert api.batches[2:] == [(clock.ms, ids(ctl, 2))] and [resting(ctl, k) for k in range(5)] == [0, 0, 0, 3, 3], api.batches[2:]
     assert ctl.watch.range_words() == "开场前 10 分钟以内的场次、和到它吃单的那一场（23:40 开场）为止的场次" and ctl.watch.state()["stopped"]["range"] == ctl.watch.range_words()
+    assert ctl.watch.state()["stopped"]["held"] == ctl.watch.held_words() == ctl.watch.range_words() + "不挂，更远的留着、进到 10 分钟以内再撤" and not ctl.watch.every_round()
+    await finish(ctl)
+
+
+async def every_round_by_default() -> None:
+    """The minutes as they come — 1440, every round (the owner's choice of 01-01, both shown: 全部撤掉): a stop takes all that rests of the
+    card off the book, the soonest round first and a batch a turn, the round a day ahead with the rest; none is quoted while it holds, a
+    new listing neither; a level one side of which has filled whole keeps its other side all the same. The words say 全部 where they would
+    say 1440 minutes. Whatever rests of the card counts as near. The resume has every round placed again."""
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    assert ctl.settings.watch_minutes == 1440 == m.PREOPEN_WATCH_MIN and ctl.watch.every_round() and ctl.watch.near_ms() == 86_400_000
+    await step(ctl)
+    assert ctl.watch.line() == (f"BTC 5 分钟指定地址出现就停：开着，盯 1 个地址：{WHO}（⚠️ Predict 上查不到它的任何成交，核对有没有抄错）；每个每秒查一次它吃的单；"
+                                "出现后停到手动恢复，BTC 5 分钟的单全部撤掉\n"), ctl.watch.line()
+    assert {k: v for k, v in ctl.watch.state().items() if k != "trouble"} == {"on": True, "minutes": 1440, "addresses": 1}
+    whole = pairs(ctl, 1)[0]
+    whole["orders"]["up"]["filled"] = float(p.pair_quote(whole)[1])  # a side filled whole: what rests of it is that fill's other side
+    start_of = {o["id"]: START + k * 300 * S for k in range(4) for x in pairs(ctl, k) for o in x["orders"].values()}
+    ctl.card_stop_batch = lambda: 4
+    clock.ms = t0 + 5 * S
+    feed.add(WHO, slug(0), t0 + 2 * S, shares=150)
+    await step(ctl)
+    assert len(api.batches) == 1 and api.batches[0][0] == t0 + 5 * S and len(api.batches[0][1]) == 8 and set(ids(ctl, 0)) < set(api.batches[0][1]), api.batches
+    assert [resting(ctl, k) for k in range(4)] == [0, 2, 3, 3], "the soonest first: the next round's whole, and the first of the one after (its filled level left)"
+    stop = ("⛔ 盯的地址出现了：0xabababababababababababababababababababab\n23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份，成交后约 2.5 秒看到。\n"
+            "BTC 5 分钟预挂已停，停到你手动恢复：全部场次现在撤掉、不再挂，临近开场的先撤（已经看到有一边全部成交的档，另一边留着）。别的卡不受影响。\n"
+            "恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume。")
+    assert ctl.told[-1] == (f"preopen:watch:stop:{t0 + 5 * S}", stop), ctl.told[-1]
+    day = t0 + 5 * S + 1440 * 60 * S
+    assert all(ctl.watch_stops("BTC-5M", at) for at in (START, START + 900 * S, day)), "every round of the card, to the one a day ahead (none is quoted farther: the_settings)"
+    assert not ctl.watch_stops("ETH-5M", START) and not ctl.watch_stops("BTC-15M", START), "no other card's"
+    for _ in range(2):
+        ctl.check_watch(clock.ms)
+        await aside(ctl)
+    took = [x for _, batch in api.batches for x in batch]
+    assert [len(batch) for _, batch in api.batches] == [8, 8, 6], "a batch a turn"
+    assert [start_of[x] for x in took] == sorted(start_of[x] for x in took) and set(took[-6:]) == set(ids(ctl, 3)), "the soonest round first, the farthest last"
+    assert sorted(took, key=int) == sorted((x for x in start_of if x not in {o["id"] for o in whole["orders"].values()}), key=int), "all of them but the filled level's"
+    assert [resting(ctl, k) for k in range(4)] == [0, 1, 0, 0] and whole["phase"] == "active", "nothing of the card rests but the other side of what has filled whole"
+    ctl.check_watch(clock.ms)
+    assert not ctl.asides, "nothing left: nothing begun"
+    line = ctl.watch.line()
+    assert line.endswith("\n⛔ BTC 5 分钟现在停着：0xabababababababababababababababababababab 23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份（23:20:05 看到，已停 0.0 秒）；"
+                         "全部场次不挂；之后没有再看到它在 BTC 5 分钟吃单。恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume\n"), line
+    assert "1440 分钟" not in line and "1440 分钟" not in stop, "every round, said as that"
+    assert ctl.watch.state() == {"on": True, "minutes": 1440, "addresses": 1, "stopped": {
+        "at": t0 + 5 * S, "address": WHO, "words": "23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份", "since": "之后没有再看到它在 BTC 5 分钟吃单",
+        "range": "全部场次", "held": "全部场次不挂"}}, ctl.watch.state()
+    # nothing of the card is placed while it holds: not a round withdrawn, not one listed meanwhile
+    api.markets["310"] = TP.market(at=START + 4 * 300 * S, mid=310, minutes=5)
+    sent = len(api.sent)
+    assert await place(ctl) == 0 and len(api.sent) == sent and resting(ctl, 4) == 0, "a new listing is not quoted"
+    assert ctl.line_holds({"key": "BTC-5M", "start_ms": day}) == ctl.watch.stop_words() == ctl.line_holds({"key": "BTC-5M", "start_ms": START + 4 * 300 * S})
+    # the minutes set to ten meanwhile (the control page: at once): the rounds farther off are quoted again, and rest
+    env_of(ctl, PREOPEN_BTC5_WATCH_MINUTES="10")
+    assert not ctl.watch.every_round() and ctl.watch.held_words() == "开场前 10 分钟以内的场次不挂，更远的留着、进到 10 分钟以内再撤"
+    assert ctl.watch_stops("BTC-5M", START) and not ctl.watch_stops("BTC-5M", START + 300 * S)
+    env_of(ctl, PREOPEN_BTC5_WATCH_MINUTES="1440")
+    assert ctl.watch.every_round() and ctl.watch_stops("BTC-5M", START + 300 * S)
+    # the resume: said as it is — every order placed anew —, and every round comes back once its last read is in
+    clock.ms = t0 + 65 * S
+    cutoff = int(ctl.settings.timing("BTC-5M").entry_cutoff)
+    said = ctl.watch_resume()
+    assert said == ("▶️ BTC 5 分钟“指定地址出现就停”已恢复（23:20:05 停的，停了 1 分；之后没有再看到它在 BTC 5 分钟吃单）。"
+                    f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟，"
+                    f"正赶上新场次发布的那一阵还要等它过去），等到不足 {cutoff} 秒的那一场不挂了。盯的地址从现在起再吃单，会再停"), said
+    assert ctl.watch.hit is None and not ctl.watch_stops("BTC-5M", START)
+    await read_back(ctl, clock)
+    assert await place(ctl) == 22 + 6 and [resting(ctl, k) for k in range(5)] == [3] * 5, "every round back on the book, the one listed meanwhile with them"
+    await finish(ctl)
+    # a whole day of rounds, quoted a day ahead as the owner has it (one level each): the last of them starts a day on to the second — and
+    # goes with the rest, a batch a turn, the sooner rounds first; the one listed five minutes later is not quoted. With ten minutes set the
+    # same take withdraws the next round alone
+    for env, left in ((ON, 0), (TEN, 286)):
+        ctl, api, clock, feed = await book(rounds=287, PREOPEN_AHEAD_MINUTES="1440", PREOPEN_LEVELS="", **env)
+        t0 = clock.ms
+        assert START + 286 * 300 * S - t0 == 1440 * 60 * S and [resting(ctl, k) for k in (0, 1, 285, 286)] == [1] * 4 and len(ctl.ledger.rows) == 287
+        start_of = {o["id"]: x["start_ms"] for x in ctl.ledger.rows.values() for o in x["orders"].values()}
+        await step(ctl)
+        clock.ms = t0 + 5 * S
+        feed.add(WHO, slug(0), t0 + 2 * S)
+        await step(ctl)
+        turns = [len(api.batches)]
+        for _ in range(12):
+            ctl.check_watch(clock.ms)
+            await aside(ctl)
+            if len(api.batches) > turns[-1]:
+                turns.append(len(api.batches))
+        assert sum(x["phase"] == "active" for x in ctl.ledger.rows.values()) == left, (env, turns)
+        took = [[start_of[x] for _, batch in api.batches[a:b] for x in batch] for a, b in zip([0, *turns], turns)]
+        if env is ON:
+            assert len(turns) > 1 and sorted(x for turn in took for x in turn) == sorted(start_of.values()), "every order of the day, in more turns than one"
+            assert all(max(a) <= min(b) for a, b in zip(took, took[1:])) and START in took[0] and START + 286 * 300 * S in took[-1], "the sooner rounds in the earlier turns"
+            api.markets["900"] = TP.market(at=START + 287 * 300 * S, mid=900, minutes=5)
+            clock.ms = t0 + 300 * S
+            assert ctl.watch_stops("BTC-5M", START + 287 * 300 * S) and await place(ctl) == 0 and resting(ctl, 287) == 0, "the round listed meanwhile: within the day now, and not quoted"
+        else:
+            assert took == [[START, START]] and resting(ctl, 0) == 0 and resting(ctl, 1) == 1, "ten minutes: the next round, and no other"
+        await finish(ctl)
+    # whatever rests of the card is near: orders twenty minutes off and a take in a round this account has nothing in — stopped, all of it
+    # goes (with ten minutes set that take stops nothing: not_with_nothing_near)
+    ctl, api, clock, feed = await book(before_s=1200, **ON)
+    t0 = clock.ms
+    await step(ctl)
+    assert ctl.watch_armed(t0, ())
+    clock.ms = t0 + 4 * S
+    feed.add(WHO, slug(-3), t0 + 2 * S)  # a round that starts in five minutes
+    await step(ctl)
+    assert ctl.watch.hit is not None and ctl.watch.spared == [0, 0] and [resting(ctl, k) for k in range(4)] == [0, 0, 0, 0], ctl.watch.hit
+    assert sorted((x for _, batch in api.batches for x in batch), key=int) == sorted((x for k in range(4) for x in ids(ctl, k)), key=int)
+    await finish(ctl)
+    # ...and with nothing of the card on the book or on its way there (the weekend's pause, a stop), a take stops nothing: counted, and said
+    ctl, api, clock, feed = await book(rounds=0, **ON)
+    t0 = clock.ms
+    await step(ctl)
+    assert not ctl.watch_armed(t0, ()) and not ctl.watch_armed(t0, {START})
+    clock.ms = t0 + 4 * S
+    feed.add(WHO, slug(0), t0 + 2 * S)
+    feed.add(WHO, slug(1), t0 + 3 * S)
+    await step(ctl)
+    assert ctl.watch.hit is None and ctl.watch.spared == [2, t0 + 3 * S] and notes(ctl, "stop") == []
+    assert ctl.watch.line().endswith("；出现后停到手动恢复，BTC 5 分钟的单全部撤掉；BTC 5 分钟没有你的单挂着的时候（周末不挂、暂停、止损停着）它吃单 2 笔，"
+                                     "没有因此停（最近一笔 23:20:03）\n"), ctl.watch.line()
     await finish(ctl)
 
 
@@ -846,7 +987,7 @@ async def which_orders_go() -> None:
     """Not a level one side of which has filled whole (its other side is that fill's), nor one at its cancel time or being placed (the
     loop's, the placement's own); a stopped card's batch a turn, the soonest round first; another card's rounds not at all."""
     quarter = TP.market(at=START, mid=400, minutes=15)
-    ctl, api, clock, feed = await book(extra=(quarter,), PREOPEN_MARKETS="btc5,btc", **ON)
+    ctl, api, clock, feed = await book(extra=(quarter,), PREOPEN_MARKETS="btc5,btc", **TEN)
     other = sorted((o["id"] for x in ctl.ledger.window_rows(slug(0, "btc-updown-15m", 900)) for o in x["orders"].values()), key=int)
     assert len(other) == 6 and len(ctl.ledger.rows) == 15
     await step(ctl)
@@ -864,7 +1005,7 @@ async def which_orders_go() -> None:
     await finish(ctl)
     # ...nor one the address itself has just filled so: its own matches name the orders it took and the shares of each, seconds before
     # this account's reads show the fill (the demonstration of 01-01: the other side of the very fill that stopped the card went with the rest)
-    ctl, api, clock, feed = await book(rounds=2, **ON)
+    ctl, api, clock, feed = await book(rounds=2, **TEN)
     await step(ctl)
     whole, part, twice = pairs(ctl, 0)
     size = lambda x: float(p.pair_quote(x)[1])
@@ -889,7 +1030,7 @@ async def which_orders_go() -> None:
     await finish(ctl)
     # ...a match whose entries do not add up to what it filled is not read that way (were an entry its order's size, a level part filled would
     # be kept resting): every level goes. Nor is one match counted twice for being listed twice (the new protocol's list beside the old)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     first, second, third = pairs(ctl, 0)
     clock.ms += 4 * S
@@ -901,7 +1042,7 @@ async def which_orders_go() -> None:
     assert sorted(x for _, b in api.batches for x in b) == sorted(ids(ctl, 0)), api.batches
     await finish(ctl)
     # ...and an order known by the hash Predict gives it (api_hash) where that is not the signed one
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     named = pairs(ctl, 0)[0]
     named["orders"]["down"]["api_hash"] = "0x" + "9c" * 32
@@ -911,7 +1052,7 @@ async def which_orders_go() -> None:
     assert ctl.watch.took_whole(named) and named["phase"] == "active" and resting(ctl, 0) == 1
     await finish(ctl)
     # the whole mode withdrawing (a pause, a loss line): its own pass takes every pair — no second request beside it
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     ctl.watch.hit = {"at": clock.ms, "address": WHO, "far": 0}
     ctl.manual_pause = True
@@ -935,7 +1076,7 @@ async def which_orders_go() -> None:
     await aside(ctl)
     await finish(ctl)
     # more than a turn's batch: the soonest round first, the rest at the turns after
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_MINUTES": "30"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_MINUTES": "30"})
     await step(ctl)
     ctl.card_stop_batch = lambda: 4
     clock.ms += 4 * S
@@ -951,7 +1092,7 @@ async def which_orders_go() -> None:
     assert not ctl.asides, "nothing left: nothing begun"
     await finish(ctl)
     # a withdrawal that fails is said and ends nothing: the loop's next turn asks again
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     fine = api.remove_orders
 
@@ -975,7 +1116,7 @@ async def its_refusals_are_its_own() -> None:
     the mode's orders' pace by a fifth until a restart (fast_watch; the offline demonstration of 01-01: 1,360 a minute to 1,088 after three)
     and, where the order reads have a pace of their own, take that from them for an hour (core.preopen_orders_pace). Nor does it begin a
     cooldown for any client of the mode's."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     own = ctl.watch_api
     assert own.counts_refusals is False and L.PredictApi.counts_refusals is True and own is not ctl.api
     # ...and the new protocol's list on one more: a 429 of that list cools its own client alone (the independent review, 01-01: on the one
@@ -1063,7 +1204,7 @@ async def not_with_nothing_near() -> None:
     """A take with no order of the card's near it — none resting or on its way in the rounds that start within the minutes set (ten at the
     least), nor in the round it took in — stops nothing: counted, and said on /preopen. (The weekend's pause, the mode paused or at a loss
     line: a stop only the owner lifts would outlast those for no reason.)"""
-    ctl, api, clock, feed = await book(rounds=0, **ON)
+    ctl, api, clock, feed = await book(rounds=0, **TEN)
     t0 = clock.ms
     await step(ctl)
     assert not ctl.watch_armed(t0, ()) and not ctl.watch_armed(t0, {START})
@@ -1084,7 +1225,7 @@ async def not_with_nothing_near() -> None:
     ctl.placing.clear()
     await finish(ctl)
     # orders resting, none of them near: twenty minutes before the first round
-    ctl, api, clock, feed = await book(before_s=1200, **ON)
+    ctl, api, clock, feed = await book(before_s=1200, **TEN)
     t0 = clock.ms
     await step(ctl)
     assert not ctl.watch_armed(t0, ())
@@ -1107,14 +1248,14 @@ async def not_with_nothing_near() -> None:
     assert await place(ctl) == 0 and resting(ctl, 2) == 0, "none of those is quoted again"
     await finish(ctl)
     # a level at its cancel time is the loop's already: nothing to stop for
-    ctl, api, clock, feed = await book(rounds=1, **ON)
+    ctl, api, clock, feed = await book(rounds=1, **TEN)
     clock.ms = START - 3 * S - 1
     assert ctl.watch_armed(clock.ms, ())
     clock.ms = START - 3 * S
     assert not ctl.watch_armed(clock.ms, ()) and not ctl.watch_armed(clock.ms, {START})
     await finish(ctl)
     # withdrawn, and about to be quoted again (a pause just over, a stop just lifted): as on its way — a take then stops the card
-    ctl, api, clock, feed = await book(rounds=1, **ON)
+    ctl, api, clock, feed = await book(rounds=1, **TEN)
     t0 = clock.ms
     await step(ctl)
     ctl.manual_pause = True
@@ -1136,7 +1277,7 @@ async def not_with_nothing_near() -> None:
     await step(ctl)
     assert ctl.watch.hit is not None and await place(ctl) == 0, "stopped before the round came back"
     await finish(ctl)
-    ctl, api, clock, feed = await book(rounds=1, **ON)
+    ctl, api, clock, feed = await book(rounds=1, **TEN)
     await ctl.cancel_many(ctl.due(clock.ms) or pairs(ctl, 0), "x", free=True, patient=False)
     await read_back(ctl, clock)
     cutoff = int(ctl.settings.timing("BTC-5M").entry_cutoff)
@@ -1150,7 +1291,7 @@ async def not_with_nothing_near() -> None:
 async def the_resume() -> None:
     """Lifted by the owner: the rounds withdrawn are quoted again (those still before the entry cut-off), what the address took up to then
     stops nothing, what it takes from then on stops the card again. The switch turned off lifts a stop too."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     cutoff = int(ctl.settings.timing("BTC-5M").entry_cutoff)
     again = f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队；一般几秒到一分钟，正赶上新场次发布的那一阵要等它过去，最多两三分钟），等到不足 {cutoff} 秒的那一场不挂了"
@@ -1214,7 +1355,7 @@ async def the_resume() -> None:
     # in the very second of the resume: a take not seen by then stops the card again — Predict dates a match by its second, one taken
     # just after the resume is not told apart from one just before it, and a stop too many is the side to err on (the independent
     # review, 01-01: the one taken in that second after it was passed by; nor was it asked for — the bound leaves the second out)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     clock.ms = t1 = t0 + 20 * S + 300  # (the middle of a second)
@@ -1258,7 +1399,7 @@ async def across_a_restart() -> None:
     goes on where this one was — nothing told twice, nothing counted twice."""
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(db=db, **ON)
+        ctl, api, clock, feed = await book(db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         clock.ms = t0 + 5 * S
@@ -1268,7 +1409,7 @@ async def across_a_restart() -> None:
         ctl.keep_on_stop = True
         await ctl.on_stop()
         ctl.ledger.close()
-        again, clock2 = restarted(db, t0 + 40 * S, api, feed, **ON)
+        again, clock2 = restarted(db, t0 + 40 * S, api, feed, **TEN)
         assert again.watch.hit == hit and again.watch.since == {WHO: t0} and list(again.watch.lags) == [2500], (again.watch.since, list(again.watch.lags))
         # (the second after the last one counted: one of that very second is dated the same, and gone by as counted)
         assert again.watch.floor == {WHO: t0 + 3 * S} and again.watch_stops("BTC-5M", START) and again.watch.mark() == (True, t0 + 5 * S)
@@ -1286,7 +1427,7 @@ async def across_a_restart() -> None:
     # not stopped: what an address took while the process was down stops the card at the start — up to five minutes back
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(db=db, **ON)
+        ctl, api, clock, feed = await book(db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         ctl.keep_on_stop = True
@@ -1294,7 +1435,7 @@ async def across_a_restart() -> None:
         ctl.ledger.close()
         feed.add(WHO, slug(1), t0 + 20 * S, shares=40)
         feed.add(WHO, slug(0), t0 + 30 * S, shares=60)
-        again, clock2 = restarted(db, t0 + 60 * S, api, feed, **ON)
+        again, clock2 = restarted(db, t0 + 60 * S, api, feed, **TEN)
         assert again.watch.hit is None and again.watch.floor == {WHO: t0}
         again.adopt()
         await step(again)
@@ -1305,14 +1446,14 @@ async def across_a_restart() -> None:
         await finish(again)
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(db=db, **ON)
+        ctl, api, clock, feed = await book(db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         ctl.keep_on_stop = True
         await ctl.on_stop()
         ctl.ledger.close()
         feed.add(WHO, slug(0), t0 + 30 * S)
-        again, clock2 = restarted(db, t0 + 400 * S, api, feed, **ON)
+        again, clock2 = restarted(db, t0 + 400 * S, api, feed, **TEN)
         assert again.watch.floor == {WHO: t0 + 100 * S} == {WHO: clock2.ms - p.WATCH_RESTART_BACK_MS}
         again.adopt()
         await step(again)
@@ -1323,7 +1464,7 @@ async def across_a_restart() -> None:
     # review, 01-01: it stopped the card for a take three minutes old that had been passed by, and said so)
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(before_s=1200, db=db, **ON)
+        ctl, api, clock, feed = await book(before_s=1200, db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         clock.ms = t0 + 4 * S
@@ -1334,7 +1475,7 @@ async def across_a_restart() -> None:
         ctl.keep_on_stop = True
         await ctl.on_stop()
         ctl.ledger.close()
-        again, clock2 = restarted(db, t0 + 60 * S, api, feed, **{**ON, "PREOPEN_BTC5_WATCH_MINUTES": "1440"})
+        again, clock2 = restarted(db, t0 + 60 * S, api, feed, **{**TEN, "PREOPEN_BTC5_WATCH_MINUTES": "1440"})
         again.adopt()
         assert again.watch_armed(clock2.ms, ()) and again.watch.floor == {WHO: t0 + 3 * S}, "the orders within the day: a take now would stop the card"
         await step(again)
@@ -1348,7 +1489,7 @@ async def across_a_restart() -> None:
     # write (half a minute) quoted it again (the independent review, 01-01)
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(before_s=1200, db=db, **ON)
+        ctl, api, clock, feed = await book(before_s=1200, db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         clock.ms = t0 + 5 * S
@@ -1370,7 +1511,7 @@ async def across_a_restart() -> None:
         ctl.keep_on_stop = True
         await ctl.on_stop()
         ctl.ledger.close()
-        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **ON)
+        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **TEN)
         assert again.watch_stops("BTC-5M", START + 600 * S) and not again.watch_stops("BTC-5M", START + 900 * S)
         again.adopt()
         await read_back(again, clock2)
@@ -1381,7 +1522,7 @@ async def across_a_restart() -> None:
     # orders went with the stop's reason before that notice)
     with tempfile.TemporaryDirectory() as folder:
         db = str(Path(folder) / "state.sqlite3")
-        ctl, api, clock, feed = await book(db=db, **ON)
+        ctl, api, clock, feed = await book(db=db, **TEN)
         t0 = clock.ms
         await step(ctl)
         tripped(ctl, t0, 3)
@@ -1390,7 +1531,7 @@ async def across_a_restart() -> None:
         ctl.keep_on_stop = True
         await ctl.on_stop()
         ctl.ledger.close()
-        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **{**ON, "PREOPEN_BTC5_WATCH": "off"})
+        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **{**TEN, "PREOPEN_BTC5_WATCH": "off"})
         assert again.watch.hit is not None and not again.watch.holding() and not again.watch_stops("BTC-5M", START)
         assert again.watch.stop_words() == "" == again.watch_held() and again.watch.line() == "" and again.watch.state() == {}
         again.adopt()
@@ -1418,7 +1559,7 @@ async def across_a_restart() -> None:
 async def in_the_dark() -> None:
     """The polls not answered: everything rests and is placed as ever, nothing is stopped; said on /preopen after ten seconds, told once
     after a minute, and once more when they are answered again — what the address took meanwhile is seen then."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows the address)
     await step(ctl)
@@ -1458,7 +1599,7 @@ async def in_the_dark() -> None:
     assert feed.queries()[-1]["executedAfter"] == str(bound(t0)), "...from where that one began (less the overlap, and never before it was watched)"
     await finish(ctl)
     # nobody to tell: asked of the chats again a minute later, not at every turn
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     await step(ctl)
     tries: list = []
     ctl.owner.live_notify = lambda text, key="", **kw: bool(tries.append(key))
@@ -1485,7 +1626,7 @@ async def in_the_dark() -> None:
     await finish(ctl)
     # one address's list not answered while another's is: said by name — the one answered does not stand for it (the independent review,
     # 01-01: with two addresses set, the first's polls failing for a quarter of an hour were no trouble on /preopen and no notice)
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
     t0 = clock.ms
     feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows them both: ALSO made it)
     await step(ctl)
@@ -1527,7 +1668,7 @@ async def in_the_dark() -> None:
     # every list not answered, the addresses asked for a fraction of a second apart as they are: one notice, of every list — not of the
     # one that came to its minute first, as if the others were answered (the offline demonstration, 01-01: three addresses, all of them
     # refused; the notice, and the word that it was over, named the first alone)
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
     t0 = clock.ms
     for a in (WHO, ALSO, THIRD):
         feed.add(a, "another-market", t0 - 60 * S)
@@ -1553,7 +1694,7 @@ async def in_the_dark() -> None:
     assert notes(ctl, "back") == ["✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"] and not ctl.watch.dark_told, ctl.told
     await finish(ctl)
     # ...one not answered for far less than the others is not named with them: it is answered, for all that is known, till its own minute
-    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
+    ctl, api, clock, feed = await book(**{**TEN, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
     t0 = clock.ms
     for a in (WHO, ALSO):
         feed.add(a, "another-market", t0 - 60 * S)
@@ -1575,7 +1716,7 @@ async def in_the_dark() -> None:
     await finish(ctl)
     # a fault in taking an answer in is a poll failed: nothing of it is marked as seen, the next poll reads it again, and it is said (the
     # independent review, 01-01: the matches were marked first — a fault after that left them seen and never judged, and no word of it)
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     feed.add(WHO, "another-market", t0 - 60 * S)
     await step(ctl)
@@ -1598,7 +1739,7 @@ async def in_the_dark() -> None:
     assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and key in ctl.watch.seen and not ctl.watch.errors
     await finish(ctl)
     # ...and a fault in beginning the stop's withdrawal undoes no stop: kept, told, and the cancellation loop's next turn withdraws
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     real = ctl.check_watch
@@ -1618,7 +1759,7 @@ async def in_the_dark() -> None:
 async def cooling_and_refused() -> None:
     """Nothing is asked into the key's cooldown, and at once when it is over; a 429 of a poll itself is asked again after twenty seconds,
     then forty, up to ten minutes; this client's own cooldown is waited out and is no new failure."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     feed.add(WHO, "another-market", clock.ms - 60 * S)
     await step(ctl)
     asked = len(feed.asked)
@@ -1654,7 +1795,7 @@ async def cooling_and_refused() -> None:
 
 async def told_till_a_chat_takes_it() -> None:
     """The stop's notice with no chat to take it: said again every half minute till one does. The withdrawal waits for nobody."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     await step(ctl)
     tries: list = []
@@ -1684,7 +1825,7 @@ async def told_till_a_chat_takes_it() -> None:
 async def new_protocol() -> None:
     """While the mode reads Predict's new protocol: its matches too — a list of their own an address, asked, answered and found unanswered
     by itself; a market there is named by its id alone."""
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     who = p.short_address(WHO)
     feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows the address)
@@ -1783,7 +1924,7 @@ async def new_protocol() -> None:
     assert ctl.watch.hit is not None and ctl.watch.hit["window"] == slug(1) and not any(a.startswith("/markets/") for a in feed.asked[asked:]), "known without a look-up"
     await finish(ctl)
     # whether Predict knows the address at all is asked of both lists: one that has taken on the new protocol alone is no address typed wrong
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     ctl.settings = dataclasses.replace(ctl.settings, predict_protocol=True)
     feed.markets["77"] = {"id": 77, "categorySlug": slug(0, "eth-updown-5m")}
     feed.add_new(WHO, "77", clock.ms - 90 * S)
@@ -1792,7 +1933,7 @@ async def new_protocol() -> None:
     assert [a for a in feed.asked if a.endswith("&first=1")] == [f"/orders/matches?signerAddress={WHO}&first=1", f"/v2/orders/matches?signerAddress={WHO}&first=1"]
     await finish(ctl)
     # ...and that list not answering is no "no match at all": left unsaid, and asked again ten seconds on
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     ctl.settings = dataclasses.replace(ctl.settings, predict_protocol=True)
     feed.down_new = m.RemoteError("HTTP 500: Internal Server Error")
     await step(ctl)
@@ -1815,7 +1956,7 @@ async def the_loop() -> None:
     its polls end with it."""
     assert "self.watch_loop()" in inspect.getsource(p.Controller.run) and '"preopen-watch"' in inspect.getsource(p.Controller.run)
     assert "self.watch_client()" in inspect.getsource(p.Controller.cancellation_turns), "its polls are in /preopen's requests a second"
-    ctl, api, clock, feed = await book(**ON)
+    ctl, api, clock, feed = await book(**TEN)
     t0 = clock.ms
     task = asyncio.create_task(ctl.watch_loop())
 
@@ -1876,7 +2017,7 @@ async def the_bot() -> None:
     """The bot: the page's block, 恢复 BTC 5 分钟 (the page's action, /preopen resume), what /live resume says, a save that restarts nothing."""
     assert "watch_resume" in m.WebServer.CONTROL_LOGGED and m.WebServer.CONTROL_TOLD["watch_resume"] == "恢复 BTC 5 分钟（盯的地址）"
     assert 'watch_resume:"恢复 BTC 5 分钟"' in m.CONTROL_PAGE and "preopen:watch:" in L.LiveBot.LIVE_NOTE_MUST_AS
-    r = TR["make_bot"](PREOPEN_15M="on", PREOPEN_DB=":memory:", PREOPEN_MARKETS="btc,btc5", **ON)
+    r = TR["make_bot"](PREOPEN_15M="on", PREOPEN_DB=":memory:", PREOPEN_MARKETS="btc,btc5", **TEN)
     await r.live_prepare()
     ctl = r.preopen = p.Controller(r)
     now = r.market.now_ms()
@@ -1998,7 +2139,8 @@ const { chromium } = require('playwright');
 
 
 async def the_page() -> None:
-    """The control page on a phone: the stop among what waits for the owner, with the button that lifts it — asked about first."""
+    """The control page on a phone: the stop among what waits for the owner, with the button that lifts it — asked about first. The
+    minutes as they come: every round, and the page says so."""
     node = shutil.which("node")
     probe = subprocess.run([node, "-e", "require('playwright')"], capture_output=True) if node else None
     if probe is None or probe.returncode != 0:
@@ -2039,8 +2181,7 @@ async def the_page() -> None:
         r.store.close()
     head, why, button, disabled = stopped["parts"]
     assert (head, button, disabled) == ("BTC 5 分钟预挂停着：盯的地址出现了", "恢复 BTC 5 分钟", False) and stopped["fits"], stopped["parts"]
-    assert why.startswith(f"{WHO}｜{words}｜之后没有再看到它在 BTC 5 分钟吃单｜开场前 10 分钟以内的场次、和到它吃单的那一场（") and why.endswith(
-        "为止的场次不挂，更远的留着、进到 10 分钟以内再撤｜停到你点恢复（别的卡不受影响）"), why
+    assert why == f"{WHO}｜{words}｜之后没有再看到它在 BTC 5 分钟吃单｜全部场次不挂｜停到你点恢复（别的卡不受影响）", why
     assert stopped["ask"] == (f"恢复 BTC 5 分钟预挂？\n\n{WHO}\n{words}；之后没有再看到它在 BTC 5 分钟吃单。\n\n恢复后按设置重新挂；这个地址之后再在 BTC 5 分钟吃单，会再停。"), stopped["ask"]
     assert stopped["buttons"] == ["取消", "恢复 BTC 5 分钟"] and stopped["kept"] == len(stopped["items"]), "取消 lifts nothing"
     assert "BTC 5 分钟“指定地址出现就停”已恢复" in stopped["toast"], stopped["toast"]
@@ -2055,7 +2196,7 @@ async def main() -> None:
     the_settings()
     the_event()
     for case in (off_asks_nothing, what_is_asked, the_pages, late_behind_newer, older_than_the_span, as_far_back_as_it_is_late, the_pace,
-                 what_counts, not_with_nothing_near, the_stop, which_orders_go, the_resume, across_a_restart, its_refusals_are_its_own,
+                 what_counts, not_with_nothing_near, the_stop, every_round_by_default, which_orders_go, the_resume, across_a_restart, its_refusals_are_its_own,
                  in_the_dark, cooling_and_refused, told_till_a_chat_takes_it, new_protocol, the_loop, the_bot, the_page):
         await case()
     print("PREOPEN_WATCH_OK")

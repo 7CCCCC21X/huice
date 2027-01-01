@@ -1046,10 +1046,12 @@ PREOPEN_SURGE_S, PREOPEN_SURGE_S_MIN, PREOPEN_SURGE_S_MAX = 90, 5, 300  # (the m
 # PREOPEN_BTC5_WATCH_ADDRESSES that takes an order in any BTC 5-minute round, whoever made it, stops that card's pre-open quoting until the
 # owner lifts the stop (preopen.Watch). It is known by its fills alone — Predict's match events name the taker; a resting order names
 # nobody — and each a few seconds after it was made. Stopped, the rounds that start within PREOPEN_BTC5_WATCH_MINUTES are withdrawn and not
-# quoted; the later ones rest on with their places in the queue, each withdrawn as it comes that near
+# quoted; the later ones rest on with their places in the queue, each withdrawn as it comes that near. The default is every round:
+# asked which (01-01, with the version ready: ten minutes, which holds 99.3% of thirty days' filled shares and keeps the queue, or all
+# of them, which leaves nothing on the book and has every order queue anew at the resume), the owner chose 全部撤掉
 PREOPEN_WATCH_CARD = "BTC-5M"
 PREOPEN_WATCH_MAX = 3  # addresses at the most: each is asked for once a second, on the key's order reads
-PREOPEN_WATCH_MIN, PREOPEN_WATCH_MIN_MIN, PREOPEN_WATCH_MIN_MAX = 10, 1, 1440  # (the most: every round the mode quotes — a day ahead)
+PREOPEN_WATCH_MIN, PREOPEN_WATCH_MIN_MIN, PREOPEN_WATCH_MIN_MAX = 1440, 1, 1440  # (the most, and the default: every round the mode quotes — none starts more than a day ahead, ahead_minutes)
 PREOPEN_WATCH_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
@@ -2038,15 +2040,15 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_BTC5_SURGE_SECONDS", "BTC 5 分钟：只看开场前最后几秒", "开场前这么多秒起开始看行情，到这张卡的撤单时间为止，每半秒看一次；“急涨急跌时撤掉一边”开着才用（1.155.53）。默认 90。"
      "5～300，开着时要比这张卡的撤单时间大、不超过它的新挂截止（再早还会有新单挂上）。改了马上生效"),
     ("PREOPEN_BTC5_WATCH", "BTC 5 分钟：指定地址出现就停", "下面填的地址只要在 BTC 5 分钟任何一场主动吃单（不管吃的是谁的单），BTC 5 分钟预挂就停，一直停到你点“恢复 BTC 5 分钟”"
-     "或发 /preopen resume。只管 BTC 5 分钟卡，别的卡照常；默认关（1.155.60）。停的时候：开场前若干分钟（下面第三项）以内的场次撤掉、不再挂；更远的场次留着排队，"
-     "进到这个范围再撤；已经看到有一边全部成交的那一档，另一边留着（它成交了就锁定差价）。只能靠成交认出它：Predict 上挂着没成交的单看不到是谁的，"
+     "或发 /preopen resume。只管 BTC 5 分钟卡，别的卡照常；默认关（1.155.60）。停的时候：BTC 5 分钟的单全部撤掉、不再挂，临近开场的先撤（下面第三项可以改成只撤开场前若干分钟以内的场次，"
+     "更远的留着排队、进到这个范围再撤）；已经看到有一边全部成交的那一档，另一边留着（它成交了就锁定差价）。只能靠成交认出它：Predict 上挂着没成交的单看不到是谁的，"
      "成交后大约 2～4 秒才查得到，所以它已经吃到的那一笔救不回来，省的是之后的。查不到成交记录（Predict 出错、被限流）时照常挂，并提醒你。改了马上生效；关掉这个开关等于恢复"),
     ("PREOPEN_BTC5_WATCH_ADDRESSES", "BTC 5 分钟：盯哪些地址", f"Predict 账户地址（0x 开头，一共 42 个字符），最多 {PREOPEN_WATCH_MAX} 个，用逗号隔开；“指定地址出现就停”开着才用（1.155.60）。"
      "要填它在 Predict 上的账户地址——个人主页、成交记录里显示的那个，不是它登录用的钱包。保存后发 /preopen 看“BTC 5 分钟指定地址出现就停”那一行：写着每个地址最近一笔成交是什么时候；"
      "写“查不到它的任何成交”多半是抄错了。每个地址每秒查一次。改了马上生效，新加的地址从保存那一刻起算，之前的成交不算"),
     ("PREOPEN_BTC5_WATCH_MINUTES", "BTC 5 分钟：停的时候撤开场前几分钟以内的场次", "“指定地址出现就停”停着的时候，开场前这么多分钟以内的场次撤掉、不再挂；更远的留着排队位置，"
-     f"进到这个范围再撤（1.155.60）。默认 {PREOPEN_WATCH_MIN}：按 11-30～12-29 的真实成交，99.3% 的份数是开场前 10 分钟内成交的。{PREOPEN_WATCH_MIN_MIN}～{PREOPEN_WATCH_MIN_MAX}；"
-     "填 1440 = 停的时候全部撤掉（恢复以后要全部重挂、重新排队）。改了马上生效"),
+     f"进到这个范围再撤（1.155.60）。默认 {PREOPEN_WATCH_MIN} = 全部撤掉：停着时 BTC 5 分钟一张单都不留，恢复以后要全部重挂、重新排队，单多的时候要几分钟才挂完。"
+     f"想留着排队位置就填小一些，例如 10：按 11-30～12-29 的真实成交，99.3% 的份数是开场前 10 分钟内成交的。{PREOPEN_WATCH_MIN_MIN}～{PREOPEN_WATCH_MIN_MAX}。改了马上生效"),
     *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
     *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),
     *preopen_own_control_keys("BNB15", "BNB 15 分钟", "1.155.5"),
@@ -24838,7 +24840,7 @@ function renderExceptions(L,liveOn){const box=$("exlist");box.replaceChildren();
     // 1.155.60: 指定地址出现就停 — BTC 5-minute stopped by it, with the button that lifts the stop (the owner's alone to lift); and what keeps it from watching
     const pw=(data.preopen&&data.preopen.watch)||null;
     if(pw&&pw.stopped){const d=el("div");d.append(el("b","","BTC 5 分钟预挂停着：盯的地址出现了"),
-        el("div","why",pw.stopped.address+"｜"+pw.stopped.words+"｜"+pw.stopped.since+"｜"+pw.stopped.range+"不挂，更远的留着、进到 "+pw.minutes+" 分钟以内再撤｜停到你点恢复（别的卡不受影响）"));
+        el("div","why",pw.stopped.address+"｜"+pw.stopped.words+"｜"+pw.stopped.since+"｜"+pw.stopped.held+"｜停到你点恢复（别的卡不受影响）"));
       const b=el("button","pri","恢复 BTC 5 分钟");b.disabled=!data.enabled;
       b.addEventListener("click",()=>askAct({action:"watch_resume"},"恢复 BTC 5 分钟预挂？\n\n"+pw.stopped.address+"\n"+pw.stopped.words+"；"+pw.stopped.since+"。\n\n恢复后按设置重新挂；这个地址之后再在 BTC 5 分钟吃单，会再停。",{ok:"恢复 BTC 5 分钟"}));
       d.append(b);items.push(["bad",d])}

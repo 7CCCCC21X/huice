@@ -5525,7 +5525,9 @@ class Reconcile:
 # Stopped, the card's rounds that start within PREOPEN_BTC5_WATCH_MINUTES are withdrawn and not quoted (Controller.watch_stops,
 # check_watch): of thirty days of the card's own fills, 99.3% of the shares were filled within ten minutes of the start. So is every
 # round up to the farthest one the address took in (the stop's ``far``): where it is, and all that starts sooner. The later rounds rest
-# on with their places in the queue, each withdrawn as it comes that near. A level one side of which has filled whole rests on with
+# on with their places in the queue, each withdrawn as it comes that near. The minutes' default is the most there are — every round
+# (Watch.every_round; the owner's choice of 01-01, shown both: 全部撤掉): nothing of the card rests while it is stopped, the soonest
+# rounds going first, and at the resume every order is placed and queues anew. A level one side of which has filled whole rests on with
 # the other: all that can still be taken of it makes the pair (a hedge — nothing is added to what is at risk). The stop is kept with
 # the ledger (a start finds it) and is the owner's to lift: 恢复 BTC 5 分钟 on the control page, /preopen resume, or the switch off.
 # A take while nothing of the card's is near — no order of it resting or on its way in a round that starts within WATCH_ARM_MIN_MS (or
@@ -5691,6 +5693,12 @@ class Watch:
 
     def near_ms(self) -> int:
         return int(getattr(self.settings(), "watch_minutes", core.PREOPEN_WATCH_MIN)) * 60_000
+
+    def every_round(self) -> bool:
+        """The minutes set are the most there are (PREOPEN_WATCH_MIN_MAX: the default — the owner's choice of 01-01, 全部撤掉): a stop holds
+        every round the mode quotes, none of which starts farther ahead than that (Settings.ahead_minutes: a day at the most). None rests
+        on, and the words say 全部场次 where they would say 开场前 1440 分钟以内的场次."""
+        return self.near_ms() >= core.PREOPEN_WATCH_MIN_MAX * 60_000
 
     def far_ms(self) -> int:
         """While stopped: the start of the farthest round the address was seen to take in (0: not stopped)."""
@@ -5871,6 +5879,9 @@ class Watch:
         the new round's place in the queue comes first; in the offline demonstration, 01-01, a round lifted 300 s before its start waited
         that out and was then past the entry cut-off). An old rule, left as it is: the words say it."""
         cutoff = int(self.ctl.settings.timing(core.PREOPEN_WATCH_CARD).entry_cutoff)
+        if self.every_round():  # (every order of the card: as many as a first fill of the book, placed at the pace of one)
+            return (f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟，"
+                    f"正赶上新场次发布的那一阵还要等它过去），等到不足 {cutoff} 秒的那一场不挂了")
         return f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队；一般几秒到一分钟，正赶上新场次发布的那一阵要等它过去，最多两三分钟），等到不足 {cutoff} 秒的那一场不挂了"
 
     async def ask(self, feed: tuple) -> None:
@@ -6184,19 +6195,31 @@ class Watch:
         self.tell_tried = time.monotonic()
         told = self.ctl.notify(
             f"⛔ 盯的地址出现了：{hit['address']}\n{self.took_words(hit, now)}，成交后约 {int(hit.get('lag') or 0) / 1000:.1f} 秒看到。\n"
-            f"BTC 5 分钟预挂已停，停到你手动恢复：{self.range_words()}现在撤掉、不再挂（已经看到有一边全部成交的档，另一边留着）；"
-            f"更远的场次留着排队位置，进到 {minutes} 分钟以内再撤。别的卡不受影响。\n恢复：{WATCH_RESUME}。", key=f"{WATCH_NOTE_KEY}:stop:{hit['at']}")
+            f"BTC 5 分钟预挂已停，停到你手动恢复：{self.range_words()}现在撤掉、不再挂"
+            + ("，临近开场的先撤（已经看到有一边全部成交的档，另一边留着）。" if self.every_round() else
+               f"（已经看到有一边全部成交的档，另一边留着）；更远的场次留着排队位置，进到 {minutes} 分钟以内再撤。")
+            + f"别的卡不受影响。\n恢复：{WATCH_RESUME}。", key=f"{WATCH_NOTE_KEY}:stop:{hit['at']}")
         if told and not hit.get("told"):
             hit["told"] = True
             self.dirty = True
 
     def range_words(self) -> str:
-        """Which rounds the stop holds: 开场前 10 分钟以内的场次 — and, its round farther off than that, 和到它吃单的那一场（23:35 开场）为止的场次."""
+        """Which rounds the stop holds: 全部场次 (every_round) — else 开场前 10 分钟以内的场次 and, its round farther off than that,
+        和到它吃单的那一场（23:35 开场）为止的场次."""
+        if self.every_round():
+            return "全部场次"
         now, minutes, far = self.ctl.now(), self.near_ms() // 60_000, self.far_ms()
         text = f"开场前 {minutes} 分钟以内的场次"
         if far - now > self.near_ms():
             text += f"、和到它吃单的那一场（{dt.datetime.fromtimestamp(far / 1000, core.BEIJING).strftime('%H:%M')} 开场）为止的场次"
         return text
+
+    def held_words(self) -> str:
+        """What the stop keeps off the book, as /preopen and the control page say it: 全部场次不挂 — or 开场前 10 分钟以内的场次不挂，更远的留着、
+        进到 10 分钟以内再撤."""
+        if self.every_round():
+            return f"{self.range_words()}不挂"
+        return f"{self.range_words()}不挂，更远的留着、进到 {self.near_ms() // 60_000} 分钟以内再撤"
 
     def took_words(self, hit: dict, now: int) -> str:
         """12:03:05 在 BTC 5 分钟 12:05 开场的那一场吃单 2 笔、共 150 份."""
@@ -6244,7 +6267,7 @@ class Watch:
         out: dict = {"on": True, "minutes": self.near_ms() // 60_000, "addresses": len(self.watched())}
         if self.hit is not None:
             out["stopped"] = {"at": int(self.hit["at"]), "address": str(self.hit.get("address") or ""), "words": self.took_words(self.hit, now),
-                              "since": self.since_words(self.hit, now), "range": self.range_words()}
+                              "since": self.since_words(self.hit, now), "range": self.range_words(), "held": self.held_words()}
         if why := self.trouble():
             out["trouble"] = why
         return out
@@ -6308,12 +6331,12 @@ class Watch:
             text += f"；⚠️ {why}"
         if self.hit is not None:
             text += (f"\n⛔ BTC 5 分钟现在停着：{self.hit.get('address')} {self.took_words(self.hit, now)}（{day_hms(int(self.hit['at']), now)} 看到，"
-                     f"已停 {span_words(max(0, now - int(self.hit['at'])) / 1000)}）；{self.range_words()}不挂，更远的留着、进到 {minutes} 分钟以内再撤；"
+                     f"已停 {span_words(max(0, now - int(self.hit['at'])) / 1000)}）；{self.held_words()}；"
                      f"{self.since_words(self.hit, now)}。恢复：{WATCH_RESUME}")
         elif watched:
-            text += f"；出现后停到手动恢复，撤开场前 {minutes} 分钟以内的场次"
+            text += "；出现后停到手动恢复，" + ("BTC 5 分钟的单全部撤掉" if self.every_round() else f"撤开场前 {minutes} 分钟以内的场次")
             if self.spared[0]:
-                text += (f"；临近的场次里没有你的单的时候（周末不挂、暂停、止损停着）它吃单 {self.spared[0]} 笔，没有因此停"
+                text += (f"；{'BTC 5 分钟没有你的单挂着' if self.every_round() else '临近的场次里没有你的单'}的时候（周末不挂、暂停、止损停着）它吃单 {self.spared[0]} 笔，没有因此停"
                          f"（最近一笔 {day_hms(self.spared[1], now)}）")
         return text + "\n"
 
