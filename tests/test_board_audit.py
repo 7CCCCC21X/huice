@@ -255,9 +255,12 @@ const contrastFn = `(sel, hover) => {
   await step('ui11timeout', async () => {  // why.json that never answers: cut off, said
     await page.route('**/why.json', () => {});
     await page.evaluate(() => { open.add('why#901'); whyErr = ''; whyData = null; loadWhy(true) });
-    await page.waitForFunction(() => /超过 8 秒没有响应/.test(whyErr) && !whyBusy, null, { timeout: 12000 });
+    // (the words are taken by the look that sees them: read after the route was lifted, a read of the page's own that got through in
+    // between had cleared them — once in a full run with four parts at a time, 01-01)
+    const seen = await page.waitForFunction(() => /超过 8 秒没有响应/.test(whyErr) && !whyBusy && whyErr, null, { timeout: 12000 });
+    const r = await seen.jsonValue();
     await page.unroute('**/why.json');
-    const r = await page.evaluate(() => whyErr); await page.evaluate(() => { open.delete('why#901'); render(last) }); return r;
+    await page.evaluate(() => { open.delete('why#901'); render(last) }); return r;
   });
 
   await quiet('ui08', async () => {  // a quote's time alone: moved in place; a figure: the card rebuilt; a sort list open: no redraw under it

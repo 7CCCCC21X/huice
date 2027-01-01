@@ -1254,6 +1254,10 @@ class PredictApi:
     #                        the pre-open mode's placements and re-reads, behind its account snapshot's pages
     leave = 0.0            # 1.154.21: ...and this many tokens more: the pre-open mode's snapshot on a borrowed key, behind what else is borrowed there
     relief: Any = None     # 1.154.45: the bot's own client's alone (ReadRelief) — another key for its reads while its own has no token for them
+    counts_refusals = True  # 1.155.60: a 429 answered to this client is noted against its key's pace (core.PredictPacer.note_429) — what the
+    #                        pre-open mode cuts its pace by (fast_watch: a fifth off its orders' pace until a restart; its order reads' own
+    #                        pace given up for an hour). False on a client whose refusals say nothing of that pace: the watched addresses'
+    #                        polls (preopen.Watch) — a read of another account's fills, refused, is no word on this key's orders
     AUTH_EDGE_S = 5        # a token with less than this to go is not used any more: the next request signs in first (usable)
     AUTH_FRESH_S = 300     # ...with less than this it is renewed beside the requests, which go on with it (fresh, ensure_auth)
     AUTH_AHEAD_S = 900     # ...and whoever keeps a client's sign-in (sign_ahead) has it renewed from this long before its end on
@@ -1405,7 +1409,8 @@ class PredictApi:
                 self.note_bucket(kind, until)  # (1.155.18, P1-01: shared where the cooldown is — safe_api, LentApi)
                 if http_status(error) == 429:
                     self.limited.append(time.monotonic())
-                    core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
+                    if self.counts_refusals:
+                        core.predict_pacer_for(self.api_key, method, path).note_429()  # the key's minute then (the bucket's the request was of), for /diag (1.154.5)
             raise
 
     async def authed(self, method: str, path: str, payload: dict | None = None, timeout: int = API_TIMEOUT, priority: bool = False) -> Any:
@@ -9975,7 +9980,7 @@ class LiveBot(core.Bot):
     LIVE_NOTE_TRIES = 3
     # 1.155.50 (the walkthrough of 1.155.49, 3): ...and the loss lines' stops and lifts, whose keys go on with a time or a card. After /pause,
     # with LIVE_NOTIFY off or no chat subscribed, the day's stop took every order off the book and nobody was told of it
-    LIVE_NOTE_MUST_AS = ("preopen:loss:", "preopen:card:")
+    LIVE_NOTE_MUST_AS = ("preopen:loss:", "preopen:card:", "preopen:watch:")  # (1.155.60: a watched address's stop, its lifting, its watch gone blind)
     # 1.155.50 (4): a notice Telegram did not take is kept — in the store: a restart has it — and sent once it answers again, each with the
     # time it was of. An outage lost them: three tries of a must-notice within some three seconds, one of any other. Not these: their
     # callers say them again by themselves for as long as they are so (live_note_given_back, or the next round's clock)
@@ -10353,6 +10358,9 @@ class LiveBot(core.Bot):
                 # 1.155.54: nor those on half their size since they came to it (PREOPEN_HALVE_MARKETS)
                 still = "今天仍按约一半份数挂" if not getattr(self.preopen, "withdrawing", lambda: "")() else "等预挂恢复以后，今天按约一半份数挂"
                 lifted += f"；开盘前预挂的 {'、'.join(names)} {still}（到了这张卡的当日止损线：把它的线改大就恢复原份数，不改的话北京时间 0 点恢复）"
+            if (why := str(getattr(getattr(self, "preopen", None), "watch_held", lambda: "")() or "")) and self.preopen_active():
+                # 1.155.60: nor BTC 5-minute's stop for a watched address (preopen.Watch) — its own button, or /preopen resume
+                lifted += f"；开盘前预挂的 BTC 5 分钟仍停着：{why}"
             unsaved = await self.preopen_pause_kept(mode, unsaved)  # (after the last write of this command: nothing is waited for before one)
             return "▶️ 真实交易已恢复：满足条件的建议会重新下单" + lifted + "。" + (f"\n{unsaved}" if unsaved else "")
         if action == "cancel":
@@ -10533,6 +10541,8 @@ class LiveBot(core.Bot):
                 block["card_halves"] = names  # 1.155.54: ...and those on half their size since (the same)
             if callable(day := getattr(self.preopen, "card_day", None)):
                 block["card_day"] = day()  # 1.155.25: each card's settled P&L today and its stop, for the table under every card's line
+            if state := getattr(getattr(self.preopen, "watch", None), "state", lambda: {})():
+                block["watch"] = state  # 1.155.60: 指定地址出现就停 — BTC 5-minute stopped by it, or what keeps it from watching (left out while off)
             held = self.__dict__["preopen_page_held"] = (self.preopen, now, block, stops)
         return dict(held[2])
 
@@ -11275,6 +11285,8 @@ class LiveBot(core.Bot):
             text = await self.live_action(action, [], now_ms)
         elif action in {"redeem", "check", "orders", "positions"}:
             text = await self.live_action(action, [], now_ms)
+        elif action == "watch_resume":  # 1.155.60: 恢复 BTC 5 分钟 — the stop a watched address tripped, lifted (preopen.Watch.resume)
+            text = self.preopen_watch_resume()
         else:
             return {"ok": False, "message": "未知操作"}
         message = text if isinstance(text, str) else text.text
@@ -11288,6 +11300,16 @@ class LiveBot(core.Bot):
         if action == "test":  # 1.155.10 (A §4 4c): the test's own verdict over its whole result (live_test_done)
             failed = failed or bool(getattr(self, "live_test_failed", False))
         return {"ok": not failed, "message": message}
+
+    def preopen_watch_resume(self) -> str:
+        """1.155.60: the owner's 恢复 BTC 5 分钟 — the pre-open mode's stop for a watched address lifted (Controller.watch_resume). Nothing to
+        lift is said, and is no failure."""
+        if self.config.safe:  # (as /preopen resume: cmd_preopen — the independent review, 01-01: the page's button asked nothing)
+            return "❌ 现在是安全模式，BTC 5 分钟恢复不了，之前的停也没有解除。变量改对、重新部署后再点恢复"
+        resume = getattr(self.preopen, "watch_resume", None)
+        if not callable(resume):
+            return "❌ 开盘前预挂现在没在运行，没有可以恢复的。"
+        return resume() or "BTC 5 分钟现在没有因为盯的地址停着，不用恢复。"
 
     async def rules_withdraw(self, why: str) -> str:
         """The rule taker's real orders asked to be withdrawn now (RuleTaker.withdraw_all, 1.154.26): the line for the reply, ""
@@ -13512,6 +13534,7 @@ class LiveBot(core.Bot):
 
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
+        watch = ""  # 1.155.60: /preopen resume lifts BTC 5-minute's stop for a watched address too — the reply's first line says so
         if action == "resume" and self.config.safe:
             return "❌ 现在是安全模式，预挂恢复不了，之前的暂停也没有解除。变量改对、重新部署后再发 /preopen resume"  # 1.155.44
         if action == "weekend" and len(req.args) > 2 and req.args[1].lower() in {"cards", "card", "卡"}:
@@ -13602,16 +13625,18 @@ class LiveBot(core.Bot):
         if action in {"pause", "resume"}:
             mode = self.preopen
             unsaved = self.preopen_pause_now(mode, action == "pause")  # (1.154.76: a write that fails holds back no withdrawal)
+            if action == "resume" and callable(lift := getattr(mode, "watch_resume", None)):
+                watch = lift()  # ("" when the card was not stopped by it)
             line = await mode.withdraw_all("管理员暂停开盘前模式") if action == "pause" else ""
             unsaved = await self.preopen_pause_kept(mode, unsaved)
             if unsaved or line:  # (1.155.55: with the status of the controller there is by now)
-                return "\n".join([*([unsaved] if unsaved else []), *([line] if line else []), await self.preopen_said()])
+                return "\n".join([*([watch] if watch else []), *([unsaved] if unsaved else []), *([line] if line else []), await self.preopen_said()])
             if self.preopen is None:  # 1.155.47: switched off (a command beside this one, the control page) while it withdrew or waited for its record
                 return "开盘前预挂模式已关闭"
         elif action and action not in {"status", "状态"}:
             return no_such_word("/preopen", action, "停止挂单并撤掉挂着的：/preopen pause（恢复：/preopen resume）\n开关：/preopen on｜/preopen off\n看状态：/preopen\n"
                                                     "其他：/preopen check｜probe｜weekend｜测速｜排队")
-        return await self.preopen_said() + self.preopen_share_line()
+        return (watch + "\n" if watch else "") + await self.preopen_said() + self.preopen_share_line()
 
     TELEGRAM_FIRST_S = 3.0  # 1.155.44: how long a start waits for Telegram's first word on the token before anything that trades is begun
     telegram_doubted = ""   # ...and why nothing is placed while a refused one is asked about again (telegram_doubt); "" otherwise
