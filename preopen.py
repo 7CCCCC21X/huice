@@ -7509,15 +7509,27 @@ class Controller:
     def watch_armed(self, now: int, starts: Iterable[int]) -> bool:
         """Whether a take by a watched address is one to stop the card for: an order of the card's rests, or is on its way to the book, in a
         round that starts within the minutes set (WATCH_ARM_MIN_MS at the least: with a minute set the next round is four away most of the
-        time) or in a round it took in (``starts``). With none — the weekend's pause, the mode paused or at a loss line, the card at its own —
-        the take touches nothing, and a stop only the owner lifts would outlast the pause for no reason."""
+        time) or in a round it took in (``starts``). On its way: queued, being placed, or withdrawn and about to be quoted again — a stop
+        just lifted, a pause just over: its rounds come back within a minute, and a take seen meanwhile is the one that would meet them.
+        With none — the weekend's pause, the mode paused or at a loss line, the card at its own — the take touches nothing, and a stop
+        only the owner lifts would outlast the pause for no reason."""
         rolling = self.watch.card()
         reach = max(self.watch.near_ms(), WATCH_ARM_MIN_MS)
-        slugs = {rolling.slug_of(start) for start in (*range(now - now % rolling.window_ms + rolling.window_ms, now + reach + 1, rolling.window_ms),
-                                                      *(s for s in starts if s > now))}
-        if any(p["phase"] == "active" and now < int(p["cancel_ms"]) for slug in slugs for p in self.ledger.window_rows(slug)):
+        slugs = {rolling.slug_of(start): start for start in (*range(now - now % rolling.window_ms + rolling.window_ms, now + reach + 1, rolling.window_ms),
+                                                             *(s for s in starts if s > now))}
+        if any(name.split("@")[0].split("#")[0] in slugs for name in (*self.placing, *self.queued, *self.parked)):  # (a level's name: its round's, '#<level>')
             return True
-        return any(name.split("@")[0].split("#")[0] in slugs for name in (*self.placing, *self.queued))  # (a level's name: its round's, '#<level>')
+        idle = bool(self.withdrawing())
+        cutoff = int(self.settings.timing(rolling.key).entry_cutoff) * 1000
+        for slug, start in slugs.items():
+            again = not idle and start - now >= cutoff and not self.card_stopped(rolling.key, start)  # the round is one quoted again
+            for p in self.ledger.window_rows(slug):
+                if p["phase"] == "active":
+                    if now < int(p["cancel_ms"]):
+                        return True
+                elif again and p.get("free") and (not p.get("accounted") or self.supersedable(p)):
+                    return True  # withdrawn through no failure of its own: quoted again once its last read is in (wanted_levels)
+        return False
 
     def watch_client(self) -> Any:
         """The client the watch asks on: its own (watch_api), unless the api was put in from outside (the tests): then that one."""
