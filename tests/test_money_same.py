@@ -72,6 +72,7 @@ I = {**rec(at(3, 10, 11, 50), 30, 0, ""), "accounted": False, "phase": "closing"
 J = {**rec(at(3, 10, 15), 0, 0, ""), "accounted": False, "phase": "active", "cancel_ms": at(3, 10, 15) - 3000, "expires": at(3, 10, 15) // 1000 - 1,  # resting, three hours ahead
      "orders": {side: {"id": side + "-j", "hash": "0x" + side, "state": "open", "filled": 0.0, "index_set": 1 + (side == "up")} for side in ("up", "down")}}
 ROWS = [A, B, C, D, E, F, G, H, I, J]
+OLD = {k: v for k, v in rec(at(3, 10, 8), 30, 0, "up", tag="-old").items() if k != "accounted_day"}  # settled before its day was kept: +15.90, of no day
 SETTLED = [A, B, C, D, E, F, G]
 
 
@@ -214,6 +215,22 @@ def the_ledger() -> None:
             del ledger.rows[slug]
         got = same("taken out by hand")
         assert got["total"]["settled"] == 5 and got["days"][TODAY]["settled"] == 2, got
+        # a record settled before its day was kept (no ``accounted_day``): in the lifetime on both pages' terms, and in no day's line
+        # (the independent review, 01-02: no suite walked it) — saved, and read back from the file
+        ledger.close()
+        other = str(pathlib.Path(tmp) / "b.sqlite3")
+        ledger = P.Ledger(other)
+        for r in ROWS:
+            ledger.save(copy.deepcopy(r))
+        got = same("a file of its own")
+        ledger.save(copy.deepcopy(OLD))
+        after = same("no day kept")
+        assert after["total"]["settled"] == 8 and near(after["total"]["pnl"], 30.7 + 15.9), after["total"]
+        assert after["days"] == got["days"], (after["days"], got["days"])
+        assert [day for day, held in ledger.settled_days.items() if OLD["slug"] in held] == [""], "filed among the settled, under no day"
+        ledger.close()
+        ledger = P.Ledger(other)
+        assert same("no day kept, read back") == after
         ledger.close()
     print("ledger ok")
 
@@ -297,6 +314,32 @@ def one_set(control: dict, journal: dict, running: bool) -> None:
     else:  # the mode not running: its gain is not in the stop's figure, and the page says so — and where it is counted
         assert live["preopen_pnl"] == 0.0 and round(live["day_pnl"], 2) == 4.0, live
         assert live["day_note"] == "预挂没在运行：它今天赚的 +$13.00 不算进这个数（止损线只计它的亏损；复盘页的“今天”算了它）", live["day_note"]
+
+
+async def the_old_record(tmp: str) -> None:
+    """A record settled before its day was kept, in the file: both pages count it in the lifetime, neither in a day."""
+    path = str(pathlib.Path(tmp) / "old.preopen.sqlite3")
+    ledger = P.Ledger(path)
+    for r in (*ROWS, OLD):
+        ledger.save(copy.deepcopy(r))
+    ledger.close()
+    bot = make_bot(PREOPEN_DB=path, WEB_CONTROL_KEY=KEY)
+    bot.market.now = NOW
+    try:
+        await bot.live_prepare()
+        trader(bot)
+        control, journal = pages(bot)
+        t = tiles(journal)
+        pre = next(p for p in control["money"]["parts"] if p["name"] == "预挂")
+        other = t["parts"]["预挂"]
+        assert (pre["settled"], round(pre["pnl"], 2)) == (other["total"]["settled"], round(other["total"]["pnl"], 2)) == (8, 46.6), (pre, other["total"])
+        assert (control["money"]["settled"], round(control["money"]["pnl"], 2)) == (t["total"]["settled"], t["total"]["pnl"]) == (16, 54.6), (control["money"], t["total"])
+        assert other["by"] == "accounted" and (other["today"]["settled"], round(other["today"]["pnl"], 2)) == (4, 13.0), other["today"]
+        assert (other["week"]["settled"], round(other["week"]["pnl"], 2)) == (6, 44.8) and round(control["live"]["day_pnl"], 2) == 4.0, (other["week"], control["live"])
+    finally:
+        bot.stopping.set()
+        bot.store.close()
+    print("old record ok")
 
 
 async def the_file(tmp: str) -> None:
@@ -700,6 +743,7 @@ async def run() -> None:
     the_ledger()
     with tempfile.TemporaryDirectory() as tmp:
         await the_file(tmp)
+        await the_old_record(tmp)
         await the_switch(tmp)
         bot, ctl = await the_mode(tmp)
         try:
