@@ -5853,8 +5853,13 @@ class Watch:
         if any(feed not in self.polled or self.over.get(feed) or self.owing.get(feed) for feed in feeds):
             return None
         start = max(int(hit.get("last") or hit.get("at") or 0), self.unsure, *(self.from_.get(feed, 0) for feed in feeds))
-        reach = min(self.polled[feed] for feed in feeds) - self.overlap_ms() if feeds else now
-        return start, max(start, reach)
+        return start, max(start, self.read_to(now))
+
+    def read_to(self, now: int) -> int:
+        """Up to when every list is read in full (quiet's ``to``, before it is held at the span's start): the start of its last answered
+        poll, less what a poll reads back (overlap_ms); now with nobody watched. Called with every list answered once."""
+        feeds = self.feeds(self.watched())
+        return min(self.polled[feed] for feed in feeds) - self.overlap_ms() if feeds else now
 
     def auto_resume(self, now: int) -> bool:
         """1.155.62 — PREOPEN_BTC5_WATCH_RESUME_MINUTES: the stop lifted by itself once every watched address is known to have taken nothing in
@@ -5894,10 +5899,13 @@ class Watch:
         text = f"它连续 {need // 60_000} 分钟没再在 BTC 5 分钟吃单就自动恢复"
         span = self.quiet(now)
         if self.dark(time.monotonic(), 10.0):
-            return text + "（现在查不到它的成交记录，查不到的这段时间不算数，查得到以后接着算）"
+            return text + "（现在查不到它的成交记录：查得到以前不会自动恢复，查得到以后把这段时间补读完再接着算）"
         if span is None:
             return text + "（它的成交记录现在没读全，读全以前不会自动恢复）"
-        due = span[0] + need + max(0, now - span[1])  # (as late as the reading is behind what is known: overlap_ms, and a poll)
+        # as late as the reading is behind the clock (overlap_ms, and a poll) — by where the lists are read to, not the span's end: in a
+        # stop's first seconds that is held at the take itself, and the time said was as many seconds early (the demo of 1.155.62: 23:58:41
+        # said five seconds after a take of 23:56:33, lifted 23:58:48)
+        due = span[0] + need + max(0, now - self.read_to(now))
         return text + (f"（最早约 {day_hms(due, now)}）" if due > now else "（已经安静够久，马上恢复）")
 
     def own(self) -> str:

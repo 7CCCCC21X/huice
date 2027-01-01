@@ -78,7 +78,7 @@ def the_setting() -> None:
     assert all(env(**W.ON, **{KEY: v}).watch_resume_minutes == int(v) for v in form["presets"])
     label, hint = next((lab, h) for k, lab, h in m.CONTROL_KEYS if k == KEY)
     assert label == "BTC 5 分钟：它多少分钟没再吃单就自动恢复"
-    for words in ("默认 0 = 不自动恢复，停到你点“恢复 BTC 5 分钟”", "停着时它每吃一笔都重新算", "成交记录查不到（Predict 出错、被限流）的那段时间不算数",
+    for words in ("默认 0 = 不自动恢复，停到你点“恢复 BTC 5 分钟”", "停着时它每吃一笔都重新算", "成交记录查不到（Predict 出错、被限流）的时候不会自动恢复，查得到以后先把那一段补读完再接着算（那一段里它没吃单，就算进安静的时间）",
                   "自动恢复以后它再吃单会再停，每次停、每次恢复都私聊通知", "建议把上面一项（停的时候撤开场前几分钟以内的场次）填小一些，例如 10",
                   "0～1440。改了马上生效：停着的时候改，已经安静够久的当场恢复"):
         assert words in hint, (words, hint)
@@ -101,10 +101,12 @@ async def lifted_after_the_quiet() -> None:
     assert [resting(ctl, k) for k in range(8)] == [0, 3, 3, 3, 3, 3, 3, 3]
     # what is known quiet: from the take, up to fifteen seconds before the last answered poll began
     assert w.quiet(clock.ms) == (t0 + 2 * S, t0 + 2 * S), "nothing read past the take yet"
+    # ...said on /preopen and on the page, with when it is due at the earliest (as late as the reading is behind: the fifteen seconds) —
+    # the same time in the stop's first seconds as a minute on (the span's end is held at the take till the lists are read past it)
+    due = "它连续 10 分钟没再在 BTC 5 分钟吃单就自动恢复（最早约 23:30:17）"
+    assert w.auto_words(clock.ms) == due, w.auto_words(clock.ms)
     await at(ctl, clock, t0 + 60 * S)
     assert w.quiet(clock.ms) == (t0 + 2 * S, t0 + 60 * S - OVERLAP)
-    # ...said on /preopen and on the page, with when it is due at the earliest (as late as the reading is behind: the fifteen seconds)
-    due = "它连续 10 分钟没再在 BTC 5 分钟吃单就自动恢复（最早约 23:30:17）"
     assert w.auto_words(clock.ms) == due == w.state()["stopped"]["auto"], w.auto_words(clock.ms)
     assert w.line().endswith(f"之后没有再看到它在 BTC 5 分钟吃单。{due}；手动恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume\n"), w.line()
     # the round that comes within the ten minutes goes meanwhile, as without the minutes
@@ -255,7 +257,7 @@ async def unanswered_is_not_quiet() -> None:
             assert w.hit is not None and w.quiet(clock.ms) == (t0 + 2 * S, t0 + 2 * S), (second, w.quiet(clock.ms))
         assert w.errors == {one(WHO): "HTTP 503: upstream"} and notes(ctl, "auto") == []
         w.answered[one(WHO)] -= 11  # (ten seconds and more without an answer: said)
-        assert w.auto_words(clock.ms) == "它连续 10 分钟没再在 BTC 5 分钟吃单就自动恢复（现在查不到它的成交记录，查不到的这段时间不算数，查得到以后接着算）"
+        assert w.auto_words(clock.ms) == "它连续 10 分钟没再在 BTC 5 分钟吃单就自动恢复（现在查不到它的成交记录：查得到以前不会自动恢复，查得到以后把这段时间补读完再接着算）"
         assert w.auto_words(clock.ms) in w.line() and w.state()["stopped"]["auto"] == w.auto_words(clock.ms)
         feed.down = None
         await at(ctl, clock, t0 + 901 * S)  # answered again: all of it read, from the last answered poll on (less the overlap: never before it was watched)
