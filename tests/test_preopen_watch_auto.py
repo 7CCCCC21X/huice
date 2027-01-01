@@ -10,6 +10,7 @@ The addresses here are made up (nobody's): no account of the owner's, nor one th
 Run: python tests/test_preopen_watch_auto.py
 """
 import asyncio
+import dataclasses
 import json
 import os
 import pathlib
@@ -127,7 +128,9 @@ async def lifted_after_the_quiet() -> None:
         f"（“它多少分钟没再吃单就自动恢复”设的是 10 分钟）。这次是 23:20:05 停的，停了 10 分 13 秒。{AGAIN}。它再在 BTC 5 分钟吃单，会再停")), ctl.told[-1]
     assert not ctl.watch_stops("BTC-5M", START + 300 * S) and ctl.watch_held() == "" and w.mark() == (True, 0) and "stopped" not in w.state()
     # kept: the stop gone, each address's time at the second after the last take seen — not at the lift, as the owner's own resume puts it
-    assert ctl.ledger.kept(p.WATCH_KEY) == {"hit": None, "since": {WHO: t0 + 3 * S}, "lags": [2500]} and w.floor == {WHO: t0 + 3 * S}
+    # ...and when it was lifted: what is read of before that moment from now on undoes it (taken_before_the_lift_listed_after)
+    assert ctl.ledger.kept(p.WATCH_KEY) == {"hit": None, "since": {WHO: t0 + 3 * S}, "lags": [2500], "lift": t0 + 618 * S} and w.floor == {WHO: t0 + 3 * S}
+    assert w.lift_at == t0 + 618 * S
     assert "；出现后停到它连续 10 分钟没再在 BTC 5 分钟吃单（那时自动恢复）或手动恢复，撤开场前 10 分钟以内的场次" in w.line(), w.line()
     # the rounds withdrawn are quoted again: the one still three minutes and more from its start (the first has begun)
     assert len(api.sent) == sent, "the lift itself sends nothing"
@@ -489,6 +492,246 @@ async def new_protocol_unjudged() -> None:
     await W.finish(ctl)
 
 
+async def outlasted(db: str = "", **env):
+    """A stop that outlasted every round quoted when it began: one round resting, every round withdrawn (the reach as it comes, 全部撤掉),
+    the rounds Predict lists meanwhile not quoted — no record of the card's is left to come back. Two seconds before it lifts by itself."""
+    ctl, api, clock, feed = await W.book(rounds=1, db=db, **{**W.ON, KEY: "10", **env})
+    w, t0 = ctl.watch, clock.ms
+    feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows the address)
+    await step(ctl)
+    feed.add(WHO, slug(0), t0 + 2 * S)
+    await at(ctl, clock, t0 + 5 * S)
+    assert w.hit is not None and w.every_round()
+    for _ in range(3):
+        ctl.check_watch(clock.ms)
+        await W.aside(ctl)
+    assert resting(ctl, 0) == 0
+    for k in range(1, 6):
+        api.markets[str(300 + k)] = TP.market(at=START + k * 300 * S, mid=300 + k, minutes=5)
+    clock.ms = t0 + 300 * S
+    assert await place(ctl) == 0, "stopped: none of the rounds listed meanwhile is quoted"
+    for second in (300, 616, 617):
+        await at(ctl, clock, t0 + second * S)
+        assert w.hit is not None, second
+    return ctl, api, clock, feed, t0
+
+
+async def taken_before_the_lift_listed_after() -> None:
+    """The independent review, 01-02 (reproduced on this tree): a take of six seconds before the lift, listed by Predict a second after it
+    and read before the discovery's next pass, with no record of the card's left to come back — the stop had outlasted every round
+    quoted when it began. Nothing rested, nothing was queued, nothing was "about to be quoted again" by any record: passed by for good,
+    and the discovery quoted the rounds at once. Now: for a minute from a lift by itself any take, and for ten minutes one that executed
+    before it, stops the card again wherever a round it reaches is about to be quoted (Controller.watch_coming)."""
+    ctl, api, clock, feed, t0 = await outlasted()
+    w = ctl.watch
+    feed.add(WHO, slug(2), t0 + 612 * S, listed=t0 + 619 * S)
+    await at(ctl, clock, t0 + 618 * S)
+    assert w.hit is None and w.lift_at == t0 + 618 * S == ctl.ledger.kept(p.WATCH_KEY)["lift"]
+    assert not ctl.watch_armed(clock.ms, {START + 600 * S}), "no record of the card's rests or is on its way: the old rule passed such a take by"
+    assert ctl.watch_coming(clock.ms, ()) and ctl.watch_starts()[0] == START + 300 * S, "the rounds it will quote at its next pass"
+    await at(ctl, clock, t0 + 619 * S)
+    assert w.hit is not None and (w.hit["executed"], w.hit["at"]) == (t0 + 612 * S, t0 + 619 * S) and w.spared == [0, 0], (w.hit, w.spared)
+    assert w.lift_at == 0 and "lift" not in ctl.ledger.kept(p.WATCH_KEY) and len(notes(ctl, "stop")) == 2, "the lift is history"
+    assert await place(ctl) == 0 and [resting(ctl, k) for k in range(6)] == [0] * 6, "stopped again: nothing is quoted"
+    await W.finish(ctl)
+    # ...one it took after the lift, within the minute — the rounds are on their way back, none of them with a record yet
+    ctl, api, clock, feed, t0 = await outlasted()
+    w = ctl.watch
+    await at(ctl, clock, t0 + 618 * S)
+    assert w.hit is None
+    feed.add(WHO, slug(3), t0 + 650 * S, listed=t0 + 652 * S)
+    await at(ctl, clock, t0 + 652 * S)
+    assert w.hit is not None and w.hit["executed"] == t0 + 650 * S and w.spared == [0, 0]
+    await W.finish(ctl)
+    # ...a minute on: as it ever was — nothing of the card's near, no stop for it (the discovery has long quoted them by then: a pass
+    # every few seconds — here it made none)
+    ctl, api, clock, feed, t0 = await outlasted()
+    w = ctl.watch
+    await at(ctl, clock, t0 + 618 * S)
+    late = t0 + 618 * S + p.WATCH_LIFT_ARM_MS + S
+    feed.add(WHO, slug(3), late, listed=late + 2 * S)
+    await at(ctl, clock, late + 2 * S)
+    assert w.hit is None and w.spared == [1, late] and w.lift_at == t0 + 618 * S, (w.hit, w.spared)
+    await W.finish(ctl)
+    # ...but one of before the lift, whenever it is read (here by the read of what is older than a poll's own span, 83 s after it executed)
+    ctl, api, clock, feed, t0 = await outlasted()
+    w = ctl.watch
+    await at(ctl, clock, t0 + 618 * S)
+    feed.add(WHO, slug(4), t0 + 617 * S, listed=t0 + 700 * S)
+    await at(ctl, clock, t0 + 699 * S)
+    assert w.hit is None
+    w.deep_at.pop(one(WHO), None)
+    await at(ctl, clock, t0 + 700 * S)
+    assert w.hit is not None and (w.hit["executed"], w.hit["at"]) == (t0 + 617 * S, t0 + 700 * S), w.hit
+    await W.finish(ctl)
+    # ...ten minutes on the lift's moment is let go: nothing of before it is read any more
+    ctl, api, clock, feed, t0 = await outlasted()
+    w = ctl.watch
+    await at(ctl, clock, t0 + 618 * S)
+    far = t0 + 618 * S + p.WATCH_LIFT_KEEP_MS + S
+    feed.add(WHO, slug(3), far, listed=far + 2 * S)
+    await at(ctl, clock, far + 2 * S)
+    assert w.hit is None and w.spared == [1, far] and w.lift_at == 0 and "lift" not in ctl.ledger.kept(p.WATCH_KEY)
+    await W.finish(ctl)
+    # a controller made anew in the seconds after the lift (a setting saved, a redeploy): it reads the same lists — and knows of the lift
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(pathlib.Path(folder, "bot.sqlite3"))
+        ctl, api, clock, feed, t0 = await outlasted(db=db)
+        feed.add(WHO, slug(2), t0 + 612 * S, listed=t0 + 621 * S)
+        await at(ctl, clock, t0 + 618 * S)
+        assert ctl.watch.hit is None
+        await W.finish(ctl)
+        again, clock2 = W.restarted(db, t0 + 620 * S, api, feed, **{**W.ON, KEY: "10"})
+        w = again.watch
+        assert w.hit is None and w.lift_at == t0 + 618 * S
+        await at(again, clock2, t0 + 620 * S)
+        assert w.hit is None and not again.watch_armed(clock2.ms, {START + 600 * S})
+        await at(again, clock2, t0 + 621 * S)
+        assert w.hit is not None and w.hit["executed"] == t0 + 612 * S and len(notes(again, "stop")) == 1
+        await W.finish(again)
+    # with the switch's minutes never set nothing of this is there: a take with nothing near is passed by, as on the live bot
+    ctl, api, clock, feed = await W.book(rounds=0, **W.ON)
+    w, t0 = ctl.watch, clock.ms
+    await step(ctl)
+    assert ctl.watch_coming(clock.ms, ()), "rounds it would quote once Predict lists them — and no lift by itself behind it: not asked"
+    feed.add(WHO, slug(3), t0 + 2 * S, listed=t0 + 4 * S)
+    await at(ctl, clock, t0 + 4 * S)
+    assert w.hit is None and w.spared == [1, t0 + 2 * S] and w.lift_at == 0 and set(ctl.ledger.kept(p.WATCH_KEY)) == {"hit", "since", "lags"}
+    await W.finish(ctl)
+
+
+async def what_comes_back() -> None:
+    """The lift's notice says what comes back as things are at that moment (the independent review, 01-02: 按设置重新挂 was said with the
+    whole mode paused — nothing was quoted). And where nothing is about to be quoted, a take just after the lift touches nothing."""
+    tail = "到那时它再在 BTC 5 分钟吃单，会再停"
+    # the mode paused by the owner
+    ctl, api, clock, feed, t0 = await stopped()
+    w = ctl.watch
+    ctl.manual_pause = True
+    await ctl.cancel_many(ctl.due(clock.ms), "管理员暂停开盘前模式", free=True, patient=False)
+    for second in (300, 617, 618):
+        await at(ctl, clock, t0 + second * S)
+    assert w.hit is None and len(notes(ctl, "auto")) == 1
+    assert notes(ctl, "auto")[0].endswith(f"停了 10 分 13 秒。不过 BTC 5 分钟现在不挂：本模式已手动暂停（/preopen resume 恢复）。这一条解除以后才按设置重新挂；{tail}"), notes(ctl, "auto")[0]
+    assert "重新挂上" not in notes(ctl, "auto")[0] and [resting(ctl, k) for k in range(8)] == [0] * 8
+    assert not ctl.watch_coming(clock.ms, ())
+    feed.add(WHO, slug(3), t0 + 640 * S, listed=t0 + 643 * S)
+    await at(ctl, clock, t0 + 643 * S)
+    assert w.hit is None and w.spared == [1, t0 + 640 * S], "paused: a take touches nothing — no stop to outlast the pause"
+    await W.finish(ctl)
+    # no round of the card looked for (the weekend's pause, the hours switched off)
+    ctl, api, clock, feed, t0 = await stopped()
+    w = ctl.watch
+    ctl.settings = dataclasses.replace(ctl.settings, off_hours=((0, 1440),))
+    assert ctl.watch_starts() == [] and not ctl.watch_coming(clock.ms, ())
+    for second in (617, 618):
+        await at(ctl, clock, t0 + second * S)
+    assert w.hit is None and notes(ctl, "auto")[0].endswith(
+        f"不过 BTC 5 分钟眼下没有要挂的场次（周末不挂、指定时间段不挂这些照旧），到有场次要挂的时候按设置挂；{tail}"), notes(ctl, "auto")[0]
+    await W.finish(ctl)
+    # the card at its own loss line for the day
+    ctl, api, clock, feed, t0 = await stopped()
+    w = ctl.watch
+    ctl.card_stops["BTC-5M"] = {"line": 500.0}
+    ctl.card_stop_until["BTC-5M"] = START + 86_400 * S
+    assert ctl.card_stopped("BTC-5M", ctl.watch_starts()[0]) and "不再挂这张卡" in ctl.card_stop_text("BTC-5M")
+    for second in (617, 618):
+        await at(ctl, clock, t0 + second * S)
+    assert w.hit is None and notes(ctl, "auto")[0].endswith(
+        f"不过 {ctl.card_stop_text('BTC-5M')}；明天开场的场次按设置挂。它再在 BTC 5 分钟吃单，会再停"), notes(ctl, "auto")[0]
+    assert not ctl.watch_coming(clock.ms, ())
+    await W.finish(ctl)
+    # ...and as things mostly are: the rounds withdrawn come back (lifted_after_the_quiet has the words whole)
+    ctl, api, clock, feed, t0 = await stopped()
+    for second in (617, 618):
+        await at(ctl, clock, t0 + second * S)
+    assert notes(ctl, "auto")[0].endswith(f"。{AGAIN}。它再在 BTC 5 分钟吃单，会再停") and ctl.watch_coming(clock.ms, ())
+    await W.finish(ctl)
+
+
+async def owed_and_let_go() -> None:
+    """What a lift by itself leaves owed — its notice, when no chat took it — is kept with the ledger: the controller after this one says
+    it. Let go, and out of what is kept, once it is no longer to be told."""
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(pathlib.Path(folder, "bot.sqlite3"))
+        ctl, api, clock, feed, t0 = await stopped(db=db)
+        ctl.owner.live_notify = lambda text, key="", **kw: False
+        for second in (617, 618):
+            await at(ctl, clock, t0 + second * S)
+        owed = ctl.watch.lifted
+        assert ctl.watch.hit is None and owed is not None and ctl.ledger.kept(p.WATCH_KEY)["lifted"] == list(owed)
+        await W.finish(ctl)
+        again, clock2 = W.restarted(db, t0 + 630 * S, api, feed, **AUTO)
+        w = again.watch
+        assert w.hit is None and w.lifted == owed and again.told == []
+        await at(again, clock2, t0 + 630 * S)
+        assert again.told == [], "in its turn: thirty seconds from the start"
+        w.tell_tried -= p.WATCH_TELL_AGAIN_S
+        await at(again, clock2, t0 + 631 * S)
+        assert again.told == [(owed[1], owed[0])] and w.lifted is None and "lifted" not in again.ledger.kept(p.WATCH_KEY)
+        await W.finish(again)
+    # the card no longer among those quoted while the notice waits: nothing is said of it later
+    ctl, api, clock, feed, t0 = await stopped()
+    w = ctl.watch
+    ctl.owner.live_notify = lambda text, key="", **kw: False
+    for second in (617, 618):
+        await at(ctl, clock, t0 + second * S)
+    assert w.lifted is not None and "lifted" in ctl.ledger.kept(p.WATCH_KEY)
+    ctl.settings = dataclasses.replace(ctl.settings, markets=tuple(k for k in ctl.settings.markets if k != "BTC-5M"))
+    assert not w.quoted()
+    ctl.owner.live_notify = lambda text, key="", **kw: ctl.told.append((key, text)) or True
+    w.tell_tried -= p.WATCH_TELL_AGAIN_S
+    await at(ctl, clock, t0 + 619 * S)
+    assert w.lifted is None and "lifted" not in ctl.ledger.kept(p.WATCH_KEY) and notes(ctl, "auto") == []
+    await W.finish(ctl)
+
+
+async def never_judged_is_not_quiet() -> None:
+    """What was never judged is not known quiet (the independent review, 01-02): a new-protocol match still waiting for its market when
+    its list is let go, and what a read of the older matches left unread (more than six pages of them)."""
+    ctl, api, clock, feed = await W.book(rounds=8, **AUTO, PREOPEN_PREDICT_PROTOCOL="on")
+    w = ctl.watch
+    if not ctl.v2_reads():
+        ctl.v2_reads = lambda: True
+    t0 = clock.ms
+    await step(ctl)
+    feed.add(WHO, slug(0), t0 + 2 * S)
+    await at(ctl, clock, t0 + 5 * S)
+    assert w.hit is not None
+    feed.markets["777"] = m.RemoteError("HTTP 500: x")  # a market that cannot be looked up
+    feed.add_new(WHO, "777", t0 + 300 * S)
+    await at(ctl, clock, t0 + 302 * S)
+    assert len(w.owing[new(WHO)]) == 1 and w.quiet(clock.ms) is None and w.unsure == 0
+    ctl.v2_reads = lambda: False  # the new protocol's reads switched off: its list is no longer asked for
+    await at(ctl, clock, t0 + 303 * S)
+    assert set(w.began) == {one(WHO)} and new(WHO) not in w.owing and w.unsure == t0 + 300 * S, (w.began, w.unsure)
+    assert w.quiet(clock.ms)[0] == t0 + 300 * S, w.quiet(clock.ms)
+    for second in (617, 618, 619, 914, 915):  # (without it: lifted at 618 — the match was forgotten with its list)
+        await at(ctl, clock, t0 + second * S)
+        assert w.hit is not None, second
+    await at(ctl, clock, t0 + 916 * S)
+    assert w.hit is None
+    await W.finish(ctl)
+    # the read of what is older than a poll's own span, cut short
+    ctl, api, clock, feed, t0 = await stopped()
+    w = ctl.watch
+    per = p.WATCH_PAGE * p.WATCH_PAGES
+    await at(ctl, clock, t0 + 200 * S)
+    for _ in range(per + 50):
+        feed.add(WHO, "another-market", t0 + 150 * S, listed=t0 + 201 * S)
+    w.deep_at.pop(one(WHO), None)
+    asked = len(feed.asked)
+    await at(ctl, clock, t0 + 201 * S)
+    assert len(feed.queries(asked, older=True)) == p.WATCH_PAGES and not w.over, "six pages of the older ones, and more left"
+    assert w.unsure == t0 + 185 * S and w.quiet(clock.ms) == (t0 + 185 * S, t0 + 185 * S), (w.unsure, w.quiet(clock.ms))
+    # (those it did read were seen 50 s after they executed: every poll reads two minutes back from now on — the next one's own span
+    # holds them all, and says so itself: left_unread_is_not_quiet)
+    assert w.overlap_ms() == p.WATCH_OVERLAP_MAX_MS
+    await at(ctl, clock, t0 + 202 * S)
+    assert w.over == {one(WHO): per} and w.unsure == t0 + 202 * S and w.hit is not None, (w.over, w.unsure)
+    await W.finish(ctl)
+
+
 async def the_bot() -> None:
     """The bot: the setting saved on the page is taken over at once with the mode as it is; /preopen and /live resume say what lifts the
     stop; the page's copy carries it."""
@@ -602,7 +845,8 @@ async def the_page() -> None:
 async def main() -> None:
     the_setting()
     for case in (lifted_after_the_quiet, back_before_requoted, each_take_begins_it_anew, unset_it_is_the_owners, unanswered_is_not_quiet, left_unread_is_not_quiet,
-                 across_a_new_start, every_address, told_till_a_chat_takes_it, new_protocol_unjudged, the_bot, the_page):
+                 across_a_new_start, every_address, told_till_a_chat_takes_it, new_protocol_unjudged, taken_before_the_lift_listed_after, what_comes_back,
+                 owed_and_let_go, never_judged_is_not_quiet, the_bot, the_page):
         await case()
     print("PREOPEN_WATCH_AUTO_OK")
 
