@@ -398,6 +398,14 @@ class Ledger:
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
         self.unsure: dict[str, dict] = {}  # the records with an order sent whose fills were not known for certain when last saved
         self.filled: dict[str, dict] = {}  # the records an order of which had filled something when last saved, or has since (note_filled)
+        # 1.155.62 — the settled ones (settled_pnl: accounted with a fill, the review's 已结算) as last saved, for the control page's bar and the
+        # review page's tiles (money): a sum over every record that ever filled took 0.29 s of the event loop with 70,000 of them, and the
+        # control page asks every five seconds. By the day each was accounted on: that day -> record -> its P&L...
+        self.settled_days: dict[str, dict[str, float]] = {}
+        self.settled_day: dict[str, str] = {}  # ...record -> the day it is filed under there...
+        self.day_marks: dict[str, int] = {}  # ...day -> how often a record was filed under it, filed anew or taken out...
+        self.day_lines: dict[str, tuple[int, dict]] = {}  # ...and day -> (that count, its line: day_line) as last worked out (money)...
+        self.day_sums: dict[str, tuple[int, float]] = {}  # ...and (that count, its records' P&L together): the total is the days' sums
         # 1.155.58 — the review's sums (Sheet): the eight hours a window starts in (start_ms // SHIFT_MS) -> how often a record of theirs came, went
         # or was saved; and the sums made of them, each with that count as they were made
         self.touched: dict[int, int] = {}
@@ -532,6 +540,23 @@ class Ledger:
                 held[slug] = row
             else:
                 held.pop(slug, None)
+        self.file_settled(slug, settled_pnl(row), str(row.get("accounted_day") or ""))
+
+    def file_settled(self, slug: str, pnl: float | None, day: str = "") -> None:
+        """1.155.62: a record among the settled ones (settled_days) as it stands now — ``pnl`` its P&L, None where it is not one (not
+        accounted, no fill; or gone: unindex) — under the day it was accounted on. Its day's line is worked out anew (day_marks)."""
+        was = self.settled_day.pop(slug, None)
+        if was is not None:
+            held = self.settled_days.get(was)
+            if held is not None:
+                held.pop(slug, None)
+                if not held:
+                    del self.settled_days[was]
+            self.day_marks[was] = self.day_marks.get(was, 0) + 1
+        if pnl is not None:
+            self.settled_days.setdefault(day, {})[slug] = pnl
+            self.settled_day[slug] = day
+            self.day_marks[day] = self.day_marks.get(day, 0) + 1
 
     def note_filled(self, row: dict) -> None:
         """A fill just written onto an order of ``row``, before the record is saved (Controller.apply_fill): among the filled
@@ -592,6 +617,7 @@ class Ledger:
         self.unsure.pop(slug, None)
         self.filled.pop(slug, None)
         self.struck.pop(slug, None)
+        self.file_settled(slug, None)
         self.untry(slug)
         self.unmark(slug)
         if was := self.scored_day.pop(slug, ""):
@@ -659,6 +685,7 @@ class Ledger:
         self.ids, self.hashes, self.marks, self.windows = {}, {}, {}, {}
         self.markets, self.tokens, self.market_name, self.token_name = {}, {}, {}, {}
         self.unsure, self.filled = {}, {}
+        self.settled_days, self.settled_day, self.day_marks, self.day_lines, self.day_sums = {}, {}, {}, {}, {}
         self.shifts = {}
         for slug, row in self.rows.items():
             self.index(slug, row)
@@ -759,6 +786,31 @@ class Ledger:
             for d, x in late_entries(p):
                 if d == day:
                     out[key] = out.get(key, 0.0) + x
+        return out
+
+    def money(self, days: Iterable[str] = ()) -> dict:
+        """1.155.62 (the owner, 01-02, of the control page's and the review page's figures: "改成一致") — money_lines of the records without
+        a walk of them: ``total``, the settled records' count and P&L off settled_days (each day's sum kept while none of its records is
+        filed anew — day_marks: some tens of microseconds for 70,000 records where the walk took 0.29 s, and the control page asks
+        every five seconds), and for each of ``days`` its line (day_line over the day's own records, kept likewise) with the day's
+        stop's own P&L (day_pnl: term for term), so that the review page's 今天 is the control page's 今日."""
+        if not self.in_step():
+            self.reindex()
+        total = 0.0
+        for day, held in self.settled_days.items():
+            mark = self.day_marks.get(day, 0)
+            had = self.day_sums.get(day)
+            if had is None or had[0] != mark:
+                had = self.day_sums[day] = (mark, sum(held.values()))
+            total += had[1]
+        out: dict = {"total": {"settled": len(self.settled_day), "pnl": total}, "days": {}}
+        for day in map(str, days):
+            mark = self.day_marks.get(day, 0)
+            kept = self.day_lines.get(day)
+            if kept is None or kept[0] != mark:
+                rows = [row for slug in self.settled_days.get(day, ()) if (row := self.rows.get(slug)) is not None]
+                kept = self.day_lines[day] = (mark, day_line(rows))
+            out["days"][day] = {**kept[1], "pnl": self.day_pnl(day)}
         return out
 
     def day_rebate(self, day: str) -> float:
@@ -2969,6 +3021,68 @@ def file_day_pnl(rows: Iterable[dict], day: str) -> float:
             total += float(p.get("pnl") or 0) - sum(x for _, x in late)
         total += sum(x for d, x in late if d == day)
     return total
+
+
+def settled_pnl(row: dict) -> float | None:
+    """1.155.62: a record's P&L where the review counts it settled — accounted, a fill on either side (quote_made's ``settled``) — and
+    None where it does not: what the ledger files it by (Ledger.file_settled) and money_lines counts."""
+    if not row.get("accounted"):
+        return None
+    orders = row.get("orders") or {}
+    try:
+        if float((orders.get("up") or {}).get("filled") or 0) + float((orders.get("down") or {}).get("filled") or 0) <= 0:
+            return None
+        return float(row.get("pnl") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return None  # (a figure that is no number: not among them — the review itself stumbles on it, and says so)
+
+
+def day_line(rows: Iterable[dict]) -> dict:
+    """1.155.62: settled records accounted on one Beijing day as a line of the review page's tiles: how many, won, lost or even by the
+    sign of what each gave its own day — its P&L less what was learned of it on later days (late_entries: those count on theirs) —
+    and their maker rebate (pair_rebate). ``pnl`` is left 0.0 for the day's own figure, which has other days' records' late changes
+    in it (Ledger.day_pnl, file_day_pnl)."""
+    line = {"settled": 0, "wins": 0, "losses": 0, "ties": 0, "pnl": 0.0, "rebate": 0.0}
+    for p in rows:
+        x = float(p.get("pnl") or 0) - (sum(x for _, x in late_entries(p)) if p.get("late") else 0.0)
+        line["settled"] += 1
+        line["wins"] += x > 1e-9
+        line["losses"] += x < -1e-9
+        line["ties"] += abs(x) <= 1e-9
+        line["rebate"] += pair_rebate(p)
+    return line
+
+
+def money_lines(rows: Iterable[dict], days: Iterable[str] = ()) -> dict:
+    """1.155.62 (the owner, 01-02, of the control page's and the review page's figures: "改成一致") — records' settled money by the day it
+    came in, for the review page's tiles and the control page's bar (core.Bot.real_more, LiveBot.control_money): the file's records
+    while no controller holds them (LiveBot.preopen_money; a running one's ledger keeps the same without the walk: Ledger.money).
+    ``total``: the settled records (settled_pnl: accounted with a fill — the review's 已结算), how many and their P&L — review's 全部
+    line has the same two. ``days``: for each of those Beijing days a line (day_line) of the records accounted on it
+    (accounted_day: the day's stop counts by it — the control page's 今日), not of its windows' (review's daily: a window of 23:55
+    settled after midnight is yesterday's there), with the day's P&L on file_day_pnl's terms, in its order: a change learned on a
+    later day on that day and off the record's own."""
+    of_day: dict[str, list] = {str(day): [] for day in days}
+    pnl_of = dict.fromkeys(of_day, 0.0)
+    settled, total = 0, 0.0
+    for p in rows:
+        day = p.get("accounted_day")
+        if p.get("late"):
+            late = late_entries(p)
+            if day in pnl_of:
+                pnl_of[day] += float(p.get("pnl") or 0) - sum(x for _, x in late)
+            for d in {d for d, _ in late if d in pnl_of}:
+                pnl_of[d] += sum(x for e, x in late if e == d)
+        elif day in pnl_of:
+            pnl_of[day] += float(p.get("pnl") or 0)
+        x = settled_pnl(p)
+        if x is None:
+            continue
+        settled += 1
+        total += x
+        if day in of_day:
+            of_day[day].append(p)
+    return {"total": {"settled": settled, "pnl": total}, "days": {day: {**day_line(held), "pnl": pnl_of[day]} for day, held in of_day.items()}}
 
 
 def late_entries(row: dict) -> list[tuple[str, float]]:

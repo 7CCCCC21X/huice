@@ -455,7 +455,7 @@ class RealTrader(Case):
 
     async def test_what_of_the_modes_day_is_left_out(self):
         bot = await sw.ready(PREOPEN_15M="off")
-        for day, want in ((1163.40, "预挂没在运行：它今天赚的 +$1,163.40 不算进这个数（止损线只计它的亏损）"), (-12.0, ""), (0.0, ""), (None, "")):
+        for day, want in ((1163.40, "预挂没在运行：它今天赚的 +$1,163.40 不算进这个数（止损线只计它的亏损；复盘页的“今天”算了它）"), (-12.0, ""), (0.0, ""), (None, "")):
             bot.preopen_file_day = lambda day=day: day
             self.assertEqual(bot.preopen_day_note(), want)
         bot.preopen_file_day = lambda: 1163.40
@@ -473,7 +473,7 @@ class RealTrader(Case):
         bot, ctl, _ = await self.with_preopen()
         bot.preopen_file_day = lambda: 7.0  # (never the file while the mode's own records are here)
         ctl.daily_pnl = lambda: 25.0
-        note = "预挂没在运行：它今天赚的 +$25.00 不算进这个数（止损线只计它的亏损）"
+        note = "预挂没在运行：它今天赚的 +$25.00 不算进这个数（止损线只计它的亏损；复盘页的“今天”算了它）"
         self.assertEqual((bot.preopen_day_note(), bot.preopen_pnl()), ("", 25.0))
         ctl.winding = "关闭中"
         self.assertEqual((bot.preopen_day_note(), bot.preopen_pnl()), (note, 0.0))

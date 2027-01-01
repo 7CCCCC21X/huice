@@ -68,12 +68,14 @@ assert R.money(-2.0) == "−$2.00", "the module's money() formatter is still its
 
 # --- Bot.real_more: the pre-open mode's quotes (preopen.review: its days are its windows') and the rule taker's ----------------------
 def prec(start, up, down, result, price=0.47, size=100, key="ETH-5M", stem="eth", accounted=True):
-    """A pre-open record (test_audit_review4's rec): a window's two sides at ``price``, ``up`` / ``down`` shares filled."""
+    """A pre-open record (test_audit_review4's rec): a window's two sides at ``price``, ``up`` / ``down`` shares filled. Accounted on its
+    window's own day, as a window well inside a day is (1.155.62: the live bot's tiles count by that day — tests/test_money_same.py)."""
     pay = P.RESULT_PAY[result] if result else None
     orders = {side: {"state": "final", "filled": float(f), "index_set": 1 + (side == "up")} for side, f in (("up", up), ("down", down))}
     return {"key": key, "slug": f"{stem}-updown-5m-{start // 1000}", "name": f"{stem.upper()} 5分涨跌 x", "price": str(price), "shares": str(size),
             "start_ms": start, "created_ms": start - 3_600_000, "phase": "closed", "accounted": accounted, "result": result or "",
-            "pnl": round((pay - price) * up + ((1 - pay) - price) * down, 6) if accounted else 0, "attempt": 0, "orders": orders}
+            "pnl": round((pay - price) * up + ((1 - pay) - price) * down, 6) if accounted else 0, "attempt": 0, "orders": orders,
+            **({"accounted_day": m.beijing_day(start / 1000)} if accounted else {})}
 
 
 rows = [prec(bj(12, 2, 9), 20, 0, "down"),          # today: −9.40
@@ -104,6 +106,7 @@ lstore = m.Store(":memory:")
 lbot = L.LiveBot(m.Config.from_env(live_env), lstore, Clock(NOW), None)
 lbot.rules_records = lambda: recs
 assert lbot.rules_money(NOW) == money
+lbot.preopen_file_rows = lambda: rows  # (1.155.62: the mode's records — its days in the tiles are read off them, by the day accounted)
 
 
 def sim(store, tid, opened, payout=None, real=False, status="settled", shares=100.0, price=0.47, maker=False):

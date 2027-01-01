@@ -3462,6 +3462,7 @@ class LiveBot(core.Bot):
         self.preopen = None  # the pre-open quoting mode's controller while it runs (preopen_apply: PREOPEN_15M, on the page or in the environment)
         self.preopen_task: asyncio.Task | None = None
         self.preopen_day_read: tuple | None = None  # (ledger file, Beijing day, its accounted P&L, valid until): read while no controller holds it (preopen_file_day)
+        self.preopen_money_read: tuple | None = None  # 1.155.62: (ledger file, Beijing day, its settled money, valid until): the same, for the pages (preopen_money)
         self.preopen_tidied = -1e9  # monotonic time of the last archive pass over the ledger file while the mode is off (preopen_tidy)
         self.preopen_share: Any = None  # the archive's share of the review's figures, kept from call to call (preopen.ArchiveShare; preopen_review)
         self.preopen_share_task: asyncio.Task | None = None  # ...kept ready in the background (preopen_share_keeper, 1.154.53)
@@ -10512,6 +10513,11 @@ class LiveBot(core.Bot):
     def control_payload(self) -> dict:
         data = super().control_payload()
         data["mode"], data["live"] = "live", self.live_status(self.market.now_ms())
+        try:  # 1.155.62: the three strategies' settled money — the bar's 已结算. (A sum that fails is left out: the page, its stop buttons, come as before)
+            data["money"] = self.control_money(data["real"], self.market.now_ms())
+        except Exception as error:
+            LOG.warning("控制台的已结算合计算不出来（页面照常，先按原策略自己的数显示）：%s", core.clean_error(error) or type(error).__name__)
+            data["money"] = None
         if getattr(self, "preopen", None) is not None:
             data["preopen"] = self.preopen_page()
         return data
@@ -10552,6 +10558,7 @@ class LiveBot(core.Bot):
             return await super().control_action(data)
         finally:
             self.__dict__.pop("preopen_page_held", None)  # whatever the action did shows at the page's next poll
+            self.__dict__.pop("control_money_held", None)  # (1.155.62: the settled money too)
 
     def live_status(self, now_ms: int) -> dict:
         """The real-trading block of the control page: readiness, the switches' state, limits and their use, the
@@ -10587,7 +10594,7 @@ class LiveBot(core.Bot):
                 # the stop (live_check_kill / live_send_block) compares the model trader's day PLUS the pre-open mode's against
                 # LIVE_MAX_DAILY_LOSS_USD (1.125.0): the page shows that same sum (day_pnl), daily_pnl stays the model trader's own
                 "preopen_pnl": (pre_pnl := self.preopen_pnl()), "rules_pnl": (rule_pnl := self.rules_pnl()), "day_pnl": own_pnl + pre_pnl + rule_pnl,
-                "day_note": self.preopen_day_note(),
+                "day_note": "；".join(self.day_notes(trades, now_ms, own_pnl)),
                 "caps": {"order": c.live_max_order_usd, "open": c.live_max_open_usd, "daily_loss": c.live_max_daily_loss_usd},
                 "loss_floor": self.live_resumed_floor(),  # 1.150.0: where the loss stop stands after today's /live resume (None: at the cap)
                 # (1.154.89, C01: ...and where it would stand if 恢复 lifted today's standing stop now — the figure the resume keeps)
@@ -12136,8 +12143,7 @@ class LiveBot(core.Bot):
                      + (f"（上限 −${self.config.live_max_daily_loss_usd:.12g}" if self.config.live_max_daily_loss_usd else "（亏损不设上限")  # (1.155.50: it read "上限 −$0")
                      + (f"；今天手动恢复过，停机线 {money(floor)}" if floor is not None else "")
                      + f"）｜挂单中 {resting}｜今日下单 {placed_today}｜失败 {failed_today}")
-        if left_out := self.preopen_day_note():
-            lines.append(left_out)
+        lines.extend(self.day_notes(trades, now_ms, own))
         if hold := self.preopen_day_hold():  # 1.155.10 (A R02): why nothing new goes out, with no stop written
             lines.append(f"⚠️ {hold}")
         lines.append(self.live_redeem_status_line())
@@ -12689,6 +12695,7 @@ class LiveBot(core.Bot):
     def preopen_start(self, wind_down: str = "") -> None:
         from preopen import Controller
         self.preopen_day_read = None  # a controller holds the ledger from here: its own records count (preopen_pnl), not a figure read off the file
+        self.preopen_money_read = None  # (1.155.62: ...and the pages' figures — preopen_money)
         preopen = (self.preopen_factory or Controller)(self)
         owed, refused = self.preopen_owed, self.preopen_unwritten
         if (word := self.preopen_word()) is not None:  # 1.155.49: a pause given before there was one, by this process or the one before
@@ -12913,6 +12920,7 @@ class LiveBot(core.Bot):
                 preopen.ledger.close()
         self.preopen, self.preopen_task = None, None
         self.preopen_day_read = None  # its last records are on file now: read afresh at the next loss check (preopen_file_day)
+        self.preopen_money_read = None  # (1.155.62: ...and for the pages — preopen_money)
         # (1.155.18, the sixth outside audit, P3-02: the mode's day counted from its file from now — preopen_pnl: the sums kept by the day's
         # count of settlements, the rule taker's, made afresh, not up to PNL_FRESH_MS on the running mode's figure)
         self.__dict__["live_pnl_epoch"] = self.__dict__.get("live_pnl_epoch", 0) + 1
@@ -13022,6 +13030,30 @@ class LiveBot(core.Bot):
             self.preopen_read_again()
         return min(0.0, day)
 
+    def day_notes(self, trades: dict[str, dict], now_ms: int, own: float) -> list[str]:
+        """What the day's P&L — the loss stop's figure — counts other than the records themselves read, each in a sentence ([] for
+        nothing: nearly always): the pre-open mode's gain while it is off (preopen_day_note) and the model trader's own two cases
+        (own_day_note). 1.155.62: the review page's 今天 · 真实 is the records themselves, and the control page says the two are one
+        figure — so where they are not, it says which part and by how much."""
+        return [note for note in (self.preopen_day_note(), self.own_day_note(trades, now_ms, own)) if note]
+
+    def own_day_note(self, trades: dict[str, dict], now_ms: int, own: float) -> str:
+        """1.155.62: where the stop's figure of the model trader's day (``own``: live_daily_pnl) is not its records' own — what the
+        records settled today made, (payout − price) × shares, the review page's 今天 (sim_recent_stats) — said with both figures; ""
+        when they are the same to the cent. The stop counts strictly: a gain on shares a guess put on a record is left out, and
+        what a result corrected today took from a record settled on an earlier day is counted today (live_daily_pnl)."""
+        today = dt.datetime.fromtimestamp(now_ms / 1000, core.BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+        since = int(today.timestamp() * 1000)
+        try:
+            plain = sum((float(t["payout"]) - float(t["price"])) * float(t["shares"]) for t in self.live_pnl_rows(trades, since)
+                        if isinstance(t.get("live"), dict) and t.get("status") == "settled" and int(t.get("settled") or 0) >= since)
+        except Exception:  # (a sentence of the page's: never a reason for the status not to come)
+            return ""
+        if abs(plain - own) < 0.005:
+            return ""
+        return (f"原策略今天按记录是 {money(plain)}，止损线从严只认 {money(own)}（推测认领的份数赚的不算，今天才更正的旧记录的亏损算在今天；"
+                "复盘页的“今天”按记录）")
+
     def preopen_day_note(self) -> str:
         """1.155.50: what of the pre-open mode's day the day's P&L leaves out — its gain, while it is off (preopen_pnl) — "" for nothing:
         with the mode switched off the day read $0.00 where it had stood at +$1,163, and nothing said why."""
@@ -13032,7 +13064,8 @@ class LiveBot(core.Bot):
             day = float(preopen.daily_pnl()) if preopen is not None else self.preopen_file_day()
         except Exception:  # (preopen_pnl says that it does not read, and holds new orders on it)
             return ""
-        return (f"预挂没在运行：它今天赚的 {money(day)} 不算进这个数（止损线只计它的亏损）" if day is not None and day >= 0.005 else "")
+        # (1.155.62: ...and where it is counted — the review page's 今天 is the money itself, this the day's stop's figure)
+        return (f"预挂没在运行：它今天赚的 {money(day)} 不算进这个数（止损线只计它的亏损；复盘页的“今天”算了它）" if day is not None and day >= 0.005 else "")
 
     def preopen_day_hold(self) -> str:
         """Why no new order of the model trader's or the rule taker's goes out now: today's pre-open P&L could not be read
@@ -13084,9 +13117,11 @@ class LiveBot(core.Bot):
         kept = getattr(self, "preopen_day_read", None)
         if kept is not None and kept[:2] == (path, day) and now < kept[3]:
             return kept[2]
+        money = rows = None
         try:
             from preopen import file_day_pnl  # (1.154.76, P1-2: the changes learned on a later day too, as the running ledger counts them)
-            value = file_day_pnl(self.preopen_file_rows(), day)
+            rows = self.preopen_file_rows()
+            value = file_day_pnl(rows, day)
             # 1.154.82 (an outside audit, 11-28): a file not there reads as no records (read_rows), and that 0 was kept for the rest of
             # the day: the ledger moved away for a moment at the first read, and the day's pre-open loss (−$35 against a $30 cap) was
             # out of the stop until midnight, the file back or not. Tried again a minute on, as an unreadable one is (a mode that never
@@ -13098,6 +13133,15 @@ class LiveBot(core.Bot):
             self.preopen_read_error = text
             value, until = None, now + 60
         self.preopen_day_read = (path, day, value, until)
+        if value is not None:
+            # 1.155.62: the pages' figures off the same read (preopen_money) — worked out apart, after the stop has its figure: whatever
+            # goes wrong in them is theirs alone (the pages say the total is without the pre-open's), never a reason to hold an order
+            try:
+                from preopen import money_lines
+                money = money_lines(rows, self.money_days(day))
+            except Exception as error:
+                LOG.warning("预挂的已结算合计算不出来（只是控制台和复盘页的合计先不含它，止损线照常）：%s", core.clean_error(error) or type(error).__name__)
+        self.preopen_money_read = (path, day, money, until)
         return value
 
     PREOPEN_FILE_NAMED_S = 600  # live_known_markets: the pre-open file's markets, read again at most this often while the mode is off
@@ -13135,6 +13179,77 @@ class LiveBot(core.Bot):
             self.preopen_markets_of(read_rows(path), ids, tokens)
         self.preopen_file_named = (mtime, now, ids, tokens)
         return ids, tokens
+
+    @staticmethod
+    def money_days(day: str) -> list[str]:
+        """The Beijing day ``day`` and the six before it, as the review page's tiles count their 近 7 天 (core.Bot.real_more)."""
+        last = dt.date.fromisoformat(day)
+        return [(last - dt.timedelta(days=k)).isoformat() for k in range(7)]
+
+    def preopen_money(self, now_ms: int, days: bool = True) -> dict | None:
+        """1.155.62 (the owner, 01-02, of the control page's and the review page's figures: "改成一致") — the pre-open mode's settled money by
+        the day it came in: ``total``, the settled records' count and P&L, and ``days``, a line for today and each of the six days
+        before it (Beijing) by the day accounted — the day's stop's own days (preopen_pnl) — for the review page's tiles
+        (core.Bot.real_more) and the control page's bar (control_money; ``days`` False: the total alone). The controller's ledger
+        while there is one (preopen.Ledger.money: kept as its records are saved, no walk of them); else the file's, off the read
+        the day's stop makes of it (preopen_file_day: once, kept until the day turns or a controller takes the file — nothing
+        writes it meanwhile), or a read of its own where that one was not made. None when it does not read (logged by the read):
+        the pages then say what is left out."""
+        from pathlib import Path
+        day = core.beijing_day(now_ms / 1000)
+        preopen = getattr(self, "preopen", None)
+        if preopen is not None:
+            try:
+                return preopen.ledger.money(self.money_days(day) if days else ())
+            except Exception as error:
+                LOG.warning("预挂的已结算合计算不出来（控制台和复盘页先不含它）：%s", core.clean_error(error) or type(error).__name__)
+                return None
+        path, now = self.config.preopen.db, time.monotonic()
+        kept = getattr(self, "preopen_money_read", None)
+        if kept is not None and kept[:2] == (path, day) and now < kept[3]:
+            return kept[2]
+        try:
+            from preopen import money_lines
+            value = money_lines(self.preopen_file_rows(), self.money_days(day))
+            until = math.inf if path == ":memory:" or Path(path).exists() else now + 60
+        except Exception as error:
+            LOG.warning("预挂记录读取失败（控制台和复盘页的合计先不含它，一分钟后再读）：%s", core.clean_error(error) or type(error).__name__)
+            value, until = None, now + 60
+        self.preopen_money_read = (path, day, value, until)
+        return value
+
+    MONEY_SECONDS = 15.0  # the control page's copy of the rule taker's settled money is this old at the most (as PREOPEN_PAGE_SECONDS)
+
+    def control_money(self, own: dict, now_ms: int) -> dict:
+        """1.155.62 — the real money settled in all, for the control page's bar and its 累计 line: the model trader's real orders (``own``:
+        control_totals' ``real``), the pre-open mode's quotes and the rule taker's real windows, each a part (name, settled, pnl) and
+        their sum — the review page's 累计 · 真实 (core.Bot.real_more: the same parts, by the same counts). The owner, 01-02: the bar
+        said 已结算 of the model trader's orders alone, beside a 今日 of all three, and the review page's total was another figure:
+        "为什么控制台跟复盘页显示的盈亏不一样". The model trader's and the pre-open's as they stand at each asking (the page asks every
+        five seconds: the ledger keeps its sum — preopen_money); the rule taker's, a walk of its windows, at most every MONEY_SECONDS.
+        ``note``: what is left out, when a part's records do not read."""
+        parts, notes = [{"name": "原策略", "settled": int(own.get("settled") or 0), "pnl": float(own.get("pnl") or 0)}], []
+        money = self.preopen_money(now_ms, days=False)
+        if money is None:
+            notes.append("预挂的记录现在读不出来，这个合计先不含预挂")
+        elif money["total"]["settled"]:
+            parts.append({"name": "预挂", "settled": int(money["total"]["settled"]), "pnl": round(float(money["total"]["pnl"]), 4)})
+        held, now, day = self.__dict__.get("control_money_held"), time.monotonic(), core.beijing_day(now_ms / 1000)
+        if held is None or held[0] != day or now - held[1] >= self.MONEY_SECONDS:
+            part, note = None, ""
+            try:
+                rules = self.rules_money(now_ms)
+                if rules and int((rules.get("total") or {}).get("settled") or 0):
+                    part = {"name": "规则吃单", "settled": int(rules["total"]["settled"]), "pnl": round(float(rules["total"]["pnl"]), 4)}
+            except Exception as error:
+                LOG.warning("规则吃单的已结算合计算不出来（控制台先不含它）：%s", core.clean_error(error) or type(error).__name__)
+                note = "规则吃单的记录现在读不出来，这个合计先不含它"
+            held = self.__dict__["control_money_held"] = (day, now, part, note)
+        if held[2] is not None:
+            parts.append(dict(held[2]))
+        if held[3]:
+            notes.append(held[3])
+        return {"settled": sum(p["settled"] for p in parts), "pnl": round(sum(p["pnl"] for p in parts), 4), "parts": parts, "note": "；".join(notes)}
 
     def preopen_file_rows(self) -> list[dict]:
         """The pre-open mode's records off its file, no controller holding it (preopen.read_rows; its error is raised) — 1.155.46 (P1-001):

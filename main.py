@@ -22080,6 +22080,7 @@ body.locked .wrap>:not(header):not(.btns),body.locked .btns>:not(#scref),body.lo
 <header><div class="ttl"><h1 id="title">交易复盘</h1><div class="meta" id="meta">加载中…</div></div><div class="hlinks"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button></div></header>
 <div class="btns"><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV<small id="csvwhat">全部记录，一笔一行</small></a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV<small id="scsvwhat">每日汇总，全部记录</small></a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV<small>模型定价的样本，和筛选无关</small></a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON<small>全部记录的完整内容，不按筛选</small></a><p class="mnote" id="exnote">搜索框、状态筛选（持仓、挂单中、已结算…）和顶部选的日子都不影响导出</p></div></details><button type="button" class="btn" id="findbtn" title="跳到交易列表的搜索框">🔍 查交易</button><button type="button" class="btn" id="scref" title="立即重读整页（列表、按市场、模型 EV、每日汇总、复盘分析一起）；页面也会自己刷新：服务器有新数据时就读，切回这个页面时马上读；没人操作 15 分钟后放慢到每 5 分钟">刷新</button><span class="small mut bat" id="scat"></span></div>
 <div class="tiles wait" id="tiles"><i class="sk"></i><i class="sk"></i><i class="sk"></i><i class="sk"></i></div>
+<details class="hint" id="tilehint" hidden><summary>这几个数怎么算</summary><p id="tilenote"></p></details>
 <div id="rbsent" aria-hidden="true"></div><div class="rangebar" id="rangebar"><div class="tbar" id="cbar"><span class="rlab">日期</span><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><p class="small mut rnote">下面的按市场、模型 EV 对实际盈亏、预挂按价格档位 / 开始小时都按这里选的日子（北京时间）</p><nav class="jnav" id="jnav" aria-label="跳到"><a href="#mktbox">按市场</a><a href="#plbox">价格档位</a><a href="#phbox">开始小时</a><a href="#h-ev">模型 EV</a><a href="#sumbox">每日汇总</a><a href="#wkbox">周末</a><a href="#tallybox">涨跌统计</a><a href="#anabox">复盘分析</a><a href="#statsbox">统计与风险</a><a href="#filters">交易列表</a></nav></div>
 <section class="box" id="mktbox"><div class="hd" id="mkthd"><h2>按市场</h2><span class="sum" id="scrng">今天</span><button type="button" class="lnk" id="foldmkt">收起</button></div>
 <div class="body" id="mktbody"><div class="note fline" id="mktfilt" hidden></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span><button type="button" class="lnk plpk" id="plpk" aria-expanded="false" aria-controls="plchips">市场：全部 ▾</button></h3><div class="plchips" id="plchips" role="group" aria-label="预挂按价格档位：选市场" hidden></div><div id="p-levels"></div></div><div id="phbox" hidden><h3>预挂按开始小时 · <span id="phrng">今天</span> <span class="small mut" style="font-weight:normal">（北京时间，全部卡合在一起）</span></h3><div id="p-hours"></div></div></div></section>
@@ -23066,7 +23067,13 @@ function tiles(){  // today, the last 7 days, the lifetime, what is open: the fo
     tile("累计"+tag,money(s.pnl),tone(s.pnl),sub,split(p=>p.total),reb(s),V?paper(po):""),
     tile("进行中"+tag,"持仓 "+sum("open"),"","成本 "+usd(sum("open_cost"))+(mt&&mt.marked?" · 浮动 "+money(mt.unrealized)+"（"+(several?"原策略 ":"")+mt.marked+" 笔有报价）":"")
       +" · 挂单中 "+sum("resting")+(t0&&t0.partial?" · 部分成交 "+t0.partial:"")+(t0&&t0.expired?" · 未成交 "+t0.expired:"")+(t0&&t0.cancelled?" · 撤单 "+t0.cancelled:""),hold,held)];
-  place(el,now.map((x,i)=>{const was=el.children[i];return was&&was.isEqualNode(x)?was:x}))}  // (1.155.58: one that says the same stands)
+  place(el,now.map((x,i)=>{const was=el.children[i];return was&&was.isEqualNode(x)?was:x}));  // (1.155.58: one that says the same stands)
+  // 1.155.62 (the owner, 01-02: "为什么控制台跟复盘页显示的盈亏不一样" — "改成一致"): what the tiles count by, said — the day the money came in, every
+  // strategy's (the pre-open's was its windows' day: real_more), the control page's figures; the tables below by the day traded
+  const hint=document.getElementById("tilehint"),pre=V&&V.parts.find(p=>p.name==="预挂");hint.hidden=!V;
+  if(V)document.getElementById("tilenote").textContent="今天、近 7 天、累计都按结算入账那天算（原策略、预挂、规则吃单一样），和控制台顶上的“今日”“已结算”是同一套数。"
+    +"下面“按市场”和按天的表按下单那天分（预挂按场次开场那天），所以同一天的数可以和这里不一样：0 点前开场、0 点后才结算的场次，这里算在结算那天。"
+    +(pre&&pre.by==="window"?"预挂的入账日现在读不出来，这里的“今天”“近 7 天”暂时按场次开场那天算。":"")}
 function stats(){  // the model's expectation, how results were confirmed, the markouts, the groups, the common risks, the rules: folded away
   const s=data.total,d=$("dl"),put=(k,v)=>d.append($("dt","",k),$("dd","",v));
   put("模型预期（下单时）",money(s.expected)+"　按下单时的净优势 × 份数");
@@ -24300,6 +24307,12 @@ function posTone(line){return /⚠️|无记录/.test(line)?"bad":/比记录[多
 // whose totals the bar and the list's head show (C05): the real orders' with the paper records' apart — the review page's split
 // (journal_part) — while real trading runs or real orders are on record; every record's (data.sim) otherwise
 function splitOf(d){const L=d.live,R=d.real,P=d.paper;return {R,P,split:!!(R&&P)&&(!!L&&L.mode!=="off"||R.trades>0)}}
+// 1.155.62 (the owner, 01-02: "为什么控制台跟复盘页显示的盈亏不一样" — "改成一致"): the real money settled in all — 原策略, 预挂, 规则吃单 (data.money:
+// LiveBot.control_money), the review page's 累计 · 真实 — where the real orders' totals are shown (splitOf); null otherwise. ``words``: the
+// parts that have something, "原策略 −$47.00 + 预挂 +$123.40", "" with the model trader's alone
+function moneyOf(d){const M=d.money;if(!M||!Array.isArray(M.parts)||!splitOf(d).split)return null;
+  const more=M.parts.filter(p=>p.name!=="原策略"&&(p.settled||Math.round(p.pnl*100)!==0));
+  return {settled:M.settled,pnl:M.pnl,note:M.note||"",words:more.length?M.parts.filter(p=>p.name==="原策略"||more.includes(p)).map(p=>p.name+" "+money(p.pnl)).join(" + "):""}}
 // 1.155.10 (outside audits, 12-04: B P2-14): each read draws the page anew — the focus (a button Tab reached) went to the page itself; it goes
 // back to the same control drawn anew, found in its box by its card (data-key) and its own data (data-v, data-q, data-tab…) or its text
 function focusSig(x){const set=x.parentElement&&x.parentElement.closest("[data-key]"),d=Object.entries(x.dataset).map(([k,v])=>k+"="+v).join("&");
@@ -24363,7 +24376,8 @@ function renderChecks(){const cb=$("checks");cb.replaceChildren();
 // 订单与持仓's head: the records' totals — the real orders' and the paper records' apart (1.154.89, C05: one sum of both), as the bar
 function renderSimline(){const box=$("simline");box.replaceChildren();const {R,P,split}=splitOf(data);
   const line=(name,s)=>el("div","",(name?name+"：":"")+"记录 "+s.trades+" 笔｜已结算 "+s.settled+" 笔，盈亏 "+money(s.pnl)+"｜持仓 "+s.open+"｜挂单中 "+s.resting+"｜持仓成本 "+usd(s.open_cost));
-  if(split){box.append(line("真实",R));if(P.trades)box.append(line("模拟另计",P))}else box.append(line("",data.sim))}
+  // (1.155.62: named as what it is where the bar's 已结算 is every strategy's — moneyOf: this list is the model trader's orders)
+  if(split){box.append(line(moneyOf(data)?"原策略的真实订单":"真实",R));if(P.trades)box.append(line("模拟另计",P))}else box.append(line("",data.sim))}
 // Predict's positions a line each (1.154.89, C06: the lines ran together in a plain div), the ones to look at marked, a count of them first
 function renderPositions(L){const box=$("positions");box.replaceChildren();
   if(!L.positions.length){box.append(el("div","mut","没有持仓，或还没读取（点“刷新持仓”）"));return}
@@ -24902,6 +24916,9 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
     +(L.day_note?"；"+L.day_note:"")  // (1.155.50: the pre-open mode off — its gain of today is not in the figure)
     +(pre&&(cline||cstop.length||chalf.length)?"；每张卡各自的当日止损线 "+(cline?cap(cline):"没设共用的")+(cstop.length?"（今天已停 "+cstop.join("、")+"：只停这几张，改大它的线就恢复）":"")
       +(chalf.length?"（今天减半 "+chalf.join("、")+"："+(pstop||L.paused||L.killed||L.preopen_paused?"预挂现在停着，恢复以后按约一半份数挂":"按约一半份数接着挂")+"）":""):""),tonePnl(day.total)));
+  // 1.155.62: the real money settled in all, its parts named — the bar's 已结算, the review page's 累计 · 真实 (moneyOf)
+  const M=moneyOf(data);
+  if(M)box.append(...kvRow("累计","已结算盈亏 "+money(M.pnl)+"（"+M.settled+" 笔"+(M.words?"："+M.words:"")+"），和复盘页的“累计 · 真实”是同一个数"+(M.note?"；"+M.note:""),M.note?"warn":tonePnl(M.pnl)));
   box.append(...kvRow("订单","挂单中 "+L.resting+"，未确认 "+L.unconfirmed+"，今日下单 "+L.placed_today+"，失败 "+L.failed_today,L.unconfirmed?"warn":""));
   const ph=pre&&pre.health;  // 1.155.27 (B3): the pre-open mode in a line — what holds it, its last error, the reconciliation's last pass
   if(ph&&(ph.alive||ph.winding||ph.error)){const rc=ph.reconcile||{};
@@ -24935,10 +24952,16 @@ function renderBar(){const L=data.live,b=$("bar");b.replaceChildren();const live
   if(ex){const a=el("a","chip "+($("exlist").querySelector(".ex.bad")?"bad":"warn"));a.href="#exbox";a.append(el("span","k","待处理 "),el("b","",String(ex)));b.append(a)}
   const {R,P,split}=splitOf(data);
   const totals=(s,tone)=>[chip("持仓",s.open),chip("挂单中",s.resting),chip("已结算",s.settled+" 笔 "+money(s.pnl),tone?tonePnl(s.pnl):"")];
-  if(split){const g=el("span","who","真实");g.title="真实订单：原策略在 Predict 下的单（预挂和规则吃单的累计在复盘页）";b.append(g,...totals(R,true))}
+  // 1.155.62 (the owner, 01-02: "为什么控制台跟复盘页显示的盈亏不一样" — "改成一致"): 已结算 the real money settled in all (moneyOf: 原策略, 预挂, 规则吃单
+  // — the review page's 累计 · 真实), where it was the model trader's orders alone beside a 今日 of all three; 持仓 and 挂单中 stay that list's
+  const M=moneyOf(data);
+  if(split&&M){const g=el("span","who","真实");g.title="真实的钱：持仓、挂单中是原策略在 Predict 下的单；已结算是原策略、预挂、规则吃单的累计，和复盘页的“累计 · 真实”是同一个数";
+    const all=chip("已结算",M.settled+" 笔 "+money(M.pnl),tonePnl(M.pnl),"累计已结算盈亏"+(M.words?"："+M.words:"")+"。和复盘页的“累计 · 真实”是同一个数"+(M.note?"；"+M.note:""));all.dataset.k="all";
+    b.append(g,chip("持仓",R.open),chip("挂单中",R.resting),all)}
+  else if(split){const g=el("span","who","真实");g.title="真实订单：原策略在 Predict 下的单（预挂和规则吃单的累计在复盘页）";b.append(g,...totals(R,true))}
   else b.append(...totals(data.sim,false));
   if(liveOn){const day=dayParts(L).total;
-    const dayChip=chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，亏损停机按这个数"+(L.day_note?"；"+L.day_note:""));dayChip.dataset.k="day";  // (1.155.16: first on a phone)
+    const dayChip=chip("今日",money(day),tonePnl(day),"今日已结算盈亏：原策略 + 预挂 + 规则吃单，按结算入账那天算，亏损停机按这个数；和复盘页的“今天 · 真实”"+(L.day_note?"差在："+L.day_note:"是同一个数"));dayChip.dataset.k="day";  // (1.155.16: first on a phone)
     b.append(dayChip,chip("持仓+挂单",usd(L.exposure)+" / "+cap(L.caps.open),toneCap(L.exposure,L.caps.open)),
       chip("未确认",L.unconfirmed,L.unconfirmed?"warn":""),chip("对账",L.sync_age_s!=null?L.sync_age_s+" 秒前":"—",toneSync(L.sync_age_s)))}
   if(split&&P.trades){const g=el("span","who","模拟另计");g.title="只记账的模拟记录，不是账户的钱";b.append(g,chip("持仓",P.open));if(P.resting)b.append(chip("挂单中",P.resting));b.append(chip("已结算",P.settled+" 笔 "+money(P.pnl)))}
@@ -36260,8 +36283,11 @@ class Bot:
         交易" there, and the rule taker's money was in no total at all): the pre-open mode's quotes (every one a real order) and the
         rule taker's real windows, each a part — its ``today``, ``week`` (the last 7 days) and ``total`` (settled, wins, losses,
         ties, pnl; the total with the settled ones' cost) and what it holds open (``open`` positions and their ``open_cost``,
-        orders ``resting``). The pre-open's days are its windows' (preopen.review's daily: the daily summary's); the rule taker's
-        the day each window was settled on (rules.tile_money), as the model trader's tiles. None of either: []."""
+        orders ``resting``). The rule taker's days are the day each window was settled on (rules.tile_money), as the model trader's
+        tiles. The pre-open's too, since 1.155.62 (the owner, 01-02, of this page's 今天 beside the control page's 今日: "改成一致"):
+        the day a record was accounted on (preopen_money — the day's stop's own days; ``by`` "accounted"), where they were its
+        windows' (preopen.review's daily, the daily summary's: a window of 23:55 settled after midnight was yesterday's here and
+        today's there); its windows' still (``by`` "window") where that figure cannot be had. None of either: []."""
         out: list[dict] = []
         today = dt.datetime.fromtimestamp(now_ms / 1000, BEIJING).date()
         week = {(today - dt.timedelta(days=k)).isoformat() for k in range(7)}
@@ -36276,8 +36302,11 @@ class Bot:
         if total.get("records"):
             days = (pre.get("daily") or {}).get("days") or {}
             pending_cost = float(total.get("pending_cost") or 0)
+            money = self.preopen_money(now_ms)  # 1.155.62: by the day accounted (LiveBot; None here, or when it does not read)
+            if by := bool(money) and all(d in money["days"] for d in week):
+                days = money["days"]
             out.append({"name": "预挂", "today": line([v for d, v in days.items() if d == today.isoformat()]),
-                        "week": line([v for d, v in days.items() if d in week]),
+                        "week": line([v for d, v in days.items() if d in week]), "by": "accounted" if by else "window",
                         "total": {**line([total]), "cost": round(float(total.get("volume") or 0) - pending_cost, 4)},  # (a fill is settled or pending)
                         "open": int(total.get("pending") or 0), "open_cost": round(pending_cost, 4), "resting": int(total.get("resting") or 0)})
         rules = self.rules_money(now_ms)
@@ -36288,6 +36317,10 @@ class Bot:
     def rules_money(self, now_ms: int) -> dict | None:
         """The rule taker's real windows for the review page's tiles (LiveBot: rules.tile_money, 1.155.2); None here, where there is no
         real trading module."""
+        return None
+
+    def preopen_money(self, now_ms: int, days: bool = True) -> dict | None:
+        """The pre-open mode's settled money by the day it came in (LiveBot: preopen.money_lines, 1.155.62); None here, as above."""
         return None
 
     JOURNAL_HISTORY = 300  # finished trades the review page lists at first; the older ones come on request (journal.json?all=1)
@@ -38756,7 +38789,8 @@ class Bot:
                 # and how many older ones the review page has: its 全部 tab read 没有记录 for an order just past the window
                 "records_cap": self.CONTROL_HISTORY, "records_older": max(0, totals["finished"] - self.CONTROL_HISTORY),
                 # every record ("sim", as before), and (1.154.89, C05) the real orders' and the paper records' apart (control_totals)
-                "sim": totals["sim"], "real": totals["real"], "paper": totals["paper"]}
+                "sim": totals["sim"], "real": totals["real"], "paper": totals["paper"],
+                "money": None}  # 1.155.62: the real money settled in all (LiveBot.control_money); none here
 
     def control_in_force(self) -> dict[str, dict]:
         """1.155.6: what holds for each card's own pre-open setting left at 0 / empty, and whose it is — {setting: {"value", "of"}}
