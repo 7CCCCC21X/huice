@@ -209,6 +209,11 @@ def the_ledger() -> None:
         ledger.rows["by-hand"] = {**copy.deepcopy(G), "slug": "by-hand", "accounted_day": TODAY}
         got = same("by hand")
         assert got["total"]["settled"] == 7 and got["days"][TODAY]["losses"] == 1
+        # ...and records taken out by hand: nothing of them left in the sums (the settled are made anew with every other index)
+        for slug in ("by-hand", A["slug"] + "@1"):
+            del ledger.rows[slug]
+        got = same("taken out by hand")
+        assert got["total"]["settled"] == 5 and got["days"][TODAY]["settled"] == 2, got
         ledger.close()
     print("ledger ok")
 
