@@ -501,18 +501,18 @@ async def the_stop() -> None:
     assert [resting(ctl, k) for k in range(4)] == [0, 3, 3, 3] and not any(p.counts_against(x) for x in pairs(ctl, 0)), "no strike against the round"
     stop = ("⛔ 盯的地址出现了：0xabababababababababababababababababababab\n23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份，成交后约 2.5 秒看到。\n"
             "BTC 5 分钟预挂已停，停到你手动恢复：开场前 10 分钟以内的场次现在撤掉、不再挂（已经有一边全部成交的档，另一边留着）；"
-            "更远的场次留着排队位置，进到 10 分钟以内再撤。别的卡不受影响。\n恢复：控制台“真实交易”那一栏点“恢复 BTC 5 分钟”，或发 /preopen resume。")
+            "更远的场次留着排队位置，进到 10 分钟以内再撤。别的卡不受影响。\n恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume。")
     assert ctl.told[-1] == (f"preopen:watch:stop:{t0 + 5 * S}", stop), ctl.told[-1]
     assert L.LiveBot.live_note_must(types.SimpleNamespace(LIVE_NOTE_MUST=L.LiveBot.LIVE_NOTE_MUST, LIVE_NOTE_MUST_AS=L.LiveBot.LIVE_NOTE_MUST_AS), ctl.told[-1][0]), "said whatever LIVE_NOTIFY says"
     kept = ctl.ledger.kept(p.WATCH_KEY)
     assert kept["hit"] == ctl.watch.hit and kept["hit"]["told"] is True and kept["hit"]["lag"] == 2500 and kept["since"] == {WHO: t0}, kept
     assert ctl.stops_mark() != mark and ctl.watch.mark() == (True, t0 + 5 * S)
     assert ctl.watch_stops("BTC-5M", START) and not ctl.watch_stops("BTC-5M", START + 300 * S) and not ctl.watch_stops("ETH-5M", START) and not ctl.watch_stops("BTC-15M", START)
-    assert ctl.watch_held() == "盯的地址 0xabab…abab 23:20:05 出现，BTC 5 分钟停到手动恢复（恢复：控制台“真实交易”那一栏点“恢复 BTC 5 分钟”，或发 /preopen resume）"
+    assert ctl.watch_held() == "盯的地址 0xabab…abab 23:20:05 出现，BTC 5 分钟停到手动恢复（恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume）"
     line = ctl.watch.line()
     assert line.endswith("\n⛔ BTC 5 分钟现在停着：0xabababababababababababababababababababab 23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份（23:20:05 看到，已停 0.0 秒）；"
                          "开场前 10 分钟以内的场次不挂，更远的留着、进到 10 分钟以内再撤；之后没有再看到它在 BTC 5 分钟吃单。"
-                         "恢复：控制台“真实交易”那一栏点“恢复 BTC 5 分钟”，或发 /preopen resume\n"), line
+                         "恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume\n"), line
     assert "它成交后中位约 2.5 秒、最慢约 2.5 秒被看到（最近 1 笔）" in line and line in ctl.status() and line.strip() in ctl.check(), line
     assert ctl.watch.state() == {"on": True, "minutes": 10, "addresses": 1, "stopped": {
         "at": t0 + 5 * S, "address": WHO, "words": "23:20:02 在 BTC 5 分钟 23:30 开场的那一场吃单 150 份", "since": "之后没有再看到它在 BTC 5 分钟吃单",
@@ -1085,6 +1085,7 @@ async def the_loop() -> None:
     """The watch's own job of the mode: a turn every tenth of a second, an address once a second; a fault of a turn is said and ends nothing;
     its polls end with it."""
     assert "self.watch_loop()" in inspect.getsource(p.Controller.run) and '"preopen-watch"' in inspect.getsource(p.Controller.run)
+    assert "self.watch_client()" in inspect.getsource(p.Controller.cancellation_turns), "its polls are in /preopen's requests a second"
     ctl, api, clock, feed = await book(**ON)
     t0 = clock.ms
     task = asyncio.create_task(ctl.watch_loop())
@@ -1160,7 +1161,7 @@ async def the_bot() -> None:
     # /live resume lifts the pause and the stops of real trading — not this one: said
     reply = await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1))
     assert reply == (f"▶️ 真实交易已恢复：满足条件的建议会重新下单；开盘前预挂的 BTC 5 分钟仍停着：盯的地址 0xabab…abab {p.hms(now)} 出现，BTC 5 分钟停到手动恢复"
-                     "（恢复：控制台“真实交易”那一栏点“恢复 BTC 5 分钟”，或发 /preopen resume）。"), reply
+                     "（恢复：控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume）。"), reply
     assert ctl.watch.hit is not None
     ctl.alive = False  # (a mode that is not running holds nothing back: not named)
     assert await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1)) == "▶️ 真实交易已恢复：满足条件的建议会重新下单。"
@@ -1291,7 +1292,7 @@ async def the_page() -> None:
     assert stopped["buttons"] == ["取消", "恢复 BTC 5 分钟"] and stopped["kept"] == len(stopped["items"]), "取消 lifts nothing"
     assert "BTC 5 分钟“指定地址出现就停”已恢复" in stopped["toast"], stopped["toast"]
     assert not any("预挂停着" in text for _, text in stopped["after"]), stopped["after"]
-    assert "；BTC 5 分钟因盯的地址出现停着（见上面“待处理”）" in dict(stopped["rows"])["预挂"], dict(stopped["rows"])["预挂"]
+    assert "；BTC 5 分钟因盯的地址出现停着（见“待处理”）" in dict(stopped["rows"])["预挂"], dict(stopped["rows"])["预挂"]
     assert ["ex warn", "BTC 5 分钟“指定地址出现就停”：还没填要盯的地址，现在谁也没盯"] in nobody["items"], nobody["items"]
     assert "盯的地址" not in dict(nobody["rows"])["预挂"] and not any("指定地址" in text for _, text in off["items"]), (nobody["rows"], off["items"])
     print("browser ok")

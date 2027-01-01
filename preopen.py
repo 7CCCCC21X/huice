@@ -5555,7 +5555,7 @@ WATCH_KNOWN_S = 600.0             # an address with no match at all on Predict i
 WATCH_SAVE_S = 30.0               # what the address took since the stop (a count, the last time) is written this often at the most
 WATCH_ARM_MIN_MS = 600_000        # a take stops the card while an order of it rests (or is on its way) in a round this near at the least
 WATCH_NOTE_KEY = "preopen:watch"  # its notices' keys begin so (LiveBot.LIVE_NOTE_MUST_AS: said whatever LIVE_NOTIFY says)
-WATCH_RESUME = "控制台“真实交易”那一栏点“恢复 BTC 5 分钟”，或发 /preopen resume"
+WATCH_RESUME = "控制台“待处理”里点“恢复 BTC 5 分钟”，或发 /preopen resume"
 
 
 def short_address(address: str) -> str:
@@ -12275,6 +12275,7 @@ class Controller:
                 made = getattr(client, "calls", 0)
                 return len(made) if isinstance(made, list) else int(made or 0)
             calls = sum(count(client) for client in {id(x): x for x in (self.api, self.cancel_api, self.bulk_client(), self.snapshot_client(), self.first(),
+                                                                        self.watch_client(),  # (1.155.60: the watch's polls are the key's requests too)
                                                                         self.lent_api, self.lent_snap_api, *self.more, *self.more_cancel.values()) if x is not None}.values())
             self.lent_keep_warm()
             self.first_keep_warm()

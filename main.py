@@ -24864,7 +24864,7 @@ function renderLive(L,liveOn){const box=$("livelines");box.replaceChildren();
   const ph=pre&&pre.health;  // 1.155.27 (B3): the pre-open mode in a line — what holds it, its last error, the reconciliation's last pass
   if(ph&&(ph.alive||ph.winding||ph.error)){const rc=ph.reconcile||{};
     box.append(...kvRow("预挂",(ph.winding?"收尾中："+ph.winding:ph.alive?(ph.hold?"暂不新挂："+ph.hold:"运行中"):"没有在运行")+(ph.error?"；上次出错："+ph.error:"")
-      +(pre.watch&&pre.watch.stopped?"；BTC 5 分钟因盯的地址出现停着（见上面“待处理”）":"")  // 1.155.60
+      +(pre.watch&&pre.watch.stopped?"；BTC 5 分钟因盯的地址出现停着（见“待处理”）":"")  // 1.155.60
       +(rc.line?"；"+rc.line.replace(/^对账（[^）]*）：/,"对账："):""),ph.error||rc.found||!ph.alive||(pre.watch&&pre.watch.stopped)?"warn":""))}
   if(L.synced_at)box.append(...kvRow("订单同步",L.synced_at,toneSync(L.sync_age_s)));
   // C06: the unrecorded orders this bot withdrew in the last day (/live says so too; never shown here). The ones still open are
