@@ -2158,7 +2158,7 @@ async def retired_records():
                                        "settle": settle, "driver": group if "/" in group else f"{group}USDT", "driver_name": group})
         rbot.sim_save([(f"{key}|{t['side']}|吃", t) for key, (_, _, t) in rows.items()])
         cards = {*rbot.touches, *rbot.flips, *rbot.ranges, *rbot.caps}
-        assert not cards & set(rows) and cards == {"ETH", "BTC-HIT-2027", "ZEC-HIT-2027"}, cards
+        assert not cards, cards  # (1.155.61: no long-running card is listed; through 1.155.60 ETH 先触 and the two "before 2027", below)
         slugs = {t["slug"] for _, _, t in rows.values()}
         assert not slugs & (set(rbot.predict_targets(now).values()) | rbot.predict.want_info) and not {r["key"] for r in rbot.sim_catalog(now)} & set(rows)
         assert not {"反超市场", "市值阶梯"} & {name for name, _ in rbot.reference_jobs()}
@@ -2182,6 +2182,48 @@ async def retired_records():
         page = rbot.journal_payload(full=True)
         assert page["total"]["settled"] == 9 and {t["item"] for _, _, t in rows.values()} <= {r["item"] for r in page["trades"]}
         assert {m.sim_item_name(t) for t in done.values()} == {"SOL", "BTC", "HYPE/SOL", "ETH", "HYPE"}
+        # 1.155.61: and for the three over at 12-31 23:59 ET, taken off on 01-01 — ETH 先触 1k/3k (settled here as Predict does when neither line was hit: 50/50) and the two
+        # "before 2027" price ladders. A record left open on one of them waits for Predict's result and is settled on it, in its coin's group
+        end27 = m.et_ms(2026, 12, 31, 23, 59, -5)
+        now = end27 + rbot.SIM_SETTLE_MS + 60_000
+        rbot.market.now, off = now, {**base, "opened": now - 40 * m.DAY_MS, "filled": now - 40 * m.DAY_MS}
+        rows = {}
+        for i, (kind, key, slug, item, settle, side, label, won, paid, group) in enumerate((
+                ("touch", "ETH", "will-ethereum-hit-1k-or-3k-first", "ETH 先触 1k/3k", {"deadline": m.TOUCH_DEADLINE_MS}, "up", "吃3k", "50/50", 0.5, "ETH"),
+                ("range", "BTC-HIT-2027", "what-price-will-bitcoin-hit-before-2027#81", "BTC 2027前价格 ↑ $150k", {"target": "150000", "dir": "up", "end": end27}, "up", "吃Yes", "No", 0.0, "BTC"),
+                ("range", "ZEC-HIT-2027", "what-price-will-zcash-hit-before-2027#82", "ZEC 2027前价格 ↓ $200", {"target": "200", "dir": "down", "end": end27}, "down", "吃No", "No", 1.0, "ZEC")), 400):
+            rows[key] = (str(i), won, paid, {**off, "market": slug, "slug": slug.partition("#")[0], "market_id": str(i), "item": item, "kind": kind, "key": key, "side": side, "label": label,
+                                             "settle": settle, "driver": f"{group}USDT", "driver_name": group})
+        rbot.sim_save([(f"{key}|{t['side']}|吃", t) for key, (_, _, _, t) in rows.items()])
+        assert not {*rbot.touches, *rbot.flips, *rbot.ranges, *rbot.caps} and m.TOUCH_DEADLINE_MS == end27
+        slugs = {t["slug"] for _, _, _, t in rows.values()}
+        assert not slugs & (set(rbot.predict_targets(now).values()) | rbot.predict.want_info) and not {r["key"] for r in rbot.sim_catalog(now)} & set(rows)
+        assert not {"先触市场", "价格阶梯"} & {name for name, _ in rbot.reference_jobs()}
+        for key, (mid, won, paid, t) in rows.items():
+            open_, row = rbot.sim_trades()[f"{key}|{t['side']}|吃"], rbot.sim_wait(t, None, now)
+            assert rbot.sim_due(open_, now) and rbot.sim_result(open_, now) is None and "等 Predict 结算" in row, (key, row)
+            assert rbot.sim_due(open_, end27 + 60_000) is (t["kind"] == "touch"), key  # (a ladder's: once its window is an hour over; a touch off the page: at once)
+            group = (t["driver"], t["driver_name"])  # the group on the record, and the same for a record from before it was kept there
+            assert m.trade_driver(t) == group == m.trade_driver({k: v for k, v in t.items() if not k.startswith("driver")}) == m.market_driver(t["kind"], key), key
+        # ...ETH's two lines are kept to read the result by (TOUCH_SETTLED): a line's name either way Predict writes it, 50/50, and a name that is neither
+        read = lambda **resolved: rbot.resolution_up(rows["ETH"][3], resolved)
+        assert [read(name="$3,000"), read(name="3k first"), read(name="$1,000"), read(name="Yes, $1,000"), read(name="50/50", split=True), read(name="Yes")] == [1.0, 1.0, 0.0, 0.0, 0.5, None]
+        asked = []
+
+        async def result27(mid):
+            asked.append(mid)
+            won = next(w for i, w, _, _ in rows.values() if i == mid)
+            if won == "50/50":  # as PredictClient reads a market resolved with no winner (outcomes.status)
+                return {"outcomes": ["$1,000", "$3,000"], "status": "RESOLVED", "resolved": {"index": None, "name": "50/50", "split": True, "how": "outcomes.status"}}
+            return {"outcomes": [won, "?"], "status": "RESOLVED", "resolved": {"name": won, "index": 0, "how": "outcomes.status"}}
+        rbot.predict.market_details = result27
+        for i in range(4):
+            await rbot.sim_confirm(rbot.sim_trades(), now + i * 11 * 60_000)
+        done = {key: rbot.sim_trades()[f"{key}|{t['side']}|吃"] for key, (_, _, _, t) in rows.items()}
+        assert sorted(asked) == sorted(mid for mid, _, _, _ in rows.values()), asked
+        assert {key: (t["status"], t["payout"], t["confirm"]) for key, t in done.items()} == {key: ("settled", paid, "confirmed") for key, (_, _, paid, _) in rows.items()}, done
+        page = rbot.journal_payload(full=True)
+        assert page["total"]["settled"] == 12 and {t["item"] for _, _, _, t in rows.values()} <= {r["item"] for r in page["trades"]}
     print("RETIRED_RECORDS_OK")
 
 
@@ -2410,7 +2452,7 @@ async def settled_touch():
     with retired.live():
         rbot = m.Bot(m.Config.from_env({"TELEGRAM_BOT_TOKEN": "1:x", "SYMBOLS": "UNITREEUSDT", "HSI_FUTURES": "off", "KOSPI_INDEX": "off", "SIM_MAKER_FOLLOW_SETTLE_SECONDS": "0", "SIM_MAKER_FLOOR_SHARES": "0",
                                         "SIM_WAYS": "both", "SIM_MARKETS": "all", **LEGACY}), m.Store(":memory:"), FM(now), None)
-        assert "BNB" not in rbot.touches and list(rbot.touches) == ["ETH"]  # 1.155.51: SOL 60/140 and the BTC 70k/90k of November decided too; 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off
+        assert not rbot.touches  # 1.155.61: ETH 1k/3k over too, none listed; 1.155.51: SOL 60/140 and the BTC 70k/90k of November decided too; 1.154.10: BNB 600/800 and NVIDIA 160/210 taken off
         spec = m.touch_spec("BNB")
         assert (spec.slug, spec.low, spec.high, spec.deadline_ms) == ("will-bnb-hit-700-or-900", D("700"), D("900"), m.TOUCH_DEADLINE_MS)
         base = {"v": 2, "fills": [], "revisions": [], "order": 100.0, "maker": False, "fair": 0.6, "edge": 0.12, "price": 0.48,
@@ -2426,10 +2468,13 @@ async def settled_touch():
         assert rbot.sim_due(trades["bnb|down|吃"], now)  # at once, not after 12-31
         assert rbot.sim_wait(trades["bnb|down|吃"], None, now) == "这个先触市场已有结果、不再列出，等 Predict 结算（每 10 分钟核对一次）"
         assert m.trade_driver(old) == ("BNBUSDT", "BNB")  # grouped with BNB's daily card, as before
-        # a listed touch market still waits for its own lines or its deadline
+        # a listed touch market still waits for its own lines or its deadline (ETH 1k/3k was one through 1.155.60: the tables of then)
         eth = {**base, "market": "will-ethereum-hit-1k-or-3k-first", "slug": "will-ethereum-hit-1k-or-3k-first", "market_id": "89", "key": "ETH",
                "item": "ETH 先触 1k/3k", "side": "up", "label": "吃3k"}
-        assert not rbot.sim_due(eth, now)
+        with retired.live(retired.DECEMBER):
+            listed = m.Bot(rbot.config, m.Store(":memory:"), FM(now), None)
+            assert list(listed.touches) == ["ETH"] and not listed.sim_due(eth, now) and listed.sim_due(eth, m.TOUCH_DEADLINE_MS + listed.SIM_SETTLE_MS + 1)
+        assert rbot.sim_due(eth, now)  # 1.155.61: off the page (over at its deadline), Predict's result is asked for as for BNB's
         asked = []
 
         async def details(mid):

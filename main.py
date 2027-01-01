@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.60"
+VERSION = "1.155.61"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -12551,10 +12551,10 @@ class TouchSpec:
         return f"{et:%m-%d %H:%M} ET（北京 {bj:%m-%d %H:%M}）截止；都没碰到按 50/50 结算"
 
 
-TOUCH_MARKETS = (
-    # window opens at the market's creation (from Predict; the rules give no date)
-    TouchSpec("ETH", "will-ethereum-hit-1k-or-3k-first", "ETHUSDT", D("1000"), D("3000")),
-)
+# None listed now: ETH 1k/3k ended 12-31 23:59 ET and was taken off in 1.155.61 (TOUCH_SETTLED keeps its lines). The next one is a
+# TouchSpec(key, slug, pair, low, high[, created_ms, deadline_ms, et_offset]): the window opens at the market's creation (from Predict)
+# unless the rules name a date (fixed_start)
+TOUCH_MARKETS: tuple[TouchSpec, ...] = ()
 # Touch markets no longer listed: no card, no book, no trading. Kept only so that a trade bought on one is still settled
 # on Predict's result, whose outcome names ("$700" / "$900") are read against the market's two lines (touch_spec).
 TOUCH_SETTLED = (
@@ -12583,6 +12583,10 @@ TOUCH_SETTLED = (
     # High / Low; neither hit → 50/50. Its own key: the earlier BTC 70k/90k (Aug 25 – Oct 25) is "BTC" above (1.132.0)
     TouchSpec("BTC-2027", "will-btc-hit-70000-or-90000-first-before-may-6-2027", "BTCUSDT", D("70000"), D("90000"),
               et_ms(2026, 11, 5, 9, 0, -5), et_ms(2027, 5, 5, 23, 59, -4), -4, fixed_start=True),
+    # 1.155.61: over at its deadline (12-31 23:59 ET, 北京 01-01 12:59) and taken off the page (the owner, 01-01: "拿掉"). The window
+    # opened at the market's creation (from Predict; the rules give no date); by the rules neither line hit by then pays 50/50 —
+    # what was bought on it is settled on Predict's own result, whichever it is (sim_due, resolution_up)
+    TouchSpec("ETH", "will-ethereum-hit-1k-or-3k-first", "ETHUSDT", D("1000"), D("3000")),
 )
 
 
@@ -16050,9 +16054,15 @@ class RangeSpec:
         return f"{et:%m-%d %H:%M} ET（北京 {stamp(ms, seconds=False)}）"
 
 
-RANGE_MARKETS = (
-    # (the monthly ladders of BTC, ETH, SOL and HYPE, October's and November's, are over: tests/retired.py keeps their lines, each an
-    # example for the next month's — November's, ended 11-30 23:59 ET, taken off in 1.155.51)
+# None listed now (the monthly ladders of BTC, ETH, SOL and HYPE, October's and November's, are over: tests/retired.py keeps their
+# lines, each an example for the next month's — November's, ended 11-30 23:59 ET, taken off in 1.155.51; the two "before 2027", ended
+# 12-31 23:59 ET, in 1.155.61: RANGE_SETTLED)
+RANGE_MARKETS: tuple[RangeSpec, ...] = ()
+# Ladders no longer listed: no card, no book, no trading. Kept so that what is still held on one is named by its card in a message
+# (live.market_said: Predict titles a level "↑ $150,000" and no more) and counted with its pair's other positions (market_driver)
+# until Predict has settled it. 1.155.61: the two "before 2027", over at 12-31 23:59 ET (北京 01-01 12:59), taken off the page at the
+# owner's word (01-01: "拿掉")
+RANGE_SETTLED = (
     # "between November 24, 2025, 14:00 and December 31, 2026, 23:59 in the ET timezone" (EST at both ends), a High at or
     # over the level: the whole of 2026 on one card
     RangeSpec("BTC-HIT-2027", "what-price-will-bitcoin-hit-before-2027", "BTCUSDT", "spot", "BTC 2027前价格",
@@ -17812,7 +17822,7 @@ def market_driver(kind: str, key: str, settle: dict | None = None, item: str = "
     # and a 5-minute window that end on the same minute are two events), so the windows' worst ends add up.
     specs = {"touch": (*TOUCH_MARKETS, *TOUCH_SETTLED),
              "updown": (*UPDOWN_MARKETS, *DAILY_UPDOWN_MARKETS, *WINDOW_UPDOWN_MARKETS),
-             "range": (*RANGE_MARKETS, *STOCK_HIT_MARKETS)}.get(kind, ())
+             "range": (*RANGE_MARKETS, *STOCK_HIT_MARKETS, *RANGE_SETTLED)}.get(kind, ())  # (1.155.61: a ladder taken off the page, as a touch market)
     spec = next((s for s in specs if s.key == key), None)
     symbol = spec.symbol if spec else key
     return symbol, symbol.removesuffix("USDT")
@@ -27188,7 +27198,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("prob", "查看各标的下个收盘涨跌概率及计算过程", "恒指", "不写名字就全列；可以写几个，如 /prob 恒指 宇树"),
     Command("book", "对比 Predict 订单簿和模型公平价，看挂涨还是挂跌优势大", "上证", "不写名字就全列；可以写几个"),
     Command("edge", "优势提醒门槛：按栏目 / 市场 / 档位单独设置几¢才提醒", "恒指 4",
-            "不带参数查看；/edge 6 改默认；/edge 价格阶梯 6、/edge 恒指 4、/edge BTC 2027前 150k 3；末尾 off 取消；/edge 清空"),
+            "不带参数查看；/edge 6 改默认；/edge 加密 6、/edge 恒指 4；阶梯卡还能按档位：/edge 卡名 150k 3；末尾 off 取消；/edge 清空"),
     Command("web", "获取概率网页链接（自动刷新）"),
     Command("calib", "给日涨跌卡（三个指数和个股）的概率模型打分（Brier/校准/逐日向前），发两个文件：回测报告和模型快照；/calib 文字 在聊天里直接看；/calib all 是全部市场的完整报告"),
     Command("samples", "导出模型样本 CSV：15 分钟 / 加密日涨跌每个市场在固定剩余时间记的公平价、盘口、σ 和结果"),
@@ -38100,8 +38110,8 @@ class Bot:
             lines += [f"· {names.get(k, k)}：≥{bars[k]:g}¢" + ("（这张卡已经不在页面上，门槛不起作用了）" if self.edge_gone(k) else "") for k in extra]
         else:
             lines.append("没有单独设置的栏目、市场或档位。")
-        lines.append("用法：/edge 6 改默认；/edge 价格阶梯 6（栏目：指数 / 合约标的 / 加密 / 价格阶梯 / 市值阶梯）；"
-                     "/edge 恒指 4（市场：名字、别名或代码）；/edge BTC 2027前 150k 3（档位）；末尾写 off 取消；/edge 清空 全部取消。"
+        lines.append("用法：/edge 6 改默认；/edge 加密 6（栏目：指数 / 合约标的 / 加密 / 价格阶梯 / 市值阶梯）；"
+                     "/edge 恒指 4（市场：名字、别名或代码）；/edge 卡名 150k 3（阶梯卡的档位）；末尾写 off 取消；/edge 清空 全部取消。"
                      "网页红框的门槛另在网页 ✎ 自定义里设置。")
         return "\n".join(lines)
 
@@ -38129,7 +38139,7 @@ class Bot:
             try:
                 cents = float(value)
             except ValueError:
-                raise ValueError("用法：/edge 6（默认）、/edge 价格阶梯 6、/edge 恒指 4、/edge BTC 2027前 150k 3、/edge 恒指 off；"
+                raise ValueError("用法：/edge 6（默认）、/edge 加密 6、/edge 恒指 4、/edge 卡名 150k 3（阶梯卡的档位）、/edge 恒指 off；"
                                  "单位 ¢，0.5～50") from None
             if not 0.5 <= cents <= 50:
                 raise ValueError("门槛范围 0.5～50¢")
@@ -40060,13 +40070,15 @@ class Bot:
         if self.config.predict:
             jobs.append(("Predict 盘口", lambda: self.refresh_books(now())))
         if self.config.touch:
-            jobs.append(("先触市场", lambda: self.refresh_touch(now())))
+            if self.touches:  # (1.155.51: a kind with no card listed has no job, and no line in /diag saying it went well — 1.155.61: the
+                jobs.append(("先触市场", lambda: self.refresh_touch(now())))  # first touches and the price ladders too, none listed since)
             jobs.append(("涨跌市场", lambda: self.refresh_updown(now())))
-            if self.flips:  # (1.155.51: a kind with no card listed has no job, and no line in /diag saying it went well)
+            if self.flips:
                 jobs.append(("反超市场", lambda: self.refresh_flip(now())))
             if self.caps:
                 jobs.append(("市值阶梯", lambda: self.refresh_caps(now())))
-            jobs.append(("价格阶梯", lambda: self.refresh_ranges(now())))
+            if self.ranges:
+                jobs.append(("价格阶梯", lambda: self.refresh_ranges(now())))
         if self.config.sim and self.config.predict:
             jobs.append(("模拟交易", lambda: self.sim_step(now())))
         if self.config.predict:

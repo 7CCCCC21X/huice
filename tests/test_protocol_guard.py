@@ -21,6 +21,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import offline  # noqa: F401,E402  (blocks real HTTP)
 import main as m  # noqa: E402
+import retired  # noqa: E402
+retired.december()  # 1.155.61: the long-running cards over since are off main's tables; this suite's bots list them
 import live as L  # noqa: E402
 import preopen as p  # noqa: E402
 import test_preopen as TP  # noqa: E402  (its helpers: controller, market, Api; its suite runs only as __main__)

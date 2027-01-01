@@ -137,8 +137,8 @@ async def jobs_with_cards() -> None:
     """A kind of long-running card with none listed has no reading job; one card, and it does."""
     bot, _ = card_bot()
     names = lambda: [name for name, _ in bot.reference_jobs()]
-    kinds = {"反超市场": "flips", "市值阶梯": "caps"}
-    assert not kinds.keys() & set(names()) and {"先触市场", "涨跌市场", "价格阶梯"} <= set(names()), names()
+    kinds = {"先触市场": "touches", "反超市场": "flips", "市值阶梯": "caps", "价格阶梯": "ranges"}  # (1.155.61: the first touches and the price ladders too: none listed since)
+    assert not kinds.keys() & set(names()) and "涨跌市场" in names(), names()
     for name, table in kinds.items():
         setattr(bot, table, {"one": object()})
         assert kinds.keys() & set(names()) == {name}, names()
@@ -380,7 +380,8 @@ async def topped_up_among_many() -> None:
 async def named_by_its_card() -> None:
     """The walk-through of 1.155.51: "💵 已领取 ↓ $66,000 No 109.065 份" — of which card? Predict titles a level of a price ladder so, and
     no more; the bot's own messages say "BTC 2027前价格 ↓ $66k"."""
-    card = m.RANGE_MARKETS[0]
+    assert m.RANGE_MARKETS == () and [s.name for s in m.RANGE_SETTLED] == ["BTC 2027前价格", "ZEC 2027前价格"]
+    card = m.RANGE_SETTLED[0]  # 1.155.61: over and off the page — what is still held on it keeps its card's name (as it did while it was listed)
     level = {"id": 71, "title": "↓ $66,000", "question": "Will BTC hit $66,000 before 2027?", "categorySlug": card.slug}
     other = {"id": 72, "title": "$20M", "question": "Will it raise $20M?", "categorySlug": "some-other-ladder"}
     for market, said in ((level, f"{card.name} ↓ $66,000"), (other, "Will it raise $20M?"), ({**other, "categorySlug": None}, "Will it raise $20M?"),

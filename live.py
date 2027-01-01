@@ -2171,9 +2171,10 @@ def position_unread(row: dict) -> str:
 def market_said(market: dict) -> str:
     """A position's market as a message names it. Predict titles a level of a price ladder "↓ $66,000" and no more: behind its card's name
     (1.155.51, its walk-through: 💵 已领取 ↓ $66,000 No — of which card?), or, of a ladder that is no card here, its question. The longer of
-    the two for any other (1.152.2)."""
+    the two for any other (1.152.2). 1.155.61: a ladder taken off the page once it was over keeps its card's name for what is still held
+    on it (core.RANGE_SETTLED: the two "before 2027")."""
     title, question, slug = (str(market.get(k) or "").strip() for k in ("title", "question", "categorySlug"))
-    card = next((spec.name for spec in core.RANGE_MARKETS if spec.slug == slug), "") if title and slug else ""
+    card = next((spec.name for spec in (*core.RANGE_MARKETS, *core.RANGE_SETTLED) if spec.slug == slug), "") if title and slug else ""
     return f"{card} {title}" if card else question if len(question) > len(title) else title
 
 

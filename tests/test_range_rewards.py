@@ -11,6 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import offline  # noqa: F401
 import main as m
+import retired
+retired.december()  # 1.155.61: the long-running cards over since are off main's tables; this suite's bots list them
 
 D = m.D
 NOW = m.RANGE_MARKETS[0].start_ms + 2 * m.DAY_MS
