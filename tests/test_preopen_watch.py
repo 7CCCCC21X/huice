@@ -921,7 +921,7 @@ async def every_round_by_default() -> None:
     cutoff = int(ctl.settings.timing("BTC-5M").entry_cutoff)
     said = ctl.watch_resume()
     assert said == ("▶️ BTC 5 分钟“指定地址出现就停”已恢复（23:20:05 停的，停了 1 分；之后没有再看到它在 BTC 5 分钟吃单）。"
-                    f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟，"
+                    f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟到十几分钟，"
                     f"正赶上新场次发布的那一阵还要等它过去），等到不足 {cutoff} 秒的那一场不挂了。盯的地址从现在起再吃单，会再停"), said
     assert ctl.watch.hit is None and not ctl.watch_stops("BTC-5M", START)
     await read_back(ctl, clock)

@@ -2047,7 +2047,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "要填它在 Predict 上的账户地址——个人主页、成交记录里显示的那个，不是它登录用的钱包。保存后发 /preopen 看“BTC 5 分钟指定地址出现就停”那一行：写着每个地址最近一笔成交是什么时候；"
      "写“查不到它的任何成交”多半是抄错了。每个地址每秒查一次。改了马上生效，新加的地址从保存那一刻起算，之前的成交不算"),
     ("PREOPEN_BTC5_WATCH_MINUTES", "BTC 5 分钟：停的时候撤开场前几分钟以内的场次", "“指定地址出现就停”停着的时候，开场前这么多分钟以内的场次撤掉、不再挂；更远的留着排队位置，"
-     f"进到这个范围再撤（1.155.60）。默认 {PREOPEN_WATCH_MIN} = 全部撤掉：停着时 BTC 5 分钟一张单都不留，恢复以后要全部重挂、重新排队，单多的时候要几分钟才挂完。"
+     f"进到这个范围再撤（1.155.60）。默认 {PREOPEN_WATCH_MIN} = 全部撤掉：停着时 BTC 5 分钟一张单都不留，恢复以后要全部重挂、重新排队，单多的时候要几分钟到十几分钟才挂完。"
      f"想留着排队位置就填小一些，例如 10：按 11-30～12-29 的真实成交，99.3% 的份数是开场前 10 分钟内成交的。{PREOPEN_WATCH_MIN_MIN}～{PREOPEN_WATCH_MIN_MAX}。改了马上生效"),
     *preopen_own_control_keys("ETH5", "ETH 5 分钟"), *preopen_own_control_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
     *preopen_own_control_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_control_keys("BNB5", "BNB 5 分钟", "1.155.5"),

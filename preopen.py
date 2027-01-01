@@ -5880,7 +5880,7 @@ class Watch:
         that out and was then past the entry cut-off). An old rule, left as it is: the words say it."""
         cutoff = int(self.ctl.settings.timing(core.PREOPEN_WATCH_CARD).entry_cutoff)
         if self.every_round():  # (every order of the card: as many as a first fill of the book, placed at the pace of one)
-            return (f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟，"
+            return (f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的全部重新挂上（重新排队；最近的场次先挂，单多的时候全部挂完要几分钟到十几分钟，"
                     f"正赶上新场次发布的那一阵还要等它过去），等到不足 {cutoff} 秒的那一场不挂了")
         return f"BTC 5 分钟按设置重新挂：撤掉的场次里，离开场还有 {cutoff} 秒以上的重新挂上（重新排队；一般几秒到一分钟，正赶上新场次发布的那一阵要等它过去，最多两三分钟），等到不足 {cutoff} 秒的那一场不挂了"
 
