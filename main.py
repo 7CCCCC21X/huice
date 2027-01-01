@@ -3634,6 +3634,13 @@ def predict_group(method: str, path: str) -> str:
     """The kind of a request to Predict, as its answers' limits may differ by it (1.154.61): 下单撤单 (an order's placement, a
     cancel: the Trading bucket — predict_trading), else the reads by what they read. ``path`` as sent (/v1/… too)."""
     tail = predict_tail(path)
+    if tail == "/orders/matches":
+        # 1.155.60: the match events by themselves. 指定地址出现就停 asks for them once a second an address (and the new protocol's list beside
+        # Predict's own); filed under 订单, a limit their answers said that is not the order reads' own would have been the order reads'
+        # every other second — the reads' own pace on and off with it (preopen_orders_pace), and the lowest of the order kind's the
+        # Trading figure the mode holds its orders to (predict_said_limits). Whether Predict says another for them is not known here:
+        # kept apart (predict_bucket_sample: a kind of its own), they are no word on any pace.
+        return "成交记录"
     if predict_trading(str(method or "").upper(), tail):
         return "下单撤单" if str(method or "").upper() == "POST" else "订单"  # (1.154.63: both in the Trading bucket)
     if tail.endswith("/orderbook"):
@@ -3711,7 +3718,8 @@ def predict_bucket_sample(key: str, group: str, raw: Mapping[str, str], status: 
     last = groups.get(group)
     if last is not None and now - last["at"] < BUCKET_SAMPLE_S and status != 429:
         return
-    kind = "trade" if group in ("下单撤单", "订单") else "read"  # (1.154.63: the order reads are the Trading bucket's)
+    # (1.154.63: the order reads are the Trading bucket's; 1.155.60: the match events a kind of their own — no pace goes by it, no line says it)
+    kind = "trade" if group in ("下单撤单", "订单") else "matches" if group == "成交记录" else "read"
     # 1.154.98: a minute's limit (a longer window's: a minute's share of it), and one said for a shorter window
     spans = [(int(p["q"]), int(p.get("w") or 60)) for p in policies] or [(int(numbers["limit"]), int(numbers["window"] or 60))]
     minute = min((q * 60 // w for q, w in spans if w >= 60), default=0)

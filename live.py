@@ -11304,6 +11304,8 @@ class LiveBot(core.Bot):
     def preopen_watch_resume(self) -> str:
         """1.155.60: the owner's 恢复 BTC 5 分钟 — the pre-open mode's stop for a watched address lifted (Controller.watch_resume). Nothing to
         lift is said, and is no failure."""
+        if self.config.safe:  # (as /preopen resume: cmd_preopen — the independent review, 01-01: the page's button asked nothing)
+            return "❌ 现在是安全模式，BTC 5 分钟恢复不了，之前的停也没有解除。变量改对、重新部署后再点恢复"
         resume = getattr(self.preopen, "watch_resume", None)
         if not callable(resume):
             return "❌ 开盘前预挂现在没在运行，没有可以恢复的。"

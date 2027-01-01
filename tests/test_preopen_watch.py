@@ -44,6 +44,9 @@ OWN = "0x" + "11" * 20  # the account's own, as the test wallet has it
 ON = {"PREOPEN_BTC5_WATCH": "on", "PREOPEN_BTC5_WATCH_ADDRESSES": WHO}
 BASE = {"PREOPEN_MARKETS": "btc5", "PREOPEN_LEVELS": "48x20,47x30", "PREOPEN_SHARES": "10", "PREOPEN_CANCEL_SECONDS": "3", "PREOPEN_EXPIRY_SECONDS": "1"}
 wei = lambda n: str(L.to_wei(n))
+bound = lambda ms: ms - ms % 1000 - 1  # what a poll asks for as executedAfter: a millisecond before the second its floor falls in (Watch.read)
+one = lambda a: (a, "v1")              # an address's feed: its list on Predict's own protocol
+new = lambda a: (a, "v2")              # ...and on the new one
 
 
 def slug(k: int = 0, stem: str = "btc-updown-5m", step: int = 300) -> str:
@@ -64,6 +67,8 @@ class Feed:
     def __init__(self, clock) -> None:
         self.clock, self.rows, self.new, self.asked, self.down, self.deaf, self.answers, self.markets = clock, [], [], [], None, False, [], {}
         self.slow, self.down_new = 0.0, None  # seconds an answer takes; what the new protocol's list alone raises
+        self.down_for: dict = {}              # an address -> what its requests alone raise
+        self.oldest = False                   # the list the oldest first (an order Predict's own does not have; the new protocol's does not say)
 
     def add(self, taker: str, window: str, executed: int, shares: float | None = None, listed: int | None = None, market: int = 301, makers: tuple = (ALSO,),
             took: tuple = ()) -> dict:
@@ -105,17 +110,20 @@ class Feed:
             rows = [r for r in rows if took(r) or made(r)]
         if "executedAfter" in q:
             rows = [r for r in rows if p.iso_ms(r["executedAt"]) > int(q["executedAfter"])]
-        rows.sort(key=lambda r: -p.iso_ms(r["executedAt"]))
-        first, at = int(q.get("first", 10)), int(q.get("after") or 0)
+        if "executedBefore" in q:
+            rows = [r for r in rows if p.iso_ms(r["executedAt"]) < int(q["executedBefore"])]
+        rows.sort(key=lambda r: p.iso_ms(r["executedAt"]) * (1 if self.oldest else -1))
+        first, at = int(q.get("first", 50)), int(q.get("after") or 0)
         return {"success": True, "cursor": str(at + first) if at + first < len(rows) else None, "data": rows[at:at + first]}
 
-    def queries(self, since: int = 0) -> list[dict]:
-        """The polls' requests (not the look-up of an address: ``first`` 1), each as its parameters and its path's head."""
+    def queries(self, since: int = 0, older: bool = False) -> list[dict]:
+        """The polls' requests (not the look-up of an address: ``first`` 1), each as its parameters and its path's head — those for a
+        poll's own span; ``older``: those for what is older than it (Watch.read_older: executedBefore)."""
         out = []
         for path in self.asked[since:]:
             head, _, query = path.partition("?")
             q = dict(urllib.parse.parse_qsl(query))
-            if q.get("first") != "1":
+            if head.endswith("/orders/matches") and q.get("first") != "1" and ("executedBefore" in q) == older:
                 out.append({"path": head, **q})
         return out
 
@@ -154,6 +162,9 @@ async def book(rounds: int = 4, db: str = "", before_s: int = 600, extra: tuple 
                 raise feed.down
             if feed.down_new is not None and head.startswith("/v2"):
                 raise feed.down_new
+            who = dict(urllib.parse.parse_qsl(path.partition("?")[2])).get("signerAddress", "").lower()
+            if who in feed.down_for:
+                raise feed.down_for[who]
             return feed.answer(path)
         if head.startswith("/markets/") and head.removeprefix("/markets/") in feed.markets:
             feed.asked.append(path)
@@ -334,7 +345,8 @@ async def what_is_asked() -> None:
     t0 = clock.ms
     assert ctl.watch_client() is api, "the tests' client stands for the watch's own"
     await step(ctl)
-    first = f"/orders/matches?signerAddress={WHO}&isSignerMaker=false&executedAfter={t0}&first=10"
+    first = f"/orders/matches?signerAddress={WHO}&isSignerMaker=false&executedAfter={bound(t0)}&first=100"
+    assert bound(t0) == t0 - 1 and p.WATCH_PAGE == 100, "a millisecond before its second: a match is dated by its second, and the bound leaves out what is not after it"
     assert feed.asked == [first, f"/orders/matches?signerAddress={WHO}&first=1"], feed.asked
     assert ctl.ledger.kept(p.WATCH_KEY) == {"hit": None, "since": {WHO: t0}, "lags": []}, "watched from the moment it was set"
     # Predict lists no match of it at all: told once, said on /preopen — and asked about again only WATCH_KNOWN_S on
@@ -344,7 +356,7 @@ async def what_is_asked() -> None:
     for k in (1, 2, 3):
         clock.ms = t0 + k * S
         await step(ctl)
-    assert [q["executedAfter"] for q in feed.queries()] == [str(t0)] * 4, "never before the moment its takes began to count"
+    assert [q["executedAfter"] for q in feed.queries()] == [str(bound(t0))] * 4, "never before the second its takes began to count in"
     assert len(feed.asked) == 5 and len(notes(ctl, "unknown")) == 1, feed.asked
     ctl.watch.known_at[WHO] -= p.WATCH_KNOWN_S
     await step(ctl)
@@ -352,20 +364,21 @@ async def what_is_asked() -> None:
     # a second's pace: a turn inside the second asks nothing; one address, one poll out at a time
     asked = len(feed.asked)
     await step(ctl, due=False)
-    assert len(feed.asked) == asked and 0.8 < ctl.watch.next_at[WHO] - time.monotonic() <= p.WATCH_EVERY_S == 1.0
+    assert len(feed.asked) == asked and 0.8 < ctl.watch.next_at[one(WHO)] - time.monotonic() <= p.WATCH_EVERY_S == 1.0
+    assert list(ctl.watch.began) == [one(WHO)] and "每个每秒查一次它吃的单" in ctl.watch.line(), "one list an address while the new protocol is not read"
     ctl.watch.next_at.clear()
     ctl.watch.turn()
-    out = ctl.watch.asking[WHO]
+    out = ctl.watch.asking[one(WHO)]
     ctl.watch.next_at.clear()
     ctl.watch.turn()
-    assert ctl.watch.asking[WHO] is out, "not a second one beside it"
+    assert ctl.watch.asking[one(WHO)] is out, "not a second one beside it"
     await out
     # later on: from a quarter of a minute before the last answered poll began (a match is listed late, and not in order)
     clock.ms = t0 + 60 * S
     await step(ctl)
     clock.ms = t0 + 61 * S
     await step(ctl)
-    assert feed.queries()[-1]["executedAfter"] == str(t0 + 60 * S - p.WATCH_OVERLAP_MS) == str(t0 + 45 * S)
+    assert feed.queries()[-1]["executedAfter"] == str(bound(t0 + 60 * S - p.WATCH_OVERLAP_MS)) == str(t0 + 45 * S - 1)
     # a match of it seen: Predict knows the address, and the line says when it last took
     feed.add(WHO, "eth-updown-5m-1", clock.ms - 2 * S)
     asked = len(feed.asked)
@@ -388,37 +401,54 @@ async def what_is_asked() -> None:
     env_of(ctl, PREOPEN_BTC5_WATCH_ADDRESSES=f"{ALSO},{WHO}")
     clock.ms += 5 * S
     await step(ctl)
-    assert ctl.watch.since == {ALSO: START - 600 * S, WHO: clock.ms} and feed.queries()[-1]["executedAfter"] == str(clock.ms)
+    assert ctl.watch.since == {ALSO: START - 600 * S, WHO: clock.ms} and feed.queries()[-1]["executedAfter"] == str(bound(clock.ms))
+    assert set(ctl.watch.began) == {one(ALSO), one(WHO)} == set(ctl.watch.from_), "a feed each, and nothing held of the one let go"
     await finish(ctl)
 
 
 async def the_pages() -> None:
-    """Ten matches a request; the next page only while a page is full of ones not seen before, three at the most."""
+    """A hundred matches a request, and every page of the span read back — six at the most: more than that is said, not passed over."""
     ctl, api, clock, feed = await book(rounds=0, **ON)
     t0 = clock.ms
     await step(ctl)
-    for k in range(25):
-        feed.add(WHO, "eth-updown-5m-9", t0 + (k + 1) * S, listed=t0 + 30 * S)
+    for k in range(250):
+        feed.add(WHO, "eth-updown-5m-9", t0 + (k % 25 + 1) * S, listed=t0 + 30 * S)
     clock.ms = t0 + 30 * S
     asked = len(feed.asked)
     await step(ctl)
     got = feed.queries(asked)
-    assert [(q.get("after"), q["first"]) for q in got] == [(None, "10"), ("10", "10"), ("20", "10")] and len(ctl.watch.seen) == 25, got
-    # the next poll reads the same seconds again (the overlap): a page of known ones, and no second request
+    assert [(q.get("after"), q["first"]) for q in got] == [(None, "100"), ("100", "100"), ("200", "100")] and len(ctl.watch.seen) == 250, got
+    assert not ctl.watch.over and not notes(ctl, "over")
+    # the next poll reads the same seconds again (the overlap) — all of them: what is new in them is not at the top (see late_behind_newer)
     clock.ms += S
     asked = len(feed.asked)
     await step(ctl)
-    assert len(feed.queries(asked)) == 1 and len(ctl.watch.seen) == 25
-    # more than thirty new in a second: three requests, the newest thirty looked at
-    for k in range(45):
+    assert len(feed.queries(asked)) == 3 and len(ctl.watch.seen) == 250
+    # ...and the order Predict lists them in is nothing it goes by: the oldest first, the same ones
+    feed.oldest, ctl.watch.seen = True, {}
+    clock.ms += S
+    await step(ctl)
+    assert len(ctl.watch.seen) == 250
+    feed.oldest = False
+    # more than six pages in the span: six requests, and that some were left is said — on /preopen, on the page, and told once
+    for k in range(400):
         feed.add(WHO, "eth-updown-5m-9", clock.ms + S, listed=clock.ms + 2 * S)
     clock.ms += 2 * S
     asked = len(feed.asked)
     await step(ctl)
-    assert len(feed.queries(asked)) == 3 == p.WATCH_PAGES and len(ctl.watch.seen) == 55
-    # what is remembered is bounded (each poll reads only the last seconds again)
+    assert len(feed.queries(asked)) == 6 == p.WATCH_PAGES and ctl.watch.over == {one(WHO): 600} and len(ctl.watch.seen) > 400
+    said = "一次往回读超过 600 笔，没读完的那些里要是有 BTC 5 分钟的吃单就没算"
+    assert said in ctl.watch.line() and said in ctl.watch.state()["trouble"], ctl.watch.line()
+    assert notes(ctl, "over") == [f"⚠️ BTC 5 分钟“指定地址出现就停”：{p.short_address(WHO)} 的成交记录一次往回读超过 600 笔，没读完的那些里要是有它在 BTC 5 分钟的吃单，"
+                                  "这一轮没有算。它吃单太密，或者刚有一段时间没查到；接着每秒照查。"], ctl.told
+    clock.ms += S
+    await step(ctl)
+    assert len(notes(ctl, "over")) == 1, "once, while it lasts"
+    # ...till a poll reads its span whole again
     clock.ms += 60 * S  # (past the overlap: nothing of before is read again)
     await step(ctl)
+    assert not ctl.watch.over and not ctl.watch.over_told and "往回读超过" not in ctl.watch.line()
+    # what is remembered is bounded (each poll reads only the last seconds again)
     ctl.watch.seen = {f"k{n}": n for n in range(p.WATCH_SEEN + 50)}
     last = feed.add(WHO, "eth-updown-5m-9", clock.ms)
     clock.ms += S
@@ -428,13 +458,230 @@ async def the_pages() -> None:
     await finish(ctl)
 
 
+async def late_behind_newer() -> None:
+    """A match listed late behind newer ones of the same address is read, however many they are: every page of the span, not the newest
+    alone (the independent review, 01-01: with ten newer ones — all of them seen at the poll before — the first page was full of known
+    ones and the reading ended there; its take in BTC 5-minute behind them was never seen, and the card never stopped)."""
+    for newer in (9, 10, 14, 120):
+        ctl, api, clock, feed = await book(**ON)
+        t0 = clock.ms
+        await step(ctl)
+        for _ in range(newer):
+            feed.add(WHO, "eth-updown-5m-9", t0 + 2 * S)          # what it took elsewhere a second later, listed at once
+        feed.add(WHO, slug(0), t0 + S, listed=t0 + 4 * S)         # ...and its take here, listed three seconds late
+        clock.ms = t0 + 3 * S
+        await step(ctl)
+        assert ctl.watch.hit is None and len(ctl.watch.seen) == newer
+        clock.ms = t0 + 4 * S
+        await step(ctl)
+        assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and resting(ctl, 0) == 0, f"behind {newer} newer"
+        await finish(ctl)
+    # ...and after a stretch without answers: what it took in it, behind hundreds newer (there thirty were enough: three pages of ten)
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    await step(ctl)
+    feed.down = m.RemoteError("HTTP 500: x")
+    clock.ms = t0 + 40 * S
+    await step(ctl)
+    feed.add(WHO, slug(0), t0 + 5 * S)
+    for k in range(450):
+        feed.add(WHO, "eth-updown-5m-9", t0 + (6 + k % 30) * S)
+    feed.down = None
+    clock.ms = t0 + 41 * S
+    asked = len(feed.asked)
+    await step(ctl)
+    assert [q.get("after") for q in feed.queries(asked)] == [None, "100", "200", "300", "400"] and not ctl.watch.over
+    assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + 5 * S and len(ctl.watch.seen) == 451
+    await finish(ctl)
+
+
+async def older_than_the_span() -> None:
+    """One poll in ten of a list reads what is older than its own span too, two minutes back: a match listed later than the span reaches
+    — fifteen seconds, until a slower one has been seen — is seen so, and is the span's measure from then on. Without it such a one was
+    never read, and the span never grew: blind for good to an address whose matches Predict lists that late, with no word."""
+    assert p.WATCH_DEEP_POLLS == 10 and p.WATCH_OVERLAP_MAX_MS == 120_000
+    ctl, api, clock, feed = await book(rounds=6, **ON)
+    t0 = clock.ms
+
+    def gone(seconds: float = 1.0) -> None:  # (that long since the older ones were last asked for: the suite's turns take no time)
+        ctl.watch.deep_at = {f: at - seconds for f, at in ctl.watch.deep_at.items()}
+    if True:
+        await step(ctl)
+        assert feed.queries(older=True) == [] and one(WHO) not in ctl.watch.deep_at, "the first poll: all of it is its own span"
+        feed.add(WHO, slug(0), t0 + 40 * S, listed=t0 + 65 * S)  # listed twenty-five seconds late
+        seen_at = None
+        for k in range(1, 91):
+            clock.ms = t0 + k * S
+            gone()
+            await step(ctl)
+            if seen_at is None and ctl.watch.hit is not None:
+                seen_at = k
+        older = feed.queries(older=True)
+        # ...every tenth poll, once there is something older than the span to ask for (the first fifteen seconds: nothing)
+        assert [int(q["executedBefore"]) - int(q["executedAfter"]) for q in older[:3]] == [5 * S + 1, 15 * S + 1, 25 * S + 1], older[:3]
+        assert all(int(q["executedAfter"]) == bound(t0) and q["first"] == "100" and q["isSignerMaker"] == "false" for q in older[:6])
+        assert 6 <= len(older) <= 9 and len(feed.queries()) == 91, (len(older), len(feed.queries()))
+        # ...what one asks for ends where its poll's own span begins: nothing is read twice
+        spans = {q["executedAfter"] for q in feed.queries()}
+        assert all(str(int(q["executedBefore"]) - 1) in spans for q in older)
+        # seen by the first of them after it was listed — within ten seconds of that — and the card stopped
+        assert seen_at is not None and 65 <= seen_at <= 75 and ctl.watch.hit["executed"] == t0 + 40 * S, seen_at
+        assert resting(ctl, 0) == 0
+        lag = list(ctl.watch.lags)[-1]
+        assert lag == (seen_at - 40) * 1000 - 500 and ctl.watch.overlap_ms() == min(120_000, 3 * lag + 2000) > 75_000, (lag, ctl.watch.overlap_ms())
+        # ...and the next one that late is read by the polls of every second themselves
+        assert ctl.watch_resume()
+        clock.ms = t0 + 100 * S
+        await read_back(ctl, clock)
+        base = clock.ms
+        await place(ctl)
+        await step(ctl)
+        ctl.watch.deep_at[one(WHO)] = time.monotonic()  # (none of the older ones for the next ten seconds)
+        feed.add(WHO, slug(1), base - 24 * S, listed=base + 1 * S)
+        clock.ms = base + 1 * S
+        asked = len(feed.asked)
+        await step(ctl)
+        assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == base - 24 * S and feed.queries(asked, older=True) == []
+        # a failure of it is the poll's: asked again at the next one's time without it, and in its turn ten polls on
+        ctl.watch.lags.clear()  # (the span fifteen seconds again: there is something older than it since the resume)
+        clock.ms = ctl.watch.floor[WHO] + 60 * S
+        await step(ctl)
+        ctl.watch.deep_at.pop(one(WHO))
+        inner, failed = api.call, []
+
+        async def call(method, path, **kw):
+            if "executedBefore" in path:
+                failed.append(path)
+                raise m.RemoteError("HTTP 500: x")
+            return await inner(method, path, **kw)
+        api.call = call
+        clock.ms += S
+        polls = ctl.watch.polls
+        await step(ctl)
+        assert len(failed) == 1 and ctl.watch.polls == polls and ctl.watch.errors == {one(WHO): "HTTP 500: x"}
+        for _ in range(4):
+            clock.ms += S
+            gone()
+            await step(ctl)
+        assert len(failed) == 1 and ctl.watch.polls > polls and ctl.watch.errors == {}, "not at every poll"
+        api.call = inner
+        # six full pages of it and more left: not said (the span of every second is read whole by its own poll) — nor does it take back
+        # what that one said
+        for k in range(700):
+            feed.add(WHO, "eth-updown-5m-9", ctl.watch.floor[WHO] + (2 + k % 10) * S)
+        ctl.watch.deep_at.pop(one(WHO))
+        clock.ms += S
+        asked, seen = len(feed.asked), len(ctl.watch.seen)
+        await step(ctl)
+        assert [q.get("after") for q in feed.queries(asked, older=True)] == [None, "100", "200", "300", "400", "500"]
+        # (six hundred read of the 701 there: the take seen before, the newest of them, and 599 more)
+        assert len(feed.queries(asked)) == 1 and len(ctl.watch.seen) == seen + 599, "the span's own poll: a page, none of them in it"
+        assert ctl.watch.over == {} and notes(ctl, "over") == [] and "往回读超过" not in ctl.watch.line()
+    await finish(ctl)
+    # a list asked less often (a small pace) asks for the older ones as much less often: one poll in ten still
+    ctl, api, clock, feed = await book(**ON)
+    ctl.watch_pace = lambda: 220.0
+    await step(ctl)
+    every = ctl.watch.every
+    assert abs(every - 66 / 33) < 1e-9, every
+    t0 = clock.ms
+    for k in range(1, 60):
+        clock.ms = t0 + int(k * every * 1000)
+        ctl.watch.deep_at = {f: at - every for f, at in ctl.watch.deep_at.items()}
+        await step(ctl)
+    assert len(feed.queries()) == 60 and len(feed.queries(older=True)) == 5, (len(feed.queries()), len(feed.queries(older=True)))
+    await finish(ctl)
+
+
+async def as_far_back_as_it_is_late() -> None:
+    """A poll reads back a quarter of a minute before the last one — or three times the slowest a match was seen after it executed and two
+    seconds, up to two minutes (the independent review, 01-01: a quarter of a minute was a hard limit — a match listed sixteen seconds
+    after it executed was never read)."""
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    await step(ctl)
+    assert ctl.watch.overlap_ms() == 15_000 == p.WATCH_OVERLAP_MS
+    ctl.watch.lags.extend((2200, 3600))
+    assert ctl.watch.overlap_ms() == 15_000, "as measured on the testnet: 3 × 3.6 + 2 = 12.8 s, under the least"
+    ctl.watch.lags.append(7000)
+    assert ctl.watch.overlap_ms() == 23_000
+    for k in (100, 101):
+        clock.ms = t0 + k * S
+        await step(ctl)
+    assert feed.queries()[-1]["executedAfter"] == str(bound(t0 + 100 * S - 23_000))
+    # ...a match listed twenty seconds late is read — a quarter of a minute back it was not
+    feed.add(WHO, slug(0), t0 + 102 * S, listed=t0 + 122 * S)
+    for k in range(102, 122):
+        clock.ms = t0 + k * S
+        await step(ctl)
+    assert ctl.watch.hit is None
+    clock.ms = t0 + 122 * S
+    await step(ctl)
+    assert ctl.watch.hit is not None and (ctl.watch.hit["executed"], ctl.watch.hit["lag"]) == (t0 + 102 * S, 19_500), ctl.watch.hit
+    assert list(ctl.watch.lags)[-1] == 19_500 and ctl.watch.overlap_ms() == 60_500
+    # two minutes at the most — and where matches were seen later than half of that, said
+    ctl.watch.lags.append(50_000)
+    assert ctl.watch.overlap_ms() == 120_000 == p.WATCH_OVERLAP_MAX_MS and "往回读" not in ctl.watch.trouble()
+    ctl.watch.lags.append(61_000)
+    assert ctl.watch.overlap_ms() == 120_000 and "它的成交最慢约 61 秒才查得到，每次最多往回读 120 秒，比这再慢的会漏" in ctl.watch.trouble(), ctl.watch.trouble()
+    await finish(ctl)
+
+
+async def the_pace() -> None:
+    """All its polls a minute are 15% at the most of the pace they draw from: where that is small, each list is asked less often than a
+    second apart — and /preopen says how often, and why (the independent review, 01-01: on a key paced at 220 a minute three addresses'
+    polls left the mode's backlog of placements none, and on one of 1,408 an eighth less)."""
+    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO},{THIRD}"})
+    assert p.WATCH_SHARE == 0.15 and ctl.watch.pace_every(6) == 1.0, "no pace known (a client put in from outside): a second"
+    # (66 a minute a list: its poll of every second, and the one in ten that asks for the older ones too — read_older)
+    for pace, feeds, every in ((1600, 1, 1.0), (1600, 3, 1.0), (1600, 4, 264 / 240), (1600, 6, 396 / 240), (1360, 3, 1.0), (1360, 6, 396 / 204),
+                               (1408, 3, 1.0), (220, 1, 66 / 33), (220, 3, 198 / 33), (220, 6, 396 / 33), (30, 6, 60.0), (0, 6, 1.0)):
+        ctl.watch_pace = lambda pace=pace: float(pace)
+        assert abs(ctl.watch.pace_every(feeds) - every) < 1e-9, (pace, feeds, ctl.watch.pace_every(feeds))
+        assert pace == 0 or feeds * 66 / ctl.watch.pace_every(feeds) <= max(0.15 * pace, feeds * 1.1) + 1e-9, "within its share (or once a minute a list)"
+    # the production's: the order reads at 1,600 a minute of their own — three addresses a second apart
+    ctl.watch_pace = lambda: 1600.0
+    feed.add(THIRD, "another-market", clock.ms - 60 * S, makers=(WHO, ALSO))
+    await step(ctl)
+    assert ctl.watch.every == 1.0 and "；每个每秒查一次它吃的单" in ctl.watch.line()
+    assert all(0.8 < ctl.watch.next_at[one(a)] - time.monotonic() <= 1.0 for a in (WHO, ALSO, THIRD))
+    # a key with a small pace: 198 a minute wanted, 33 to be had — each address every 6 seconds, and said so
+    ctl.watch_pace = lambda: 220.0
+    await step(ctl)
+    assert abs(ctl.watch.every - 198 / 33) < 1e-9 and all(5.7 < ctl.watch.next_at[one(a)] - time.monotonic() <= 6.0 for a in (WHO, ALSO, THIRD))
+    assert "；每个每 6.0 秒查一次它吃的单（这把 Key 读订单的节拍每分钟 220 次，查询最多占 15%，所以比每秒一次慢）" in ctl.watch.line(), ctl.watch.line()
+    # ...how late a match is seen is measured at that pace: a poll 6 seconds after the last is one at the usual pace
+    ctl.watch.answered = {feed_: at - 6.0 for feed_, at in ctl.watch.answered.items()}
+    feed.add(WHO, "another-market", clock.ms + S)
+    clock.ms += 4 * S
+    await step(ctl)
+    assert list(ctl.watch.lags) == [2500]
+    ctl.watch.answered = {feed_: at - 20.0 for feed_, at in ctl.watch.answered.items()}
+    feed.add(WHO, "another-market", clock.ms + S)
+    clock.ms += 30 * S
+    await step(ctl)
+    assert list(ctl.watch.lags) == [2500], "...and one after a gap is not"
+    await finish(ctl)
+    # the pace it asks of is the order reads' (core.predict_pacer_for: their own where they have one, else the orders' and cancels')
+    ctl, api, clock, feed = await book(**ON)
+    fake, ctl.api, pacing = ctl.api, ctl.api_made, m.PREDICT_PACING
+    try:
+        assert ctl.watch_pace() == 0.0, "nothing is paced (the offline tests): no pace to keep a share of"
+        m.PREDICT_PACING = True
+        assert ctl.watch_pace() == m.predict_pacer_for(ctl.watch_api.api_key, "GET", "/orders/matches").per_min > 0
+        assert ctl.watch_pace() == m.predict_pacer_for(ctl.watch_api.api_key, "GET", "/orders?status=OPEN").per_min, "the order reads' own"
+    finally:
+        ctl.api, m.PREDICT_PACING = fake, pacing
+    await finish(ctl)
+
+
 # --- what counts --------------------------------------------------------------------------------------------------------------------
 async def what_counts() -> None:
     """An order the address takes in a BTC 5-minute round, from the moment it is watched: whoever made it. Nothing else."""
     ctl, api, clock, feed = await book(**ON)
     t0 = clock.ms
     feed.add(WHO, slug(0), t0 - 5 * S)                            # before it was watched
-    feed.add(WHO, slug(0), t0)                                    # ...and in the very second (a take of the second before, by Predict's stamp)
+    feed.add(WHO, slug(0), t0 - 1)                                # ...the millisecond before its second
     await step(ctl)
     clock.ms = t0 + 4 * S
     feed.add(ALSO, slug(0), t0 + 2 * S, makers=(WHO,))            # it made this one: another took
@@ -460,6 +707,40 @@ async def what_counts() -> None:
     clock.ms = t0 + 9 * S
     await step(ctl)
     assert ctl.watch.hit["again"] == 0 and ctl.watch.hit["matches"] == 1
+    await finish(ctl)
+    # in the very second it began to be watched: counts. Predict dates a match by its second; one taken in that second just after the
+    # address was set is not told apart from one just before, and a stop too many is the side to err on (the independent review, 01-01:
+    # one taken in the second of a resume, after it, was passed by)
+    ctl, api, clock, feed = await book(**ON)
+    clock.ms += 400                                               # (watched from the middle of a second)
+    t0 = clock.ms
+    await step(ctl)
+    assert ctl.watch.floor[WHO] == t0 and t0 % 1000 == 400
+    feed.add(WHO, slug(0), t0 - 400)                              # (its stamp: the second, whenever in it)
+    clock.ms = t0 + 3 * S
+    await step(ctl)
+    assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 - 400, ctl.watch.hit
+    await finish(ctl)
+    # a round a year ahead (a slug so dated: none is listed that far) is no range to walk: the farthest counts as a day off at the most —
+    # at the stop, and while stopped (the independent review, 01-01: the withdrawal walked every five minutes up to it, at each turn)
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    await step(ctl)
+    clock.ms = t0 + 5 * S
+    feed.add(WHO, slug(0), t0 + 2 * S)
+    feed.add(WHO, slug(365 * 288), t0 + 3 * S)
+    await step(ctl)
+    assert ctl.watch.hit["matches"] == 2 and ctl.watch.hit["far"] == clock.ms + p.WATCH_FAR_MS == clock.ms + 86_400_000 + 600_000, ctl.watch.hit
+    clock.ms = t0 + 8 * S
+    feed.add(WHO, slug(2 * 365 * 288), t0 + 6 * S)
+    await step(ctl)
+    assert ctl.watch.hit["again"] == 1 and ctl.watch.hit["far"] == clock.ms + p.WATCH_FAR_MS == ctl.ledger.kept(p.WATCH_KEY)["hit"]["far"]
+    began = time.monotonic()
+    ctl.check_watch(clock.ms)
+    await aside(ctl)
+    assert time.monotonic() - began < 1.0 and [resting(ctl, k) for k in range(4)] == [0, 0, 0, 0], "every round listed: within the day"
+    ctl.ledger.put(p.WATCH_KEY, {"hit": {**ctl.watch.hit, "far": clock.ms + 400 * 86_400_000}, "since": {}, "lags": []})
+    assert p.Watch(ctl).hit["far"] == clock.ms + p.WATCH_FAR_MS, "...and one kept so, as a start finds it"
     await finish(ctl)
     # several at once: the first names the stop, all of them are counted
     ctl, api, clock, feed = await book(**ON)
@@ -694,6 +975,16 @@ async def its_refusals_are_its_own() -> None:
     ctl, api, clock, feed = await book(**ON)
     own = ctl.watch_api
     assert own.counts_refusals is False and L.PredictApi.counts_refusals is True and own is not ctl.api
+    # ...and the new protocol's list on one more: a 429 of that list cools its own client alone (the independent review, 01-01: on the one
+    # client it cooled Predict's own list with it — asked ten times in three minutes, not a hundred and eighty)
+    other = ctl.watch_api2
+    assert other.counts_refusals is False and other is not own and other is not ctl.api and other.api_key == own.api_key
+    fake, ctl.api = ctl.api, ctl.api_made
+    try:
+        assert ctl.watch_client() is own and ctl.watch_client("v1") is own and ctl.watch_client("v2") is other
+    finally:
+        ctl.api = fake
+    assert ctl.watch_client("v2") is fake and ctl.watch_pace() == 0.0, "the tests' client stands for both; no pace known of it"
     key = own.api_key
     sent, real = [], m._http_get
 
@@ -917,6 +1208,31 @@ async def the_resume() -> None:
     await step(ctl)
     assert ctl.watch.hit is None
     await finish(ctl)
+    # in the very second of the resume: a take not seen by then stops the card again — Predict dates a match by its second, one taken
+    # just after the resume is not told apart from one just before it, and a stop too many is the side to err on (the independent
+    # review, 01-01: the one taken in that second after it was passed by; nor was it asked for — the bound leaves the second out)
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    await step(ctl)
+    clock.ms = t1 = t0 + 20 * S + 300  # (the middle of a second)
+    tripped(ctl, clock.ms, 2)
+    feed.add(WHO, slug(2), t1 - 300 - S, listed=t1 + 2 * S)  # the second before: gone by with the resume, however late it is listed
+    feed.add(WHO, slug(2), t1 - 300, listed=t1 + 3 * S)      # ...and the resume's own second, not seen by then
+    assert ctl.watch_resume() and ctl.watch.floor == {WHO: t1} == ctl.watch.since
+    clock.ms = t1 + 2 * S
+    await step(ctl)
+    assert ctl.watch.hit is None and feed.queries()[-1]["executedAfter"] == str(bound(t1)) == str(t1 - 300 - 1)
+    clock.ms = t1 + 3 * S
+    await step(ctl)
+    assert ctl.watch.hit is not None and (ctl.watch.hit["executed"], ctl.watch.hit["matches"]) == (t1 - 300, 1), ctl.watch.hit
+    # ...one of that second seen before the resume is gone by with it, and its second with it: from the next one on
+    clock.ms = t2 = t1 + 10 * S
+    feed.add(WHO, slug(3), t2 - 300)
+    await step(ctl)
+    assert ctl.watch.hit["again"] == 1 and ctl.watch.hit["last"] == t2 - 300
+    assert ctl.watch_resume() and ctl.watch.floor == {WHO: t2 - 300 + S}, "what is kept of it is its second: the one after"
+    assert ctl.watch_resume() == ""
+    await finish(ctl)
 
 
 def restarted(db: str, now: int, api, feed, **env):
@@ -950,13 +1266,14 @@ async def across_a_restart() -> None:
         await ctl.on_stop()
         ctl.ledger.close()
         again, clock2 = restarted(db, t0 + 40 * S, api, feed, **ON)
-        assert again.watch.hit == hit and again.watch.since == {WHO: t0} and list(again.watch.lags) == [2500]
-        assert again.watch.floor == {WHO: t0 + 2 * S} and again.watch_stops("BTC-5M", START) and again.watch.mark() == (True, t0 + 5 * S)
+        assert again.watch.hit == hit and again.watch.since == {WHO: t0} and list(again.watch.lags) == [2500], (again.watch.since, list(again.watch.lags))
+        # (the second after the last one counted: one of that very second is dated the same, and gone by as counted)
+        assert again.watch.floor == {WHO: t0 + 3 * S} and again.watch_stops("BTC-5M", START) and again.watch.mark() == (True, t0 + 5 * S)
         again.adopt()
         sent = len(api.sent)
         assert await place(again) == 0 and len(api.sent) == sent and [resting(again, k) for k in range(4)] == [0, 3, 3, 3], "not quoted again after the start"
         await step(again)
-        assert again.watch.hit["again"] == 0 and again.told == [] and feed.queries()[-1]["executedAfter"] == str(t0 + 2 * S)
+        assert again.watch.hit["again"] == 0 and again.told == [] and feed.queries()[-1]["executedAfter"] == str(bound(t0 + 3 * S))
         feed.add(WHO, slug(1), t0 + 41 * S)
         clock2.ms = t0 + 44 * S
         await step(again)
@@ -996,7 +1313,92 @@ async def across_a_restart() -> None:
         assert again.watch.floor == {WHO: t0 + 100 * S} == {WHO: clock2.ms - p.WATCH_RESTART_BACK_MS}
         again.adopt()
         await step(again)
-        assert again.watch.hit is None and feed.queries()[-1]["executedAfter"] == str(t0 + 100 * S), "longer ago than that: not looked at"
+        assert again.watch.hit is None and feed.queries()[-1]["executedAfter"] == str(bound(t0 + 100 * S)), "longer ago than that: not looked at"
+        await finish(again)
+    # a take passed by (nothing of the card's near) is passed by for good: its address's time moves past it, kept at once. The next
+    # controller — a setting saved makes one — reads the last five minutes again, and the orders may be back by then (the independent
+    # review, 01-01: it stopped the card for a take three minutes old that had been passed by, and said so)
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(Path(folder) / "state.sqlite3")
+        ctl, api, clock, feed = await book(before_s=1200, db=db, **ON)
+        t0 = clock.ms
+        await step(ctl)
+        clock.ms = t0 + 4 * S
+        feed.add(WHO, slug(-3), t0 + 2 * S)  # a round that starts in five minutes, nothing of this account's in it
+        await step(ctl)
+        assert ctl.watch.hit is None and ctl.watch.spared == [1, t0 + 2 * S]
+        assert ctl.watch.since == {WHO: t0 + 3 * S} == ctl.watch.floor and ctl.ledger.kept(p.WATCH_KEY)["since"] == {WHO: t0 + 3 * S}, "kept at once"
+        ctl.keep_on_stop = True
+        await ctl.on_stop()
+        ctl.ledger.close()
+        again, clock2 = restarted(db, t0 + 60 * S, api, feed, **{**ON, "PREOPEN_BTC5_WATCH_MINUTES": "1440"})
+        again.adopt()
+        assert again.watch_armed(clock2.ms, ()) and again.watch.floor == {WHO: t0 + 3 * S}, "the orders within the day: a take now would stop the card"
+        await step(again)
+        assert again.watch.hit is None and again.told == [] and all(resting(again, k) == 3 for k in range(4)), "not for the one passed by"
+        feed.add(WHO, slug(-3), t0 + 61 * S)
+        clock2.ms = t0 + 63 * S
+        await step(again)
+        assert again.watch.hit is not None and again.watch.hit["executed"] == t0 + 61 * S, "...what it takes from then on does"
+        await finish(again)
+    # while stopped, a round it takes in farther off than any before goes too — kept at once: a controller made anew before the next
+    # write (half a minute) quoted it again (the independent review, 01-01)
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(Path(folder) / "state.sqlite3")
+        ctl, api, clock, feed = await book(before_s=1200, db=db, **ON)
+        t0 = clock.ms
+        await step(ctl)
+        clock.ms = t0 + 5 * S
+        feed.add(WHO, slug(0), t0 + 2 * S)
+        await step(ctl)
+        assert ctl.ledger.kept(p.WATCH_KEY)["hit"]["far"] == START and [resting(ctl, k) for k in range(4)] == [0, 3, 3, 3]
+        clock.ms = t0 + 8 * S
+        feed.add(WHO, slug(2), t0 + 6 * S)
+        await step(ctl)
+        kept = ctl.ledger.kept(p.WATCH_KEY)["hit"]
+        assert (kept["far"], kept["again"], kept["last"]) == (START + 600 * S, 1, t0 + 6 * S), kept
+        ctl.check_watch(clock.ms)  # (the cancellation loop's next turn)
+        await aside(ctl)
+        assert [resting(ctl, k) for k in range(4)] == [0, 0, 0, 3]
+        clock.ms = t0 + 9 * S
+        feed.add(WHO, slug(1), t0 + 7 * S)  # (one no farther: counted, and written with the next save — nothing hangs on it)
+        await step(ctl)
+        assert ctl.watch.hit["again"] == 2 and ctl.ledger.kept(p.WATCH_KEY)["hit"]["again"] == 1 and ctl.watch.dirty
+        ctl.keep_on_stop = True
+        await ctl.on_stop()
+        ctl.ledger.close()
+        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **ON)
+        assert again.watch_stops("BTC-5M", START + 600 * S) and not again.watch_stops("BTC-5M", START + 900 * S)
+        again.adopt()
+        await read_back(again, clock2)
+        assert await place(again) == 0 and [resting(again, k) for k in range(4)] == [0, 0, 0, 3], "none of them quoted again"
+        await finish(again)
+    # a stop kept from a run whose switch was turned off while no controller ran (the variable changed, a redeploy): it holds nothing —
+    # no round kept back, no order withdrawn for it — and the watch's first turn lifts it and says so (the independent review, 01-01:
+    # orders went with the stop's reason before that notice)
+    with tempfile.TemporaryDirectory() as folder:
+        db = str(Path(folder) / "state.sqlite3")
+        ctl, api, clock, feed = await book(db=db, **ON)
+        t0 = clock.ms
+        await step(ctl)
+        tripped(ctl, t0, 3)
+        ctl.watch.save()
+        assert ctl.watch_stops("BTC-5M", START) and ctl.watch.holding()
+        ctl.keep_on_stop = True
+        await ctl.on_stop()
+        ctl.ledger.close()
+        again, clock2 = restarted(db, t0 + 10 * S, api, feed, **{**ON, "PREOPEN_BTC5_WATCH": "off"})
+        assert again.watch.hit is not None and not again.watch.holding() and not again.watch_stops("BTC-5M", START)
+        assert again.watch.stop_words() == "" == again.watch_held() and again.watch.line() == "" and again.watch.state() == {}
+        again.adopt()
+        batches = len(api.batches)
+        again.check_watch(clock2.ms)
+        await aside(again)
+        assert len(api.batches) == batches and all(resting(again, k) == 3 for k in range(4)), "nothing withdrawn for it"
+        asked = len(feed.asked)
+        await step(again)
+        assert again.watch.hit is None and len(feed.asked) == asked and again.ledger.kept(p.WATCH_KEY)["hit"] is None
+        assert [key.rsplit(":", 1)[0] for key, _ in again.told] == ["preopen:watch:off"] and "关掉了" in again.told[0][1], again.told
         await finish(again)
     # a value kept that does not read is as none
     ctl, api, clock, feed = await book(rounds=0)
@@ -1017,27 +1419,27 @@ async def in_the_dark() -> None:
     t0 = clock.ms
     feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows the address)
     await step(ctl)
-    assert ctl.watch.trouble() == "" and ctl.watch.error == ""
+    assert ctl.watch.trouble() == "" and not ctl.watch.errors and ctl.watch.fault == ""
     feed.down = m.RemoteError("HTTP 503: upstream")
     feed.add(WHO, slug(0), t0 + S)  # ...what it takes while nothing is answered
     waits = []
     for k in range(1, 7):
         clock.ms = t0 + k * S
         await step(ctl)
-        waits.append(ctl.watch.wait[WHO])
-    assert waits == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0] and 29.0 < ctl.watch.next_at[WHO] - time.monotonic() <= 30.0, waits
-    assert ctl.watch.error == "HTTP 503: upstream" and ctl.watch.hit is None and not api.batches and ctl.told == []
+        waits.append(ctl.watch.wait[one(WHO)])
+    assert waits == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0] and 29.0 < ctl.watch.next_at[one(WHO)] - time.monotonic() <= 30.0, waits
+    assert ctl.watch.errors == {one(WHO): "HTTP 503: upstream"} and ctl.watch.hit is None and not api.batches and ctl.told == []
     api.markets["310"] = TP.market(at=START + 4 * 300 * S, mid=310, minutes=5)
     assert await place(ctl) == 6 and all(resting(ctl, k) == 3 for k in range(5)), "placed as ever"
     assert ctl.watch.trouble() == "" and "⚠️" not in ctl.watch.line(), "a few seconds: nothing to say"
-    ctl.watch.last_ok -= 11
+    ctl.watch.answered[one(WHO)] -= 11
     assert re.fullmatch(r"已经 1\d\.\d 秒查不到 Predict 的成交记录（HTTP 503: upstream），这段时间照常挂", ctl.watch.trouble()), ctl.watch.trouble()
     assert "；⚠️ 已经 1" in ctl.watch.line() and ctl.watch.state()["trouble"] == ctl.watch.trouble()
     await step(ctl)
     assert ctl.told == [], "not a minute yet"
-    ctl.watch.last_ok -= 50
+    ctl.watch.answered[one(WHO)] -= 50
     await step(ctl)
-    assert [key for key, _ in ctl.told] == ["preopen:watch:dark"] and re.fullmatch(
+    assert [key for key, _ in ctl.told] == [f"preopen:watch:dark:{WHO[-6:]}"] and re.fullmatch(
         r"⚠️ BTC 5 分钟“指定地址出现就停”开着，但已经 1 分 \d+ 秒查不到 Predict 的成交记录（HTTP 503: upstream）。"
         r"查不到的时候照常挂单，这段时间里地址出现了也不会停；查得到以后自动接着盯。", ctl.told[0][1]), ctl.told
     await step(ctl)
@@ -1045,9 +1447,12 @@ async def in_the_dark() -> None:
     feed.down = None
     clock.ms = t0 + 9 * S
     await step(ctl)
-    assert ctl.told[1] == ("preopen:watch:back", "✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。") and ctl.watch.error == "" and WHO not in ctl.watch.wait
+    # (said before the stop the same answer brings: "接着盯" after the stop's notice read as the stop lifted. Its key by the moment: a notice
+    # of one key is given once in ten minutes — LiveBot.live_notify — and the second "back" of an evening was not given)
+    assert ctl.told[1] == (f"preopen:watch:back:{clock.ms}", "✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"), ctl.told[1:]
+    assert ctl.told[2][0] == f"preopen:watch:stop:{clock.ms}" and not ctl.watch.errors and not ctl.watch.wait and not ctl.watch.dark_told
     assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and resting(ctl, 0) == 0, "read back to the last answered poll: what it took meanwhile"
-    assert feed.queries()[-1]["executedAfter"] == str(t0), "...from where that one began (less the overlap, and never before it was watched)"
+    assert feed.queries()[-1]["executedAfter"] == str(bound(t0)), "...from where that one began (less the overlap, and never before it was watched)"
     await finish(ctl)
     # nobody to tell: asked of the chats again a minute later, not at every turn
     ctl, api, clock, feed = await book(**ON)
@@ -1056,24 +1461,105 @@ async def in_the_dark() -> None:
     ctl.owner.live_notify = lambda text, key="", **kw: bool(tries.append(key))
     feed.down = m.RemoteError("HTTP 500: x")
     await step(ctl)
-    ctl.watch.last_ok -= 61
+    ctl.watch.answered[one(WHO)] -= 61
     await step(ctl)
     await step(ctl)
-    assert tries == ["preopen:watch:dark"] and not ctl.watch.fail_told
+    assert tries == [f"preopen:watch:dark:{WHO[-6:]}"] and not ctl.watch.dark_told
     ctl.watch.fail_tried -= p.WATCH_FAIL_TELL_S
     await step(ctl)
-    assert tries == ["preopen:watch:dark"] * 2
+    assert tries == [f"preopen:watch:dark:{WHO[-6:]}"] * 2
     # an answer that is no list, and one that does not come
     feed.down = None
     feed.answers.append({"success": True, "data": None})
     await step(ctl)
-    assert ctl.watch.error == "Predict 的 /orders/matches 没有返回列表", ctl.watch.error
+    assert ctl.watch.errors == {one(WHO): "Predict 的 /orders/matches 没有返回列表"}, ctl.watch.errors
     kept, p.WATCH_POLL_S, feed.slow = p.WATCH_POLL_S, 0.05, 5.0
     try:
         await step(ctl)
     finally:
         p.WATCH_POLL_S, feed.slow = kept, 0.0
-    assert ctl.watch.error == "超时没有应答" and not ctl.watch.asking
+    assert ctl.watch.errors == {one(WHO): "超时没有应答"} and not ctl.watch.asking
+    await finish(ctl)
+    # one address's list not answered while another's is: said by name — the one answered does not stand for it (the independent review,
+    # 01-01: with two addresses set, the first's polls failing for a quarter of an hour were no trouble on /preopen and no notice)
+    ctl, api, clock, feed = await book(**{**ON, "PREOPEN_BTC5_WATCH_ADDRESSES": f"{WHO},{ALSO}"})
+    t0 = clock.ms
+    feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows them both: ALSO made it)
+    await step(ctl)
+    feed.down_for[WHO] = m.RemoteError("HTTP 500: Internal Server Error")
+    feed.add(WHO, slug(0), t0 + S)
+    for k in (1, 2, 3):
+        clock.ms = t0 + k * S
+        await step(ctl)
+    assert ctl.watch.errors == {one(WHO): "HTTP 500: Internal Server Error"} and ctl.watch.hit is None and one(ALSO) in ctl.watch.answered
+    who = p.short_address(WHO)
+    assert ctl.watch.trouble() == "" and "⚠️" not in ctl.watch.line()
+    ctl.watch.answered[one(WHO)] -= 11
+    assert re.fullmatch(rf"已经 1\d\.\d 秒查不到 {who} 的成交记录（HTTP 500: Internal Server Error），这段时间照常挂", ctl.watch.trouble()), ctl.watch.trouble()
+    assert ctl.watch.state()["trouble"] == ctl.watch.trouble() and "；⚠️ 已经 1" in ctl.watch.line()
+    ctl.watch.answered[one(WHO)] -= 50
+    await step(ctl)
+    assert [key for key, _ in ctl.told] == [f"preopen:watch:dark:{WHO[-6:]}"] and re.fullmatch(
+        rf"⚠️ BTC 5 分钟“指定地址出现就停”开着，但已经 1 分 \d+ 秒查不到 {who} 的成交记录（HTTP 500: Internal Server Error）。"
+        r"查不到的时候照常挂单，这部分里的吃单这段时间看不到、也不会因此停；查得到以后自动接着盯。", ctl.told[0][1]), ctl.told
+    # ...then the other's too: every list there is — said so, and told of the one not told of yet
+    feed.down_for[ALSO] = m.RemoteError("HTTP 502: Bad Gateway")
+    await step(ctl)
+    ctl.watch.answered[one(ALSO)] -= 61
+    ctl.watch.fail_tried -= p.WATCH_FAIL_TELL_S
+    await step(ctl)
+    assert [key for key, _ in ctl.told][1:] == [f"preopen:watch:dark:{ALSO[-6:]}"] and "查不到 " + p.short_address(ALSO) + " 的成交记录（HTTP 502: Bad Gateway）" in ctl.told[1][1]
+    assert re.fullmatch(r"已经 .+查不到 Predict 的成交记录（HTTP 500: Internal Server Error；HTTP 502: Bad Gateway），这段时间照常挂", ctl.watch.trouble()), ctl.watch.trouble()
+    # one of them answered again is no "back" while the other is not; both: one word for both — and what it took meanwhile is seen
+    del feed.down_for[ALSO]
+    clock.ms = t0 + 4 * S
+    await step(ctl)
+    assert not notes(ctl, "back") and ctl.watch.dark_told == {one(WHO), one(ALSO)} and ctl.watch.hit is None
+    del feed.down_for[WHO]
+    clock.ms = t0 + 5 * S
+    await step(ctl)
+    assert notes(ctl, "back") == ["✅ Predict 的成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"] and not ctl.watch.dark_told
+    assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and ctl.watch.trouble() == ""
+    await finish(ctl)
+    # a fault in taking an answer in is a poll failed: nothing of it is marked as seen, the next poll reads it again, and it is said (the
+    # independent review, 01-01: the matches were marked first — a fault after that left them seen and never judged, and no word of it)
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    feed.add(WHO, "another-market", t0 - 60 * S)
+    await step(ctl)
+    real, faults = ctl.watch_armed, []
+
+    def broken(now, starts):
+        faults.append(now)
+        raise RuntimeError("boom")
+    ctl.watch_armed = broken
+    clock.ms = t0 + 3 * S
+    take = feed.add(WHO, slug(0), t0 + S)
+    await step(ctl)
+    key = f"{take['transactionHash']}|{take['taker']['hash']}|{take['taker']['amount']}"
+    assert faults and ctl.watch.hit is None and key not in ctl.watch.seen and not ctl.watch.lags, "nothing of it taken as seen"
+    assert ctl.watch.errors == {one(WHO): "处理它的成交时出错（boom），下一轮重读"} and ctl.watch.wait[one(WHO)] == 2.0, ctl.watch.errors
+    assert ctl.watch.polled[one(WHO)] == t0, "...and the next poll reads from where the last answered one began"
+    ctl.watch_armed = real
+    clock.ms = t0 + 4 * S
+    await step(ctl)
+    assert ctl.watch.hit is not None and ctl.watch.hit["executed"] == t0 + S and key in ctl.watch.seen and not ctl.watch.errors
+    await finish(ctl)
+    # ...and a fault in beginning the stop's withdrawal undoes no stop: kept, told, and the cancellation loop's next turn withdraws
+    ctl, api, clock, feed = await book(**ON)
+    t0 = clock.ms
+    await step(ctl)
+    real = ctl.check_watch
+    ctl.check_watch = lambda now: (_ for _ in ()).throw(RuntimeError("boom"))
+    clock.ms = t0 + 3 * S
+    feed.add(WHO, slug(0), t0 + S)
+    await step(ctl)
+    assert ctl.watch.hit is not None and ctl.ledger.kept(p.WATCH_KEY)["hit"]["at"] == clock.ms and len(notes(ctl, "stop")) == 1 and not ctl.watch.errors
+    assert resting(ctl, 0) == 3 and not api.batches
+    ctl.check_watch = real
+    ctl.check_watch(clock.ms)
+    await aside(ctl)
+    assert resting(ctl, 0) == 0 and len(api.batches) == 1
     await finish(ctl)
 
 
@@ -1087,10 +1573,10 @@ async def cooling_and_refused() -> None:
     api.blocked_until = time.monotonic() + 5.0
     assert 4.0 < ctl.watch_cooling() <= 5.0
     await step(ctl)
-    assert len(feed.asked) == asked and ctl.watch.error == "这把 Key 在限流冷却中，冷却完接着查" and WHO not in ctl.watch.next_at and WHO not in ctl.watch.wait
+    assert len(feed.asked) == asked and ctl.watch.errors == {one(WHO): "这把 Key 在限流冷却中，冷却完接着查"} and not ctl.watch.next_at and not ctl.watch.wait
     api.blocked_until = 0.0
     await step(ctl, due=False)
-    assert len(feed.asked) == asked + 1 and ctl.watch.error == "", "at once"
+    assert len(feed.asked) == asked + 1 and not ctl.watch.errors, "at once"
     seen = []
     api.cooling = lambda method, path: seen.append((method, path)) or 3.0  # (the real client's: by the request — a read of the orders' kind)
     assert ctl.watch_cooling() == 3.0 and seen == [("GET", "/orders/matches")]
@@ -1099,17 +1585,17 @@ async def cooling_and_refused() -> None:
     waits = []
     for _ in range(7):
         await step(ctl)
-        waits.append(ctl.watch.wait[WHO])
-    assert waits == [20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0] and 599.0 < ctl.watch.next_at[WHO] - time.monotonic() <= 600.0, waits
+        waits.append(ctl.watch.wait[one(WHO)])
+    assert waits == [20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0] and 599.0 < ctl.watch.next_at[one(WHO)] - time.monotonic() <= 600.0, waits
     feed.down = m.RemoteError("HTTP 429: Too Many Requests", 900)
     await step(ctl)
-    assert 899.0 < ctl.watch.next_at[WHO] - time.monotonic() <= 900.0, "Predict's own word for how long: no sooner"
+    assert 899.0 < ctl.watch.next_at[one(WHO)] - time.monotonic() <= 900.0, "Predict's own word for how long: no sooner"
     feed.down = None
     await step(ctl)
-    assert WHO not in ctl.watch.wait and ctl.watch.error == ""
+    assert not ctl.watch.wait and not ctl.watch.errors
     feed.down = m.RemoteError("Predict 接口限流冷却中（7 秒后重试）", 8)
     await step(ctl)
-    assert WHO not in ctl.watch.wait and 7.0 < ctl.watch.next_at[WHO] - time.monotonic() <= 8.0, "waited out; no pause of its own on top"
+    assert not ctl.watch.wait and 7.0 < ctl.watch.next_at[one(WHO)] - time.monotonic() <= 8.0, "waited out; no pause of its own on top"
     assert not api.batches and ctl.watch.hit is None and all(resting(ctl, k) == 3 for k in range(4))
     await finish(ctl)
 
@@ -1138,25 +1624,27 @@ async def told_till_a_chat_takes_it() -> None:
     ctl.watch.tell_tried -= p.WATCH_TELL_AGAIN_S
     await step(ctl)
     assert len(tries) == 3, "taken: no more"
-    assert ctl.ledger.kept(p.WATCH_KEY)["hit"]["told"] is False, "...written with the watch's next save"
-    ctl.watch.saved_at -= p.WATCH_SAVE_S
-    await step(ctl)
+    # ...and kept at once (the independent review, 01-01: written up to half a minute later — a controller made anew meanwhile said it again)
     assert ctl.ledger.kept(p.WATCH_KEY)["hit"]["told"] is True
     await finish(ctl)
 
 
 async def new_protocol() -> None:
-    """While the mode reads Predict's new protocol: its matches too, a read of their own — a market there is named by its id alone."""
+    """While the mode reads Predict's new protocol: its matches too — a list of their own an address, asked, answered and found unanswered
+    by itself; a market there is named by its id alone."""
     ctl, api, clock, feed = await book(**ON)
     t0 = clock.ms
+    who = p.short_address(WHO)
+    feed.add(WHO, "another-market", t0 - 60 * S)  # (Predict knows the address)
     await step(ctl)
-    assert {q["path"] for q in feed.queries()} == {"/orders/matches"}, "not asked while the mode reads nothing of it"
+    assert {q["path"] for q in feed.queries()} == {"/orders/matches"} and list(ctl.watch.began) == [one(WHO)], "not asked while the mode reads nothing of it"
     ctl.settings = dataclasses.replace(ctl.settings, predict_protocol=True)
     assert ctl.v2_reads()
     clock.ms = t0 + S
     await step(ctl)
-    assert [q["path"] for q in feed.queries()][-2:] == ["/orders/matches", "/v2/orders/matches"]
-    assert feed.queries()[-1] == {"path": "/v2/orders/matches", "signerAddress": WHO, "isSignerMaker": "false", "executedAfter": str(t0), "first": "10"}
+    assert [q["path"] for q in feed.queries()][-2:] == ["/orders/matches", "/v2/orders/matches"] and list(ctl.watch.began) == [one(WHO), new(WHO)]
+    assert feed.queries()[-1] == {"path": "/v2/orders/matches", "signerAddress": WHO, "isSignerMaker": "false", "executedAfter": str(bound(t0)), "first": "100"}
+    assert "；每个每秒查一次它吃的单（老协议、新协议两份成交记录都查）" in ctl.watch.line(), ctl.watch.line()
     # a market that is none of this mode's: its details read once — another card's round
     feed.markets["77"] = {"id": 77, "categorySlug": slug(0, "eth-updown-5m")}
     feed.add_new(WHO, "77", t0 + 2 * S)
@@ -1164,35 +1652,109 @@ async def new_protocol() -> None:
         clock.ms = t0 + k * S
         await step(ctl)
     assert ctl.watch.hit is None and ctl.watch.windows["77"] == slug(0, "eth-updown-5m") and sum(a == "/markets/77" for a in feed.asked) == 1
-    # ...one whose details could not be read: left for the next poll, and taken then
+    assert not ctl.watch.owing[new(WHO)] and not ctl.watch.errors
+    # ...one whose details could not be read: kept, and asked for again at every poll — whatever the span read back has moved on to (the
+    # independent review, 01-01: the look-up's failure was no failure of the poll; fifteen seconds on the match was out of the span, and
+    # no word of it anywhere)
     feed.markets["88"] = m.RemoteError("HTTP 500: x")
-    feed.add_new(WHO, "88", t0 + 5 * S)
+    take = feed.add_new(WHO, "88", t0 + 5 * S)
     clock.ms = t0 + 7 * S
     await step(ctl)
-    assert ctl.watch.hit is None and "88" not in ctl.watch.windows
-    # the new protocol's read failing stops nothing of the other's, and is said
-    feed.down_new = m.RemoteError("HTTP 500: Internal Server Error")
-    clock.ms = t0 + 8 * S
-    await step(ctl)
-    assert ctl.watch.v2_error == "HTTP 500: Internal Server Error" and ctl.watch.error == "" and ctl.watch.hit is None
-    assert ctl.watch.trouble().endswith("新协议市场的成交记录没查成（HTTP 500: Internal Server Error），那边的吃单暂时看不到"), ctl.watch.trouble()
-    feed.down_new = None
+    key = f"v2|{take['transactionHash']}|{take['taker']['hash']}|{take['taker']['amount']}"
+    assert ctl.watch.hit is None and "88" not in ctl.watch.windows and list(ctl.watch.owing[new(WHO)]) == [key] and ctl.watch.lookup_error == "HTTP 500: x"
+    assert ctl.watch.trouble() == "" and not ctl.watch.errors, "a few seconds: nothing to say — and no failure of the list's own"
+    for k in (60, 61):
+        clock.ms = t0 + k * S
+        await step(ctl)
+    assert feed.queries()[-1]["executedAfter"] == str(bound(t0 + 60 * S - p.WATCH_OVERLAP_MS)), "the list no longer gives it"
+    assert list(ctl.watch.owing[new(WHO)]) == [key] and ctl.watch.hit is None and sum(a == "/markets/88" for a in feed.asked) == 3
+    ctl.watch.owing[new(WHO)][key][1] -= 11
+    assert ctl.watch.trouble() == "新协议有 1 笔成交还查不到是哪个市场的（HTTP 500: x），查到以前不算" and "；⚠️ 新协议有 1 笔" in ctl.watch.line()
     feed.markets["88"] = {"id": 88, "categorySlug": slug(2)}
-    clock.ms = t0 + 9 * S
+    clock.ms = t0 + 62 * S
     await step(ctl)
     hit = ctl.watch.hit
-    assert ctl.watch.v2_error == "" and hit is not None and (hit["window"], hit["executed"], hit["far"]) == (slug(2), t0 + 5 * S, START + 600 * S), hit
-    assert [resting(ctl, k) for k in range(4)] == [0, 0, 0, 3]
+    assert hit is not None and (hit["window"], hit["executed"], hit["far"]) == (slug(2), t0 + 5 * S, START + 600 * S), hit
+    assert [resting(ctl, k) for k in range(4)] == [0, 0, 0, 3] and not ctl.watch.owing[new(WHO)] and ctl.watch.lookup_error == ""
     assert ctl.watch_resume()
-    # a round of the card's this mode has a record of: known without a look-up
     await read_back(ctl, clock)
     assert await place(ctl) == 18
-    ctl.watch.windows_at = -1e9
-    feed.add_new(WHO, "301", clock.ms + S)
+    # ...and one that never can: given up after two minutes — said for ten, and not taken up again by the poll that reads it once more
+    feed.markets["99"] = m.RemoteError("HTTP 404: Not Found")
+    feed.add_new(WHO, "99", clock.ms + S)
     clock.ms += 3 * S
+    await step(ctl)
+    (lost, held), = ctl.watch.owing[new(WHO)].items()
+    held[1] -= p.WATCH_OWING_S
+    clock.ms += S
+    await step(ctl)
+    assert not ctl.watch.owing[new(WHO)] and ctl.watch.lost[new(WHO)][0] == 1 and lost in ctl.watch.seen and ctl.watch.hit is None
+    assert ctl.watch.trouble() == "新协议有 1 笔成交一直查不到是哪个市场的，没有算进去", ctl.watch.trouble()
+    clock.ms += S
+    await step(ctl)
+    assert not ctl.watch.owing[new(WHO)] and ctl.watch.lost[new(WHO)][0] == 1, "once"
+    ctl.watch.lost[new(WHO)] = (1, ctl.watch.lost[new(WHO)][1] - p.WATCH_LOST_SAID_S - 1)
+    assert ctl.watch.trouble() == ""
+    # the new protocol's list not answered: a trouble of its own — its own pause, said by name on /preopen after ten seconds, told after a
+    # minute; Predict's own list is asked a second later as ever (the review, 01-01: two minutes of HTTP 500 there were no notice and no
+    # line, and what the address took on it in them was passed by when it answered again)
+    feed.down_new = m.RemoteError("HTTP 500: Internal Server Error")
+    clock.ms += S
+    await step(ctl)
+    assert ctl.watch.errors == {new(WHO): "HTTP 500: Internal Server Error"} and ctl.watch.wait == {new(WHO): 2.0}
+    assert 1.0 < ctl.watch.next_at[new(WHO)] - time.monotonic() <= 2.0 and ctl.watch.next_at[one(WHO)] - time.monotonic() <= 1.0
+    dark_from = clock.ms
+    feed.add_new(WHO, "301", clock.ms + S)  # ...what it takes there meanwhile — a round of the card's this mode has a record of
+    ctl.watch.windows_at = -1e9
+    ctl.watch.next_at[one(WHO)] = 0.0
+    clock.ms += 3 * S
+    asked = len(feed.queries())
+    await step(ctl, due=False)
+    assert [q["path"] for q in feed.queries()[asked:]] == ["/orders/matches"] and one(WHO) not in ctl.watch.errors, "the other list: as ever"
+    assert ctl.watch.trouble() == "" and ctl.watch.hit is None
+    ctl.watch.answered[new(WHO)] -= 11
+    assert re.fullmatch(rf"已经 1\d\.\d 秒查不到 {who} 的新协议成交记录（HTTP 500: Internal Server Error），这段时间照常挂", ctl.watch.trouble()), ctl.watch.trouble()
+    ctl.watch.answered[new(WHO)] -= 50
+    clock.ms += 120 * S
+    await step(ctl)
+    assert [key for key, _ in ctl.told if ":dark:" in key] == [f"preopen:watch:dark:{WHO[-6:]}n"] and re.fullmatch(
+        rf"⚠️ BTC 5 分钟“指定地址出现就停”开着，但已经 1 分 \d+ 秒查不到 {who} 的新协议成交记录（HTTP 500: Internal Server Error）。"
+        r"查不到的时候照常挂单，这部分里的吃单这段时间看不到、也不会因此停；查得到以后自动接着盯。", notes(ctl, "dark")[0]), notes(ctl, "dark")
+    assert ctl.watch.hit is None
+    # ...answered again: said, and read back to where its last answered poll began — what it took there meanwhile stops the card
+    feed.down_new = None
+    clock.ms += S
     asked = len(feed.asked)
     await step(ctl)
-    assert ctl.watch.hit is not None and ctl.watch.hit["window"] == slug(1) and not any(a.startswith("/markets/") for a in feed.asked[asked:])
+    assert notes(ctl, "back") == [f"✅ {who} 的新协议成交记录又查得到了，BTC 5 分钟“指定地址出现就停”接着盯。"], notes(ctl, "back")
+    assert feed.queries()[-1]["path"] == "/v2/orders/matches" and int(feed.queries()[-1]["executedAfter"]) < dark_from
+    assert ctl.watch.hit is not None and ctl.watch.hit["window"] == slug(1) and not any(a.startswith("/markets/") for a in feed.asked[asked:]), "known without a look-up"
+    await finish(ctl)
+    # whether Predict knows the address at all is asked of both lists: one that has taken on the new protocol alone is no address typed wrong
+    ctl, api, clock, feed = await book(**ON)
+    ctl.settings = dataclasses.replace(ctl.settings, predict_protocol=True)
+    feed.markets["77"] = {"id": 77, "categorySlug": slug(0, "eth-updown-5m")}
+    feed.add_new(WHO, "77", clock.ms - 90 * S)
+    await step(ctl)
+    assert ctl.watch.known == {WHO: clock.ms - 90 * S} and not notes(ctl, "unknown") and "查不到" not in ctl.watch.line()
+    assert [a for a in feed.asked if a.endswith("&first=1")] == [f"/orders/matches?signerAddress={WHO}&first=1", f"/v2/orders/matches?signerAddress={WHO}&first=1"]
+    await finish(ctl)
+    # ...and that list not answering is no "no match at all": left unsaid, and asked again ten seconds on
+    ctl, api, clock, feed = await book(**ON)
+    ctl.settings = dataclasses.replace(ctl.settings, predict_protocol=True)
+    feed.down_new = m.RemoteError("HTTP 500: Internal Server Error")
+    await step(ctl)
+    assert WHO not in ctl.watch.known and not notes(ctl, "unknown") and "（还没查到结果）" in ctl.watch.line()
+    assert one(WHO) not in ctl.watch.errors, "no failure of Predict's own list"
+    feed.down_new = None
+    clock.ms += S
+    asked = len(feed.asked)
+    await step(ctl)
+    assert not [a for a in feed.asked[asked:] if a.endswith("&first=1")], "not at every poll"
+    ctl.watch.known_at[WHO] -= p.WATCH_KNOWN_RETRY_S
+    clock.ms += S
+    await step(ctl)
+    assert ctl.watch.known == {WHO: None} and len(notes(ctl, "unknown")) == 1
     await finish(ctl)
 
 
@@ -1221,19 +1783,24 @@ async def the_loop() -> None:
         raise RuntimeError("boom")
     ctl.watch.turn = broken
     await until(lambda: len(calls) >= 2)
-    assert ctl.watch.error == "boom" and not task.done()
+    assert ctl.watch.fault == "boom" and not task.done() and "盯的这一步自己出错了（boom），下一步接着来" in ctl.watch.trouble()
     ctl.watch.turn = real
     clock.ms = t0 + 5 * S
     feed.add(WHO, slug(0), t0 + 3 * S)
     await until(lambda: ctl.watch.hit is not None and resting(ctl, 0) == 0)
-    assert len(api.batches) == 1 and ctl.watch.error == ""
+    assert len(api.batches) == 1 and ctl.watch.fault == "" and not ctl.watch.errors
     # the end of the mode: the loop ends, a poll still out with it
     feed.slow = 30.0
     await until(lambda: bool(ctl.watch.asking))
     out = list(ctl.watch.asking.values())
+    ctl.watch.lags.append(4321)
+    ctl.watch.dirty = True
     ctl.stop.set()
     await asyncio.wait_for(task, 5)
     assert all(t.cancelled() for t in out)
+    # ...and what it had not written yet is, for the controller that follows (the independent review, 01-01: up to half a minute of it
+    # was lost with a setting saved — what the address took since the stop, a notice taken)
+    assert 4321 in ctl.ledger.kept(p.WATCH_KEY)["lags"] and not ctl.watch.dirty
     feed.slow = 0.0
     await aside(ctl)
     await finish(ctl)
@@ -1292,6 +1859,25 @@ async def the_bot() -> None:
     assert "\nBTC 5 分钟指定地址出现就停：开着，盯 1 个地址：" in reply, reply
     reply = await r.cmd_preopen(m.Request("/preopen", ["resume"], 1, 0, 1))
     assert "已恢复（" not in reply, "nothing of it to lift: not a word"
+    # the safe mode (a variable that does not read): nothing is lifted from the page either — as /preopen resume (the independent review,
+    # 01-01: the page's button asked nothing, and lifted it)
+    tripped(ctl, now)
+    config, r.config = r.config, dataclasses.replace(r.config, safe="POLL_SECONDS：x")
+    try:
+        got = await r.control_action({"action": "watch_resume"})
+        assert got == {"ok": False, "message": "❌ 现在是安全模式，BTC 5 分钟恢复不了，之前的停也没有解除。变量改对、重新部署后再点恢复"}, got
+        reply = await r.cmd_preopen(m.Request("/preopen", ["resume"], 1, 0, 1))
+        assert reply.startswith("❌ 现在是安全模式，预挂恢复不了") and ctl.watch.hit is not None, reply[:120]
+    finally:
+        r.config = config
+    # the card taken out of those quoted while stopped: nothing of it is held — the page shows none of it, and /live resume names none
+    # (the independent review, 01-01: it went on saying BTC 5 分钟仍停着, with a button the page did not have)
+    kept = ctl.settings
+    ctl.settings = dataclasses.replace(kept, markets=type(kept.markets)(k for k in kept.markets if k != "BTC-5M"))
+    assert not ctl.watch.quoted() and ctl.watch_held() == "" and "watch" not in page()
+    assert await r.cmd_live(m.Request("/live", ["resume"], 1, 0, 1)) == "▶️ 真实交易已恢复：满足条件的建议会重新下单。"
+    ctl.settings = kept
+    assert ctl.watch_held() and (await r.control_action({"action": "watch_resume"}))["ok"] and ctl.watch.hit is None
     # saved on the page: taken over at once, the mode as it is
     got = r.control_set({"PREOPEN_BTC5_WATCH_MINUTES": "30"})
     assert got == {"ok": True, "message": "已保存并生效：PREOPEN_BTC5_WATCH_MINUTES=30（原 10）"}, got
@@ -1416,7 +2002,8 @@ async def the_page() -> None:
 async def main() -> None:
     the_settings()
     the_event()
-    for case in (off_asks_nothing, what_is_asked, the_pages, what_counts, not_with_nothing_near, the_stop, which_orders_go, the_resume, across_a_restart, its_refusals_are_its_own,
+    for case in (off_asks_nothing, what_is_asked, the_pages, late_behind_newer, older_than_the_span, as_far_back_as_it_is_late, the_pace,
+                 what_counts, not_with_nothing_near, the_stop, which_orders_go, the_resume, across_a_restart, its_refusals_are_its_own,
                  in_the_dark, cooling_and_refused, told_till_a_chat_takes_it, new_protocol, the_loop, the_bot, the_page):
         await case()
     print("PREOPEN_WATCH_OK")

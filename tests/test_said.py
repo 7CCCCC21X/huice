@@ -48,8 +48,34 @@ class Said(unittest.TestCase):
                                     ("GET", "/v1/orders/0xab", "订单"), ("GET", "/v1/orders?status=OPEN", "订单"), ("GET", "/v1/markets/12", "市场"),
                                     ("GET", "/v1/markets/12/orderbook", "盘口"), ("GET", "/v1/categories/btc-updown-5m-1", "分类"),
                                     ("POST", "/v1/auth", "登录"), ("GET", "/v1/auth/message", "登录"), ("GET", "/v1/positions", "持仓"),
-                                    ("GET", "/v2/markets", "市场"), ("", "", "其他"), ("GET", "/graphql", "其他"), ("post", "/v1/orders", "下单撤单")):
+                                    ("GET", "/v2/markets", "市场"), ("", "", "其他"), ("GET", "/graphql", "其他"), ("post", "/v1/orders", "下单撤单"),
+                                    ("GET", "/v1/orders/matches?signerAddress=0xab&isSignerMaker=false&first=100", "成交记录"),
+                                    ("GET", "/v2/orders/matches?signerAddress=0xab", "成交记录"), ("GET", "/orders/matches", "成交记录"),
+                                    ("GET", "/v1/orders/matchesX", "订单")):
             self.assertEqual(m.predict_group(method, path), group, (method, path))
+
+    def test_the_match_events_limits_are_no_word_on_any_pace(self):
+        """1.155.60: GET /orders/matches by itself (成交记录, a kind of its own). 指定地址出现就停 asks for it once a second an address; filed
+        with the order reads (订单), a limit its answers said that is not theirs would have been theirs every other second — the pace the
+        order reads are given goes by that figure (preopen_orders_pace), and the lowest of the order kind's is the Trading the mode holds
+        its orders to (predict_said_limits). Kept apart, it is no word on either, and no line shows it. A request of it is an order read
+        still: the pace it draws from, the count of what was sent."""
+        rpm = lambda n, left: {"ratelimit-limit": str(n), "ratelimit-remaining": str(left), "ratelimit-reset": "30", "ratelimit-policy": f'"rpm";q={n};w=60'}
+        m.note_limit_headers(HOST, {"x-api-key": "pre"}, 200, answer(rpm(4000, 3900)), "GET", "/v1/orders?status=OPEN")
+        m.note_limit_headers(HOST, {"x-api-key": "pre"}, 200, answer(rpm(2000, 1900)), "POST", "/v1/orders")
+        m.note_limit_headers(HOST, {"x-api-key": "pre"}, 200, answer(rpm(1000, 900)), "GET", "/v1/markets/1")
+        for sample in m.PREDICT_BUCKETS_SAID["pre"].values():
+            sample["at"] -= 2  # (a second and more ago: the next answer of a group is taken)
+        said = lambda: (m.predict_said_limits("pre"), m.predict_group_said("pre", "订单"), m.predict_buckets_short("pre"), m.predict_buckets_line("pre"))
+        before = said()
+        self.assertEqual(before[:2], ((2000, 1000), 4000))
+        for path in ("/v1/orders/matches?signerAddress=0xab&isSignerMaker=false&first=100", "/v2/orders/matches?signerAddress=0xab"):
+            m.note_limit_headers(HOST, {"x-api-key": "pre"}, 200, answer(rpm(250, 190)), "GET", path)
+        self.assertEqual((m.PREDICT_BUCKETS_SAID["pre"]["成交记录"]["kind"], m.PREDICT_BUCKETS_SAID["pre"]["成交记录"]["limit"]), ("matches", 250))
+        self.assertEqual(said(), before)
+        self.assertNotIn("成交记录", before[2] + before[3])
+        self.assertTrue(m.predict_trading("GET", "/orders/matches"))
+        self.assertEqual((m.predict_kind("GET", "/v1/orders/matches?first=1"), m.predict_kind("GET", "/v2/orders/matches")), ("trade", "trade"))
 
     def test_the_requests_counted_as_they_leave(self):
         count = m.SendCount()
