@@ -115,6 +115,13 @@ def the_sums() -> None:
     rows = [*ROWS, two]
     for day in WEEK:
         assert P.money_lines(rows, WEEK)["days"][day]["pnl"] == P.file_day_pnl(rows, day), day
+    # a day's line counts a record by what it gave THAT day: won +15.90 on 03-08, 20 taken from it today (more of the loser read) — a win
+    # of 03-08's still, though it stands at −4.10 now; today's money is 20 less
+    flipped = rec(at(3, 8, 9), 30, 0, "up", tag="-k", late=[{"day": TODAY, "pnl": -20.0}], pnl=-4.1)
+    got = P.money_lines([*ROWS, flipped], WEEK)
+    assert {k: got["days"]["2027-03-08"][k] for k in COUNTS} == {"settled": 1, "wins": 1, "losses": 0, "ties": 0}, got["days"]["2027-03-08"]
+    assert round(got["days"]["2027-03-08"]["pnl"], 4) == 15.9 and round(got["days"][TODAY]["pnl"], 4) == -7.0 and round(got["total"]["pnl"], 4) == 26.6, got
+    assert got["days"][TODAY]["settled"] == 4, "the record is its own day's, not today's"
     print("sums ok")
 
 
@@ -411,6 +418,10 @@ async def the_file(tmp: str) -> None:
         bot.__dict__["control_money_held"] = ("2027-03-09", *bot.__dict__["control_money_held"][1:])  # (another day: anew)
         assert bot.control_money(own, NOW) == first and len(asked) == 3, asked
 
+        assert "control_money_held" in bot.__dict__
+        await bot.control_action({"action": "nothing-of-the-kind"})
+        assert "control_money_held" not in bot.__dict__, "whatever an action did shows at the page's next asking"
+
         def no_rules(now_ms):
             raise RuntimeError("no such table: rules")
         bot.rules_money = no_rules
@@ -467,6 +478,57 @@ async def the_mode(tmp: str) -> tuple:
     assert (t["total"], t["today"]) == ({"settled": 16, "pnl": 24.6}, {"settled": 9, "pnl": 2.9}) and round(control["live"]["day_pnl"], 2) == 2.9, (t, control["live"]["day_pnl"])
     assert t["parts"]["预挂"]["today"]["losses"] == 2 and t["parts"]["预挂"]["open"] == 0
     return bot, ctl
+
+
+async def the_switch(tmp: str) -> None:
+    """The mode switched on and off while the bot runs: the figures kept of its file are let go when a controller takes the file and
+    when it lets it go — what the controller booked is in the pages' sums after it, and the day's stop's."""
+    path = str(pathlib.Path(tmp) / "switch.preopen.sqlite3")
+    ledger = P.Ledger(path)
+    for r in ROWS:
+        ledger.save(copy.deepcopy(r))
+    ledger.close()
+    bot = make_bot(PREOPEN_15M="on", PREOPEN_DB=path, PREOPEN_MARKETS="btc,btc5", WEB_CONTROL_KEY=KEY)
+    bot.market.now = NOW
+    try:
+        await bot.live_prepare()
+        trader(bot)
+        assert bot.preopen is None and bot.preopen_money(NOW)["total"]["settled"] == 7 and round(bot.preopen_file_day(), 4) == 13.0
+        assert bot.preopen_money_read[3] == float("inf") and bot.preopen_day_read[3] == float("inf")  # (kept for the day: nothing writes the file)
+        made: list = []
+
+        def factory(owner):
+            ctl = P.Controller(owner)
+
+            async def run():
+                ctl.alive = True
+                await ctl.stop.wait()
+            ctl.run = run
+            made.append(ctl)
+            return ctl
+        bot.preopen_factory = factory
+        bot.preopen_start()
+        await asyncio.sleep(0.05)
+        ctl = made[0]
+        assert bot.preopen is ctl and bot.preopen_money_read is None and bot.preopen_day_read is None
+        row = ctl.ledger.rows[I["slug"]]
+        row.update(accounted=True, accounted_day=TODAY, phase="closed", result="up", pnl=15.9)
+        ctl.ledger.save(row)
+        assert bot.preopen_money(NOW)["total"] == {"settled": 8, "pnl": bot.preopen_money(NOW)["total"]["pnl"]} and round(bot.preopen_money(NOW)["total"]["pnl"], 4) == 46.6
+        assert round(bot.preopen_pnl(), 4) == 28.9
+        await bot.preopen_stop("test", keep=True)
+        assert bot.preopen is None and bot.preopen_money_read is None and bot.preopen_day_read is None
+        money = bot.preopen_money(NOW)  # the file's, read anew: with what the controller booked
+        assert money["total"]["settled"] == 8 and round(money["total"]["pnl"], 4) == 46.6 and round(money["days"][TODAY]["pnl"], 4) == 28.9, money
+        assert round(bot.preopen_file_day(), 4) == 28.9
+        control, journal = pages(bot)
+        assert (control["money"]["settled"], control["money"]["pnl"]) == (16, 54.6) and tiles(journal)["total"] == {"settled": 16, "pnl": 54.6}
+    finally:
+        bot.stopping.set()
+        if bot.preopen is not None:
+            bot.preopen.ledger.close()
+        bot.store.close()
+    print("the switch ok")
 
 
 # --- the pages themselves ---------------------------------------------------------------------------------------------------------------------
@@ -563,6 +625,7 @@ async def run() -> None:
     the_ledger()
     with tempfile.TemporaryDirectory() as tmp:
         await the_file(tmp)
+        await the_switch(tmp)
         bot, ctl = await the_mode(tmp)
         try:
             bot.market.now_ms = lambda: int(NOW + (time.monotonic() - AT) * 1000)
