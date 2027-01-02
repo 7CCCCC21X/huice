@@ -508,8 +508,15 @@ async def live_pnl_display():
     # ...while a stopped mode's GAIN counts 0 (it never loosens the stop): the line keeps its plain shape, no split
     bot.preopen.daily_pnl = lambda: 40.0
     text = bot.live_text(NOW)
-    assert "今日已结算盈亏 −$15.00（上限 −$50）" in text and "原策略" not in text, [l for l in text.split("\n") if "今日已结算盈亏" in l]
+    day = [l for l in text.split("\n") if "今日已结算盈亏" in l]
+    assert len(day) == 1 and "今日已结算盈亏 −$15.00（上限 −$50）" in day[0] and "原策略" not in day[0], day
     assert bot.live_status(NOW)["day_pnl"] == -15.0
+    # 1.155.62: ...and where the stop's figure of the model trader's day is not its records' own (here: the figure given, no record
+    # settled today), a line says so with both — the review page's 今天 is the records'
+    own = "原策略今天按记录是 +$0.00，止损线从严只认 −$15.00（推测认领的份数赚的不算，今天才更正的旧记录的亏损算在今天；复盘页的“今天”按记录）"
+    assert own in text.split("\n") and own in bot.live_status(NOW)["day_note"], [l for l in text.split("\n") if "按记录" in l]
+    bot.live_daily_pnl = lambda trades, now_ms: 0.0  # (the stop's figure the records' own: nothing said)
+    assert not [l for l in bot.live_text(NOW).split("\n") if "按记录" in l] and "按记录" not in bot.live_status(NOW)["day_note"]
 
 
 asyncio.run(live_pnl_display())

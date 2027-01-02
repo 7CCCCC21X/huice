@@ -77,7 +77,8 @@ def the_table() -> None:
     # (1.155.24 made the card's own daily loss line an eighth; 1.155.25: read for any card, picked or not — none of a card's own any more)
     assert len(own) == 29 * 7 and own <= m.CONTROL_KEY_SET and set(m.preopen_own_setting_cards()) == own | {
         "PREOPEN_BTC5_LEVELS", "PREOPEN_BTC5_SURGE", "PREOPEN_BTC5_SURGE_PCT", "PREOPEN_BTC5_SURGE_SECONDS",  # (those three: 1.155.53)
-        "PREOPEN_BTC5_WATCH", "PREOPEN_BTC5_WATCH_ADDRESSES", "PREOPEN_BTC5_WATCH_MINUTES"}  # (1.155.60)
+        "PREOPEN_BTC5_WATCH", "PREOPEN_BTC5_WATCH_ADDRESSES", "PREOPEN_BTC5_WATCH_MINUTES",  # (1.155.60)
+        "PREOPEN_BTC5_WATCH_RESUME_MINUTES"}  # (1.155.62)
     assert not own & {"PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS",
                       "PREOPEN_ENTRY_SECONDS", "PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_MARKETS"}
     # each card's seven on the control page: ETH 15-minute's label, hint and form, the card's name and the version in them

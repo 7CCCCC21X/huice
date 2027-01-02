@@ -649,12 +649,14 @@ async def the_strategies_own_switches() -> None:
                 assert got[6].endswith("现在还在“暂停开新仓”（午休）：开启后要再点“恢复”才会下单。") and hold not in got[6], got[6]
                 assert got[7] == f"开盘前预挂开着，但{hold}；规则吃单开着，也开始下单。", "the pause is the pre-open mode's alone: " + got[7]
                 # ...today's figure without the pre-open mode's gain (it is off): said beside the figure, on the bar and in the list
-                note = "预挂没在运行：它今天赚的 $25.00 不算进这个数（止损线只计它的亏损）"
+                note = "预挂没在运行：它今天赚的 $25.00 不算进这个数（止损线只计它的亏损；复盘页的“今天”算了它）"
                 got = await page.evaluate("""note => { const was = data.live, out = [];
                     for (const n of [note, '']) { data.live = {...was, mode: 'on', day_note: n}; render();
                       out.push([document.querySelector('#bar [data-k=day]').title, document.getElementById('livelines').textContent]) }
                     data.live = was; render(); return out }""", note)
-                assert got[0][0].endswith("亏损停机按这个数；" + note) and got[1][0].endswith("亏损停机按这个数"), got
+                # (1.155.62: ...the figure the review page's 今天 · 真实 is, said; and what of it is not, after it)
+                same = "亏损停机按这个数；和复盘页的“今天 · 真实”"
+                assert got[0][0].endswith(same + "差在：" + note) and got[1][0].endswith(same + "是同一个数"), got
                 assert "；" + note in got[0][1] and "不算进这个数" not in got[1][1] and "已结算盈亏" in got[1][1], got
                 # where it starts nothing, nothing asked: the safe mode (the server refuses every save, and says why), no real trading here
                 # (...said here on the page alone: the server, which can trade, turns nothing on that was not asked about — 1.155.46)

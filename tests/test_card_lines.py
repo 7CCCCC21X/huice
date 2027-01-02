@@ -113,10 +113,12 @@ def the_payload() -> None:
     assert [r["card"] for r in rows if r["on"]] == ["BTC-15M", "BTC-5M", "XAU-15M", "NVDA-15M"]
     assert (S[LINE("XAU15")]["value"], S[LINE("BTC5")]["value"], S[LINE("NVDA15")]["value"]) == ("70", "off", "0")
     assert "inforce" not in S[LINE("XAU15")] and "inforce" not in S[LINE("BTC5")] and S[LINE("NVDA15")]["inforce"] == {"value": "250", "of": "跟所有卡一样"}
-    # a picked card's tab: its seven, not the line (1.155.53: and BTC 5-minute's three of 急涨急跌时撤掉一边; 1.155.60: and its three of 指定地址出现就停)
+    # a picked card's tab: its seven, not the line (1.155.53: and BTC 5-minute's three of 急涨急跌时撤掉一边; 1.155.60: and its three of 指定地址出现就停;
+    # 1.155.62: and that one's fourth, 它多少分钟没再吃单就自动恢复)
     for group, *_ in data["own_groups"]:
         mine = [s["key"] for s in data["settings"] if s["group"] == group]
-        assert len(mine) == (13 if group == "预挂5" else 7) and not any(k.endswith("_MAX_DAILY_LOSS_USD") for k in mine), (group, mine)
+        assert len(mine) == (14 if group == "预挂5" else 7) and not any(k.endswith("_MAX_DAILY_LOSS_USD") for k in mine), (group, mine)
+        assert (group == "预挂5") == ("PREOPEN_BTC5_WATCH_RESUME_MINUTES" in mine), (group, mine)
     # saved from the table: any card's, picked or not; several in one save; one that does not read refused, nothing saved
     got = bot.control_set({LINE("CL15"): "off", LINE("MU15"): "35.5", LINE("XAU15"): "0"})
     assert got["ok"] and all(f"{LINE(s)}={v}" in got["message"] for s, v in (("CL15", "off"), ("MU15", "35.5"), ("XAU15", "0"))), got

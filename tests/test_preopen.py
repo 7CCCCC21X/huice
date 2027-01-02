@@ -2216,7 +2216,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys, ["PREOPEN_BTC5_PRICE_CENTS", "PREOPEN_BTC5_SHARES", "PREOPEN_BTC5_DEEP_LEVELS", "PREOPEN_BTC5_CANCEL_SECONDS",
                                 "PREOPEN_BTC5_EXPIRY_SECONDS", "PREOPEN_BTC5_ENTRY_SECONDS", "PREOPEN_BTC5_AHEAD_MINUTES",
                                 "PREOPEN_BTC5_SURGE", "PREOPEN_BTC5_SURGE_PCT", "PREOPEN_BTC5_SURGE_SECONDS",  # (1.155.53: tests/test_preopen_surge.py)
-                                "PREOPEN_BTC5_WATCH", "PREOPEN_BTC5_WATCH_ADDRESSES", "PREOPEN_BTC5_WATCH_MINUTES"])  # (1.155.60: tests/test_preopen_watch.py)
+                                "PREOPEN_BTC5_WATCH", "PREOPEN_BTC5_WATCH_ADDRESSES", "PREOPEN_BTC5_WATCH_MINUTES",  # (1.155.60: tests/test_preopen_watch.py)
+                                "PREOPEN_BTC5_WATCH_RESUME_MINUTES"])  # (1.155.62: tests/test_preopen_watch_auto.py)
         # (1.155.24 put the card's own daily loss line here, the eighth; 1.155.25: a row of the table under every card's line — tests/test_card_lines.py)
         # (1.154.75: ETH's after it; 1.155.5: BTC 15-minute's, BNB's two; 1.155.17: each picked card's group comes with the page's
         # data, own_groups, and goes in after the pre-open one — tests/test_preopen_own_pick.py has the page show them)

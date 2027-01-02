@@ -359,7 +359,9 @@ async def browser_check() -> None:
     assert desk["ex"].count("#9001") == 1 and desk["text"].count("#9001") == 1, desk["ex"]
     assert [c for c, _ in desk["pos"]] == ["sum", "pos", "pos bad", "pos warn", "pos dust"], desk["pos"]
     assert desk["pos"][0][1] == "4 个：无记录 1 个，份数不符或无法核对 1 个，零头 1 个｜读取于 10-05 09:58:00", desk["pos"][0]
-    assert desk["simline"] == ("真实：记录 3 笔｜已结算 1 笔，盈亏 −$47.00｜持仓 0｜挂单中 2｜持仓成本 $0.00\n"
+    # (1.155.62: the bar's 已结算 is every strategy's real money — here the model trader's alone has any — and this list named as its own)
+    assert rows["累计"][0] == "已结算盈亏 −$47.00（1 笔），和复盘页的“累计 · 真实”是同一个数" and "bad" in rows["累计"][1], rows["累计"]
+    assert desk["simline"] == ("原策略的真实订单：记录 3 笔｜已结算 1 笔，盈亏 −$47.00｜持仓 0｜挂单中 2｜持仓成本 $0.00\n"
                                "模拟另计：记录 212 笔｜已结算 1 笔，盈亏 +$53.00｜持仓 1｜挂单中 0｜持仓成本 $4.00"), desk["simline"]
     assert desk["order"] == ["#7700", "#7701"], desk["order"]
     # C08: the window said, the review page one click away
